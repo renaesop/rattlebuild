@@ -1,6 +1,7 @@
+export const version = '0.2.0'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
-let pending
+let pending, cached
 
 async function load() {
   const url = new URL('./dist/rattlebuild.wasm', import.meta.url)
@@ -14,10 +15,27 @@ async function load() {
 }
 
 function compile() {
-  return pending ??= load().catch(error => {
-    pending = undefined
-    throw error
-  })
+  if (cached) return cached
+  if (!pending) {
+    const task = load().then(module => {
+      if (pending === task) cached = module
+      return module
+    }).finally(() => { if (pending === task) pending = undefined })
+    pending = task
+  }
+  return pending
+}
+
+function compileSync() {
+  if (cached) return cached
+  const url = new URL('./dist/rattlebuild.wasm', import.meta.url)
+  const fs = url.protocol === 'file:' && typeof process !== 'undefined' && process.getBuiltinModule?.('fs')
+  if (!fs) throw new Error('Initialize with an async call before using the synchronous API')
+  return cached = new WebAssembly.Module(fs.readFileSync(url))
+}
+
+export function stop() {
+  pending = cached = undefined
 }
 
 // Each call owns its memory, input cursor, and output. Only compiled code is shared.
@@ -58,26 +76,103 @@ function run(module, input) {
   return text
 }
 
-function inputFor(source, loader, minify, bundle) {
+const dataLoaders = ['json', 'text', 'css']
+
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '') {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
-  if (loader !== 'ts' && loader !== 'js') throw new TypeError('Expected js or ts loader')
+  const data = dataLoaders.indexOf(loader)
+  if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
   if (typeof minify !== 'boolean') throw new TypeError('Expected a boolean minify option')
-  const flags = Number(loader === 'ts') + 2 * Number(minify) + 4 * Number(bundle)
+  if (typeof treeShaking !== 'boolean') throw new TypeError('Expected boolean treeShaking')
+  const mode = data >= 0 ? 32 + 8 * data
+    : Number(loader.startsWith('ts')) + 8 * Number(loader.endsWith('x')) + 16 * Number(treeShaking)
+  const flags = mode + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
-  const input = encoder.encode(flags + source)
-  if (input.length > maxInput + 1) throw new RangeError('Input exceeds 256 KiB')
+  const input = encoder.encode(' ' + roots + source)
+  input[0] = flags
+  if (input.length > maxInput + 1 + roots.length) throw new RangeError('Input exceeds 256 KiB')
   return input
 }
 
-export async function transform(source, options = {}) {
-  const { loader = 'js', minify = false } = options
-  for (const name of Object.keys(options)) {
-    if (name !== 'loader' && name !== 'minify') throw new TypeError('Unknown option ' + name)
-  }
-  const input = inputFor(source, loader, minify, false)
-  return { code: run(await compile(), input), warnings: [] }
+function fail(scope, text) {
+  const error = new Error(scope + ' failed with 1 error:\nerror: ' + text)
+  error.errors = [{id:'', pluginName:'', text, location:null, notes:[], detail:undefined}]
+  error.warnings = []
+  throw error
 }
 
+function inlineBase64(text) {
+  const bytes = encoder.encode(text)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  }
+  return btoa(binary)
+}
+
+// This release emits modern syntax directly. Reject targets that require
+// lowering instead of emitting unsupported syntax for older engines.
+function modernTarget(value) {
+  const targets = Array.isArray(value) ? value : [value]
+  const minimum = {es:2022, chrome:94, edge:94, firefox:93, safari:16.4, node:18}
+  for (const target of targets) {
+    if (target === undefined || target === 'esnext') continue
+    const name = typeof target === 'string' && /^(es|chrome|edge|firefox|safari|node)([0-9]+(?:\.[0-9]+)?)$/.exec(target)
+    if (!name || Number(name[2]) < minimum[name[1]]) throw new Error('Unsupported target ' + target + ' requires lowering')
+  }
+}
+
+function transformWith(module, source, options) {
+  modernTarget(options.target)
+  const { loader = 'js', minify = false, treeShaking = false, preserveFormatting = false,
+    sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
+  if (source instanceof Uint8Array) source = new TextDecoder('utf-8', {fatal:true}).decode(source)
+  if (typeof source !== 'string') fail('Transform','The input to "transform" must be a string or a Uint8Array')
+  for (const name of Object.keys(options)) {
+    if (options[name] === undefined) continue
+    if (!['loader','target','minify','minifyWhitespace','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+      throw new TypeError('Unknown option ' + name)
+    }
+  }
+  if (sourcemap === 'linked') fail('Transform','Cannot transform with linked source maps')
+  if (![true,false,'external','inline','both'].includes(sourcemap)) throw new TypeError('Invalid sourcemap option')
+  if (sourcemap && !['js','ts'].includes(loader)) throw new Error('This loader has no source map support')
+  if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
+      (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
+  const input = inputFor(source, loader, options.minifyWhitespace ?? minify, false, treeShaking)
+  if (sourcemap) input[0] |= 64
+  if (preserveFormatting) input[0] |= 128
+  const result = run(module, input)
+  if (!sourcemap) return {code:result, warnings:[]}
+  const boundary = result.indexOf('\n')
+  if (boundary < 0) throw new Error('Missing source map')
+  let code = result.slice(boundary + 1)
+  const fields = {
+    version:3, sourceRoot, sources:[sourcefile], sourcesContent:sourcesContent ? [source] : undefined,
+    mappings:result.slice(0,boundary), names:[],
+  }
+  const map = '{\n' + Object.entries(fields).filter(([,v]) => v !== undefined)
+    .map(([k,v]) => '  "' + k + '": ' + JSON.stringify(v)).join(',\n') + '\n}\n'
+  if (sourcemap === 'inline' || sourcemap === 'both') {
+    if (!code.endsWith('\n')) code += '\n'
+    code += '//# sourceMappingURL=data:application/json;base64,' + inlineBase64(map) + '\n'
+  }
+  return {code, map:sourcemap === 'inline' ? '' : map, warnings:[]}
+}
+
+function snapshot(input) {
+  return input instanceof Uint8Array ? new Uint8Array(input) : input
+}
+
+export async function transform(source, options = {}) {
+  const bytes = snapshot(source)
+  const copy = {...options}
+  return transformWith(await compile(), bytes, copy)
+}
+
+export function transformSync(source, options = {}) {
+  return transformWith(compileSync(), source, options)
+}
 
 // Paths are keys in a virtual file map. Never resolve them on the host.
 function normalize(path) {
@@ -92,88 +187,264 @@ function normalize(path) {
   return result.join('/')
 }
 
-export async function build(options) {
-  const { files, entryPoints, minify = false, write = false, bundle = true } = options
-  for (const key of Object.keys(options)) {
-    if (!['files', 'entryPoints', 'minify', 'write', 'bundle'].includes(key)) {
-      throw new TypeError('Unknown option ' + key)
-    }
-  }
-  if (write !== false || bundle !== true) throw new Error('Expected write: false and bundle: true')
-  if (!Array.isArray(entryPoints) || entryPoints.length !== 1 || typeof entryPoints[0] !== 'string') {
-    throw new TypeError('Expected one virtual entry point')
-  }
-  if (!files || typeof files !== 'object') throw new TypeError('Expected a virtual file map')
-  const sources = new Map()
-  const taken = new Set()
-  for (const [path, source] of Object.entries(files)) {
-    const key = normalize(path)
-    if (sources.has(key)) throw new Error('Duplicate module ' + key)
-    if (typeof source !== 'string') throw new TypeError('Expected text for ' + key)
-    sources.set(key, source)
-    // Keep generated top-level names out of every original scope.
-    for (const m of source.matchAll(/__rb[0-9]+_/g)) taken.add(m[0])
-  }
+const extensions = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.mts', '.json', '.txt', '.css']
 
-  let serial = 0
-  while (taken.has('__rb' + serial + '_')) serial++
-  const prefix = '__rb' + serial + '_'
-  const entry = normalize(entryPoints[0])
-  const module = await compile()
+function resolve(files, path) {
+  if (files.has(path)) return path
+  for (const stem of [path, path + '/index']) {
+    for (const ext of extensions) if (files.has(stem + ext)) return stem + ext
+  }
+  throw new Error('Missing module ' + path)
+}
+
+function requireExport(dep, key) {
+  if (dep.css) throw new Error('CSS supports side-effect imports only')
+  if (key === '*') return
+  if (!dep.exports.has(key)) throw new Error('Missing export ' + key + ' in ' + dep.path)
+  if (dep.exports.get(key) === null) throw new Error('Ambiguous export ' + key + ' in ' + dep.path)
+}
+
+function reference({dep, key}) {
+  return key === '*' ? dep.id : dep.id + '.' + key
+}
+
+function retain({dep, key}) {
+  if (key === '*') {
+    for (const [name, binding] of dep.exports) if (binding) dep.needed.add(name)
+  } else dep.needed.add(key)
+}
+
+function origin(binding) {
+  while (binding?.dep && binding.key !== '*') binding = binding.dep.exports.get(binding.key)
+  return binding
+}
+
+// The Rattle parser emits import and export records separately from the code.
+// Link the acyclic graph in dependency order and resolve stars after explicit
+// exports so an explicit alias always wins, independent of source order.
+function link(module, sources, entry, minify, treeShaking, format, globalName) {
   const done = new Map()
   const visiting = new Set()
-  const chunks = []
-  const nl = minify ? '' : '\n'
-
+  const styles = new Map()
   function visit(path) {
     if (done.has(path)) return done.get(path)
     if (visiting.has(path)) throw new Error('Circular import at ' + path)
     if (visiting.size >= 64) throw new Error('Module depth limit exceeded')
-    if (!sources.has(path)) throw new Error('Missing module ' + path)
-    if (!/\.[jt]s$/.test(path)) throw new Error('Expected .js or .ts in ' + path)
-    visiting.add(path)
-    const input = inputFor(sources.get(path), path.endsWith('.ts') ? 'ts' : 'js', minify, true)
-    const result = run(module, input)
+    const ext = path.slice(path.lastIndexOf('.'))
+    if (!extensions.includes(ext)) throw new Error('Unknown loader for ' + path)
+    const loader = ext === '.txt' ? 'text' : ext.replace(/^\.m?/, '')
+    const source = sources.get(path)
+    if (loader === 'css') {
+      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false)))
+      return {css:true}
+    }
+    const result = run(module, inputFor(source, loader, minify, true))
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
-    const header = result.slice(0, boundary)
-    const names = []
-    const args = []
-    const values = []
-    let dependency
-    // Each record is emitted by the Rattle parser, never parsed from JS text.
-    for (const line of header ? header.split('\n') : []) {
-      const [kind, key, local] = line.split(' ')
+    visiting.add(path)
+    const exports = new Map()
+    const imports = new Map()
+    const locals = new Map()
+    const stars = []
+    let dep
+    for (const line of result.slice(0, boundary).split('\n')) {
+      if (!line) continue
+      const [kind, key, alias] = line.split(' ')
       if (kind === 'I') {
         if (!key.startsWith('./') && !key.startsWith('../')) throw new Error('Expected relative import ' + key)
-        dependency = visit(normalize(path.slice(0, path.lastIndexOf('/') + 1) + key))
+        dep = visit(resolve(sources, normalize(path.slice(0, path.lastIndexOf('/') + 1) + key)))
       } else if (kind === 'B') {
-        const index = dependency.names.indexOf(key)
-        if (index < 0) throw new Error('Missing export ' + key)
-        if (args.includes(local)) throw new Error('Duplicate binding ' + local)
-        args.push(local)
-        values.push(dependency.id + '[' + index + ']')
-      } else if (kind === 'E') {
-        if (names.includes(key)) throw new Error('Duplicate export ' + key)
-        names.push(key)
+        requireExport(dep, key)
+        if (imports.has(alias)) throw new Error('Duplicate binding ' + alias)
+        imports.set(alias, {dep, key})
+      } else if (kind === 'A') {
+        requireExport(dep, '*')
+        stars.push(dep)
+      } else if (kind === 'E' || kind === 'X') {
+        if (exports.has(alias)) throw new Error('Duplicate export ' + alias)
+        if (kind === 'X') {
+          requireExport(dep, key)
+          exports.set(alias, {dep, key})
+        } else {
+          if (!locals.has(key)) locals.set(key, {local:key})
+          exports.set(alias, locals.get(key))
+        }
       } else throw new Error('Invalid module record')
     }
-    const id = prefix + done.size
-    const code = result.slice(boundary + 2)
-    chunks.push('const ' + id + '=((' + args.join(',') + ')=>{' + nl + code +
-      (minify ? '' : '\n') + ';return [' + names.join(',') + ']})(' + values.join(',') + ');')
+    const explicit = new Set(exports.keys())
+    for (const dep of stars) {
+      for (const [key, binding] of dep.exports) {
+        if (key === 'default' || explicit.has(key)) continue
+        if (!binding || (exports.has(key) && origin(exports.get(key)) !== origin(binding))) {
+          exports.set(key, null)
+        } else exports.set(key, {dep, key})
+      }
+    }
     visiting.delete(path)
-    done.set(path, { id, names })
-    return done.get(path)
+    const node = { path, source, loader, exports, imports,
+      needed: new Set(), code: result.slice(boundary + 2) }
+    done.set(path, node)
+    return node
   }
 
-  const root = visit(entry)
-  const exports = root.names.map((name, i) => {
-    const local = prefix + 'e' + i
-    chunks.push('const ' + local + '=' + root.id + '[' + i + '];')
-    return local + ' as ' + name
+  const root = visit(resolve(sources, entry))
+  const css = styles.size ? [...styles.values()].join(minify ? '' : '\n') : undefined
+  if (root.css) return {css}
+  const graph = [...done.values()]
+  const taken = new Set()
+  for (const {source} of graph) {
+    for (const m of source.matchAll(/__rb[0-9]+_/g)) taken.add(m[0])
+  }
+  let serial = 0
+  while (taken.has('__rb' + serial + '_')) serial++
+  const prefix = '__rb' + serial + '_'
+  graph.forEach((node,i) => { node.id = prefix + i })
+  // Walk backwards so shared modules see the union of all their users.
+  for (let i = graph.length - 1; i >= 0; i--) {
+    const node = graph[i]
+    if (node === root || !treeShaking) retain({dep:node, key:'*'})
+    const keep = new Set()
+    for (const name of node.needed) {
+      const binding = node.exports.get(name)
+      if (binding.dep) retain(binding)
+      else keep.add(binding.local)
+    }
+    if (treeShaking && !dataLoaders.includes(node.loader)) {
+      const roots = [...keep].join(' ') + '\n' + [...node.imports.keys()].join(' ') + '\n'
+      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots))
+      const boundary = result.indexOf('\n\n')
+      if (boundary < 0) throw new Error('Missing module header')
+      const used = new Set()
+      for (const line of result.slice(0, boundary).split('\n')) {
+        if (line.startsWith('U ')) used.add(line.slice(2))
+      }
+      for (const local of node.imports.keys()) if (!used.has(local)) node.imports.delete(local)
+      node.code = result.slice(boundary + 2)
+    }
+    for (const binding of node.imports.values()) retain(binding)
+  }
+
+  const nl = minify ? '' : '\n'
+  const chunks = []
+  for (const node of graph) {
+    const args = [...node.imports.keys()].join(',')
+    const values = [...node.imports.values()].map(reference).join(',')
+    const props = [...node.needed].sort().map(key => {
+      const binding = node.exports.get(key)
+      return '["' + key + '"]:' + (binding.local ?? reference(binding))
+    })
+    // Freeze outside the module scope, where a user may shadow Object.
+    chunks.push('const ' + node.id + '=Object.freeze(((' + args + ')=>{' + nl + node.code +
+      nl + ';return {__proto__:null' + (props.length ? ',' + props.join(',') : '') + '}})(' + values + '));')
+  }
+  if (format === 'esm') {
+    const exports = [...root.needed].map((name, i) => {
+      const local = prefix + 'e' + i
+      chunks.push('const ' + local + '=' + root.id + '.' + name + ';')
+      return local + ' as ' + name
+    })
+    chunks.push('export{' + exports.join(',') + '};')
+  } else if (format === 'cjs') {
+    chunks.unshift('"use strict";')
+    chunks.push('module.exports=' + root.id + ';')
+  } else {
+    chunks.unshift((globalName ? 'var ' + globalName + '=' : '') + '(()=>{"use strict";')
+    chunks.push('return ' + root.id + ';})();')
+  }
+  return {js:chunks.join(nl), css}
+}
+
+function buildWith(module, options) {
+  modernTarget(options.target)
+  if (options.stdin !== undefined) {
+    const {stdin, write = false, bundle = false, outfile, ...rest} = options
+    if (write !== false) throw new Error('Expected write: false')
+    if (!stdin || typeof stdin !== 'object') fail('Build','"stdin" must be an object')
+    const {contents, loader = 'js', sourcefile = '<stdin>'} = stdin
+    if (bundle) {
+      const name = 'stdin.' + (loader === 'text' ? 'txt' : loader)
+      if (Object.hasOwn(rest.files ?? {},name)) throw new Error('Duplicate stdin module')
+      return buildWith(module,{format:'iife',...rest,files:{...rest.files,[name]:contents},entryPoints:[name],outfile,bundle:true})
+    }
+    const {code,map} = transformWith(module,contents,{...rest,loader,sourcefile})
+    const path = outfile === undefined ? '<stdout>' : normalize(outfile)
+    const outputFiles = [{path,text:code,contents:encoder.encode(code)}]
+    if (map) outputFiles.unshift({path:path + '.map',text:map,contents:encoder.encode(map)})
+    return {outputFiles,warnings:[],errors:[]}
+  }
+  if (typeof options.entryPoints === 'string') fail('Build','"entryPoints" must be an array or an object')
+  const { files, entryPoints, minify = false, write = false, bundle = true,
+    treeShaking = true, format = 'esm', globalName, outfile, outdir } = options
+  for (const key of Object.keys(options)) {
+    if (!['files', 'readFile', 'entryPoints', 'target', 'minify', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
+      throw new TypeError('Unknown option ' + key)
+    }
+  }
+  if (write !== false || bundle !== true) throw new Error('Expected write: false and bundle: true')
+  if (!Array.isArray(entryPoints) || !entryPoints.length || entryPoints.some(x => typeof x !== 'string')) {
+    throw new TypeError('Expected at least one virtual entry point')
+  }
+  if (typeof treeShaking !== 'boolean') throw new TypeError('Expected boolean treeShaking')
+  if (!['esm','cjs','iife'].includes(format)) throw new Error('Unsupported format')
+  if (globalName !== undefined && (format !== 'iife' || typeof globalName !== 'string' ||
+      !/^[a-zA-Z_$][\w$]*$/.test(globalName))) throw new Error('Expected a global identifier for iife')
+  if (outfile !== undefined && (entryPoints.length !== 1 || outdir !== undefined)) throw new Error('Expected one outfile or an outdir')
+  if (!files || typeof files !== 'object') throw new TypeError('Expected a virtual file map')
+  const cache = new Map()
+  for (const [path, source] of Object.entries(files)) {
+    const key = normalize(path)
+    if (cache.has(key)) throw new Error('Duplicate module ' + key)
+    if (typeof source !== 'string') throw new TypeError('Expected text for ' + key)
+    cache.set(key, source)
+  }
+  const sources = {
+    get: path => cache.get(path),
+    has(path) {
+      if (cache.has(path)) return true
+      if (options.readFile === undefined) return false
+      const value = options.readFile(path)
+      if (value === undefined) return false
+      if (typeof value !== 'string') throw new TypeError('readFile must return text or undefined')
+      cache.set(path,value)
+      return true
+    },
+  }
+  const paths = new Set()
+  const entries = entryPoints.map(name => {
+    const entry = normalize(name)
+    const path = normalize(outfile ?? (outdir === undefined && entryPoints.length === 1
+      ? 'bundle.js' : (outdir ?? '') + '/' + entry.split('/').pop().replace(/\.[^.]+$/, '') + '.js'))
+    if (!path || paths.has(path)) throw new Error('Invalid or duplicate output path ' + path)
+    paths.add(path)
+    return {entry, path}
   })
-  chunks.push('export{' + exports.join(',') + '};')
-  const text = chunks.join(nl)
-  return { outputFiles: [{ path: 'bundle.js', text, contents: encoder.encode(text) }], warnings: [] }
+  const outputFiles = []
+  const emitted = new Set()
+  function emit(path, text) {
+    if (emitted.has(path)) throw new Error('Duplicate output path ' + path)
+    emitted.add(path)
+    outputFiles.push({path, text, contents:encoder.encode(text)})
+  }
+  for (const {entry, path} of entries) {
+    const {js, css} = link(module, sources, entry, minify, treeShaking, format, globalName)
+    if (js !== undefined) emit(path, js)
+    if (css !== undefined) {
+      const stylePath = js === undefined && outfile !== undefined ? path
+        : path.replace(/(\.[^./]*)?$/, '.css')
+      emit(stylePath, css)
+    }
+  }
+  return { outputFiles, warnings: [] }
+}
+
+export async function build(options = {}) {
+  const copy = {...options}
+  if (options.files) copy.files = {...options.files}
+  if (Array.isArray(options.entryPoints)) copy.entryPoints = [...options.entryPoints]
+  if (options.stdin) copy.stdin = {...options.stdin,contents:snapshot(options.stdin.contents)}
+  return buildWith(await compile(), copy)
+}
+
+export function buildSync(options = {}) {
+  return buildWith(compileSync(),options)
 }

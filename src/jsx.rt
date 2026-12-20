@@ -1,0 +1,168 @@
+use crate::lexer::{at, walk, word};
+
+// Classic JSX. Keep expressions in the normal JS parser so TS erasure and
+// lexical boundaries are identical inside and outside an element.
+type Position = Result<usize, &'static str>;
+
+fn spaces(bytes: &[u8], mut i: usize) -> usize {
+    while at(bytes, i).is_ascii_whitespace() { i += 1; }
+    i
+}
+
+fn name_end(bytes: &[u8], mut i: usize) -> usize {
+    while word(at(bytes, i)) || matches!(at(bytes, i), b'-' | b'.' | b':') { i += 1; }
+    i
+}
+
+fn quoted(text: &str, out: &mut String) {
+    out.push('"');
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut len = 1;
+        let escape = match bytes[i] {
+            34 => "\\\"",
+            92 => "\\\\",
+            13 => "\\r",
+            10 => "\\n",
+            b'&' => {
+                let tail = &text[i..];
+                if tail.starts_with("&quot;") { len = 6; "\\\"" }
+                else if tail.starts_with("&apos;") { len = 6; "'" }
+                else if tail.starts_with("&amp;") { len = 5; "&" }
+                else if tail.starts_with("&lt;") { len = 4; "<" }
+                else if tail.starts_with("&gt;") { len = 4; ">" }
+                else if tail.starts_with("&nbsp;") { len = 6; "\\u00a0" }
+                else { "" }
+            }
+            _ => "",
+        };
+        if !escape.is_empty() {
+            out.push_str(&text[start..i]);
+            out.push_str(escape);
+            start = i + len;
+        }
+        i += len;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
+}
+
+fn text_child(raw: &str, out: &mut String) {
+    let mut text = String::new();
+    let b = raw.as_bytes();
+    let mut pos = 0;
+    loop {
+        let mut start = pos;
+        while pos < b.len() && b[pos] != 10 && b[pos] != 13 { pos += 1; }
+        let mut end = pos;
+        if start > 0 {
+            while start < end && b[start].is_ascii_whitespace() { start += 1; }
+        }
+        if pos < b.len() {
+            while end > start && b[end-1].is_ascii_whitespace() { end -= 1; }
+        }
+        if start < end {
+            if !text.is_empty() { text.push(' '); }
+            text.push_str(&raw[start..end]);
+        }
+        if pos == b.len() { break; }
+        pos += 1;
+    }
+    if !text.is_empty() {
+        out.push(',');
+        quoted(&text, out);
+    }
+}
+
+fn expression(src: &str, i: usize, out: &mut String, depth: usize) -> Position {
+    let mut value = String::new();
+    let end = walk(src, i + 1, true, depth, &mut Vec::new(), &mut value)?;
+    if value.trim().is_empty() { return Err("Missing JSX expression"); }
+    out.push_str(&value);
+    Ok(end + 1)
+}
+
+pub fn element(src: &str, start: usize, out: &mut String, depth: usize) -> Position {
+    if depth > 64 { return Err("JSX nesting limit exceeded"); }
+    let b = src.as_bytes();
+    let mut i = name_end(b, start + 1);
+    let tag = &src[start + 1..i];
+    out.push_str("React.createElement(");
+    if tag.is_empty() {
+        if at(b, i) != b'>' { return Err("Expected JSX tag"); }
+        out.push_str("React.Fragment");
+    } else if (b[start + 1].is_ascii_lowercase() && !tag.contains(".")) || tag.contains("-") || tag.contains(":") {
+        quoted(tag, out);
+    } else {
+        out.push_str(tag);
+    }
+    let mut props = false;
+    loop {
+        i = spaces(b, i);
+        if matches!(at(b, i), b'/' | b'>') { break; }
+        if props { out.push(','); } else { out.push_str(",{"); props = true; }
+        if at(b, i) == b'{' {
+            if !src[i + 1..].trim_start().starts_with("...") { return Err("Expected JSX spread"); }
+            i = expression(src, i, out, depth)?;
+            continue;
+        }
+        let end = name_end(b, i);
+        if i == end { return Err("Expected JSX attribute"); }
+        quoted(&src[i..end], out);
+        out.push(':');
+        i = spaces(b, end);
+        if at(b, i) != b'=' {
+            out.push_str("true");
+            continue;
+        }
+        i = spaces(b, i + 1);
+        let quote = at(b, i);
+        if quote == b'{' {
+            i = expression(src, i, out, depth)?;
+        } else if quote == 34 || quote == 39 {
+            let begin = i + 1;
+            i = begin;
+            while i < b.len() && b[i] != quote { i += 1; }
+            if i == b.len() { return Err("Unterminated JSX attribute"); }
+            quoted(&src[begin..i], out);
+            i += 1;
+        } else { return Err("Invalid JSX value"); }
+    }
+    if props { out.push('}'); } else { out.push_str(",null"); }
+    if b[i] == b'/' {
+        if at(b, i + 1) != b'>' { return Err("Expected />"); }
+        out.push(')');
+        return Ok(i + 2);
+    }
+    i += 1;
+    while i < b.len() {
+        if b[i] == b'<' && at(b, i + 1) == b'/' {
+            let close = i + 2;
+            let end = name_end(b, close);
+            i = spaces(b, end);
+            if &src[close..end] != tag || at(b, i) != b'>' {
+                return Err("Mismatched JSX closing tag");
+            }
+            out.push(')');
+            return Ok(i + 1);
+        } else if b[i] == b'<' {
+            out.push(',');
+            i = element(src, i, out, depth + 1)?;
+        } else if b[i] == b'{' {
+            let mut child = String::new();
+            i = walk(src, i + 1, true, depth, &mut Vec::new(), &mut child)? + 1;
+            let value = child.trim();
+            if !value.is_empty() && (!value.starts_with("/") || crate::lexer::scan(value)?.len() > 1) {
+                out.push(',');
+                out.push_str(&child);
+            }
+        } else {
+            let begin = i;
+            while i < b.len() && b[i] != b'<' && b[i] != b'{' { i += 1; }
+            text_child(&src[begin..i], out);
+        }
+    }
+    Err("Missing JSX closing tag")
+}

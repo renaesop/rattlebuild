@@ -1,0 +1,109 @@
+use crate::lexer::{Token, word};
+
+fn text<'a>(src: &'a str, t: Token) -> &'a str {
+    &src[t.start..t.end]
+}
+
+// Only discard declarations whose evaluation cannot invoke user code. In
+// particular a class may run static blocks, and a property read may call a
+// getter. A name found even in a nested scope conservatively retains its
+// declaration, including in the presence of shadowing.
+fn candidate<'a>(src: &'a str, tokens: &[Token]) -> &'a str {
+    let mut head = [""; 6];
+    let mut n = 0;
+    let mut parens = 0;
+    let mut arrow = false;
+    let mut close = 0;
+    for &t in tokens {
+        if t.init { return ""; }
+        if t.hidden { continue; }
+        let s = text(src, t);
+        if s == ";" { continue; }
+        if n < head.len() { head[n] = s; }
+        if s == "(" { parens += 1; }
+        if s == ")" {
+            parens -= 1;
+            if parens == 0 && close == 0 { close = n; }
+        }
+        if s == "," && parens == 0 { return ""; }
+        if s == "=>" && parens == 0 && (n == 4 || (head[3] == "(" && n == close + 1)) {
+            arrow = true;
+        }
+        n += 1;
+    }
+    if head[0] == "function" { return head[1]; }
+    if head[0] == "async" && head[1] == "function" { return head[2]; }
+    if head[0] != "const" || head[2] != "=" || head[1].is_empty() || !word(head[1].as_bytes()[0]) {
+        return "";
+    }
+    let value = head[3];
+    if n == 4 && !value.is_empty() {
+        let first = value.as_bytes()[0];
+        if first.is_ascii_digit() || first == 34 || first == 39 || matches!(value, "true" | "false" | "null") {
+            return head[1];
+        }
+    }
+    if arrow { return head[1]; }
+    ""
+}
+
+fn mark_imports(imports: &str, plan: &mut String) {
+    for name in imports.split_ascii_whitespace() {
+        plan.push_str("U ");
+        plan.push_str(name);
+        plan.push('\n');
+    }
+}
+
+pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
+             keep: &str, imports: &str, plan: &mut String) {
+    // Bail out instead of doing unbounded name lookup on large modules.
+    let size = ranges.len() + imports.split_ascii_whitespace().count();
+    if size > 8_000_000 / tokens.len() || src.contains("eval") {
+        mark_imports(imports, plan);
+        return;
+    }
+
+    let mut names = Vec::new();
+    let mut live = Vec::new();
+    let mut queue = Vec::new();
+    for &(start, end) in ranges {
+        let name = candidate(src, &tokens[start..end]);
+        let used = name.is_empty() || keep.split_ascii_whitespace().any(|s| s == name);
+        if used { queue.push(names.len()); }
+        names.push(name);
+        live.push(used);
+    }
+
+    // Start from observable statements and the exports selected by importers.
+    // The queue visits any retained statement once, even with mutual recursion.
+    while let Some(index) = queue.pop() {
+        let (start, end) = ranges[index];
+        for &t in &tokens[start..end] {
+            if t.hidden { continue; }
+            let value = text(src, t);
+            for i in 0..names.len() {
+                if !live[i] && names[i] == value {
+                    live[i] = true;
+                    queue.push(i);
+                }
+            }
+        }
+    }
+    for i in 0..ranges.len() {
+        if !live[i] {
+            let (start, end) = ranges[i];
+            for t in &mut tokens[start..end] {
+                t.hidden = true;
+                t.semi = false;
+                t.finish = false;
+            }
+        }
+    }
+    for name in imports.split_ascii_whitespace() {
+        if keep.split_ascii_whitespace().any(|s| s == name) ||
+            tokens.iter().any(|t| !t.hidden && text(src, *t) == name) {
+            mark_imports(name, plan);
+        }
+    }
+}

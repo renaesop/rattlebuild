@@ -41,8 +41,8 @@ test('rejects unresolved, cyclic or unsupported module graphs', async () => {
     ['import "pkg";', /relative/],
     ['import {x} from "./empty.js";', /Missing export/],
     ['export let x=1;', /named const/],
-    ['export default 42;', /named const/],
+    ['export default 42; export default 7;', /Duplicate export/],
     ['import("./dynamic.js");', SyntaxError],
   ]) await assert.rejects(bundle({ 'main.ts': source, 'empty.js': '' }), reason)
-  await assert.rejects(build({entryPoints: ['x', 'y'], files: {}}), /one virtual/)
+  await assert.rejects(build({entryPoints: [], files: {}}), /one virtual/)
 })

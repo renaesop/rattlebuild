@@ -5,6 +5,10 @@ pub struct Token {
     pub newline: bool,
     pub hidden: bool,
     pub semi: bool,
+    pub init: bool,
+    pub block: bool,
+    pub finish: bool,
+    pub unary: bool,
 }
 
 pub fn word(c: u8) -> bool {
@@ -15,7 +19,7 @@ fn line(c: u8) -> bool {
     c == b'\n' || c == b'\r'
 }
 
-fn at(bytes: &[u8], i: usize) -> u8 {
+pub fn at(bytes: &[u8], i: usize) -> u8 {
     if i < bytes.len() { bytes[i] } else { 0 }
 }
 
@@ -61,14 +65,71 @@ fn operator(input: &[u8], i: usize) -> usize {
     1
 }
 
+// A slash starts a literal where a value can begin, and division after a value.
+fn before_value(prev: &str) -> bool {
+    if prev.is_empty() { return true; }
+    match prev {
+        "return" | "throw" | "case" | "yield" | "await" | "default" | "typeof" | "void"
+        | "delete" | "new" | "in" | "of" | "instanceof" => true,
+        ")" | "]" | "}" | "++" | "--" | "." | "?." => false,
+        _ => {
+            let first = prev.as_bytes()[0];
+            !word(first) && first != 34 && first != 39 && first != 96 &&
+                !(first == b'/' && prev.len() > 1) && !(first == b'}' && prev.ends_with("`"))
+        }
+    }
+}
+
+fn regex(bytes: &[u8], mut i: usize) -> Result<usize, &'static str> {
+    let mut class = false;
+    i += 1;
+    while i < bytes.len() && !line(bytes[i]) {
+        match bytes[i] {
+            92 => i += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => {
+                i += 1;
+                while at(bytes, i).is_ascii_alphabetic() { i += 1; }
+                return Ok(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("Unterminated regular expression")
+}
+
 pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
     if source.contains("\u{2028}") || source.contains("\u{2029}") {
         return Err("Unicode line separators are not supported");
     }
-    let bytes = source.as_bytes();
     let mut tokens = Vec::new();
+    let end = walk(source, 0, false, 0, &mut tokens, &mut String::new())?;
+    tokens.push(Token {start: end, end, newline: false, hidden: false, semi: false, init: false, block: false, finish: false, unary: false});
+    Ok(tokens)
+}
+
+// TSX uses the trailing comma in <T,>(...) to disambiguate a generic
+// arrow from a JSX tag. A comma cannot occur here in a tag name.
+fn generic_arrow(bytes: &[u8], mut i: usize) -> bool {
+    while word(at(bytes, i)) { i += 1; }
+    while at(bytes, i).is_ascii_whitespace() { i += 1; }
+    at(bytes, i) == b','
+}
+
+// In JSX mode only, copy ordinary JS unchanged and lower elements at expression
+// boundaries. Stop at the matching brace when walking an embedded expression.
+pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
+            tokens: &mut Vec<Token>, output: &mut String) -> Result<usize, &'static str> {
+    if depth > 64 { return Err("JSX nesting limit exceeded"); }
+    let bytes = source.as_bytes();
+    let mut i = offset;
+    let mut copied = i;
     let mut newline = false;
-    let mut i = 0;
+    let mut prev = "";
+    let mut braces = 0usize;
+    let mut templates: Vec<usize> = Vec::new();
     while i < bytes.len() {
         let start = i;
         let c = bytes[i];
@@ -93,24 +154,45 @@ pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
             i += 2;
             continue;
         }
-        if c == b'\'' || c == b'"' || c == 96 {
+        let continuation = c == b'}' && templates.last() == Some(&braces);
+        if c == b'}' && !continuation && braces == 0 && depth != 0 {
+            output.push_str(&source[copied..i]);
+            return Ok(i);
+        }
+        if jsx && c == b'<' && before_value(prev) && !generic_arrow(bytes, i + 1) {
+            output.push_str(&source[copied..i]);
+            i = crate::jsx::element(source, i, output, depth + 1)?;
+            prev = ")";
+            copied = i;
+            continue;
+        }
+        if c == b'/' && before_value(prev) {
+            i = regex(bytes, i)?;
+        } else if c == 39 || c == 34 || c == 96 || continuation {
+            let quote = if continuation { 96 } else { c };
+            if continuation { templates.pop(); }
             i += 1;
-            while i < bytes.len() && bytes[i] != c {
-                if bytes[i] == b'\\' {
+            loop {
+                if i >= bytes.len() { return Err("Unterminated string"); }
+                if bytes[i] == quote {
                     i += 1;
-                    if at(bytes, i) == b'\r' && at(bytes, i + 1) == b'\n' { i += 1; }
-                } else if c == 96 && bytes[i] == b'$' && at(bytes, i + 1) == b'{' {
-                    return Err("Template substitutions are not supported");
-                } else if c != 96 && line(bytes[i]) {
+                    break;
+                }
+                if bytes[i] == 92 {
+                    i += 1;
+                    if at(bytes, i) == 13 && at(bytes, i + 1) == 10 { i += 1; }
+                } else if quote == 96 && bytes[i] == b'$' && at(bytes, i + 1) == b'{' {
+                    templates.push(braces);
+                    i += 2;
+                    break;
+                } else if quote != 96 && line(bytes[i]) {
                     return Err("Unexpected newline in string");
                 }
                 i += 1;
             }
-            if i >= bytes.len() { return Err("Unterminated string"); }
-            i += 1;
         } else if c.is_ascii_digit() || (c == b'.' && next.is_ascii_digit()) {
             i = number(bytes, i);
-        } else if word(c) {
+        } else if word(c) || (c == b'#' && word(next) && !next.is_ascii_digit()) {
             i += 1;
             while word(at(bytes, i)) { i += 1; }
         } else if b"{}[]().,;:?+-*/%~!&|^=<>".contains(&c) {
@@ -118,9 +200,17 @@ pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
         } else {
             return Err("Unsupported character outside a string or comment");
         }
-        tokens.push(Token { start, end: i, newline, hidden: false, semi: false });
+        if c == b'{' { braces += 1; }
+        if c == b'}' && !continuation && braces > 0 { braces -= 1; }
+        let text = &source[start..i];
+        prev = if (c == 96 || continuation) && text.ends_with("{") { "" } else { text };
+        if !jsx {
+            tokens.push(Token { start, end: i, newline, hidden: false, semi: false, init: false, block: false, finish: false, unary: false });
+        }
         newline = false;
     }
-    tokens.push(Token { start: i, end: i, newline, hidden: false, semi: false });
-    Ok(tokens)
+    if !templates.is_empty() { return Err("Unterminated template"); }
+    if depth != 0 { return Err("Unclosed JSX expression"); }
+    if jsx { output.push_str(&source[copied..]); }
+    Ok(i)
 }

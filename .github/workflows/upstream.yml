@@ -1,0 +1,34 @@
+name: Upstream compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.22.0
+      - name: Prepare the native reference for two upstream comparisons
+        run: |
+          mkdir -p .tools
+          cd .tools
+          npm pack @esbuild/linux-x64@0.28.2 --silent --ignore-scripts
+          tar -xzf esbuild-linux-x64-0.28.2.tgz package/bin/esbuild
+          echo 'e1698a3d5c6c0798fee4fd3b5cc816651f460c63d390a7a26ea4beb0b1884100  package/bin/esbuild' | sha256sum -c
+      - name: Run the upstream assertions against Rattlebuild
+        run: |
+          export ESBUILD_NATIVE_REFERENCE="$PWD/.tools/package/bin/esbuild"
+          status=0
+          npm run test:upstream > .tools/upstream.log 2>&1 || status=$?
+          node scripts/compat-summary.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"

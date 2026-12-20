@@ -1,7 +1,7 @@
 {
   "name": "rattlebuild",
-  "version": "0.1.0",
-  "description": "Small single-file JavaScript and TypeScript transforms in Rattle and WebAssembly",
+  "version": "0.2.0",
+  "description": "Small native Rattle and WebAssembly compiler for JS, TS, JSX and CSS",
   "type": "module",
   "exports": "./index.mjs",
   "files": [
@@ -13,7 +13,7 @@
   "license": "MIT",
   "repository": "github:renaesop/rattlebuild",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.16"
   },
   "scripts": {
     "setup": "bash scripts/toolchain.sh",
@@ -21,10 +21,13 @@
     "optimize": "wasm-opt .tools/raw.wasm -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-multivalue --strip-debug -o dist/rattlebuild.wasm",
     "test": "node --test test/*.test.mjs",
     "size": "node scripts/size.mjs",
-    "demo": "node examples/demo.mjs"
+    "demo": "node examples/demo.mjs",
+    "test:upstream": "node scripts/upstream.mjs"
   },
   "devDependencies": {
-    "binaryen": "132.0.0",
-    "esbuild-wasm": "0.28.2"
+    "binaryen": "132.0.0"
+  },
+  "bin": {
+    "rattlebuild": "bin/rattlebuild.mjs"
   }
 }

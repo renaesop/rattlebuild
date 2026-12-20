@@ -1,0 +1,78 @@
+use crate::lexer::at;
+
+// Keep selector descendant combinators and whitespace around calc operators.
+// Strings, escapes and custom property values retain their original spelling.
+pub fn emit(src: &str, compact: bool) -> Result<String, &'static str> {
+    let b = src.as_bytes();
+    let mut stack = Vec::new();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut space = false;
+    let mut comment = false;
+    let mut custom = false;
+    let mut start_property = false;
+    let mut prev = 0;
+    while i < b.len() {
+        let start = i;
+        let c = b[i];
+        if c == b'/' && at(b, i + 1) == b'*' {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && at(b, i + 1) == b'/') { i += 1; }
+            if i >= b.len() { return Err("Unclosed CSS comment"); }
+            i += 2;
+            comment = true;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            if custom { out.push(c as char); }
+            else { space = true; }
+            continue;
+        }
+        if c == 34 || c == 39 {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                if b[i] == 92 {
+                    i += 1;
+                    if at(b, i) == 13 && at(b, i + 1) == 10 { i += 1; }
+                } else if matches!(b[i], 10 | 13 | 12) { return Err("Newline in CSS string"); }
+                i += 1;
+            }
+            if i >= b.len() { return Err("Unclosed CSS string"); }
+            i += 1;
+        } else if c == 92 {
+            i += 1;
+            if i == b.len() { return Err("Incomplete CSS escape"); }
+            if b[i].is_ascii_hexdigit() {
+                while i < start + 7 && at(b, i).is_ascii_hexdigit() { i += 1; }
+                if at(b, i).is_ascii_whitespace() { i += 1; }
+            } else { i += 1; }
+        } else {
+            match c {
+                b'(' => stack.push(b')'),
+                b'[' => stack.push(b']'),
+                b'{' => stack.push(b'}'),
+                b')' | b']' | b'}' => {
+                    if stack.pop() != Some(c) { return Err("Mismatched CSS delimiter"); }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        while i < b.len() && (b[i] & 192) == 128 { i += 1; }
+        if c == b'}' && out.ends_with(';') && prev == b';' { out.pop(); }
+        if prev != 0 && !b"{(,:;".contains(&prev) && !b"{},;)".contains(&c) {
+            if space { out.push(' '); }
+            else if comment { out.push_str("/**/"); }
+        }
+        if start_property && c == b'-' && at(b, i) == b'-' { custom = true; }
+        start_property = c == b'{' || c == b';';
+        if start_property || c == b'}' { custom = false; }
+        out.push_str(&src[start..i]);
+        prev = c;
+        space = false;
+        comment = false;
+    }
+    if !stack.is_empty() { return Err("Unclosed CSS delimiter"); }
+    Ok(if compact { out } else { String::from(src) })
+}

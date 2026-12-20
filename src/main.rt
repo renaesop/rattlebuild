@@ -1,19 +1,56 @@
 #![dialect(Rust)]
 
-use std::io::{self, Read, Write};
+use std::os::linux;
 
 mod lexer;
+mod jsx;
 mod parser;
 mod print;
+mod shake;
+mod data;
+mod css;
+mod map;
 
-// The first byte is an ASCII digit. Bit 0 selects TypeScript, bit 1 compacts, bit 2 links.
-fn run(input: &str) -> Result<String, &'static str> {
-    let flags = input.as_bytes()[0] - b'0';
-    let source = &input[1..];
-    let mut tokens = lexer::scan(source)?;
+// A one-byte header selects TS, compaction, bundling, JSX, pruning,
+// data loaders, source maps and original whitespace, respectively.
+fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
-    let mut plan = parser::parse(source, &mut tokens, flags & 1 != 0, bundle)?;
-    let code = print::emit(source, &tokens, flags & 2 != 0);
+    // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
+    if flags & 32 != 0 {
+        return match flags & 24 {
+            0 => data::emit(source, true, bundle),
+            8 => data::emit(source, false, bundle),
+            16 => css::emit(source, flags & 2 != 0),
+            _ => Err("Unknown data loader"),
+        };
+    }
+    let shake = flags & 16 != 0;
+    let mut keep = "";
+    let mut imports = "";
+    if bundle && shake {
+        let (roots, tail) = source.split_once('\n').ok_or("Missing roots")?;
+        let (args, tail) = tail.split_once('\n').ok_or("Missing bindings")?;
+        keep = roots;
+        imports = args;
+        source = tail;
+    }
+    let mut lowered = String::new();
+    let source = if flags & 8 != 0 {
+        lexer::walk(source, 0, true, 0, &mut Vec::new(), &mut lowered)?;
+        lowered.as_str()
+    } else { source };
+    let mut tokens = lexer::scan(source)?;
+    let mut default_name = String::from("__rb_default");
+    if bundle {
+        for t in &tokens {
+            let name = &source[t.start..t.end];
+            if name.starts_with("__rb_default") && name.len() >= default_name.len() {
+                while default_name.len() <= name.len() { default_name.push('_'); }
+            }
+        }
+    }
+    let mut plan = parser::parse(source, &mut tokens, flags & 1 != 0, bundle, &default_name, shake, keep, imports)?;
+    let code = print::emit(source, &tokens, flags, &default_name);
     if !bundle { return Ok(code); }
     // A blank line ends the record stream, including an empty one.
     if plan.is_empty() { plan.push('\n'); }
@@ -22,18 +59,32 @@ fn run(input: &str) -> Result<String, &'static str> {
     Ok(plan)
 }
 
-fn main() -> u8 {
-    let mut input = String::new();
-    if io::stdin().read_to_string(&mut input).is_err() || input.is_empty() {
-        return 2;
+// Wasm only needs two imports for stream I/O. Keep the read loop byte based
+// because a multibyte character may span chunks.
+fn write_all(fd: u32, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let n = linux::write(fd, data);
+        if n <= 0 || n as usize > data.len() { return false; }
+        data = &data[n as usize..];
     }
-    match run(&input) {
-        Ok(code) => {
-            io::stdout().write_all(code.as_bytes()).unwrap();
-            0
-        }
+    true
+}
+
+fn main() -> u8 {
+    let mut buf = [0u8; 8192];
+    let mut bytes = Vec::new();
+    loop {
+        let n = linux::read(0, &mut buf);
+        if n == 0 { break; }
+        if n < 0 || n as usize > buf.len() { return 2; }
+        bytes.extend_from_slice(&buf[..n as usize]);
+    }
+    if bytes.is_empty() { return 2; }
+    let Ok(input) = std::str::from_utf8(&bytes[1..]) else { return 2; };
+    match run(bytes[0], input) {
+        Ok(code) => if write_all(1, code.as_bytes()) { 0 } else { 2 },
         Err(error) => {
-            io::stderr().write_all(error.as_bytes()).unwrap();
+            write_all(2, error.as_bytes());
             1
         }
     }

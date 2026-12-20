@@ -11,4 +11,7 @@ The WebAssembly backend is mikamika06/rattle-wasm v0.1.0.
 See licenses/rattle-wasm-LICENSE and licenses/rattle-wasm-NOTICE.
 The compiler and backend executables are not included.
 
-esbuild-wasm is a development dependency used for comparison tests only.
+The repository includes a separate MIT-licensed archive of esbuild v0.28.2
+for compatibility testing. Copyright (c) 2020 Evan Wallace.
+See test/upstream/LICENSE.md in the source repository. The archive is
+excluded from the runtime package and the playground.

@@ -5,6 +5,7 @@ fn space(left: &str, right: &str) -> bool {
     let x = left.as_bytes()[left.len() - 1];
     let y = right.as_bytes()[0];
     (word(x) && word(y)) ||
+        (x == b'/' && word(y)) ||
         (x == y && (x == b'+' || x == b'-')) ||
         (x == b'/' && (y == b'/' || y == b'*')) ||
         (x == b'<' && y == b'!') || (x == b'-' && y == b'>') ||
@@ -13,26 +14,84 @@ fn space(left: &str, right: &str) -> bool {
         (x == b'.' && word(y) && left.as_bytes()[0].is_ascii_digit())
 }
 
-pub fn emit(src: &str, tokens: &[Token], compact: bool) -> String {
+fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
+    if space(left, right) { return true; }
+    if matches!(left, "(" | "[" | "." | "?." | "...") ||
+        matches!(right, ")" | "]" | "." | "?." | "," | ";" | ":") { return false; }
+    if unary && !word(left.as_bytes()[0]) { return false; }
+    if left == "{" && right == "}" { return false; }
+    if left.ends_with("\x24{") || (right.starts_with("}") && right.len() > 1) { return false; }
+    if matches!(right, "++" | "--") && (word(left.as_bytes()[0]) || matches!(left, ")" | "]")) { return false; }
+    if matches!(right, "(" | "[") && (word(left.as_bytes()[0]) || matches!(left, ")" | "]")) {
+        return matches!(left, "if" | "for" | "while" | "switch" | "catch" | "return" | "throw" |
+            "typeof" | "void" | "in" | "of" | "default" | "await" | "new" | "delete");
+    }
+    true
+}
+
+pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str) -> String {
+    let compact = flags & 2 != 0;
+    let preserve = flags & 128 != 0 && !compact;
+    let pretty = !compact && !preserve;
+    let mapped = flags & 64 != 0;
+    let mut map = crate::map::Map::new();
     let mut out = String::new();
     let mut previous = "";
+    let mut unary = false;
+    let mut newline = false;
+    let mut indent = 0usize;
     let mut end = 0;
     for t in tokens {
-        if !t.hidden {
-            let text = &src[t.start..t.end];
-            if !compact {
+        let text = &src[t.start..t.end];
+        if t.init {
+            if pretty && !out.is_empty() { out.push('\n'); }
+            out.push_str("const ");
+            out.push_str(default_name);
+            out.push_str(if pretty { " = " } else { "=" });
+            previous = "";
+            newline = false;
+        } else if !t.hidden && !text.is_empty() {
+            if t.block && text == "}" {
+                if indent > 0 { indent -= 1; }
+                newline = true;
+            }
+            if preserve {
                 out.push_str(&src[end..t.start]);
-            } else if !previous.is_empty() && !text.is_empty() && space(previous, text) {
+            } else if pretty && newline {
+                out.push('\n');
+                for _ in 0..indent { out.push_str("  "); }
+            } else if !previous.is_empty() && (if compact { space(previous, text) } else { pretty_space(previous, text, unary) }) {
                 out.push(' ');
             }
-            out.push_str(text);
+            let first = text.as_bytes()[0];
+            if mapped && (word(first) || matches!(first, 34 | 39 | 96 | 35)) {
+                map.mark(src, t.start, &out);
+            }
+            if !preserve && first == 39 && !text.contains('"') && !text.contains('\\') {
+                out.push('"');
+                out.push_str(&text[1..text.len() - 1]);
+                out.push('"');
+            } else { out.push_str(text); }
             previous = text;
+            unary = t.unary;
+            newline = t.block && text == "{";
+            if newline { indent += 1; }
+        } else if preserve && text.is_empty() {
+            out.push_str(&src[end..]);
         }
-        if compact && t.semi {
+        if (t.semi && (!preserve || flags & 20 != 0)) || (pretty && t.finish && !t.block && text != ";") {
             out.push(';');
             previous = "";
         }
+        if t.finish { newline = true; }
         end = t.end;
+    }
+    if pretty && !out.is_empty() { out.push('\n'); }
+    if mapped {
+        map.finish(&out);
+        map.mappings.push('\n');
+        map.mappings.push_str(&out);
+        return map.mappings;
     }
     out
 }

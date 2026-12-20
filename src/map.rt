@@ -1,0 +1,73 @@
+// Source Map v3 columns count UTF-16 code units, not UTF-8 bytes.
+struct Cursor {
+    offset: usize,
+    line: i32,
+    column: i32,
+}
+
+impl Cursor {
+    fn advance(&mut self, source: &str, end: usize) {
+        let mut cr = false;
+        for c in source[self.offset..end].chars() {
+            if c == '\n' || c == '\r' {
+                if !cr || c != '\n' { self.line += 1; }
+                self.column = 0;
+            } else {
+                self.column += if c as u32 > 65535 { 2 } else { 1 };
+            }
+            cr = c == '\r';
+        }
+        self.offset = end;
+    }
+}
+
+fn vlq(out: &mut String, delta: i32) {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut value = if delta < 0 { 1 - delta * 2 } else { delta * 2 };
+    loop {
+        let mut index = (value & 31) as usize;
+        value >>= 5;
+        if value > 0 { index += 32; }
+        out.push(alphabet[index] as char);
+        if value == 0 { break; }
+    }
+}
+
+pub struct Map {
+    source: Cursor,
+    target: Cursor,
+    pub mappings: String,
+}
+
+impl Map {
+    pub fn new() -> Self {
+        Self {
+            source: Cursor { offset: 0, line: 0, column: 0 },
+            target: Cursor { offset: 0, line: 0, column: 0 },
+            mappings: String::new(),
+        }
+    }
+
+    pub fn mark(&mut self, source: &str, start: usize, target: &str) {
+        let line = self.source.line;
+        let column = self.source.column;
+        let prev = self.target.line;
+        let mut generated = self.target.column;
+        self.source.advance(source, start);
+        self.target.advance(target, target.len());
+        if self.target.line > prev {
+            for _ in prev..self.target.line { self.mappings.push(';'); }
+            generated = 0;
+        } else if !self.mappings.is_empty() { self.mappings.push(','); }
+        vlq(&mut self.mappings, self.target.column - generated);
+        self.mappings.push('A');
+        vlq(&mut self.mappings, self.source.line - line);
+        vlq(&mut self.mappings, self.source.column - column);
+    }
+
+    pub fn finish(&mut self, target: &str) {
+        let line = self.target.line;
+        self.target.advance(target, target.len());
+        for _ in line..self.target.line { self.mappings.push(';'); }
+    }
+}

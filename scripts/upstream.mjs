@@ -1,0 +1,185 @@
+// Run the pinned upstream assertions against the local module. The upstream
+// installForTests/buildBinary entry points would otherwise build esbuild.
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { compileFunction, constants } from 'node:vm'
+import { tmpdir } from 'node:os'
+import { join, dirname } from 'node:path'
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import assert from 'node:assert/strict'
+import * as compiler from '../index.mjs'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const archive = join(root, 'test/upstream/esbuild-0.28.2.tar.gz')
+const sha256 = 'fa870f3d0b8428579f410bdc8f6e61037383c45eaeee718d1e934c9b3a4d2e34'
+const commit = '609683d892977362a0f99026cb74b96263d728a9'
+const reportPath = join(root, '.tools/upstream.json')
+const dir = mkdtempSync(join(tmpdir(), 'rattlebuild-tests-'))
+const api = {...compiler, ESBUILD_PACKAGE_PATH:join(root,'index.mjs')}
+const passed = []
+const failed = []
+const pending = []
+const groups = {}
+const details = {}
+const only = process.argv[2]
+if (only && !['--go-literals','--js','--cli'].includes(only)) throw new Error('Unknown compatibility test selection')
+
+function record(group, id, reason) {
+  const stats = groups[group] ??= {passed:0,failed:0}
+  if (reason === undefined) {
+    passed.push(id)
+    stats.passed++
+  } else {
+    failed.push(id)
+    stats.failed++
+    // Diagnostics are local only. Keep CI summaries free of paths and input.
+    details[id] = String(reason).split('\n')[0].slice(0,180)
+  }
+}
+
+// Only change the final runner invocation in memory. Test functions, setup,
+// assertions and expected output come directly from the verified archive.
+function loadGroups(file, names, marker = 'main().catch(') {
+  const filename = join(dir, 'scripts', file + '.js')
+  const source = readFileSync(filename, 'utf8')
+  const end = source.lastIndexOf('\n' + marker)
+  assert.ok(end > 0, 'Missing upstream entry point')
+  const load = createRequire(filename)
+  const require = name => {
+    if (name === './esbuild' || name === './esbuild.js') {
+      const {removeRecursiveSync, writeFileAtomic} = load(name)
+      return {removeRecursiveSync, writeFileAtomic, dirname:dirname(filename),
+        buildBinary:() => join(root,'bin/rattlebuild.mjs')}
+    }
+    return load(name)
+  }
+  const init = compileFunction(source.slice(0,end) + '\nreturn {' + names.join(',') + '}', ['require','__dirname','__filename','console'],
+    {filename,importModuleDynamically:constants.USE_MAIN_CONTEXT_DEFAULT_LOADER})
+  return init(require, dirname(filename), filename, file === 'end-to-end-tests'
+    ? {...console,error:() => {}} : console)
+}
+
+async function runJS() {
+  const suites = [
+    ['js-api-tests', ['buildTests','watchTests','serveTests','transformTests','formatTests','analyzeTests','apiSyncTests','childProcessTests','serialTests']],
+    ['plugin-tests', ['pluginTests','syncTests']],
+  ]
+  for (const [file,names] of suites) {
+    const tests = loadGroups(file,names)
+    for (const [group, table] of Object.entries(tests)) {
+      assert.ok(Object.keys(table).length, 'No tests found in ' + group)
+      for (const [name, fn] of Object.entries(table)) {
+        const id = file + '/' + group + '/' + name
+        const testDir = join(dir, 'scripts', '.' + file, name)
+        mkdirSync(testDir, {recursive:true})
+        try {
+          await fn({esbuild:api, testDir})
+          record(group,id)
+        } catch (error) {
+          record(group,id,String(error))
+        } finally {
+          rmSync(testDir, {recursive:true,force:true})
+        }
+      }
+      console.log(group,groups[group])
+    }
+  }
+}
+
+async function runGo() {
+  const options = {encoding:'utf8',maxBuffer:64*1024*1024}
+  const output = process.env.RATTLEBUILD_TEST_READER
+    ? execFileSync(process.env.RATTLEBUILD_TEST_READER,[dir],options)
+    : execFileSync('go',['run',join(root,'scripts/upstream-cases.go'),dir],{...options,cwd:root})
+  const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
+  assert.equal(Files,34)
+  assert.equal(Tests.length,1400)
+  assert.equal(Checks.length,3176)
+  pending.push(...Tests.map(test => 'go-function/' + test))
+  pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
+  for (const {ID,Helper,Input,Expected} of Checks) {
+    const loader = Helper === 'expectPrintedTS' ? 'ts' : Helper === 'expectPrintedTSX' ? 'tsx'
+      : ID.startsWith('internal/css_') ? 'css' : 'js'
+    const minify = Helper === 'expectPrintedMinify'
+    const group = loader + (minify ? '-compact' : '-print')
+    try {
+      const result = await compiler.transform(Input,{loader,minify})
+      if (result.code !== Expected) record(group,ID,'Output differs')
+      else record(group,ID)
+    } catch (error) { record(group,ID,String(error)) }
+  }
+  console.log('Upstream Go literal comparisons', groups)
+}
+
+async function runCLI(e2e,wasm) {
+  const cli = join(root,'bin/rattlebuild.mjs')
+  const native = process.env.ESBUILD_NATIVE_REFERENCE
+  // Exactly two unmodified tests compute their expected text by invoking
+  // the native executable. It is never used by the compiler or the CLI.
+  if (native) assert.equal(execFileSync(native,['--version'],{encoding:'utf8'}).trim(),'0.28.2')
+  for (const [name,fn] of Object.entries(wasm)) {
+    const id = 'wasm-tests/' + name
+    if (!native && ['stdoutLargeTest','outfileLargeTest'].includes(name)) {
+      pending.push(id)
+      continue
+    }
+    const testDir = join(dir,'scripts','.wasm-tests',name)
+    mkdirSync(testDir,{recursive:true})
+    try {
+      await fn({testDir,esbuildPathNative:native,esbuildPathWASM:cli})
+      record('wasm-cli',id)
+    } catch (e) {
+      record('wasm-cli',id,String(e))
+    } finally { rmSync(testDir,{recursive:true,force:true}) }
+  }
+  console.log('Wasm CLI',groups['wasm-cli'])
+  let next = 0
+  async function worker() {
+    while (next < e2e.length) {
+      const index = next++
+      const id = 'end-to-end-tests/' + index
+      try {
+        const passed = await e2e[index]()
+        record('end-to-end',id,passed === true ? undefined : 'Upstream runner reported failure')
+      } catch (e) { record('end-to-end',id,String(e)) }
+    }
+  }
+  await Promise.all(Array.from({length:6},worker))
+  console.log('End-to-end',groups['end-to-end'])
+}
+
+const originalDir = process.cwd()
+try {
+  const bytes = readFileSync(archive)
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256)
+  execFileSync('tar',['-xzf','-','-C',dir],{input:bytes})
+  assert.equal(readFileSync(join(dir,'version.txt'),'utf8').trim(),'0.28.2')
+  process.chdir(dir)
+  if (!only || only === '--go-literals') await runGo()
+  if (!only || only === '--js') await runJS()
+  // Index other runners without executing the official compiler or counting
+  // unadapted cases as successful.
+  const {tests:e2e} = loadGroups('end-to-end-tests',['tests'],'main()')
+  const {tests:wasm} = loadGroups('wasm-tests',['tests'])
+  if (!only || only === '--cli') await runCLI(e2e,wasm)
+  else {
+    pending.push(...e2e.map((_,index) => 'end-to-end-tests/' + index))
+    pending.push(...Object.keys(wasm).map(name => 'wasm-tests/' + name))
+  }
+  const make = readFileSync(join(dir,'Makefile'),'utf8')
+  for (const [,name] of make.matchAll(/^([\w-]+):(?: |$)/gm)) {
+    if (/test|verify|typecheck/.test(name) && !['js-api-tests','plugin-tests'].includes(name)) pending.push('make/' + name)
+  }
+  mkdirSync(dirname(reportPath),{recursive:true})
+  const report = {commit,sha256,selection:only ?? 'all',groups,passed,failed,pending,details}
+  writeFileSync(reportPath,JSON.stringify(report,null,2)+'\n')
+  console.log('Direct checks', {passed:passed.length,failed:failed.length})
+  console.log('Pending entries include functions, call sites, CLI cases and suite names. Their counts overlap.')
+  console.log('CLI cases indexed',e2e.length,'Wasm CLI cases indexed',Object.keys(wasm).length)
+  if (failed.length || (!only && pending.length)) process.exitCode=1
+} finally {
+  process.chdir(originalDir)
+  rmSync(dir,{recursive:true,force:true})
+}

@@ -1,0 +1,134 @@
+use crate::lexer::at;
+
+type Check = Result<(), &'static str>;
+
+fn quote(value: &str, out: &mut String) {
+    let hex = b"0123456789abcdef";
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 32 => {
+                out.push_str("\\u00");
+                out.push(hex[c as usize / 16] as char);
+                out.push(hex[c as usize % 16] as char);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct Json<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> Json<'a> {
+    fn byte(&self) -> u8 { at(self.src.as_bytes(), self.pos) }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.byte() != byte { return false; }
+        self.pos += 1;
+        true
+    }
+
+    fn space(&mut self) {
+        while matches!(self.byte(), 9 | 10 | 13 | 32) { self.pos += 1; }
+    }
+
+    fn string(&mut self, out: &mut String) -> Check {
+        let start = self.pos;
+        if !self.eat(b'"') { return Err("Expected JSON string"); }
+        while !self.eat(b'"') {
+            if self.byte() < 32 { return Err("Invalid JSON string"); }
+            if self.eat(b'\\') {
+                if self.eat(b'u') {
+                    for _ in 0..4 {
+                        if !self.byte().is_ascii_hexdigit() { return Err("Invalid JSON Unicode escape"); }
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                if !b"\"\\/bfnrt".contains(&self.byte()) { return Err("Invalid JSON escape"); }
+            }
+            self.pos += 1;
+        }
+        out.push_str(&self.src[start..self.pos]);
+        Ok(())
+    }
+
+    fn digits(&mut self) -> Check {
+        if !self.byte().is_ascii_digit() { return Err("Expected JSON number"); }
+        while self.byte().is_ascii_digit() { self.pos += 1; }
+        Ok(())
+    }
+
+    fn value(&mut self, out: &mut String, depth: usize) -> Check {
+        if depth >= 96 { return Err("JSON nesting limit exceeded"); }
+        self.space();
+        let start = self.pos;
+        let byte = self.byte();
+        if byte == b'{' || byte == b'[' {
+            let object = byte == b'{';
+            let close = if object { b'}' } else { b']' };
+            out.push(byte as char);
+            self.pos += 1;
+            self.space();
+            if !self.eat(close) {
+                loop {
+                    if object {
+                        // Computed keys also preserve an escaped "__proto__".
+                        out.push('[');
+                        self.string(out)?;
+                        self.space();
+                        if !self.eat(b':') { return Err("Expected colon after JSON key"); }
+                        out.push_str("]:");
+                    }
+                    self.value(out, depth + 1)?;
+                    self.space();
+                    if self.eat(close) { break; }
+                    if !self.eat(b',') { return Err("Expected JSON comma or closing delimiter"); }
+                    out.push(',');
+                    self.space();
+                }
+            }
+            out.push(close as char);
+        } else if byte == b'"' {
+            self.string(out)?;
+        } else {
+            if matches!(byte, b't' | b'f' | b'n') {
+                let name = match byte { b't' => "true", b'f' => "false", _ => "null" };
+                if !self.src[start..].starts_with(name) { return Err("Invalid JSON literal"); }
+                self.pos += name.len();
+            } else {
+                self.eat(b'-');
+                if !self.eat(b'0') { self.digits()?; }
+                if self.eat(b'.') { self.digits()?; }
+                if self.eat(b'e') || self.eat(b'E') {
+                    if !self.eat(b'-') { self.eat(b'+'); }
+                    self.digits()?;
+                }
+            }
+            out.push_str(&self.src[start..self.pos]);
+        }
+        Ok(())
+    }
+}
+
+pub fn emit(src: &str, json: bool, bundle: bool) -> Result<String, &'static str> {
+    let mut out = String::from(if bundle { "E __rb_data default\n\nconst __rb_data=" } else { "export default " });
+    if json {
+        let mut parser = Json { src, pos: 0 };
+        parser.value(&mut out, 0)?;
+        parser.space();
+        if parser.pos != src.len() { return Err("Unexpected data after JSON value"); }
+    } else {
+        quote(src, &mut out);
+    }
+    out.push(';');
+    Ok(out)
+}
