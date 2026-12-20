@@ -1,0 +1,126 @@
+#[derive(Clone, Copy)]
+pub struct Token {
+    pub start: usize,
+    pub end: usize,
+    pub newline: bool,
+    pub hidden: bool,
+    pub semi: bool,
+}
+
+pub fn word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+
+fn line(c: u8) -> bool {
+    c == b'\n' || c == b'\r'
+}
+
+fn at(bytes: &[u8], i: usize) -> u8 {
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+fn number(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if bytes[i] == b'0' && matches!(at(bytes, i + 1), b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+        i += 2;
+        while word(at(bytes, i)) { i += 1; }
+        return i;
+    }
+    while at(bytes, i).is_ascii_digit() || at(bytes, i) == b'_' { i += 1; }
+    if at(bytes, i) == b'.' {
+        i += 1;
+        while at(bytes, i).is_ascii_digit() || at(bytes, i) == b'_' { i += 1; }
+    }
+    if matches!(at(bytes, i), b'e' | b'E') {
+        i += 1;
+        if matches!(at(bytes, i), b'+' | b'-') { i += 1; }
+        while at(bytes, i).is_ascii_digit() || at(bytes, i) == b'_' { i += 1; }
+    }
+    if at(bytes, i) == b'n' { i += 1; }
+    i
+}
+
+fn operator(input: &[u8], i: usize) -> usize {
+    let a = input[i];
+    let b = at(input, i + 1);
+    let c = at(input, i + 2);
+    if a == b'.' && b == a && c == a { return 3; }
+    if a == b'?' && b == b'.' && !c.is_ascii_digit() { return 2; }
+    if a == b'=' && b == b'>' { return 2; }
+    if b == b'=' && b"!=<>+-*/%&|^".contains(&a) {
+        if (a == b'!' || a == b'=') && c == b'=' { return 3; }
+        return 2;
+    }
+    if a == b && b"+-*<>&|?".contains(&a) {
+        if a == b'+' || a == b'-' { return 2; }
+        if a == b'>' && c == a {
+            return if at(input, i + 3) == b'=' { 4 } else { 3 };
+        }
+        return if c == b'=' { 3 } else { 2 };
+    }
+    1
+}
+
+pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
+    if source.contains("\u{2028}") || source.contains("\u{2029}") {
+        return Err("Unicode line separators are not supported");
+    }
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut newline = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let c = bytes[i];
+        let next = at(bytes, i + 1);
+        if c.is_ascii_whitespace() || c == 11 {
+            newline = newline || line(c);
+            i += 1;
+            continue;
+        }
+        if c == b'/' && next == b'/' {
+            i += 2;
+            while i < bytes.len() && !line(bytes[i]) { i += 1; }
+            continue;
+        }
+        if c == b'/' && next == b'*' {
+            i += 2;
+            while i < bytes.len() && !(bytes[i] == b'*' && at(bytes, i + 1) == b'/') {
+                newline = newline || line(bytes[i]);
+                i += 1;
+            }
+            if i == bytes.len() { return Err("Unterminated block comment"); }
+            i += 2;
+            continue;
+        }
+        if c == b'\'' || c == b'"' || c == 96 {
+            i += 1;
+            while i < bytes.len() && bytes[i] != c {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if at(bytes, i) == b'\r' && at(bytes, i + 1) == b'\n' { i += 1; }
+                } else if c == 96 && bytes[i] == b'$' && at(bytes, i + 1) == b'{' {
+                    return Err("Template substitutions are not supported");
+                } else if c != 96 && line(bytes[i]) {
+                    return Err("Unexpected newline in string");
+                }
+                i += 1;
+            }
+            if i >= bytes.len() { return Err("Unterminated string"); }
+            i += 1;
+        } else if c.is_ascii_digit() || (c == b'.' && next.is_ascii_digit()) {
+            i = number(bytes, i);
+        } else if word(c) {
+            i += 1;
+            while word(at(bytes, i)) { i += 1; }
+        } else if b"{}[]().,;:?+-*/%~!&|^=<>".contains(&c) {
+            i += operator(bytes, i);
+        } else {
+            return Err("Unsupported character outside a string or comment");
+        }
+        tokens.push(Token { start, end: i, newline, hidden: false, semi: false });
+        newline = false;
+    }
+    tokens.push(Token { start: i, end: i, newline, hidden: false, semi: false });
+    Ok(tokens)
+}

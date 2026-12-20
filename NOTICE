@@ -1,0 +1,14 @@
+Rattlebuild is independent of the esbuild, Anthropic Rattle and rattle-wasm projects.
+The Rattlebuild sources and JavaScript host are distributed under the MIT license.
+
+The compiled WebAssembly file incorporates parts of the Rattle standard library
+from anthropics/rattle at commit 3237c1496bb7566637d2bacf51c67d8c984d4e56.
+Copyright 2026 Anthropic PBC. See licenses/rattle for its Apache 2.0 license,
+upstream notice and bundled library notices. The upstream notice also describes
+components of the full Rattle project that are not shipped with Rattlebuild.
+
+The WebAssembly backend is mikamika06/rattle-wasm v0.1.0.
+See licenses/rattle-wasm-LICENSE and licenses/rattle-wasm-NOTICE.
+The compiler and backend executables are not included.
+
+esbuild-wasm is a development dependency used for comparison tests only.

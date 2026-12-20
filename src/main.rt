@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+
+use std::io::{self, Read, Write};
+
+mod lexer;
+mod parser;
+mod print;
+
+// The first byte is an ASCII digit. Bit 0 selects TypeScript, bit 1 compacts, bit 2 links.
+fn run(input: &str) -> Result<String, &'static str> {
+    let flags = input.as_bytes()[0] - b'0';
+    let source = &input[1..];
+    let mut tokens = lexer::scan(source)?;
+    let bundle = flags & 4 != 0;
+    let mut plan = parser::parse(source, &mut tokens, flags & 1 != 0, bundle)?;
+    let code = print::emit(source, &tokens, flags & 2 != 0);
+    if !bundle { return Ok(code); }
+    // A blank line ends the record stream, including an empty one.
+    if plan.is_empty() { plan.push('\n'); }
+    plan.push('\n');
+    plan.push_str(&code);
+    Ok(plan)
+}
+
+fn main() -> u8 {
+    let mut input = String::new();
+    if io::stdin().read_to_string(&mut input).is_err() || input.is_empty() {
+        return 2;
+    }
+    match run(&input) {
+        Ok(code) => {
+            io::stdout().write_all(code.as_bytes()).unwrap();
+            0
+        }
+        Err(error) => {
+            io::stderr().write_all(error.as_bytes()).unwrap();
+            1
+        }
+    }
+}

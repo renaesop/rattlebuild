@@ -1,0 +1,38 @@
+use crate::lexer::{word, Token};
+
+// Keep the boundaries where concatenation would form a different token.
+fn space(left: &str, right: &str) -> bool {
+    let x = left.as_bytes()[left.len() - 1];
+    let y = right.as_bytes()[0];
+    (word(x) && word(y)) ||
+        (x == y && (x == b'+' || x == b'-')) ||
+        (x == b'/' && (y == b'/' || y == b'*')) ||
+        (x == b'<' && y == b'!') || (x == b'-' && y == b'>') ||
+        (x == b'?' && y == b'.') ||
+        (left.as_bytes()[0].is_ascii_digit() && y == b'.') ||
+        (x == b'.' && word(y) && left.as_bytes()[0].is_ascii_digit())
+}
+
+pub fn emit(src: &str, tokens: &[Token], compact: bool) -> String {
+    let mut out = String::new();
+    let mut previous = "";
+    let mut end = 0;
+    for t in tokens {
+        if !t.hidden {
+            let text = &src[t.start..t.end];
+            if !compact {
+                out.push_str(&src[end..t.start]);
+            } else if !previous.is_empty() && !text.is_empty() && space(previous, text) {
+                out.push(' ');
+            }
+            out.push_str(text);
+            previous = text;
+        }
+        if compact && t.semi {
+            out.push(';');
+            previous = "";
+        }
+        end = t.end;
+    }
+    out
+}
