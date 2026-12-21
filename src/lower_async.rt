@@ -166,6 +166,9 @@ struct Lower<'a> {
     src: &'a str,
     tokens: &'a [Token],
     features: u32,
+    targets: u32,
+    module: bool,
+    names: Vec<&'a str>,
     prefix: String,
     run: bool,
     generator: bool,
@@ -176,7 +179,7 @@ struct Lower<'a> {
     out: String,
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result<Option<String>, &'static str> {
     if features & 384 == 0 || tokens.len() < 2 { return Ok(None); }
     let mut prefix = String::from("__ra");
     let mut n = 0;
@@ -185,7 +188,20 @@ pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String
         prefix = String::from("__ra");
         prefix.push_str(&n.to_string());
     }
-    let mut pass = Lower {src,tokens,features,prefix,run:false,generator:false,iterator:false,
+    let mut module = false;
+    let mut names = Vec::new();
+    if targets & 2048 != 0 {
+        for (i,t) in tokens.iter().enumerate() {
+            let word = &src[t.start..t.end];
+            if t.module_marker || (t.in_list && (word=="export" || (word=="import" && !t.expr_stmt))) {
+                module = true;
+            }
+            if !t.atom && !t.key && (i==0 || !matches!(&src[tokens[i-1].start..tokens[i-1].end],"." | "?.")) &&
+                crate::unicode::identifier(word,0,true)!=0 { names.push(word); }
+        }
+        names.sort_unstable();
+    }
+    let mut pass = Lower {src,tokens,features,targets,module,names,prefix,run:false,generator:false,iterator:false,
         super_read:false,reflect:false,captures:0,out:String::new()};
     let end = tokens.len()-1;
     pass.out.push_str(&src[..tokens[0].start]);
@@ -217,8 +233,21 @@ impl<'a> Lower<'a> {
         &self.src[t.start..t.end]
     }
 
+    // Only compiler-owned fragments pass through this substitution.
+    // Source code, even literals spelling "const " or "let ", is emitted
+    // directly through range(). These locals are private to a helper.
+    fn fragment(&self, fragment: &str) -> String {
+        let expanded = fragment.replace("@",self.prefix.as_str());
+        if self.targets & 8 == 0 { return expanded; }
+        expanded.replace("const ","var ").replace("let ","var ")
+    }
+
     fn code(&mut self, fragment: &str) {
-        self.out.push_str(&fragment.replace("@",self.prefix.as_str()));
+        self.out.push_str(&self.fragment(fragment));
+    }
+
+    fn loop_code(&mut self, fragment: &str, local: &str) {
+        self.code(&fragment.replace("#",local));
     }
 
     fn close(&self, open: usize, end: usize) -> Result<usize,&'static str> {
@@ -310,15 +339,51 @@ impl<'a> Lower<'a> {
         }
         if !block && !arrow { return Err("Unsupported async function body"); }
         let count = self.arity(first,last)?;
-        if function { self.out.push_str("function "); }
-        if !arrow && p > key { self.range(key,p,outer)?; }
+        // Fixed-arity arrows can forward only their actual bindings.
+        // They do not have a local arguments object. Defaults or a rest
+        // binding still require forwarding the entire argument list.
+        let tail = arrow && (self.targets & (256|512) == 0 ||
+            (first..last).any(|k| matches!(self.text(k),"=" | "...")));
+        // Concise methods, like async functions, have no [[Construct]].
+        // An instanceof check would reject valid .call receivers and
+        // invoke user-defined Symbol.hasInstance hooks.
+        let method = function && self.targets & 2048 != 0;
+        let mut method_key = String::new();
+        if method {
+            if self.targets & crate::es5::OBJECT != 0 {
+                return Err("Unsupported async function without new.target or object methods");
+            }
+            if p > key {
+                let name = self.text(key);
+                crate::data::quote(name,&mut method_key);
+                if self.tokens[i].statement_end==0 && (first..end).any(|j| self.text(j)==name) {
+                    return Err("Unsupported self-referencing async function expression without new.target");
+                }
+            } else if i>=2 && self.text(i-1)=="=" &&
+                (i==2 || !matches!(self.text(i-3),"."|"?.")) &&
+                crate::unicode::identifier(self.text(i-2),0,true)!=0 {
+                crate::data::quote(self.text(i-2),&mut method_key);
+            } else if i>=2 && self.text(i-1)==":" && self.tokens[i-2].key {
+                let key = self.text(i-2);
+                if key=="__proto__" || crate::fold::string_value(key).as_deref()==Some("__proto__") {
+                    crate::data::quote("",&mut method_key);
+                } else if crate::unicode::identifier(key,0,true)!=0 {
+                    crate::data::quote(key,&mut method_key);
+                } else { method_key.push_str(key); }
+            } else { crate::data::quote("",&mut method_key); }
+            self.out.push_str("({");
+            self.out.push_str(&method_key);
+        } else {
+            if function { self.out.push_str("function "); }
+            if !arrow && p > key { self.range(key,p,outer)?; }
+        }
         self.out.push('(');
-        self.placeholders(count,arrow);
+        self.placeholders(count,tail);
         if arrow { self.out.push_str(")=>{"); }
         else {
             self.out.push_str("){");
             if self.strict(body+1,end-1) { self.out.push_str("\"use strict\";"); }
-            if function { self.out.push_str("if(new.target)throw new TypeError();"); }
+            if function && !method { self.out.push_str("if(new.target)throw new TypeError();"); }
         }
         let capture = arrow && !outer.capture;
         let previous = self.captures;
@@ -331,7 +396,7 @@ impl<'a> Lower<'a> {
         else { self.run = true; self.code("return @run("); }
         if arrow {
             self.out.push_str("void 0,[");
-            self.placeholders(count,true);
+            self.placeholders(count,tail);
             self.out.push(']');
         } else { self.out.push_str("this,arguments"); }
         self.out.push_str(",function*(");
@@ -345,6 +410,11 @@ impl<'a> Lower<'a> {
             self.out.push_str(");");
         }
         self.out.push_str("});}");
+        if method {
+            self.out.push_str("})[");
+            self.out.push_str(&method_key);
+            self.out.push(']');
+        }
         // An unconditional reference to arguments would itself be illegal
         // in a class field initializer, even in an unused lexical arrow.
         if capture {
@@ -354,13 +424,13 @@ impl<'a> Lower<'a> {
             if self.captures & 4 != 0 { helpers.push_str("const @type=()=>typeof arguments;"); }
             if self.captures & 8 != 0 { helpers.push_str("const @target=()=>new.target;"); }
             if !helpers.is_empty() {
-                self.out.insert_str(insertion,&helpers.replace("@",self.prefix.as_str()));
+                self.out.insert_str(insertion,&self.fragment(&helpers));
             }
             self.captures = previous;
         }
         if own {
             if self.super_read {
-                let helper = "const @get=k=>super[k],@call=(f,a)=>Reflect.apply(f,this,a);".replace("@",self.prefix.as_str());
+                let helper = self.fragment("const @get=k=>super[k],@call=(f,a)=>Reflect.apply(f,this,a);");
                 self.out.insert_str(insertion,&helper);
             }
             self.super_read = saved;
@@ -427,11 +497,15 @@ impl<'a> Lower<'a> {
         let lexical = matches!(binding,"const" | "let");
         let declaration = lexical || binding == "var";
         self.iterator = true;
-        self.code("{let @it,@active=false,@failed=false;");
+        // Each loop needs independent iterator and completion state. With
+        // function-scoped var, a nested loop would otherwise overwrite it.
+        let mut local = self.prefix.clone();
+        if self.targets & 8 != 0 { local.push_str(&i.to_string()); local.push('_'); }
+        self.loop_code("{let #it,#active=false,#failed=false;",&local);
         // The RHS sees the uninitialized lexical bindings of the loop.
         // Exit that environment before initializing each iteration.
         if lexical { self.out.push_str("do{"); }
-        self.code("@it=@iter(");
+        self.loop_code("#it=@iter(",&local);
         self.range(of+1,body-1,scope)?;
         self.out.push_str(");");
         if lexical {
@@ -439,22 +513,22 @@ impl<'a> Lower<'a> {
             self.range(first,of,scope)?;
             self.out.push_str("=void 0;}while(false);");
         }
-        self.code("try{for(;;@active=false){const @step=@object(");
+        self.loop_code("try{for(;;#active=false){const #step=@object(",&local);
         self.suspend(scope.kind,true);
-        self.code("@it.next()");
+        self.loop_code("#it.next()",&local);
         self.suspend(scope.kind,false);
-        self.code(");if(@step.done)break;const @value=@step.value;@active=true;");
+        self.loop_code(");if(#step.done)break;const #value=#step.value;#active=true;",&local);
         if !declaration { self.out.push('('); }
         self.range(first,of,scope)?;
-        self.code("=@value");
+        self.loop_code("=#value",&local);
         if !declaration { self.out.push(')'); }
         self.out.push(';');
         self.range(body,end,scope)?;
-        self.code("}}catch(@error){@failed=true;throw @error}finally{if(@active){try{const @close=@it.close();if(@close)@object(");
+        self.loop_code("}}catch(#error){#failed=true;throw #error}finally{if(#active){try{const #close=#it.close();if(#close)@object(",&local);
         self.suspend(scope.kind,true);
-        self.code("@close()");
+        self.loop_code("#close()",&local);
         self.suspend(scope.kind,false);
-        self.code(");}catch(@error){if(!@failed)throw @error}}}}");
+        self.loop_code(");}catch(#error){if(!#failed)throw #error}}}}",&local);
         Ok(())
     }
 
@@ -464,6 +538,14 @@ impl<'a> Lower<'a> {
         if begin >= end { return Ok(()); }
         let mut i = begin;
         let mut cursor = self.tokens[begin].start;
+        // For unsupported new.target, method-valued declarations must
+        // precede all executable statements, including earlier calls.
+        // Only a whole script or function statement list is eligible.
+        let body = begin==0 || self.text(begin-1)=="{" && self.tokens[begin-1].function_end==end+1;
+        let mut statement = begin;
+        let mut directives = true;
+        let mut insertion = self.out.len();
+        let mut hoisted = String::new();
         while i < end {
             let t = self.tokens[i];
             let word = self.text(i);
@@ -471,10 +553,44 @@ impl<'a> Lower<'a> {
             let member = i > 0 && matches!(self.text(i-1),"." | "?.");
             let mut after = i+1;
             self.out.push_str(&self.src[cursor..t.start]);
+            let direct = i==statement && t.statement_end>i;
+            if direct {
+                statement = t.statement_end;
+                if directives && !(statement==i+2 && next==";" && (word.starts_with('"') || word.starts_with('\''))) {
+                    directives = false;
+                    insertion = self.out.len();
+                }
+            }
             if word == "async" && t.function_end > i && next != "=>" {
                 after = t.function_end;
                 if after > end { return Err("Invalid async function boundary"); }
-                self.function(i,after,scope)?;
+                let generator = self.text(i+2)=="*";
+                let lowered = self.features & (if generator {256} else {128}) != 0;
+                let method = next=="function" && self.targets & 2048 != 0 && lowered;
+                if method && i>0 && matches!(self.text(i-1),"export" | "default") {
+                    return Err("Unsupported exported async function without new.target");
+                }
+                if method && t.statement_end!=0 {
+                    // Lexical block bindings, module cycles and duplicate
+                    // declarations cannot be replaced by a var initializer.
+                    let name = self.text(i+if generator {3} else {2});
+                    if !body || !direct || begin==0 && self.module || matches!(name,"arguments" | "eval") {
+                        return Err("Unsupported scoped async declaration without new.target");
+                    }
+                    if let Ok(k) = self.names.binary_search(&name) {
+                        if k!=0 && self.names[k-1]==name || k+1<self.names.len() && self.names[k+1]==name {
+                            return Err("Unsupported repeated async declaration without new.target");
+                        }
+                    }
+                    let from = self.out.len();
+                    self.function(i,after,scope)?;
+                    hoisted.push_str("var ");
+                    hoisted.push_str(name);
+                    hoisted.push('=');
+                    hoisted.push_str(&self.out[from..]);
+                    hoisted.push(';');
+                    self.out.truncate(from);
+                } else { self.function(i,after,scope)?; }
             } else if word == "{" && t.function_end > i {
                 after = t.function_end;
                 if after > end { return Err("Invalid async scope boundary"); }
@@ -556,6 +672,7 @@ impl<'a> Lower<'a> {
             cursor = self.tokens[after-1].end;
             i = after;
         }
+        if !hoisted.is_empty() { self.out.insert_str(insertion,&hoisted); }
         Ok(())
     }
 }

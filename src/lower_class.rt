@@ -62,6 +62,7 @@ struct Lower<'a> {
     prefix: String,
     features: u32,
     shadow_global: bool,
+    targets: u32,
 }
 
 // Use the parser's call metadata: `object.super()` and method keys
@@ -494,10 +495,24 @@ impl<'a> Lower<'a> {
                 if from < start || self.t[from].start < copied { return Err("Unsupported default class lowering"); }
                 out.push_str(&self.src[copied..self.t[from].start]);
                 let name = if named { self.raw(i+1) } else { "" };
-                if decl { out.push_str(&join(&["let ",name,"="])); }
+                // A class declaration is a mutable lexical binding. Replacing
+                // it with var would leak out of the block and initialize it
+                // before the class's static initializers. When let is unavailable,
+                // evaluate the real class as a computed key of an otherwise
+                // unobservable class. The outer binding remains in its TDZ
+                // until evaluation completes, including on abrupt completion.
+                let lexical_class = decl && self.targets & 8 != 0;
+                let temp = self.id(i);
+                if lexical_class {
+                    out.push_str(&join(&["class ",name,"{[(",&temp,"="]));
+                } else if decl { out.push_str(&join(&["let ",name,"="])); }
                 let hint = match field { Some((at,key)) if at == i && !named => key, _ => "" };
                 out.push_str(&self.class(i,open,&elements,name,default,slots,init,depth+1,hint)?);
-                if decl || default { out.push(';'); }
+                if lexical_class {
+                    // The var is hoisted. Clear it without contributing a
+                    // value to the surrounding statement list's completion.
+                    out.push_str(&join(&[",'')](){}}var ",&temp,"=void(",name,"=",&temp,");"]));
+                } else if decl || default { out.push(';'); }
                 if decl && default { out.push_str(&join(&["export {",name," as default};"])); }
                 i = self.pairs[open]+1;
             } else { i += 1; continue; }
@@ -555,7 +570,8 @@ impl<'a> Lower<'a> {
         } else {
             "typeof globalThis==='undefined'?{Object:({}).constructor,Symbol,Reflect,WeakMap,TypeError}:globalThis"
         };
-        let mut before = join(&["const ",&g,"=",builtins,";"]);
+        let fixed = if self.targets & 8 != 0 { "var " } else { "const " };
+        let mut before = join(&[fixed,&g,"=",builtins,";"]);
         let mut argument = String::new();
         let mut after = String::new();
         let mut body = String::new();
@@ -563,14 +579,14 @@ impl<'a> Lower<'a> {
         let mut statics = String::new();
         let mut ctor = false;
         let invoke = join(&[&p,"init.call(this)"]);
-        if !local.is_empty() || auto { before.push_str(&private_helpers(&self.prefix)); }
+        if !local.is_empty() || auto { before.push_str(&private_helpers(&self.prefix,fixed,self.targets)); }
         for s in &local {
             let id = self.id(s.id);
-            before.push_str(&join(&["const ",&id,"=new ",&g,".WeakMap();"]));
+            before.push_str(&join(&[fixed,&id,"=new ",&g,".WeakMap();"]));
             if !s.method { continue; }
             let target = if s.static_ { &c } else { &proto };
-            before.push_str(&join(&["const ",&id,"key=",&g,".Symbol();"]));
-            after.push_str(&join(&["const ",&id,"method=",&g,".Object.getOwnPropertyDescriptor(",target,",",&id,
+            before.push_str(&join(&[fixed,&id,"key=",&g,".Symbol();"]));
+            after.push_str(&join(&[fixed,&id,"method=",&g,".Object.getOwnPropertyDescriptor(",target,",",&id,
                 "key);delete ",target,"[",&id,"key];"]));
             if s.accessor == 0 {
                 after.push_str(&join(&[&g,".Object.defineProperty(",&id,"method.value,'name',{value:",&quoted(s.name),
@@ -588,16 +604,16 @@ impl<'a> Lower<'a> {
             instance=String::new();
         }
         if computed {
-            before.push_str(&join(&["const ",&p,"key=",&g,".Symbol();"]));
+            before.push_str(&join(&[fixed,&p,"key=",&g,".Symbol();"]));
             after.push_str(&join(&["delete ",&proto,"[",&p,"key];"]));
         }
         if has_instance {
-            before.push_str(&join(&["const ",&p,"i=",&g,".Symbol();"]));
-            after.push_str(&join(&["const ",&p,"init=",&proto,"[",&p,"i];delete ",&proto,"[",&p,"i];"]));
+            before.push_str(&join(&[fixed,&p,"i=",&g,".Symbol();"]));
+            after.push_str(&join(&[fixed,&p,"init=",&proto,"[",&p,"i];delete ",&proto,"[",&p,"i];"]));
         }
         if has_static {
-            before.push_str(&join(&["const ",&p,"s=",&g,".Symbol();"]));
-            after.push_str(&join(&["const ",&p,"static=",&c,"[",&p,"s];delete ",&c,"[",&p,"s];"]));
+            before.push_str(&join(&[fixed,&p,"s=",&g,".Symbol();"]));
+            after.push_str(&join(&[fixed,&p,"static=",&c,"[",&p,"s];delete ",&c,"[",&p,"s];"]));
         }
         for e in elements {
             let raw = self.raw(e.key);
@@ -625,7 +641,7 @@ impl<'a> Lower<'a> {
                     let mut init=String::new();
                     if derived && !set.is_empty() {
                         init=join(&[&p,"props()"]);
-                        body.push_str(&join(&["const ",&p,"props=()=>{",&set,"};"]));
+                        body.push_str(&join(&[fixed,&p,"props=()=>{",&set,"};"]));
                     } else {body.push_str(&set);}
                     body.push_str(&self.emit(e.body+1,e.end-1,&slots,&init,depth)?);
                     body.push('}');
@@ -686,7 +702,7 @@ impl<'a> Lower<'a> {
                     argument = expr;
                     expr = join(&[&p,"arg"]);
                 }
-                before.push_str(&join(&["let ",&key,";"]));
+                before.push_str(&join(&[if self.targets & 8 != 0 { "var " } else { "let " },&key,";"]));
                 if assign && e.accessor!=4 {
                     body.push_str(&join(&["[(",&key,"=(",&expr,"),",&p,"key)](){}"]));
                 } else {
@@ -727,7 +743,7 @@ impl<'a> Lower<'a> {
                 // methods with a private per-receiver backing field.
                 let store = join(&[&self.id(e.key),"store"]);
                 let modifier = if e.static_ { "static " } else { "" };
-                before.push_str(&join(&["const ",&store,"=new ",&g,".WeakMap();"]));
+                before.push_str(&join(&[fixed,&store,"=new ",&g,".WeakMap();"]));
                 body.push_str(&join(&[modifier,"get [",&key,"](){return ",&self.prefix,"ref(this,",&store,").v;}",
                     modifier,"set [",&key,"](x){",&self.prefix,"ref(this,",&store,").v=x;}"]));
                 join(&[&self.prefix,"add(this,",&store,",{v:",&value,"});"])
@@ -795,7 +811,7 @@ impl<'a> Lower<'a> {
             }
             if !inferred.is_empty() { inferred_key = quoted(&inferred); }
         }
-        before.push_str(&join(&["const ",&c,"=(0,class ",&header,"{",&body,"});",&after]));
+        before.push_str(&join(&[fixed,&c,"=(0,class ",&header,"{",&body,"});",&after]));
         if !inferred_key.is_empty() {
             // An own method or accessor named "name" replaces the default
             // non-writable name. Never invoke a user getter to test for it.
@@ -817,7 +833,9 @@ impl<'a> Lower<'a> {
 // Keep private state external to the receiver. The wrapper is created
 // before the RHS, while the brand check happens on get or set. Extracting
 // a method returns its stable identity. A call also needs its receiver.
-fn private_helpers(prefix: &str) -> String {
+fn private_helpers(prefix: &str, fixed: &str, targets: u32) -> String {
+    let call = if targets & 256 != 0 { "function(){return $g.Reflect.apply(fn,o,arguments)}" }
+        else { "(...args)=>$g.Reflect.apply(fn,o,args)" };
     "function $add(o,m,d){
         if(m.has(o))throw new $g.TypeError('Cannot add the same private member more than once');
         m.set(o,d);
@@ -843,13 +861,13 @@ fn private_helpers(prefix: &str) -> String {
             },
             get f(){
                 const fn=this.v;
-                return fn==null?fn:(...args)=>$g.Reflect.apply(fn,o,args);
+                return fn==null?fn:@call;
             }
         };
-    }".replace("$",prefix)
+    }".replace("@call",call).replace("const ",fixed).replace("$",prefix)
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32) -> ResultOf<Option<String>> {
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> ResultOf<Option<String>> {
     if features & 65543 == 0 || !tokens.iter().any(|t| t.class_body != 0) { return Ok(None); }
     let mut stack = Vec::new();
     let mut pairs = Vec::new();
@@ -885,10 +903,13 @@ pub fn lower(src: &str, tokens: &[Token], features: u32) -> ResultOf<Option<Stri
         }
     }
     if !stack.is_empty() { return Err("Unclosed class delimiter"); }
-    let pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global };
+    let pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global,targets };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
     let original = &src[tokens[0].start..tokens[end-1].end];
     if result == original { return Ok(None); }
+    if targets & 8 != 0 && tokens.iter().any(|t| t.with_stmt) {
+        return Err("Cannot lower class storage in a dynamic with scope");
+    }
     Ok(Some(join(&[&src[..tokens[0].start],&result,&src[tokens[end-1].end..]])))
 }

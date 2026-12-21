@@ -443,14 +443,14 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
         }
         let continuation = c == b'}' && templates.last() == Some(&braces);
         if c == b'}' && !continuation && braces == 0 && depth != 0 {
-            if lower { output.push_str(&source[copied..i]); }
+            if lower { state.copy(output,copied,&source[copied..i]); }
             return Ok(i);
         }
         let element=jsx && c == b'<' && (before_value(prev) || (tsx && newline && type_line));
         if element && tsx && generic_arrow(source,i+1,state)? {
             generic=Some(i);
         } else if element {
-            if lower { output.push_str(&source[copied..i]); }
+            if lower { state.copy(output,copied,&source[copied..i]); }
             state.start = i;
             state.newline = newline;
             i = crate::jsx::element(source, i, output, depth + 1, mode, tokens, state)?;
@@ -553,6 +553,6 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
     }
     if !templates.is_empty() { return Err("Unterminated template"); }
     if depth != 0 { return Err("Unclosed JSX expression"); }
-    if lower { output.push_str(&source[copied..]); }
+    if lower { state.copy(output,copied,&source[copied..]); }
     Ok(i)
 }

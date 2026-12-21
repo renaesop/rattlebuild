@@ -1,6 +1,24 @@
 use crate::{lexer,lexer::Token,js_string,diagnostics::Log};
 
+// TARGET selects arrow lowering in the original feature word. The
+// extended word tracks syntax independently, including partially
+// supported ECMAScript editions on individual browser engines.
 pub const TARGET:u32=134217728;
+const CLASS:u32=1<<4;
+const DEFAULTS:u32=1<<5;
+const PATTERNS:u32=1<<6;
+pub const FOR_OF:u32=1<<7;
+const REST:u32=1<<8;
+const SPREAD:u32=1<<9;
+const NESTED_REST:u32=1<<10;
+const NEW_TARGET:u32=1<<11;
+pub const OBJECT:u32=1<<12;
+pub const TEMPLATE:u32=1<<13;
+pub const UNICODE:u32=1<<14;
+const UNKNOWN_FLAG:u32=1<<22;
+const REGEXP:u32=255<<15;
+pub const CHECKS:u32=CLASS|DEFAULTS|PATTERNS|FOR_OF|REST|SPREAD|NESTED_REST|NEW_TARGET|OBJECT|UNICODE;
+pub const REWRITE:u32=OBJECT|TEMPLATE|REGEXP;
 
 fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
     if i>=t.len() {return "";}
@@ -49,13 +67,15 @@ fn report(log:&mut Log,t:Token,feature:&str) {
 
 // A token's syntactic owner distinguishes formal parameters and patterns
 // from calls, array literals, property names, and ordinary groupings.
-pub fn check(src:&str,t:&[Token],ascii:bool,features:u32)->Result<(),&'static str> {
+pub fn check(src:&str,t:&[Token],ascii:bool,features:u32,targets:u32)->Result<(),&'static str> {
     // Explicit syntax opt-ins apply both before and after lowering.
+    let legacy=features & TARGET!=0;
     let generators=features & (1<<29)!=0;
     let lexical=features & (1<<30)!=0;
     let mut log=Log::new();
     let links=pairs(src,t);
     let mut stack:Vec<(usize,u8)>=Vec::new();
+    let mut class_bodies=vec![false;t.len()];
     let mut reported=Vec::new();
     let mut prev="";
     let mut prior="";
@@ -69,7 +89,7 @@ pub fn check(src:&str,t:&[Token],ascii:bool,features:u32)->Result<(),&'static st
         let next=text(src,t,j);
         let (parent,kind)=stack.last().copied().unwrap_or((0,0));
         let property=tok.key || matches!(prev,"." | "?.");
-        if ascii && word.as_bytes().iter().any(|b| *b>=240) &&
+        if ascii && targets & UNICODE!=0 && word.as_bytes().iter().any(|b| *b>=240) &&
             crate::unicode::name_end(word,0)==word.len() &&
             (!property || tok.key && matches!(next,"," | "}")) && !reported.contains(&word) {
             reported.push(word);
@@ -78,21 +98,22 @@ pub fn check(src:&str,t:&[Token],ascii:bool,features:u32)->Result<(),&'static st
             message.push_str(" cannot be escaped in the configured target environment but you can set the charset to \"utf8\" to allow unescaped Unicode characters");
             log.add(true,tok.original,word.len(),&message,None,"","");
         }
-        if !property && word=="class" && tok.class_body>i {report(&mut log,tok,"class syntax");}
-        if !lexical && !property && matches!(word,"let"|"const") && !tok.atom && !matches!(next,":" | "," | ")" | "}" | ";" | "=") &&
-            (tok.statement_end>i || prev=="export" || kind==4) {report(&mut log,tok,word);}
-        if !property && word=="async" && tok.function_end>i && next!="=>" {report(&mut log,tok,"async functions");}
-        if !generators && word=="*" && ((prev=="function" && tok.tight) || tok.unary && !t[j].hidden) {
+        if tok.class_body>i {class_bodies[tok.class_body]=true;}
+        if targets & CLASS!=0 && !property && word=="class" && tok.class_body>i {report(&mut log,tok,"class syntax");}
+        if legacy && !lexical && !property && matches!(word,"let"|"const") && !tok.atom && !matches!(next,":" | "," | ")" | "}" | ";" | "=") &&
+            (tok.statement_end>i || prev=="export" || kind==4 || kind==5) {report(&mut log,tok,word);}
+        if legacy && features & 128!=0 && !generators && !property && word=="async" && tok.function_end>i && next!="=>" {report(&mut log,tok,"async functions");}
+        if legacy && !generators && word=="*" && ((prev=="function" && tok.tight) || tok.unary && !t[j].hidden) {
             report(&mut log,tok,"generator functions");
         }
-        if !property && word=="new" && next=="." && text(src,t,j+1)=="target" {report(&mut log,tok,"new.target");}
-        if word=="of" && kind==4 && !property && !tok.atom && !matches!(prev,"("| "var" | "let" | "const" | "=") {
+        if targets & NEW_TARGET!=0 && !property && word=="new" && next=="." && text(src,t,j+1)=="target" {report(&mut log,tok,"new.target");}
+        if targets & FOR_OF!=0 && word=="of" && kind==4 && !property && !tok.atom && !matches!(prev,"("| "var" | "let" | "const" | "=") {
             report(&mut log,tok,"for-of loops");
         }
-        if word=="=" && kind==1 {report(&mut log,tok,"default arguments");}
+        if targets & DEFAULTS!=0 && word=="=" && kind==1 {report(&mut log,tok,"default arguments");}
         if word=="..." && kind!=2 {
-            if text(src,t,parent)=="[" {report(&mut log,tok,"array spread");}
-            if text(src,t,parent)=="(" {report(&mut log,tok,"rest arguments");}
+            if targets & SPREAD!=0 && text(src,t,parent)=="[" {report(&mut log,tok,"array spread");}
+            if targets & REST!=0 && text(src,t,parent)=="(" {report(&mut log,tok,"rest arguments");}
         }
         if matches!(word,"(" | "[" | "{") {
             let close=links[i];
@@ -101,22 +122,28 @@ pub fn check(src:&str,t:&[Token],ascii:bool,features:u32)->Result<(),&'static st
             let following=text(src,t,after);
             let mut child=0;
             if word=="(" {
-                if prev=="for" || prev=="await" && prior=="for" {child=4;}
+                if prev=="for" {child=4;}
+                else if prev=="await" && prior=="for" {child=5;}
                 else if following=="=>" || following=="{" && t[after].function_end>after || prev=="catch" {
                     child=1;
-                    if tok.tight && !matches!(prior,"get"|"set"|"*"|"async") && prev!="]" {
+                    // Native class methods do not require object literal syntax.
+                    // For unsupported classes report each nested feature too.
+                    if targets & OBJECT!=0 && (targets & CLASS!=0 || t[parent].object_end!=0) && tok.tight && !matches!(prior,"get"|"set"|"*"|"async") && prev!="]" {
                         report(&mut log,t[i-1],"object literal extensions");
                     }
                 }
-            } else if tok.key && word=="[" {
-                report(&mut log,tok,"object literal extensions");
+            } else if word=="[" && kind==3 && (matches!(prev,"{"|"}"|";"|"static"|"accessor") || tok.newline) {
+                // Computed class element names may be followed by an initializer.
+            } else if word=="{" && class_bodies[i] {child=3;}
+            else if tok.key && word=="[" {
+                if targets & OBJECT!=0 {report(&mut log,tok,"object literal extensions");}
             } else if !tok.block && tok.right==0 && (
                 matches!(prev,"var"|"let"|"const") ||
                 kind==1 && matches!(prev,"("|","|"...") ||
                 kind==2 && matches!(prev,"["|","|":"|"...") ||
-                following=="=" || kind==4 && matches!(following,"of"|"in")) {
-                report(&mut log,tok,"destructuring");
-                if kind==2 && prev=="..." && text(src,t,parent)=="[" {
+                following=="=" || (kind==4 || kind==5) && matches!(following,"of"|"in")) {
+                if targets & PATTERNS!=0 {report(&mut log,tok,"destructuring");}
+                if targets & NESTED_REST!=0 && kind==2 && prev=="..." && text(src,t,parent)=="[" {
                     report(&mut log,tok,"non-identifier array rest patterns");
                 }
                 child=2;
@@ -154,21 +181,70 @@ fn fresh(src:&str,name:&str)->String {
     result
 }
 
+fn arrow_params(src:&str,t:&[Token],i:usize)->usize {
+    // async => async is an ordinary arrow, unlike async x => x.
+    if text(src,t,i)=="async" && text(src,t,i+1)!="=>" {i+1}else{i}
+}
+
 fn arrow(src:&str,t:&[Token],links:&[usize],i:usize)->usize {
     if t[i].function_end<=i {return 0;}
-    let close=if text(src,t,i)=="(" {links[i]}else{i};
+    let first=arrow_params(src,t,i);
+    let close=if text(src,t,first)=="(" {links[first]}else{first};
     if text(src,t,close+1)=="=>" {close+1}else{0}
+}
+
+// Only binding positions introduce an arguments parameter. In
+// (value = arguments[0]) the reference instead belongs to the enclosing
+// function. Skip the initializer including its own nested parameter lists.
+fn arguments_parameter(src:&str,t:&[Token],links:&[usize],first:usize,end:usize)->Result<Option<usize>,&'static str> {
+    let mut i=first;
+    if text(src,t,i)=="(" {i+=1;}
+    while i<end {
+        if text(src,t,i)=="..." {i+=1;}
+        if text(src,t,i)=="arguments" {return Ok(Some(i));}
+        if matches!(text(src,t,i),"{"|"[") {
+            for k in i+1..links[i] {
+                if text(src,t,k)=="arguments" && !t[k].atom {
+                    return Err("Cannot preserve an arguments binding in a destructured arrow parameter");
+                }
+            }
+        }
+        while i<end && text(src,t,i)!="," {
+            if links[i]>i {i=links[i]+1;}
+            else if t[i].template_end>i {i=t[i].template_end;}
+            else if t[i].tag_next>i {i=t[i].tag_next;}
+            else {i+=1;}
+        }
+        i+=1;
+    }
+    Ok(None)
 }
 
 // Find all bindings in VariableDeclarationList, including later
 // declarators. Commas in calls, groups and templates aren't separators.
-fn argument_vars(src:&str,t:&[Token],links:&[usize],marks:&mut [u8]) {
+fn argument_vars(src:&str,t:&[Token],links:&[usize],marks:&mut [u16]) {
     for i in 0..t.len()-1 {
-        if text(src,t,i)!="var" || t[i].key || i>0 && text(src,t,i-1)=="." {continue;}
+        let word=text(src,t,i);
+        if !matches!(word,"var"|"const"|"let"|"catch") || t[i].key ||
+            i>0 && matches!(text(src,t,i-1),"."|"?.") {continue;}
         let mut j=i+1;
-        while j+1<t.len() {
-            if text(src,t,j)=="arguments" {marks[j]|=128;}
+        if word=="catch" {
+            if text(src,t,j)!="(" {continue;}
             j+=1;
+        }
+        while j+1<t.len() {
+            if matches!(text(src,t,j),"{"|"[") && links[j]>j {
+                for k in j+1..links[j] {
+                    if text(src,t,k)=="arguments" && !t[k].atom && text(src,t,k+1)!=":" {marks[k]|=2048;}
+                }
+                j=links[j]+1;
+            } else {
+                if word!="catch" && text(src,t,j)=="arguments" {
+                    marks[j]|=if word=="var" {128}else{2048};
+                }
+                j+=1;
+            }
+            if word=="catch" {break;}
             if text(src,t,j)=="=" {
                 j+=1;
                 while j+1<t.len() {
@@ -189,8 +265,8 @@ fn argument_vars(src:&str,t:&[Token],links:&[usize],marks:&mut [u8]) {
 // inside another arrow continues to refer to the same outer binding.
 // An explicit arrow parameter, local var or catch parameter can shadow
 // that binding without changing the owner of lexical this.
-fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
-    let mut marks=vec![0u8;t.len()];
+fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u16>,&'static str> {
+    let mut marks=vec![0u16;t.len()];
     if !src.contains("=>") {return Ok(marks);}
     let mut refs=Vec::new();
     let mut hazards=vec![0u8;t.len()];
@@ -199,7 +275,9 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
     let mut owner=0;
     let mut lexical=false;
     let mut captures_args=false;
-    if src.contains("arguments") {argument_vars(src,t,links,&mut marks);}
+    let arguments=src.contains("arguments");
+    let mut classes:Vec<(usize,usize,bool)>=Vec::new();
+    if arguments {argument_vars(src,t,links,&mut marks);}
     for i in 0..t.len()-1 {
         while let Some(&(end,outer,was_arrow,was_shadow))=stack.last() {
             if i<end {break;}
@@ -210,6 +288,25 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
         }
         let word=text(src,t,i);
         let arrow_at=arrow(src,t,links,i);
+        while let Some(&(_,end,_))=classes.last() {
+            if i<end {break;}
+            classes.pop();
+        }
+        if t[i].class_body>i {
+            let body=t[i].class_body;
+            let derived=text(src,t,i+1)=="extends" || text(src,t,i+2)=="extends";
+            classes.push((body,links[body],derived));
+        }
+        let (field,derived)=if let Some(&(open,_,derived))=classes.last() {
+            (i>open && owner<=open,derived)
+        } else {(false,false)};
+        if marks[i]&2048!=0 {hazards[owner]|=16;}
+        let new_target=word=="new" && text(src,t,i+1)=="." && text(src,t,i+2)=="target"
+            && (i==0 || !matches!(text(src,t,i-1),"."|"?."));
+        if word=="super" && !t[i].key && (i==0 || !matches!(text(src,t,i-1),"."|"?.")) {
+            if lexical {return Err("Cannot preserve super inside a lowered arrow function");}
+            if text(src,t,i+1)=="(" {hazards[owner]|=8;}
+        }
         if word=="function" && text(src,t,i+1)=="arguments" && t[i].statement_end>i {
             hazards[owner]|=4;
         }
@@ -217,8 +314,11 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
         if arrow_at!=0 {
             stack.push((t[i].function_end,owner,lexical,shadow));
             lexical=true;
-            for k in i..arrow_at {
-                if text(src,t,k)=="arguments" {shadow=arrow_at;marks[k]|=8;}
+            if arguments {
+                if let Some(k)=arguments_parameter(src,t,links,arrow_params(src,t,i),arrow_at)? {
+                    shadow=arrow_at;
+                    marks[k]|=8;
+                }
             }
             // A var declaration shadows arguments throughout the
             // arrow, even in earlier expressions and nested arrows.
@@ -227,7 +327,12 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
                 at+=1;
                 while at<t[i].function_end {
                     if t[at].function_end>at {at=t[at].function_end;continue;}
-                    if marks[at]&128!=0 {marks[at]|=8;shadow=at;}
+                    if marks[at]&128!=0 {
+                        if (i..arrow_at).any(|k|text(src,t,k)=="=") {
+                            return Err("Cannot preserve an arguments var across arrow parameter initializers");
+                        }
+                        marks[at]|=8;shadow=at;
+                    }
                     at+=1;
                 }
             }
@@ -235,19 +340,42 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
             text(src,t,i+3)==")" && text(src,t,i+4)=="{" {
             stack.push((links[i+4]+1,owner,lexical,shadow));
             shadow=i+2;
+        } else if word=="(" && links[i]>i && text(src,t,links[i]+1)=="{" &&
+            t[links[i]+1].function_end>links[i]+1 {
+            // An ordinary function's parameters have their own this
+            // and arguments. A capture here cannot use a body-local var.
+            stack.push((links[i]+1,owner,lexical,shadow));
+            shadow=0;
+            lexical=false;
+            owner=links[i]+2;
         } else if word=="{" && t[i].function_end>i && !(i>0 && text(src,t,i-1)=="=>") {
             stack.push((t[i].function_end,owner,lexical,shadow));
             shadow=0;
             lexical=false;
             owner=i+1;
-        } else if lexical && word=="this" && t[i].atom {
-            marks[owner]|=1;
-            marks[i]|=4;
+            if field && derived && i>0 && text(src,t,i-1)==")" && links[i-1]>0 &&
+                matches!(text(src,t,links[i-1]-1),"constructor"|"\"constructor\""|"'constructor'") {
+                // A derived constructor can return an object without
+                // ever initializing this or calling super().
+                hazards[owner]|=8;
+            }
+        } else if lexical && (word=="this" && t[i].atom || new_target) {
+            if i<owner {return Err("Cannot capture this or new.target in an ordinary function parameter initializer");}
+            if field {return Err("Cannot capture this or new.target in a class field arrow");}
+            if new_target {
+                if owner==0 {return Err("Cannot capture a top-level new.target in an arrow function");}
+                marks[owner]|=256;
+                marks[i]|=512;
+            } else {
+                marks[owner]|=1;
+                marks[i]|=4;
+            }
         } else if word=="arguments" && (t[i].atom || marks[i]&128!=0 ||
             t[i].key && matches!(text(src,t,i+1),","|"}")) {
             let binding=if shadow!=0 {shadow}else{owner};
-            refs.push((i,binding));
+            if i>=owner {refs.push((i,binding));}
             if lexical {
+                if i<owner {return Err("Cannot capture arguments in an ordinary function parameter initializer");}
                 if shadow!=0 {marks[shadow]|=64|8;}
                 else if owner!=0 {marks[owner]|=2;}
                 else {return Err("Cannot preserve a top-level arguments reference in an ES5 arrow function");}
@@ -258,11 +386,21 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
             return Err("Cannot preserve direct eval inside an ES5 arrow function");
         }
     }
+    // Reading this at function entry would precede super() in a
+    // derived constructor. A safe rewrite needs delayed initialization.
+    for (i,&hazard) in hazards.iter().enumerate() {
+        if hazard&8!=0 && marks[i]&1!=0 {
+            return Err("Cannot preserve this in a derived constructor arrow");
+        }
+    }
     // A closure captures a binding, not its current value. Redirect all
     // reads and writes in the owning function, including earlier ones.
     if captures_args {
         if t.iter().any(|v|v.with_stmt) {
             return Err("Cannot preserve arguments captured through with in an ES5 arrow function");
+        }
+        if hazards.iter().any(|v|*v&17==17) {
+            return Err("Cannot preserve a shadowed lexical or destructured arguments binding in an arrow");
         }
         if hazards.iter().any(|v|*v&3==3) {
             return Err("Cannot preserve arguments captured alongside eval in an ES5 arrow function");
@@ -277,11 +415,106 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
     Ok(marks)
 }
 
-pub fn lower(src:&str,t:&[Token],compact:bool)->Result<Option<String>,&'static str> {
-    let links=pairs(src,t);
-    let mut marks=captures(src,t,&links)?;
+// ECMA-262 RegExpLiteral early errors must be diagnosed before a
+// fallback constructor moves errors to runtime. Preserve the upstream
+// forward-compatible treatment of unrecognized flags.
+pub fn regexp_checks(src:&str,t:&[Token])->Result<u32,&'static str> {
+    let mut log=Log::new();
+    let mut extra=0;
+    for tok in t {
+        if tok.jsx || tok.end<=tok.start+2 || src.as_bytes()[tok.start]!=b'/' {continue;}
+        let literal=text_at(src,*tok);
+        let end=literal.rfind('/').unwrap_or(0);
+        if end==0 {continue;}
+        let flags=&literal[end+1..];
+        let mut seen=[0usize;26];
+        for (i,flag) in flags.char_indices() {
+            if !matches!(flag,'d'|'g'|'i'|'m'|'s'|'u'|'v'|'y') {extra=UNKNOWN_FLAG;continue;}
+            let key=flag as usize-97;
+            let at=tok.original+end+1+i;
+            if seen[key]!=0 {
+                let mut message=String::from("Duplicate flag \"");
+                message.push(flag);
+                message.push_str("\" in regular expression");
+                let mut note=String::from("The first \"");
+                note.push(flag);
+                note.push_str("\" was here:");
+                log.add(true,at,1,&message,Some((seen[key],1)),&note,"");
+            } else {
+                if flag=='u' && seen[21]!=0 || flag=='v' && seen[20]!=0 {
+                    log.add(true,at,1,"Cannot combine \"u\" and \"v\" flags in a regular expression",None,"","");
+                }
+                seen[key]=at;
+            }
+        }
+        let sets=flags.contains('v');
+        let mut depth=0;
+        let mut class=0;
+        let mut i=1;
+        while i<end {
+            match literal.as_bytes()[i] {
+                b'\\'=>i+=1,
+                b'[' if class==0 || sets=>class+=1,
+                b']' if class!=0=>class-=1,
+                b'(' if class==0=>depth+=1,
+                b')' if class==0=>{
+                    if depth==0 {
+                        log.add(true,tok.original+i,1,"Unexpected \")\" in regular expression",None,"","");
+                        break;
+                    }
+                    depth-=1;
+                }
+                _=>{}
+            }
+            i+=1;
+        }
+    }
+    if log.failed {crate::write_all(2,log.records.as_bytes());return Err("");}
+    Ok(extra)
+}
+
+// Scan only RegExp literal tokens. Escaped delimiters and character
+// classes cannot introduce assertions or capture groups. Unicode
+// property escapes are meaningful inside and outside character classes.
+fn regexp(pattern:&str,flags:&str,targets:u32)->bool {
+    let unicode=flags.contains('u') || flags.contains('v');
+    for flag in flags.chars() {
+        let bit=match flag {'u'|'y'=>15,'s'=>16,'d'=>17,'v'=>18,'g'|'i'|'m'=>continue,_=>22};
+        if targets & (1<<bit)!=0 {return true;}
+    }
+    if targets & (7<<19)==0 {return false;}
+    let bytes=pattern.as_bytes();
+    let mut in_class=false;
+    let mut i=0;
+    while i<bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if unicode && targets & (1<<21)!=0 && i+2<bytes.len() &&
+                    matches!(bytes[i+1],b'p'|b'P') && bytes[i+2]==b'{' {return true;}
+                i+=1;
+            }
+            b'['=>in_class=true,
+            b']'=>in_class=false,
+            b'(' if !in_class && i+3<bytes.len() && bytes[i+1]==b'?' && bytes[i+2]==b'<' => {
+                let bit=if matches!(bytes[i+3],b'='|b'!') {19} else {20};
+                if targets & (1<<bit)!=0 {return true;}
+            }
+            _=>{}
+        }
+        i+=1;
+    }
+    false
+}
+
+pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<Option<String>,&'static str> {
+    let arrows=features & TARGET!=0;
+    if !arrows && targets & OBJECT==0 && (targets & TEMPLATE==0 || !src.contains('\x60')) &&
+        (targets & REGEXP==0 || !src.contains('/')) {return Ok(None);}
+    let links=if arrows {pairs(src,t)}else{Vec::new()};
+    let mut marks=if arrows {captures(src,t,&links)?}else{vec![0u16;t.len()]};
     let receiver=fresh(src,"_this");
     let args=fresh(src,"_arguments");
+    let new_target=fresh(src,"_newTarget");
     let cache=fresh(src,"__rbTemplate");
     let mut variables=String::new();
     let mut tails:Vec<(usize,bool,bool)>=Vec::new();
@@ -299,7 +532,7 @@ pub fn lower(src:&str,t:&[Token],compact:bool)->Result<Option<String>,&'static s
         let tok=t[i];
         let word=text(src,t,i);
         let next=text(src,t,i+1);
-        let declare=marks[i]&3;
+        let declare=marks[i]&(3|256);
         if declare!=0 {
             // In particular "use strict" must remain a Directive.
             if (word.starts_with('"') || word.starts_with('\'')) && tok.statement_end==i+2 && next==";" {
@@ -309,27 +542,43 @@ pub fn lower(src:&str,t:&[Token],compact:bool)->Result<Option<String>,&'static s
                 offset=tok.start;
                 if declare&1!=0 {out.push_str("var ");out.push_str(&receiver);out.push_str("=this;");}
                 if declare&2!=0 {out.push_str("var ");out.push_str(&args);out.push_str("=arguments;");}
+                if declare&256!=0 {out.push_str("var ");out.push_str(&new_target);out.push_str("=new.target;");}
             }
         }
         if i+1==t.len() {break;}
-        let arrow_at=arrow(src,t,&links,i);
+        if offset>tok.start {continue;}
+        let arrow_at=if arrows {arrow(src,t,&links,i)}else{0};
         if arrow_at!=0 {
             let wrap=tok.expr_stmt;
+            let first=arrow_params(src,t,i);
             out.push_str(&src[offset..tok.start]);
             if wrap {out.push('(');}
+            if first!=i {out.push_str("async ");}
             out.push_str("function");
-            if word!="(" {out.push('(');}
-            for j in i..arrow_at {
-                if marks[j]&8!=0 {out.push_str(&args);}
-                else {out.push_str(text(src,t,j));}
+            // Leave parenthesized formals in the ordinary token stream
+            // so defaults, nested arrows and other lowerings run once.
+            if text(src,t,first)=="(" {
+                offset=t[first].start;
+            } else {
+                out.push('(');
+                if marks[first]&8!=0 {out.push_str(&args);}
+                else {out.push_str(text(src,t,first));}
+                out.push(')');
+                offset=t[first].end;
             }
-            if word!="(" {out.push(')');}
-            let body=text(src,t,arrow_at+1)!="{";
-            if body {out.push_str("{return ");}
-            tails.push((tok.function_end,body,wrap));
-            offset=t[arrow_at].end;
-        } else if word=="=>" || offset>tok.start {continue;}
-        else if word=="(" && i>0 && text(src,t,i-1)=="?" && matches!(next,"["|"{") &&
+            marks[arrow_at]|=1024;
+            tails.push((tok.function_end,text(src,t,arrow_at+1)!="{",wrap));
+        } else if arrows && word=="=>" {
+            if marks[i]&1024==0 {return Err("Unsupported arrow function head");}
+            out.push_str(&src[offset..tok.start]);
+            if next!="{" {out.push_str("{return ");}
+            offset=tok.end;
+        } else if marks[i]&512!=0 {
+            out.push_str(&src[offset..tok.start]);
+            out.push_str(&new_target);
+            offset=t[i+2].end;
+        }
+        else if arrows && word=="(" && i>0 && text(src,t,i-1)=="?" && matches!(next,"["|"{") &&
             tok.group_end>i+3 && links[i+1]+2==tok.group_end && text(src,t,tok.group_end)==":" {
             // A complete array/object literal is an AssignmentExpression
             // already. The conditional arm cannot be a statement block.
@@ -344,29 +593,32 @@ pub fn lower(src:&str,t:&[Token],compact:bool)->Result<Option<String>,&'static s
             if tok.key {out.push_str(word);out.push(':');}
             out.push_str(if marks[i]&4!=0 {&receiver}else{&args});
             offset=tok.end;
-        } else if word.len()>2 && word.starts_with('/') {
+        } else if targets & REGEXP!=0 && word.len()>2 && word.starts_with('/') {
             if let Some(at)=word.rfind('/') {
                 let flags=&word[at+1..];
-                if at!=0 && flags.chars().any(|c| !matches!(c,'g'|'i'|'m')) {
-                    if t.iter().any(|v| text_at(src,*v)=="RegExp" && !v.atom && !v.key) {
+                if at!=0 && regexp(&word[1..at],flags,targets) {
+                    if (0..t.len()).any(|j| text(src,t,j)=="RegExp" && !t[j].atom && !t[j].key &&
+                        (j==0 || !matches!(text(src,t,j-1),"."|"?."))) {
                         return Err("Cannot lower a regular expression with a shadowed RegExp binding");
                     }
                     out.push_str(&src[offset..tok.start]);
                     out.push_str("new RegExp(");
                     crate::data::quote(&word[1..at],&mut out);
-                    out.push(',');
-                    crate::data::quote(flags,&mut out);
+                    if !flags.is_empty() {
+                        out.push(',');
+                        crate::data::quote(flags,&mut out);
+                    }
                     out.push(')');
                     offset=tok.end;
                 }
             }
-        } else if tok.key && matches!(next,","|"}") && word!="..." {
+        } else if targets & OBJECT!=0 && tok.key && matches!(next,","|"}") && word!="..." {
             if word=="__proto__" {return Err("Cannot lower an object shorthand named __proto__ without changing its prototype");}
             out.push_str(&src[offset..tok.end]);
             out.push(':');
             out.push_str(word);
             offset=tok.end;
-        } else if word.starts_with('\x60') || word.len()>1 && word.starts_with('}') {
+        } else if targets & TEMPLATE!=0 && (word.starts_with('\x60') || word.len()>1 && word.starts_with('}')) {
             out.push_str(&src[offset..tok.start]);
             offset=tok.end;
             let head=word.starts_with('\x60');

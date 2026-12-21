@@ -7,6 +7,8 @@ type Position = Result<usize, &'static str>;
 // erasure in the enclosing parser. Classic mode lowers into a JS buffer.
 pub struct State {
     pub pool: Vec<String>,
+    // (generated start, original start, length) for verbatim JS spans.
+    pub spans: Vec<(usize,usize,usize)>,
     pub start: usize,
     pub newline: bool,
     pub preserve: bool,
@@ -29,11 +31,18 @@ fn member(value: &str) -> bool {
 
 impl State {
     pub fn new() -> Self {
-        Self { pool: Vec::new(), start: 0, newline: false, preserve: false,
+        Self { pool: Vec::new(), spans:Vec::new(), start: 0, newline: false, preserve: false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
             collecting: false, replaying: false, arrow_hint: None, effects: false,
             factory: String::new(), fragment: String::new() }
+    }
+
+    pub fn copy(&mut self, out:&mut String, start:usize, text:&str) {
+        if !self.collecting && !text.is_empty() {
+            self.spans.push((out.len(),start,text.len()));
+        }
+        out.push_str(text);
     }
 
     pub fn header<'a>(&mut self, source: &'a str) -> Result<&'a str, &'static str> {
@@ -125,6 +134,32 @@ impl State {
         t.replacement = self.pool.len();
         tokens.push(t);
         self.newline = false;
+    }
+}
+
+// During parsing, original must still address the lowered JS input
+// including helpers, before identifier normalization. Only remap for
+// diagnostics after parsing, or on a separate slice of literal tokens.
+// Syntax optimization can reorder tokens, so look up each independently.
+pub fn positions(spans:&[(usize,usize,usize)],imports:(usize,usize),tokens:&mut [Token]) {
+    for t in tokens {
+        let mut pos=t.original;
+        if pos>=imports.0 {
+            if pos<imports.0+imports.1 {continue;}
+            pos-=imports.1;
+        }
+        let mut lo=0;
+        let mut hi=spans.len();
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            let (generated,original,length)=spans[mid];
+            if pos<generated {hi=mid;}
+            else if pos>=generated+length {lo=mid+1;}
+            else {
+                t.original=original+(pos-generated);
+                break;
+            }
+        }
     }
 }
 
@@ -309,6 +344,7 @@ fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
         return Ok(begin+1);
     }
     let dots = src[begin..].starts_with("...");
+    let prefix=begin;
     if !child && dots != spread { return Err("Invalid JSX spread"); }
     if dots {
         begin = spaces(src,state,begin+3)?;
@@ -325,11 +361,13 @@ fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
         return Ok(end+1);
     }
     let mut value = String::new();
-    let end = walk(src,begin,mode,depth,tokens,&mut value,state)?;
     if child { out.push(','); }
-    if dots { out.push_str("..."); }
+    if dots { state.copy(out,prefix,"..."); }
+    let value_spans=state.spans.len();
+    let end = walk(src,begin,mode,depth,tokens,&mut value,state)?;
     let group = sequence(&value)?;
     if group { out.push('('); }
+    for span in &mut state.spans[value_spans..] {span.0+=out.len();}
     out.push_str(&value);
     if group { out.push(')'); }
     Ok(end+1)
@@ -387,6 +425,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     if depth > 64 { return Err("JSX nesting limit exceeded"); }
     let preserve = state.preserve;
     let automatic = state.runtime.automatic && !state.collecting;
+    let first_span=state.spans.len();
     if automatic { state.runtime.prepare(); }
     let location = state.runtime.position(src,start);
     let compact = mode & 2 != 0;
@@ -416,12 +455,13 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
             else { out.push_str(if state.fragment.is_empty() { "React.Fragment" } else { &state.fragment }); }
         } else if (b[begin].is_ascii_lowercase() && !tag.contains(".") && tag != "this") || tag.contains("-") || tag.contains(":") {
             quoted(&tag,out);
-        } else { out.push_str(&tag); }
+        } else { state.copy(out,begin,&tag); }
     }
     let props_start = out.len();
     let mut spread = false;
     let mut fallback = false;
     let mut key_value = String::new();
+    let mut key_spans=Vec::new();
     let mut mark = begin;
     let mut multiline = false;
     let mut props = false;
@@ -482,6 +522,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         if preserve { out.push('='); }
         i = spaces(src,state,i+1)?;
         let value_start = out.len();
+        let before_spans=state.spans.len();
         let quote = at(b,i);
         if quote == b'{' {
             i = expression(src,i,out,depth,mode,tokens,state,false,false)?;
@@ -498,6 +539,11 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         } else { return Err(state.expected(src,i,"\"{\"")); }
         if is_key && !fallback {
             key_value.push_str(&out[value_start..]);
+            // Automatic calls move key behind the props and children.
+            for &(pos,source,length) in &state.spans[before_spans..] {
+                key_spans.push((pos-value_start,source,length));
+            }
+            state.spans.truncate(before_spans);
             out.truncate(before);
             props = had_props;
         }
@@ -603,12 +649,19 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         out.push_str("/>");
     }
     if automatic {
-        state.runtime.call(out,call,props_start,children,count,&key_value,fallback,location);
+        let (args,body,key)=state.runtime.call(out,call,props_start,children,count,&key_value,fallback,location);
+        for span in &mut state.spans[first_span..] {
+            span.0=if span.0>children {body+(span.0-children-1)} else {args+(span.0-call)};
+        }
+        for (pos,source,length) in key_spans {state.spans.push((key+pos,source,length));}
     } else if !preserve {
         out.push(')');
         if multiline && !compact {
             if props { out.insert(props_start+2,'\n'); }
             out.insert(call,'\n');
+            for span in &mut state.spans[first_span..] {
+                span.0+=if props && span.0>=props_start+2 {2} else {1};
+            }
         }
     }
     Ok(i)

@@ -96,7 +96,33 @@ pub fn degree(n: &Scalar) -> Option<f64> {
     if angle.abs() > 360000.0 { None } else { Some(angle) }
 }
 
-fn degrees_text(angle: f64) -> String {
+// Unit conversions with a finite decimal multiplier can be done exactly,
+// without rounding short percentages or hues through a fixed precision.
+fn scaled_decimal(raw: &str, factor: u32, mut places: i32) -> String {
+    let mut carry = 0u32;
+    let mut reversed = Vec::new();
+    for &b in raw.as_bytes().iter().rev() {
+        if b == b'.' { places -= reversed.len() as i32; }
+        else if b.is_ascii_digit() {
+            let v = (b-b'0') as u32 * factor + carry;
+            reversed.push((v%10) as u8);
+            carry = v/10;
+        }
+    }
+    let mut text = String::new();
+    if raw.starts_with('-') { text.push('-'); }
+    if carry != 0 { text.push_str(&carry.to_string()); }
+    for &v in reversed.iter().rev() { text.push((b'0'+v) as char); }
+    shifted(&text,places)
+}
+
+fn degrees_text(n: &Scalar, angle: f64) -> String {
+    match n.unit.to_ascii_lowercase().as_str() {
+        ""|"deg" => return n.number.clone(),
+        "turn" => return scaled_decimal(&n.number,360,0),
+        "grad" => return scaled_decimal(&n.number,9,-1),
+        _ => {}
+    }
     let mut text = String::new();
     if angle < 0.0 { text.push('-'); }
     let digits = (angle.abs()*1000.0+0.5) as u64;
@@ -126,7 +152,7 @@ impl<'a> Legacy<'a> {
                 if t[i].raw != "/" { return None; }
                 i += 1;
             } else if j > 0 && !t[i].space { return None; }
-            let n = scalar(t,i,end)?;
+            let n = numeric_scalar(t,i,end)?;
             i = n.end;
             if !rgb && j == 0 { values[j] = degree(&n)?; }
             else {
@@ -191,11 +217,12 @@ impl<'a> Legacy<'a> {
         out.push('(');
         for (j,n) in args.iter().enumerate() {
             if j != 0 { out.push_str(sep); }
-            if !rgb && j == 0 { out.push_str(&degrees_text(values[0])); continue; }
+            if !rgb && j == 0 { out.push_str(&degrees_text(n,values[0])); continue; }
             let v = if j == 3 && n.unit == "%" { shifted(&n.number,-2) }
                 else if j < 3 && mixed && n.unit == "%" {
-                    let scaled = values[j].clamp(0.0,1.0)*255.0;
-                    shifted(&((scaled*100000.0+0.5) as u64).to_string(),-5)
+                    if n.number.starts_with('-') { String::from("0") }
+                    else if n.number.split('.').next()?.len() >= 3 { String::from("255") }
+                    else { scaled_decimal(&n.number,255,-2) }
                 } else { n.number.clone() };
             if !self.syntax && v.starts_with('.') { out.push('0'); }
             out.push_str(&v);
@@ -479,6 +506,7 @@ pub fn shifted(raw: &str, places: i32) -> String {
 }
 
 pub struct Scalar {
+    exponent: bool,
     pub number: String,
     pub unit: String,
     pub end: usize,
@@ -487,6 +515,16 @@ pub struct Scalar {
 // The lexer retains '.' and '%' delimiters for selector parsing. Only
 // join adjacent tokens. A comment, even without spaces, stops a number.
 pub fn scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
+    read_scalar(t,start,end,false)
+}
+
+// Only expand exponent notation for values known to accept <number>.
+// An integral result must not enable an otherwise invalid <integer>.
+pub fn numeric_scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
+    read_scalar(t,start,end,true)
+}
+
+fn read_scalar(t: &[Token], start: usize, end: usize, exponents: bool) -> Option<Scalar> {
     if start >= end { return None; }
     let mut i = start;
     let mut raw = String::new();
@@ -505,9 +543,26 @@ pub fn scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
         if !at(b,j).is_ascii_digit() { return None; }
         while at(b,j).is_ascii_digit() { j += 1; }
     }
+    let mantissa = j;
+    let mut places = 0i32;
+    if exponents && matches!(at(b,j),b'e'|b'E') {
+        let mut k = j+1;
+        let negative = at(b,k) == b'-';
+        if matches!(at(b,k),b'+'|b'-') { k += 1; }
+        // An e may instead begin a dimension such as 1em.
+        if at(b,k).is_ascii_digit() {
+            while at(b,k).is_ascii_digit() {
+                places = places*10 + (b[k]-b'0') as i32;
+                if places > 32 { return None; }
+                k += 1;
+            }
+            if negative { places = -places; }
+            j = k;
+        }
+    }
     let unit = &raw[j..];
     if unit != "%" && !unit.as_bytes().iter().all(|&b| b.is_ascii_alphabetic()) { return None; }
-    Some(Scalar { number:shifted(&raw[..j],0), unit:String::from(unit), end:i })
+    Some(Scalar { exponent: j != mantissa, number:shifted(&raw[..mantissa],places), unit:String::from(unit), end:i })
 }
 
 pub fn length(unit: &str) -> bool {
@@ -752,12 +807,14 @@ pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Opt
             if t[i].raw != "/" { return None; }
             i += 1;
         } else if j > 0 && !t[i].space { return None; }
-        let n = scalar(t,i,end)?;
+        let n = numeric_scalar(t,i,end)?;
+        let offset = t[i].offset;
         i = n.end;
         let unit = n.unit.as_str();
         let pct = unit == "%";
         if f == "color" {
             if !pct && !unit.is_empty() { return None; }
+            if n.exponent && n.number.len()+n.unit.len() > t[i-1].offset+t[i-1].raw.len()-offset { return None; }
             out.push_str(if j == 3 { if compact { "/" } else { " / " } } else { " " });
             out.push_str(&n.number);
             out.push_str(unit);
@@ -773,6 +830,16 @@ pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Opt
             // time. Legacy RGB requires consistent channel units.
             if rgb || j == 3 {
                 if legacy && j != 3 && percent != pct { return None; }
+                // Only conversion noise is eligible for a tolerance below.
+                // Reject non-integral source bytes even near 0 and 255.
+                if !n.number.starts_with('-') {
+                    let scaled = if pct { scaled_decimal(&n.number,255,-2) }
+                        else if j == 3 { scaled_decimal(&n.number,255,0) }
+                        else { n.number.clone() };
+                    if let Some((whole,_)) = scaled.split_once('.') {
+                        if whole.len() < 3 || (whole.len() == 3 && whole < "255") { return None; }
+                    }
+                }
                 let scale = if pct {100.0} else if j == 3 {1.0} else {255.0};
                 v[j] = (value/scale).clamp(0.0,1.0);
             } else {
@@ -985,6 +1052,20 @@ pub fn font(t: &[Token], start: usize, end: usize) -> Option<(usize,String)> {
 // avoid turning a <number> into a valid <integer> in integer grammars.
 fn decimal(t: &[Token], start: usize, mut i: usize, end: usize) -> Option<(usize,String)> {
     if i != start && !t[i].space && !matches!(t[i-1].raw,","|"/") { return None; }
+    if let Some(mut n) = numeric_scalar(t,i,end) {
+        let last = &t[n.end-1];
+        let width = last.offset + last.raw.len() - t[i].offset;
+        if n.exponent {
+            let sign = if t[i].raw.starts_with('+') { "+" }
+                else if n.number == "0" && t[i].raw.starts_with('-') { "-" } else { "" };
+            n.number.push_str(&n.unit);
+            if n.number.len()+sign.len() < width {
+                let mut text = String::from(sign);
+                text.push_str(&n.number);
+                return Some((n.end,text));
+            }
+        }
+    }
     let mut out = String::new();
     if matches!(t[i].raw,"+"|"-") {
         out.push_str(t[i].raw);
@@ -1058,8 +1139,12 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
         "transition" | "transition-delay" | "transition-duration" |
         "animation" | "animation-delay" | "animation-duration" => {
             if i > start && !t[i].space && t[i-1].raw != "," { return None; }
-            let n = scalar(t,i,end)?;
+            let n = numeric_scalar(t,i,end)?;
             next = n.end;
+            // Keep compact scientific notation when normalizing the
+            // decimal in the authored time unit would lengthen it.
+            let width = t[next-1].offset+t[next-1].raw.len()-t[i].offset;
+            if n.exponent && n.number.len()+n.unit.len() > width { return None; }
             time(n)?
         }
         "margin-top"|"margin-right"|"margin-bottom"|"margin-left"|

@@ -1,7 +1,7 @@
 // CSS Color 4 §§9–10 and the sample conversion matrices. Use linear
 // sRGB as the common working space; alpha always travels separately.
 use crate::css::Token;
-use crate::css_min::{degree,scalar,shifted};
+use crate::css_min::{degree,numeric_scalar,shifted};
 
 pub type Triple = [f64;3];
 
@@ -173,7 +173,7 @@ pub fn parse(name: &str, t: &[Token], mut i: usize, end: usize) -> Option<(Tripl
     let polar = matches!(name,"lch"|"oklch");
     for j in 0..3 {
         if i >= end || (j > 0 && !t[i].space) { return None; }
-        let n = scalar(t,i,end)?;
+        let n = numeric_scalar(t,i,end)?;
         i = n.end;
         if j == 2 && polar { v[j] = degree(&n)?; continue; }
         let mut value = n.number.parse::<f64>().ok()?;
@@ -193,7 +193,7 @@ pub fn parse(name: &str, t: &[Token], mut i: usize, end: usize) -> Option<(Tripl
     let mut alpha = String::from("1");
     if i < end {
         if t[i].raw != "/" { return None; }
-        let a = scalar(t,i+1,end)?;
+        let a = numeric_scalar(t,i+1,end)?;
         if a.end != end || !matches!(a.unit.as_str(),""|"%") { return None; }
         alpha = if a.unit == "%" { shifted(&a.number,-2) } else { a.number };
         if alpha.starts_with('-') { alpha = String::from("0"); }

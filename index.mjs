@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.16'
+export const version = '0.3.0-dev.17'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -38,16 +38,16 @@ export function stop() {
   pending = cached = undefined
 }
 
-function logPolicy(options, scope) {
+function logPolicy(options, scope, frame) {
   const {logOverride:levels} = options
-  if (levels === undefined) return
+  if (levels === undefined) return options.target === undefined ? undefined : {scope,frame,overrides:new Map()}
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
     if (!['assert-to-with','assign-to-constant','bigint','class-name-will-throw','duplicate-class-member','duplicate-object-key','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
-  return {scope,overrides}
+  return {scope,overrides,frame}
 }
 
 function readDiagnostics(text, input, file, warnings, partialCode, policy) {
@@ -89,6 +89,9 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
     if (severity !== 'warning' && severity !== 'error') continue
     const item = {id,pluginName:'',text:message,location:location(offset,length,suggestion,namespace),
       notes:note ? [{text:note,location:location(prev,size,noteSuggestion)}] : [],detail:undefined}
+    if (!css && policy?.frame?.environment && message.startsWith('Transforming ')) {
+      item.text=message.replace('target environment is not supported yet','target environment ('+policy.frame.environment+') is not supported yet')
+    }
     if(extraNotes) for(const [start,len,text] of extraNotes) item.notes.push({text,location:location(start,len)})
     diagnostics.push(item)
     if (severity === 'error') errors.push(item)
@@ -220,7 +223,9 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     // Extended JS options precede the define and JSX headers. Include
     // them in sourceOffset so diagnostics still index only the input.
     features|=65536
-    header=String.fromCharCode(48+extra)+header
+    // Retain the short form for the initial four switches. Additional
+    // feature bits use six ASCII hex digits after the extension tag.
+    header=(extra<16?String.fromCharCode(48+extra):'@'+extra.toString(16).padStart(6,'0'))+header
   }
   const flags = mode + 64 * Number(jsxSettings) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
@@ -261,9 +266,29 @@ function inlineBase64(text) {
 // The rows follow esbuild v0.28.2 internal/compat/js_table.go. The class
 // and async passes handle related features as a group.
 const engines = ['es','chrome','edge','firefox','ios','node','safari','deno','opera','ie']
-const baseTarget = [2015,51,18,53,11,6,11,1,38,Infinity]
 const featureTargets = [
   // feature, mask, ES, Chrome, Edge, Firefox, iOS, Node, Safari, Deno, Opera
+  // Browser support for the individual ES2015 productions differs.
+  // These thresholds follow the pinned esbuild JS compatibility table.
+  ['arrow',134217728,2015,49,13,45,10,6,10,1,36],
+  ['class',0,2015,49,13,45,10,6,10,1,36],
+  ['default-argument',0,2015,49,14,53,10,6,10,1,36],
+  ['destructuring',0,2015,51,18,53,14.5,6.5,14.1,1,38],
+  ['for-of',0,2015,51,15,53,10,6.5,10,1,38],
+  ['rest-argument',0,2015,47,12,43,10,6,10,1,34],
+  ['array-spread',0,2015,46,13,36,10,5,10,1,33],
+  ['nested-rest-binding',0,2016,49,14,47,10.3,6,10.1,1,36],
+  ['new-target',0,2015,46,14,41,10,5,10,1,33],
+  ['object-extensions',0,2015,44,12,34,10,4,10,1,31],
+  ['template-literal',0,2015,62,79,53,13,'8.10',13,1,49],
+  ['unicode-escapes',0,2015,44,12,53,9,4,9,1,31],
+  ['regexp-sticky-and-unicode-flags',0,2015,50,13,46,12,6,12,1,37],
+  ['regexp-dot-all-flag',0,2018,62,79,78,11.3,'8.10',11.1,1,49],
+  ['regexp-match-indices',0,2022,90,90,88,15,16,15,1.8,76],
+  ['regexp-set-notation',0,2024],
+  ['regexp-lookbehind-assertions',0,2018,62,79,78,16.4,'8.10',16.4,1,49],
+  ['regexp-named-capture-groups',0,2018,64,79,78,11.3,10,11.1,1,51],
+  ['regexp-unicode-property-escapes',0,2018,Infinity,Infinity,147],
   ['import-assertions',0,Infinity,91,91,Infinity,Infinity,16.14,Infinity,1.17,Infinity],
   ['import-attributes',0,Infinity,123,123,138,17.2,'18.20',17.2,1.37,109],
   ['generator',0,2015,50,13,53,10,6,10,1,37],
@@ -417,12 +442,20 @@ function globalPrefix(module, name, format, features, compact, charset) {
   catch (error) { throw new SyntaxError('Invalid global identifier: ' + error.message) }
 }
 
-const extraFeatures=new Map([['import-assertions',1],['import-attributes',2],['generator',4],['const-and-let',8]])
+// Bit positions shared with the Rattle target passes.
+const extraFeatures=new Map([
+  'import-assertions','import-attributes','generator','const-and-let',
+  'class','default-argument','destructuring','for-of','rest-argument',
+  'array-spread','nested-rest-binding','new-target','object-extensions',
+  'template-literal','unicode-escapes','regexp-sticky-and-unicode-flags',
+  'regexp-dot-all-flag','regexp-match-indices','regexp-set-notation',
+  'regexp-lookbehind-assertions','regexp-named-capture-groups','regexp-unicode-property-escapes',
+].map((name,i)=>[name,1<<i]))
 function targetFeatures({target, supported},css=false,frame={}) {
   const rows=css?cssTargets:featureTargets
   if (target === undefined && supported === undefined) return 0
   const versions = new Map()
-  function note(engine,major,minor) {
+  function note(engine,major,minor,parts=[major]) {
     // Some Node syntax shipped on older release lines and subsequently
     // disappeared. The minimum version alone cannot express these gaps.
     if (!css && engines[engine]==='node') {
@@ -430,7 +463,8 @@ function targetFeatures({target, supported},css=false,frame={}) {
       if (major===19 || major===20 && minor<10) frame.extra|=2
     }
     const old=versions.get(engine)
-    if (!old || old[0]>major || old[0]===major && old[1]>minor) versions.set(engine,[major,minor])
+    if (!old || old[0]>major || old[0]===major && (old[1]>minor ||
+        old[1]===minor && (old[2][2]??0)> (parts[2]??0))) versions.set(engine,[major,minor,parts])
   }
   for (const value of target === undefined ? [] : Array.isArray(target) ? target : [target]) {
     if (typeof value !== 'string') throw new TypeError('Expected target to be a string or array of strings')
@@ -441,13 +475,31 @@ function targetFeatures({target, supported},css=false,frame={}) {
     const match = /^([a-z]+)(\d+)(?:\.(\d+)(?:\.(\d+))?)?$/.exec(value.toLowerCase())
     const engine = match && engines.indexOf(match[1])
     if (!match || engine <= 0 || match.slice(2).some(n => n && !Number.isSafeInteger(+n))) throw new Error('Invalid target ' + value)
-    note(engine,Number(match[2]),Number(match[3] || 0))
+    note(engine,Number(match[2]),Number(match[3] || 0),match.slice(2).filter(v=>v!==undefined).map(Number))
   }
   if (supported !== undefined) {
     if (!supported || typeof supported !== 'object' || Array.isArray(supported)) throw new TypeError('Expected supported to be an object')
     for (const [name,value] of Object.entries(supported)) {
       if (!featureTargets.some(row => row[0] === name) && !cssTargets.some(row => row[0] === name)) throw new Error('Unknown supported feature ' + name)
       if (typeof value !== 'boolean') throw new TypeError('Expected boolean for supported feature ' + name)
+    }
+  }
+  // Report the normalized engine set and its effective overrides.
+  // Preserve the concise single-target diagnostics used by the parser.
+  if (!css && versions.size && (versions.size>1 || supported)) {
+    const overrides=new Set(rows.filter(([k])=>k && supported && Object.hasOwn(supported,k)).map(([k])=>k))
+    for(const [name,implied] of [
+      ['class',rows.map(([k])=>k).filter(k=>k?.startsWith('class-'))],
+      ['class-field',['class-private-field']],
+      ['class-static-field',['class-private-static-field']],
+      ['async-await',['async-generator','for-await','top-level-await']],
+      ['generator',['async-generator']],
+    ]) if (overrides.has(name) && supported[name]===false) for (const k of implied) overrides.add(k)
+    if (versions.size>1 || overrides.size) {
+      const names=Array.from(versions,([engine,[major,,parts]])=>
+        JSON.stringify(major===Infinity?'esnext':engines[engine]+parts.join('.')))
+      const count=overrides.size
+      frame.environment=names.sort().join(', ')+(count?' + '+count+(count===1?' override':' overrides'):'')
     }
   }
   let mask = 0
@@ -466,7 +518,6 @@ function targetFeatures({target, supported},css=false,frame={}) {
     }
   }
   for (const [engine,[major,minor]] of versions) {
-    if (!css && major < baseTarget[engine]) mask |= 134217728
     if (major === Infinity) continue
     for (const row of rows) {
       if (row[0] && supported && Object.hasOwn(supported,row[0])) continue
@@ -541,13 +592,13 @@ export async function printParsed(source, options = {}) {
 }
 
 function transformWith(module, source, options, parserOnly = false, scope = 'Transform') {
-  const policy = logPolicy(options,scope)
+  const frame={}
+  const policy = logPolicy(options,scope,frame)
   const {compact,syntax} = minification(options)
   const config = rawConfig(options.tsconfigRaw,'Transform')
   if(options.platform!==undefined && !['browser','node','neutral'].includes(options.platform)) fail(scope,'Invalid platform')
   const definitions=defineHeader(options,scope)
   const css=['css','local-css','global-css'].includes(options.loader)
-  const frame={}
   let features = css ? targetFeatures(options,frame) : compilerFeatures(options,'Transform',config,frame)
   const {format,globalName} = options
   if (format !== undefined && !['cjs','esm','iife'].includes(format)) fail('Transform','Invalid format')
@@ -835,9 +886,9 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
 }
 
 function buildWith(module, options) {
-  const policy = logPolicy(options,'Build')
-  const config = rawConfig(options.tsconfigRaw,'Build')
   const frame={}
+  const policy = logPolicy(options,'Build',frame)
+  const config = rawConfig(options.tsconfigRaw,'Build')
   const features = compilerFeatures(options,'Build',config,frame)
   if (options.stdin !== undefined) {
     const {stdin, write = false, bundle = false, outfile, ...rest} = options
@@ -2458,7 +2509,7 @@ function projectEnv(module,options,hooks) {
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
   return {module,options,hooks,sys,definitions:defineHeader(options,'Build'),styleNames:new Set(),resolve:projectPackages(sys,options),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),
     frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
-    policy:logPolicy(options,'Build'),...minification(options)}
+    policy:logPolicy(options,'Build',frame),...minification(options)}
 }
 
 function projectEntries(o,sys) {

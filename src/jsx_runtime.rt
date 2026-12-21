@@ -85,8 +85,10 @@ impl Runtime {
         out.push_str(&self.names[i]);
     }
 
+    // Return the starts of the copied argument list, child payload and
+    // optional relocated key in the final helper call.
     pub fn call(&mut self, out: &mut String, start: usize, props: usize, children: usize,
-                count: usize, key: &str, fallback: bool, location: (usize,usize)) {
+                count: usize, key: &str, fallback: bool, location: (usize,usize)) -> (usize,usize,usize) {
         let args = String::from(&out[start..]);
         out.truncate(start);
         let first = props-start;
@@ -94,25 +96,30 @@ impl Runtime {
         if fallback {
             self.reference(4,out);
             out.push('(');
+            let base=out.len();
             out.push_str(&args);
             out.push(')');
-            return;
+            return (base,base+body+1,0);
         }
         let many = count > 1 || args[body..].starts_with(",...");
         self.reference(if self.development { 3 } else if many { 2 } else { 1 },out);
         out.push('(');
+        let base=out.len();
         out.push_str(&args[..first]);
         out.push_str(",{");
         let has_props = args.as_bytes()[first+1] == b'{' && body > first+3;
         if has_props { out.push_str(&args[first+2..body-1]); }
+        let mut child_start=0;
         if count != 0 {
             if has_props { out.push(','); }
             out.push_str("children:");
             if many { out.push_str("[\n"); }
+            child_start=out.len();
             out.push_str(&args[body+1..]);
             if many { out.push(']'); }
         }
         out.push('}');
+        let key_start=out.len()+1;
         if !key.is_empty() {
             out.push(',');
             out.push_str(key);
@@ -128,6 +135,7 @@ impl Runtime {
             out.push_str("},this");
         }
         out.push(')');
+        (base,child_start,key_start)
     }
 
     pub fn imports(&self, out: &mut String) {

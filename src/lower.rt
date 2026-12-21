@@ -3,7 +3,7 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
-pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool) -> Result<Option<String>, &'static str> {
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32) -> Result<Option<String>, &'static str> {
     let features = if code.contains("accessor") { features | 65536 } else { features };
     let mut bigint = false;
     let mut pass = 0;
@@ -36,12 +36,13 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
         loop {
             pass += 1;
             let result = match pass {
-                1 => basic(&code,&tokens,features,&mut bigint)?,
-                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features)?,
-                3 if features & 384 != 0 => lower_async::lower(&code,&tokens,features)?,
+                1 => basic(&code,&tokens,features,targets,&mut bigint)?,
+                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets)?,
+                3 if features & 384 != 0 => lower_async::lower(&code,&tokens,features,targets)?,
                 4 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features)?,
                 5 if features & 512 != 0 => {
-                    let value = crate::lower_object::lower(&code,&tokens,features & crate::es5::TARGET!=0)?;
+                    let value = crate::lower_object::lower(&code,&tokens,
+                        features & crate::es5::TARGET!=0 || targets & (8 | crate::es5::FOR_OF)!=0)?;
                     if value.is_some() {
                         groups += 1;
                         if groups > 24 { return Err("Object spread nesting limit exceeded"); }
@@ -49,10 +50,13 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                     }
                     value
                 }
-                6 if features & crate::es5::TARGET!=0 => crate::es5::lower(&code,&tokens,flags & 2!=0)?,
+                6 if features & crate::es5::TARGET!=0 || targets & crate::es5::REWRITE!=0 =>
+                    crate::es5::lower(&code,&tokens,flags & 2!=0,features,targets)?,
                 2 | 3 | 4 | 5 => None,
                 _ => {
-                    if features & crate::es5::TARGET!=0 {crate::es5::check(&code,&tokens,ascii,features)?;}
+                    if features & crate::es5::TARGET!=0 || targets & crate::es5::CHECKS!=0 {
+                        crate::es5::check(&code,&tokens,ascii,features,targets)?;
+                    }
                     if !changed { return Ok(None); }
                     if flags & 64 != 0 { return Err("Source maps for target lowering are unsupported"); }
                     if flags & 128 != 0 { return Err("Cannot preserve formatting during target lowering"); }
@@ -231,7 +235,7 @@ fn bigint_decimal(digits: &str, budget: &mut usize) -> Result<String, &'static s
     Ok(name)
 }
 
-fn basic(src: &str, tokens: &[lexer::Token], features: u32, bigint: &mut bool) -> Result<Option<String>, &'static str> {
+fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint: &mut bool) -> Result<Option<String>, &'static str> {
     let mut out = String::new();
     let mut from = 0;
     let mut binding = String::new();
@@ -251,7 +255,7 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, bigint: &mut bool) -
         if features & 131072 != 0 && token.module_marker && word == "import" {
             return Err("import.meta is unsupported for this target");
         }
-        if features & 262144 != 0 && features & crate::es5::TARGET==0 && token.invalid_tag {
+        if features & 262144 != 0 && targets & crate::es5::TEMPLATE==0 && token.invalid_tag {
             out.push_str(&src[from..token.start]);
             if word.starts_with('\x60') {
                 if cache.is_empty() {
@@ -271,7 +275,7 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, bigint: &mut bool) -
                 template(src,tokens,i,&name,&mut out,false)?;
             }
             out.push(if token.tag_next == 0 { ')' } else { ',' });
-        } else if features & crate::es5::TARGET!=0 && token.key && word=="__proto__" && matches!(next,","|"}") {
+        } else if targets & crate::es5::OBJECT!=0 && token.key && word=="__proto__" && matches!(next,","|"}") {
             // An explicit __proto__: value would set the prototype. Feed
             // an own property descriptor into the existing spread pass.
             out.push_str(&src[from..token.start]);

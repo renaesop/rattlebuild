@@ -150,6 +150,7 @@ console.log(code)
 - 在示例页选择 **Target ES2015**，可切换输出版本。`target: 'es2015'` 会降级部分公有和私有类成员、静态块、异步函数与生成器、可选链、空值合并、逻辑赋值、幂运算、对象展开、部分剩余属性和可选的 catch 绑定。`supported: { 'optional-chain': false }` 可单独请求降级可选链。部分类特性共用降级步骤。
 - 在 **Field decorator** 示例中，切换到 ESNext 会保留装饰器，切换到 ES2022 会生成公开字段的初始化代码。旧版 TypeScript 装饰器可用 `tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }` 启用。
 - 作用域检查区分词法声明、形参和提升的 `var`，类检查会在嵌套作用域中解析私有名称。诊断覆盖重复属性、重复 JSX 属性、写入私有方法，以及未用括号区分的 `??` 与 `&&`、`||` 混用。可以通过 `logOverride` 调整警告级别。
+- 浏览器目标分别判断类、箭头函数、参数、循环和正则表达式等语法。例如 `target: 'chrome49'` 保留类声明并转换私有字段。可用 `supported: { arrow: false }` 单独关闭箭头函数。不受目标支持的正则字面量可能会转换为 `new RegExp(...)`，运行环境仍需具备对应的正则能力。详见[目标版本的支持范围](docs/parser-specs.md#partial-engine-support)。
 - `target: 'es5'` 可转换常见箭头函数、模板字符串、对象简写与展开，以及模块包装代码。用户编写的 `let`、`const`、类和生成器等语法仍会报错。动态查找箭头函数捕获的 `arguments` 也可能阻止转换。
 - 目标版本设置仅覆盖部分 JavaScript 语法。私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。静态大整数属性名会转成精确的十进制键，超过 `Number.MAX_SAFE_INTEGER` 也能保持精度。运行时的大整数值仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。例如，箭头函数转成普通 ES5 函数后可以通过 `new` 调用。
 - 可在 `supported` 中设置 `generator`、`const-and-let`、`import-assertions` 和 `import-attributes`。禁用生成器或词法声明时，编译器会对部分源码报错，也可以为自动生成的绑定输出 `var`。部分检查在删除无用代码之后执行。异步生成器和异步迭代共用降级步骤。
@@ -187,10 +188,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.16 的 Wasm 为 1,282,485 字节，gzip 后为 487,938 字节。加上单独压缩的 JavaScript 接口共 532,286 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.17 的 Wasm 为 1,337,136 字节，gzip 后为 506,330 字节。加上单独压缩的 JavaScript 接口共 551,663 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev16-linux-test-run)中 14,051 项通过，1,260 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev17-linux-test-run)中 14,169 项通过，1,142 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

@@ -11,14 +11,14 @@ const DEFINE: &str = "((d,s)=>{for(let k of Reflect.ownKeys(s)){let p=Object.get
 
 // ES5 has Object.getOwnPropertyNames but no Reflect or for-of.
 // Engines that add Symbols expose those own keys in a separate list.
-const COPY5:&str="(function(d,s){if(s!==null&&s!==void 0){var o=Object(s),a;if(typeof Reflect!==\"undefined\"&&Reflect.ownKeys)a=Reflect.ownKeys(o);else{a=Object.getOwnPropertyNames(o);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(o))}for(var i=0;i<a.length;i++){var k=a[i],p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d})(";
-const DEFINE5:&str="(function(d,s){var a=Object.getOwnPropertyNames(s);for(var i=0;i<a.length;i++){var k=a[i],p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){var old=Object.getOwnPropertyDescriptor(d,k);if(old){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d})(";
+const COPY5:&str="(function(d,s,x){if(s!==null&&s!==void 0){var o=Object(s),a;if(typeof Reflect!==\"undefined\"&&Reflect.ownKeys)a=Reflect.ownKeys(o);else{a=Object.getOwnPropertyNames(o);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(o))}for(var i=0;i<a.length;i++){var k=a[i];if(x&&x.indexOf(k)>=0)continue;var p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d})(";
+const DEFINE5:&str="(function(d,s){var a=Object.getOwnPropertyNames(s);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(s));for(var i=0;i<a.length;i++){var k=a[i],p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){var old=Object.getOwnPropertyDescriptor(d,k);if(old){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d})(";
 
 fn raw<'a>(src: &'a str,tokens: &[Token],i: usize) -> &'a str {
     &src[tokens[i].start..tokens[i].end]
 }
 
-fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String) -> Result<usize,&'static str> {
+fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String,es5:bool) -> Result<usize,&'static str> {
     let equals = tokens[open].object_end;
     if equals != dots+3 || tokens[equals].right <= equals || raw(src,tokens,equals) != "=" ||
         open == 0 || !matches!(raw(src,tokens,open-1),"var" | "let" | "const" | ",") ||
@@ -53,7 +53,7 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
     out.push(',');
     out.push_str(raw(src,tokens,dots+1));
     out.push('=');
-    out.push_str(COPY);
+    out.push_str(if es5 {COPY5}else{COPY});
     out.push_str("{},");
     out.push_str(name);
     out.push(',');
@@ -65,7 +65,7 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
 // A nested assignment pattern must remain an assignment target. An
 // accessor target lets the containing loop/array retain iterator closing,
 // default evaluation and the value of the overall assignment.
-fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String) -> Result<usize,&'static str> {
+fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String,es5:bool) -> Result<usize,&'static str> {
     let end = tokens[open].object_end;
     if tokens[dots].right != end-1 || dots+1 >= end-1 {
         return Err("Invalid object rest assignment");
@@ -101,7 +101,7 @@ fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out:
     out.push_str(");");
     out.push_str(&src[tokens[dots+1].start..tokens[end-2].end]);
     out.push('=');
-    out.push_str(COPY);
+    out.push_str(if es5 {COPY5}else{COPY});
     out.push_str("{},");
     out.push_str(name);
     out.push(',');
@@ -188,8 +188,8 @@ pub fn lower(src: &str,tokens: &[Token],es5:bool) -> Result<Option<String>,&'sta
         i = if tokens[dots].key || tokens[i].rest_assignment {
             let mut name = prefix.clone();
             name.push_str(&i.to_string());
-            if tokens[dots].key { rest(src,tokens,i,dots,&name,&mut out)? }
-            else { assignment(src,tokens,i,dots,&name,&mut out)? }
+            if tokens[dots].key { rest(src,tokens,i,dots,&name,&mut out,es5)? }
+            else { assignment(src,tokens,i,dots,&name,&mut out,es5)? }
         } else { spread(src,tokens,i,&links,&mut out,es5)? };
         from = tokens[i-1].end;
         if out.len() > 4194304 { return Err("Object spread output limit exceeded"); }
