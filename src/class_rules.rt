@@ -1,0 +1,258 @@
+use crate::data::quote;
+use crate::diagnostics::Log;
+use crate::lexer::Token;
+use crate::strict::location;
+
+// ECMA-262 15.7. Each ClassBody has a private environment. Its
+// heritage expression runs in the parent environment. A declaration
+// can follow any of its uses, even ones inside a nested class.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Field, Method, Getter, Setter, Pair }
+
+struct Scope<'a> {
+    parent: usize,
+    names: Vec<(&'a str,usize)>,
+    members: Vec<(Kind,bool,usize)>,
+    constructor: bool,
+}
+
+struct Reference {
+    scope: usize,
+    start: usize,
+    name: usize,
+}
+
+pub struct Classes<'a> {
+    scopes: Vec<Scope<'a>>,
+    current: usize,
+    uses: Vec<Reference>,
+    pub writes: Vec<usize>,
+    errors: Log,
+    pub warnings: String,
+    pub static_head: Option<usize>,
+    pub parameters: [usize;2],
+    pub static_blocks: Vec<(usize,usize)>,
+}
+
+fn message(prefix:&str, name:&str, suffix:&str) -> String {
+    let mut text=String::from(prefix);
+    if name.is_empty() { text.push_str("end of file"); }
+    else { quote(name,&mut text); }
+    text.push_str(suffix);
+    text
+}
+
+fn error(log:&mut Log, tokens:&[Token], i:usize, text:&str) {
+    let (at,len)=location(tokens,i);
+    log.add(true,at,len,text,None,"","");
+}
+
+pub fn fail(tokens:&[Token], i:usize, prefix:&str, name:&str, suffix:&str) -> Result<(),&'static str> {
+    let mut log=Log::new();
+    error(&mut log,tokens,i,&message(prefix,name,suffix));
+    crate::write_all(2,log.records.as_bytes());
+    Err("")
+}
+
+// Only LiteralPropertyName contributes a static name. Even a computed
+// string literal named "constructor" is an ordinary property.
+pub fn special_name(key:&str) -> &str {
+    if key.starts_with('"') || key.starts_with('\'') {
+        if let Some(value)=crate::js_string::decode(&key[1..key.len()-1]) {
+            for name in ["constructor","prototype"] {
+                if value.len()==name.len() && name.as_bytes().iter().enumerate().all(|(i,c)|value[i]==*c as u32) {
+                    return name;
+                }
+            }
+        }
+    }
+    key
+}
+
+// A literal computed key has no observable evaluation. Keep the
+// brackets for names whose uncomputed form has special class semantics.
+pub fn shorten(src:&str,tokens:&mut [Token],pool:&mut Vec<String>,start:usize,end:usize,static_:bool,method:bool) {
+    let computed=end==start+3;
+    if !computed && end!=start+1 { return; }
+    let key=if computed {start+1} else {start};
+    let raw=&src[tokens[key].start..tokens[key].end];
+    if !raw.starts_with('"') && !raw.starts_with('\'') {return;}
+    let Some(name)=crate::fold::string_value(raw) else {return;};
+    if (name=="constructor" && !(static_ && method)) || (name=="prototype" && static_) {return;}
+    let integer=if let Ok(n)=name.parse::<u32>() { n<=2147483647 && name==n.to_string() } else {false};
+    if integer || (!name.is_empty() && crate::unicode::name_end(&name,0)==name.len() && name.is_ascii()) {
+        pool.push(name);
+        tokens[key].replacement=pool.len();
+    }
+    tokens[key].atom=false;
+    if computed {
+        tokens[key].pad=tokens[start].pad;
+        tokens[key].semi=tokens[end-1].semi;
+        tokens[key].finish=tokens[end-1].finish;
+        tokens[start].hidden=true;
+        tokens[end-1].hidden=true;
+        tokens[end-1].semi=false;
+        tokens[end-1].finish=false;
+    }
+}
+
+impl<'a> Classes<'a> {
+    pub fn new() -> Self {
+        Self { scopes:Vec::new(),current:0,uses:Vec::new(),writes:Vec::new(),errors:Log::new(),warnings:String::new(),static_head:None,parameters:[0,0],static_blocks:Vec::new() }
+    }
+
+    pub fn prune_blocks(&self,src:&str,tokens:&mut [Token]) {
+        for &(start,end) in &self.static_blocks {
+            if end<start+3 || tokens[start].hidden || tokens[start+2..end-1].iter().any(|t| !t.hidden || t.module_marker) {continue;}
+            let first=tokens[start];
+            let close=tokens[end-1];
+            if &src[first.start..first.end]!="static" || close.end<first.start || &src[close.start..close.end]!="}" {continue;}
+            let range=&src[first.start..close.end];
+            if range.contains("/*!") || range.contains("//!") || range.contains("@license") || range.contains("@preserve") {continue;}
+            for t in &mut tokens[start..end] {t.hidden=true;}
+        }
+    }
+
+    // Getters have no parameters and setters have one non-rest
+    // parameter. A destructuring parameter can bind several names.
+    pub fn accessor(&mut self,src:&str,tokens:&[Token],key:usize,kind:&str) {
+        let text=|i:usize| &src[tokens[i].start..tokens[i].end];
+        let [first,second]=self.parameters;
+        let (prefix,suffix,at)=if kind=="get" && first!=0 {
+            ("Getter "," must have zero arguments",first)
+        } else if kind=="set" && (first==0 || second!=0 || text(first)=="...") {
+            ("Setter "," must have exactly one argument",if second!=0 {second} else {key})
+        } else {return;};
+        let mut msg=String::from(prefix);
+        let raw=text(key);
+        if raw=="[" || raw.as_bytes()[0].is_ascii_digit() {msg.push_str("property");}
+        else if raw.starts_with('"') || raw.starts_with('\'') {
+            if let Some(name)=crate::fold::string_value(raw) {quote(&name,&mut msg);}
+            else {msg.push_str("property");}
+        } else {quote(raw,&mut msg);}
+        msg.push_str(suffix);
+        error(&mut self.errors,tokens,at,&msg);
+    }
+
+    pub fn enter(&mut self) {
+        self.scopes.push(Scope { parent:self.current,names:Vec::new(),members:Vec::new(),constructor:false });
+        self.current=self.scopes.len();
+    }
+
+    pub fn reference(&mut self, start:usize, name:usize) {
+        self.uses.push(Reference {scope:self.current,start,name});
+    }
+
+    pub fn member(&mut self, tokens:&[Token], i:usize, key:&'a str, name:&str,
+                  static_:bool, method:bool, kind:&str, generator:bool) {
+        let scope=&mut self.scopes[self.current-1];
+        let reason=if key=="#constructor" {
+            if method { "Invalid method name \"#constructor\"" } else { "Invalid field name \"#constructor\"" }
+        } else if key.starts_with('#') {
+            let member=match kind {
+                "get"=>Kind::Getter,
+                "set"=>Kind::Setter,
+                _ if method=>Kind::Method,
+                _=>Kind::Field,
+            };
+            scope.names.push((key,scope.members.len()));
+            scope.members.push((member,static_,i));
+            return;
+        } else if static_ && name=="prototype" {
+            if method { "Invalid static method name \"prototype\"" } else { "Invalid field name \"prototype\"" }
+        } else if name=="constructor" {
+            if !method { "Invalid field name \"constructor\"" }
+            else if static_ { return; }
+            else if kind=="get" { "Class constructor cannot be a getter" }
+            else if kind=="set" { "Class constructor cannot be a setter" }
+            else if kind=="async" { "Class constructor cannot be an async function" }
+            else if generator { "Class constructor cannot be a generator" }
+            else if scope.constructor { "Classes cannot contain more than one constructor" }
+            else { scope.constructor=true; return; }
+        } else { return; };
+        error(&mut self.errors,tokens,i,reason);
+    }
+
+    pub fn leave(&mut self,tokens:&[Token]) {
+        let scope=&mut self.scopes[self.current-1];
+        self.current=scope.parent;
+        scope.names.sort_unstable();
+        for j in 1..scope.names.len() {
+            let (name,id)=scope.names[j];
+            let (other,prev)=scope.names[j-1];
+            if name!=other { continue; }
+            let (kind,static_,i)=scope.members[id];
+            let (previous,was_static,first)=scope.members[prev];
+            // Getter and setter declarations share a private name only
+            // if they both operate on instances or both on the class.
+            if static_==was_static && matches!((kind,previous),
+                (Kind::Getter,Kind::Setter)|(Kind::Setter,Kind::Getter)) {
+                scope.members[id].0=Kind::Pair;
+                scope.members[prev].0=Kind::Pair;
+                continue;
+            }
+            let (at,len)=location(tokens,i);
+            self.errors.add(true,at,len,&message("The symbol ",name," has already been declared"),
+                Some(location(tokens,first)),&message("The symbol ",name," was originally declared here:"),"");
+        }
+    }
+
+    fn lookup(&self, mut index:usize, name:&str) -> Option<Kind> {
+        while index!=0 {
+            let env=&self.scopes[index-1];
+            if let Ok(j)=env.names.binary_search_by(|entry|entry.0.cmp(name)) {
+                return Some(env.members[env.names[j].1].0);
+            }
+            index=env.parent;
+        }
+        None
+    }
+
+    pub fn validate(&mut self,src:&str,tokens:&[Token],warn:bool) -> Result<(),&'static str> {
+        let word=|i:usize| &src[tokens[i].start..tokens[i].end];
+        self.writes.sort_unstable();
+        for reference in &self.uses {
+            let i=reference.name;
+            let name=word(i);
+            let Some(kind)=self.lookup(reference.scope,name) else {
+                error(&mut self.errors,tokens,i,&message("Private name ",name," must be declared in an enclosing class"));
+                continue;
+            };
+            // A brand check performs neither a property read nor a write.
+            if !warn || reference.start==i || matches!(kind,Kind::Field|Kind::Pair) { continue; }
+            let mut a=reference.start;
+            let mut b=i+1;
+            while a>0 && b+1<tokens.len() && tokens[a-1].group_end==b+1 {a-=1;b+=1;}
+            let op=word(b);
+            // A loop head and a destructuring target perform PutValue
+            // without first reading the assigned property.
+            let loop_target=matches!(op,"in"|"of") && a>=2 && word(a-1)=="(" &&
+                (word(a-2)=="for" || (a>=3 && word(a-2)=="await" && word(a-3)=="for"));
+            let replace=loop_target || self.writes.binary_search(&i).is_ok();
+            let assignment=replace || tokens[b].left==a && tokens[b].right>b &&
+                matches!(op,"="|"+="|"-="|"*="|"/="|"%="|"**="|"&="|"|="|"^="|">>="|"<<="|">>>="|"&&="|"||="|"??=");
+            let update=(matches!(op,"++"|"--") && !tokens[b].newline) ||
+                (a>0 && matches!(word(a-1),"++"|"--") && tokens[a-1].right==b);
+            let prefix=match kind {
+                Kind::Method if assignment || update=>"Writing to read-only method ",
+                Kind::Getter if assignment || update=>"Writing to getter-only property ",
+                Kind::Setter if !assignment || (!replace && op!="=")=>"Reading from setter-only property ",
+                _=>continue,
+            };
+            let (at,len)=location(tokens,i);
+            let out=&mut self.warnings;
+            out.push('[');
+            out.push_str(&at.to_string());
+            out.push(',');
+            out.push_str(&len.to_string());
+            out.push(',');
+            quote(&message(prefix,name," will throw"),out);
+            out.push_str(",-1,0,\"\",\"\",\"warning\",\"private-name-will-throw\",\"\"]\n");
+        }
+        if self.errors.failed {
+            crate::write_all(2,self.errors.records.as_bytes());
+            return Err("");
+        }
+        Ok(())
+    }
+}

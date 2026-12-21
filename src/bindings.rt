@@ -1,0 +1,101 @@
+use crate::lexer::Token;
+use crate::data::quote;
+
+// A scope key is one past the opening delimiter (zero for the program).
+// Formal parameters can refer to the body key before it has been parsed.
+// A nested default initializer may itself contain an entire function.
+pub struct Table<'a> {
+    lexical: Vec<(usize,&'a str,usize,u8)>,
+    variables: Vec<(usize,&'a str,usize)>,
+    scopes: Vec<(usize,usize,bool)>,
+    current: usize,
+}
+
+const LEXICAL:u8 = 0;
+const PARAMETER:u8 = 1;
+const BLOCK_FUNCTION:u8 = 2;
+const TOP_FUNCTION:u8 = 3;
+
+impl<'a> Table<'a> {
+    pub fn new() -> Self {
+        let mut scopes=Vec::new();
+        scopes.push((0,0,true));
+        Self { lexical:Vec::new(),variables:Vec::new(),scopes,current:0 }
+    }
+
+    pub fn enter(&mut self, key:usize, isolated:bool) {
+        let id=self.scopes.len();
+        self.scopes.push((key,self.current,isolated));
+        self.current=id;
+    }
+
+    pub fn leave(&mut self) { self.current=self.scopes[self.current].1; }
+
+    pub fn bind(&mut self,name:&'a str,i:usize,var:bool) {
+        if var { self.variables.push((self.current,name,i)); }
+        else { self.lexical.push((self.scopes[self.current].0,name,i,LEXICAL)); }
+    }
+
+    // Annex B permits a var redeclaration of a simple catch parameter.
+    // A destructuring catch parameter excludes both lexical and var names.
+    pub fn parameter(&mut self,open:usize,name:&'a str,i:usize,pattern_catch:bool) {
+        self.lexical.push((open+1,name,i,if pattern_catch { LEXICAL } else { PARAMETER }));
+    }
+
+    pub fn function(&mut self,name:&'a str,i:usize,ordinary:bool) {
+        let (key,_,isolated)=self.scopes[self.current];
+        if key==0 {
+            // Only module-level functions are lexical. A later export or
+            // import can still turn the whole source into module code.
+            self.lexical.push((key,name,i,TOP_FUNCTION));
+        } else if isolated {
+            self.variables.push((self.current,name,i));
+        } else {
+            self.lexical.push((key,name,i,if ordinary { BLOCK_FUNCTION } else { LEXICAL }));
+        }
+    }
+
+    pub fn validate(&mut self,tokens:&[Token],module:bool) -> Result<(),&'static str> {
+        if self.lexical.is_empty() { return Ok(()); }
+        self.lexical.sort_unstable();
+        let mut issue=(tokens.len(),tokens.len(),"");
+        for i in 1..self.lexical.len() {
+            let (scope,name,at,kind)=self.lexical[i];
+            let (other,key,first,prev)=self.lexical[i-1];
+            // strict.rt handles duplicate ordinary block functions and
+            // module-level function pairs with the strictness source note.
+            if scope==other && name==key && (kind!=prev || kind==LEXICAL) && at<issue.0 {
+                issue=(at,first,name);
+            }
+        }
+        // Test VarDeclaredNames against every enclosing lexical list up
+        // to the nearest function, static block or program. Keep just one
+        // record per declaration even for deeply nested var statements.
+        for &(mut id,name,at) in &self.variables {
+            loop {
+                let (scope,parent,isolated)=self.scopes[id];
+                if let Ok(k)=self.lexical.binary_search_by_key(&(scope,name),|d| (d.0,d.1)) {
+                    let (_,_,other,kind)=self.lexical[k];
+                    if kind!=PARAMETER && (kind!=TOP_FUNCTION || module) {
+                        let (last,first)=if at>other { (at,other) } else { (other,at) };
+                        if last<issue.0 || (last==issue.0 && first<issue.1) { issue=(last,first,name); }
+                    }
+                }
+                if isolated { break; }
+                id=parent;
+            }
+        }
+        let (at,first,name)=issue;
+        if at==tokens.len() { return Ok(()); }
+        let mut prefix=String::from("The symbol ");
+        quote(name,&mut prefix);
+        let mut message=prefix.clone();
+        message.push_str(" has already been declared");
+        prefix.push_str(" was originally declared here:");
+        let mut log=crate::diagnostics::Log::new();
+        let (pos,len)=crate::strict::location(tokens,at);
+        log.add(true,pos,len,&message,Some(crate::strict::location(tokens,first)),&prefix,"");
+        crate::write_all(2,log.records.as_bytes());
+        Err("")
+    }
+}

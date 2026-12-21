@@ -1,0 +1,389 @@
+// CSS Images 4 §3.5 and CSS Color 4 §12. Gradient interpolation.
+use crate::css::Token;
+use crate::css_color::{self as color, Triple};
+use crate::css_min::{self as values, GradientItem};
+
+#[derive(Clone, Copy)]
+struct Color {
+    rgb: Triple,
+    alpha: f64,
+}
+
+impl Color {
+    fn srgb(self) -> Triple {
+        let rgb = color::linear("xyz",color::xyz(self.rgb)).unwrap_or(self.rgb);
+        [color::gamma(rgb[0]),color::gamma(rgb[1]),color::gamma(rgb[2])]
+    }
+
+    fn in_space(self, space: &str) -> Option<Triple> {
+        Some(match space {
+            "srgb" => self.srgb(),
+            "srgb-linear" => self.rgb,
+            "xyz"|"xyz-d65" => color::xyz(self.rgb),
+            "xyz-d50" => color::xyz_d50(self.rgb),
+            "lab" => color::linear_to_lab(self.rgb),
+            "oklab" => color::linear_to_oklab(self.rgb),
+            "hsl"|"hwb" => {
+                let [r,g,b] = self.srgb();
+                let high = r.max(g).max(b);
+                let low = r.min(g).min(b);
+                if low < -0.000001 || high > 1.000001 { return None; }
+                let delta = high-low;
+                let light = (high+low)/2.0;
+                let hue = if delta < 0.00000001 { 0.0 }
+                    else if r == high { ((g-b)/delta+6.0)%6.0 }
+                    else if g == high { (b-r)/delta+2.0 }
+                    else { (r-g)/delta+4.0 };
+                if space == "hwb" { [hue*60.0,low,1.0-high] }
+                else {
+                    let range = light.min(1.0-light);
+                    [hue*60.0,if range <= 0.0 { 0.0 } else { delta/(2.0*range) },light]
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn text(self, syntax: bool, compact: bool) -> Option<String> {
+        let srgb = self.srgb();
+        if srgb.iter().any(|&v| v < -0.5/255.0 || v > 255.5/255.0) {
+            // Preserve out-of-gamut channels. The declaration pass can
+            // generate a second, gamut-mapped fallback for older targets.
+            let mut out = String::from("color(xyz");
+            for v in color::xyz(self.rgb) {
+                out.push(' ');
+                out.push_str(&decimal(v,3,syntax)?);
+            }
+            if self.alpha < 1.0 {
+                out.push_str(if compact { "/" } else { " / " });
+                out.push_str(&decimal(self.alpha,3,syntax)?);
+            }
+            out.push(')');
+            return Some(out);
+        }
+        let mut hex = String::from("#");
+        let digits = b"0123456789abcdef";
+        for (index,c) in [srgb[0],srgb[1],srgb[2],self.alpha].iter().enumerate() {
+            let byte = (c.clamp(0.0,1.0)*255.0+0.5) as usize;
+            if index == 3 && byte == 255 { break; }
+            hex.push(digits[byte/16] as char);
+            hex.push(digits[byte%16] as char);
+        }
+        if syntax { values::color_text(&hex,false) } else { Some(hex) }
+    }
+}
+
+fn decimal(v: f64, places: i32, syntax: bool) -> Option<String> {
+    if !v.is_finite() || v.abs() > 1000000.0 { return None; }
+    let scale = if places == 3 { 1000.0 } else { 100000000.0 };
+    let n = (v.abs()*scale+0.5) as u64;
+    let digits = values::shifted(&n.to_string(),-places);
+    let mut out = String::new();
+    if v < 0.0 && n != 0 { out.push('-'); }
+    if digits.starts_with('.') && !syntax { out.push('0'); }
+    out.push_str(&digits);
+    Some(out)
+}
+
+fn parse_color(t: &[Token], item: &GradientItem, modern: &mut bool) -> Option<Color> {
+    let first = item.start;
+    let name = t[first].raw.to_ascii_lowercase();
+    let raw = if item.color_end == first+1 {
+        if name == "transparent" { return Some(Color {rgb:[0.0;3],alpha:0.0}); }
+        values::color_text(&name,true)?
+    } else if matches!(name.as_str(),"color"|"lab"|"lch"|"oklab"|"oklch") {
+        *modern = true;
+        let (rgb,a) = color::parse(&name,t,first+2,item.color_end-1)?;
+        return Some(Color {rgb,alpha:a.parse::<f64>().ok()?});
+    } else {
+        let reduced = values::literal_color(t,first+1,item.color_end-1,false)?;
+        values::color_text(&reduced,true)?
+    };
+    let mut channels = [1.0f64;4];
+    for (j,pair) in raw.as_bytes()[1..].chunks(2).enumerate() {
+        let a = (pair[0] as char).to_digit(16)?;
+        let b = (pair[1] as char).to_digit(16)?;
+        channels[j] = (a*16+b) as f64/255.0;
+    }
+    Some(Color {rgb:color::linear("srgb",[channels[0],channels[1],channels[2]])?,alpha:channels[3]})
+}
+
+// Transition hints bias the progression by P^(log(.5)/log(H)).
+// The ranges are [0,1]. Use range reduction for both series to avoid
+// relying on host-specific transcendental functions in the Wasm build.
+fn log_unit(mut x: f64) -> f64 {
+    let mut result = 0.0;
+    while x < 0.5 { x *= 2.0; result -= core::f64::consts::LN_2; }
+    let z = (x-1.0)/(x+1.0);
+    let mut term = z;
+    for i in 0..16 {
+        result += 2.0*term/(2*i+1) as f64;
+        term *= z*z;
+    }
+    result
+}
+
+fn bias(t: f64, h: f64) -> f64 {
+    if h == 0.5 { return t; }
+    let mut x = -core::f64::consts::LN_2 * log_unit(t)/log_unit(h);
+    if x < -40.0 { return 0.0; }
+    let mut scale = 1.0;
+    while x < -core::f64::consts::LN_2 { x += core::f64::consts::LN_2; scale *= 0.5; }
+    let mut result = scale;
+    for i in 1..16 { scale *= x/(i as f64); result += scale; }
+    result
+}
+
+fn hue_delta(a: f64, b: f64, arc: &str) -> f64 {
+    let d = b-a;
+    match arc {
+        "longer" if d > 0.0 && d < 180.0 => d-360.0,
+        "longer" if d <= 0.0 && d > -180.0 => d+360.0,
+        "shorter" if d > 180.0 => d-360.0,
+        "shorter" if d < -180.0 => d+360.0,
+        "increasing" if d < 0.0 => d+360.0,
+        "decreasing" if d > 0.0 => d-360.0,
+        _ => d,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Point { value: Color, pos: f64 }
+
+struct Span<'a> {
+    space: &'a str,
+    hue: &'a str,
+    start: Point,
+    end: Point,
+    from: Triple,
+    to: Triple,
+    hint: f64,
+}
+
+impl<'a> Span<'a> {
+    fn at(&self, t: f64) -> Option<Point> {
+        let pos = self.start.pos+(self.end.pos-self.start.pos)*t;
+        let t = bias(t,self.hint);
+        let a = self.start.value.alpha*(1.0-t);
+        let b = self.end.value.alpha*t;
+        let alpha = a+b;
+        let mut c = [0.0;3];
+        // Hue uses the unweighted interpolation progress, while all
+        // rectangular channels and the other polar channels use alpha.
+        if alpha > 0.0 {
+            for j in 0..3 { c[j] = (self.from[j]*a+self.to[j]*b)/alpha; }
+        }
+        let rgb = if matches!(self.space,"hsl"|"hwb") {
+            let hsl = self.space == "hsl";
+            let powerless = |v: Triple| if hsl { v[1] <= 0.00001 } else { v[1]+v[2] >= 0.99999 };
+            let h = if powerless(self.from) { self.to[0] }
+                else if powerless(self.to) { self.from[0] }
+                else { self.from[0]+hue_delta(self.from[0],self.to[0],self.hue)*t };
+            let srgb = if hsl {
+                let half = c[1]*c[2].min(1.0-c[2]);
+                values::hue_rgb(h,c[2]-half,c[2]+half)
+            } else { values::hue_rgb(h,c[1],1.0-c[2]) };
+            color::linear("srgb",srgb)?
+        } else { color::linear(self.space,c)? };
+        Some(Point { value:Color {rgb,alpha},pos })
+    }
+
+    fn subdivide(&self, out: &mut Vec<Point>, depth: usize, left: Color, right: Color,
+                 a: f64, b: f64) -> Option<()> {
+        if depth == 5 { return Some(()); }
+        let t = (a+b)/2.0;
+        let mid = self.at(t)?;
+        let x = left.srgb();
+        let y = right.srgb();
+        let z = mid.value.srgb();
+        let mut error = 0.0;
+        for j in 0..3 {
+            let delta = z[j]*mid.value.alpha - (x[j]*left.alpha+y[j]*right.alpha)/2.0;
+            error += delta*delta;
+        }
+        // Match the printer's four-byte-level midpoint tolerance. Also
+        // check opacity independently so black-to-clear hints survive.
+        let da = mid.value.alpha-(left.alpha+right.alpha)/2.0;
+        if error.max(da*da) < 16.0/(255.0*255.0) { return Some(()); }
+        self.subdivide(out,depth+1,left,mid.value,a,t)?;
+        out.push(mid);
+        self.subdivide(out,depth+1,mid.value,right,t,b)
+    }
+}
+
+// CSS Images 4 §3.5.3. Fix descending positions before distributing
+// missing positions. Percentage stops and conic angles are independent
+// of the size of the painted box. Leave mixed lengths to layout.
+struct Stop { value: Option<Color>, pos: Option<f64> }
+
+fn position(t: &[Token], start: usize, end: usize, conic: bool) -> Option<f64> {
+    let n = values::scalar(t,start,end)?;
+    if n.end != end { return None; }
+    let pos = if n.unit == "%" { n.number.parse::<f64>().ok()? }
+        else if n.unit.is_empty() && n.number == "0" { 0.0 }
+        else if conic && !n.unit.is_empty() { values::degree(&n)?/3.6 }
+        else { return None; };
+    if pos.is_finite() && pos.abs() <= 1000000.0 { Some(pos) } else { None }
+}
+
+fn fix(stops: &mut [Stop]) -> Option<()> {
+    let end = stops.len()-1;
+    if stops[0].value.is_none() || stops[end].value.is_none() { return None; }
+    if stops[0].pos.is_none() { stops[0].pos = Some(0.0); }
+    if stops[end].pos.is_none() { stops[end].pos = Some(100.0); }
+    let mut start = 0;
+    for i in 1..=end {
+        if let Some(p) = stops[i].pos {
+            let a = stops[start].pos?;
+            let b = p.max(a);
+            stops[i].pos = Some(b);
+            for k in start+1..i {
+                stops[k].pos = Some(a+(b-a)*(k-start) as f64/(i-start) as f64);
+            }
+            start = i;
+        }
+    }
+    Some(())
+}
+
+fn samples(stops: &[Stop], space: &str, hue: &str) -> Option<Vec<Point>> {
+    let mut out = Vec::new();
+    let mut previous: Option<Point> = None;
+    let mut hint = None;
+    for stop in stops {
+        let pos = stop.pos?;
+        if let Some(value) = stop.value {
+            let point = Point {value,pos};
+            if let Some(prev) = previous {
+                if pos > prev.pos {
+                    let h = if let Some(x) = hint { (x-prev.pos)/(pos-prev.pos) } else { 0.5 };
+                    if h <= 0.0 { out.push(Point {value,pos:prev.pos}); }
+                    else if h >= 1.0 { out.push(Point {value:prev.value,pos}); }
+                    else {
+                        let span = Span {space,hue,start:prev,end:point,hint:h,
+                            from:prev.value.in_space(space)?,to:value.in_space(space)?};
+                        span.subdivide(&mut out,0,prev.value,value,0.0,1.0)?;
+                    }
+                }
+            }
+            out.push(point);
+            previous = Some(point);
+            hint = None;
+        } else {
+            if hint.is_some() { return None; }
+            hint = Some(pos);
+        }
+        if out.len() > 512 { return None; }
+    }
+    Some(out)
+}
+
+pub struct Expansion {
+    pub prelude: (usize,usize),
+    pub items: Vec<String>,
+}
+
+pub fn expand(t: &[Token], start: usize, end: usize, conic: bool,
+              features: u32, syntax: bool, compact: bool) -> Option<Expansion> {
+    if start == end || features & (8|32|64) == 0 { return None; }
+    let mut comma = start;
+    let mut method = None;
+    while comma < end && t[comma].raw != "," {
+        if t[comma].raw.eq_ignore_ascii_case("in") {
+            if method.is_some() { return None; }
+            method = Some(comma);
+        }
+        comma = t[comma].pair+1;
+    }
+    if comma == end { return None; }
+    let mut space = String::new();
+    let mut hue = String::from("shorter");
+    let mut prelude = (start,start);
+    let mut first = start;
+    if let Some(i) = method {
+        if i+2 > comma || !t[i+1].space { return None; }
+        space = t[i+1].raw.to_ascii_lowercase();
+        if !matches!(space.as_str(),"hsl"|"hwb"|"lab"|"oklab"|"xyz"|"xyz-d50"|"xyz-d65"|
+            "srgb"|"srgb-linear") { return None; }
+        let mut j = i+2;
+        if matches!(space.as_str(),"hsl"|"hwb") && j+2 <= comma && t[j+1].raw.eq_ignore_ascii_case("hue") {
+            hue = t[j].raw.to_ascii_lowercase();
+            if !matches!(hue.as_str(),"shorter"|"longer"|"increasing"|"decreasing") { return None; }
+            j += 2;
+        }
+        if i != start && j != comma { return None; }
+        if j != comma {
+            if !matches!(t[j].raw,"at"|"to"|"from"|"circle"|"ellipse"|"closest-side"|"closest-corner"|
+                "farthest-side"|"farthest-corner") { return None; }
+            prelude = (j,comma);
+        } else { prelude = (start,i); }
+        first = comma+1;
+    } else if matches!(t[start].raw,"to"|"at"|"from"|"circle"|"ellipse"|"closest-side"|"closest-corner"|
+        "farthest-side"|"farthest-corner") || (values::scalar(t,start,comma).is_some() && !conic) {
+        prelude = (start,comma);
+        first = comma+1;
+    }
+    if t[prelude.0..prelude.1].iter().any(|x| matches!(x.raw,"("|"["|"{")) { return None; }
+    let items = values::gradient(t,first,end,false,false,true)?;
+    if items.len() > 64 { return None; }
+    let mut stops = Vec::new();
+    let mut modern = false;
+    let mut hints = false;
+    for item in items {
+        let (value,pos) = if item.color {
+            let value = parse_color(t,&item,&mut modern)?;
+            let pos = if item.count == 0 { None } else {
+                let (a,b) = item.positions[0];
+                Some(position(t,a,b,conic)?)
+            };
+            (Some(value),pos)
+        } else {
+            hints = true;
+            (None,Some(position(t,item.start,item.color_end,conic)?))
+        };
+        stops.push(Stop {value,pos});
+    }
+    if space == "srgb" && !hints { return None; }
+    if !(features&32 != 0 && method.is_some() || features&64 != 0 && hints || features&8 != 0 && modern) {
+        return None;
+    }
+    if space.is_empty() { space = String::from(if modern { "oklab" } else { "srgb" }); }
+    fix(&mut stops)?;
+    let points = samples(&stops,&space,&hue)?;
+    let mut items = Vec::new();
+    for (i,p) in points.iter().enumerate() {
+        let mut text = p.value.text(syntax,compact)?;
+        let implicit = if i == 0 { p.pos == 0.0 }
+            else if i+1 == points.len() { p.pos == 100.0 }
+            else { (2.0*p.pos-points[i-1].pos-points[i+1].pos).abs() < 0.00000001 };
+        if !implicit {
+            text.push(' ');
+            // Narrow authored bands must not collapse to zero width.
+            text.push_str(&decimal(p.pos,8,syntax)?);
+            text.push('%');
+        }
+        items.push(text);
+    }
+    Some(Expansion {prelude,items})
+}
+
+// The compatibility printer runs on a freshly scanned declaration.
+// Only map a list of absolute sRGB and XYZ stops. Arbitrary functions
+// and hints can depend on layout or a custom property substitution.
+pub fn sampled(t: &[Token], first: usize, end: usize) -> bool {
+    if !t[first..end].iter().any(|x| x.raw == "xyz") { return false; }
+    let items = match values::gradient(t,first,end,false,false,true) {
+        Some(list) => list, None => return false,
+    };
+    for (j,item) in items.iter().enumerate() {
+        if !item.color {
+            if j == 0 && matches!(t[item.start].raw,"to"|"from"|"at"|"circle"|"ellipse") { continue; }
+            return false;
+        }
+        if item.color_end == item.start+1 {
+            if values::color_text(t[item.start].raw,true).is_none() { return false; }
+        } else if t[item.start].raw != "color" || t[item.start+2].raw != "xyz" ||
+            t[item.start+3..item.color_end-1].iter().any(|x| x.raw == "(") { return false; }
+    }
+    true
+}

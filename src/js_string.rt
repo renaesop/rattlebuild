@@ -68,7 +68,7 @@ fn check(raw: &str, report: bool) -> Result<(), &'static str> {
 // Use scalar values for ordinary source characters and keep escaped
 // surrogate halves until the next value is known. A line continuation
 // contributes no code unit and can lie between the halves of a pair.
-fn decode(body: &str) -> Option<Vec<u32>> {
+pub(crate) fn decode(body: &str) -> Option<Vec<u32>> {
     let b = body.as_bytes();
     let mut values = Vec::new();
     let mut i = 0;

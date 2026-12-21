@@ -248,6 +248,7 @@ pub fn hashbang(src: &str) -> usize {
 fn escaped(src: &str, start: usize, value: &mut String) -> Result<usize,&'static str> {
     let b = src.as_bytes();
     let mut i = start;
+    let mut invalid=false;
     loop {
         if at(b,i) == 92 {
             if at(b,i+1) != b'u' { return Err(crate::number::invalid(src,i+1)); }
@@ -267,13 +268,28 @@ fn escaped(src: &str, start: usize, value: &mut String) -> Result<usize,&'static
             let Some(c) = char::from_u32(cp) else { return Err("Invalid escaped identifier"); };
             let scalar = value.len();
             value.push(c);
-            if crate::unicode::identifier(value,scalar,scalar == 0) == 0 { return Err("Invalid escaped identifier"); }
+            if crate::unicode::identifier(value,scalar,scalar == 0) == 0 { invalid=true; }
         } else {
             let n = crate::unicode::identifier(src,i,i == start);
             if n == 0 { break; }
             value.push_str(&src[i..i+n]);
             i += n;
         }
+    }
+    if invalid {
+        if start>0 && b[start-1]==b'#' {
+            // Include the entire decoded PrivateIdentifier and highlight
+            // the original bytes, before identifier normalization.
+            let mut name=String::from("#");
+            name.push_str(value);
+            let mut msg=String::from("Invalid identifier: ");
+            crate::data::quote(&name,&mut msg);
+            let mut log=crate::diagnostics::Log::new();
+            log.add(true,start-1,i-start+1,&msg,None,"","");
+            crate::write_all(2,log.records.as_bytes());
+            return Err("");
+        }
+        return Err("Invalid escaped identifier");
     }
     Ok(i)
 }

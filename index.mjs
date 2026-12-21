@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.11'
+export const version = '0.3.0-dev.12'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['bigint','duplicate-object-key','impossible-typeof','suspicious-define','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['bigint','duplicate-class-member','duplicate-object-key','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides}
@@ -2772,7 +2772,7 @@ export function buildSync(options = {}) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'bigint':6,'impossible-typeof':21,'suspicious-define':26,
+const diagnosticNumbers={'bigint':6,'duplicate-class-member':14,'duplicate-object-key':15,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-nullish-coalescing':28,
   'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {

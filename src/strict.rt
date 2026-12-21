@@ -18,7 +18,7 @@ pub fn reserved(s:&str) -> bool {
     matches!(s,"implements"|"interface"|"let"|"package"|"private"|"protected"|"public"|"static"|"yield")
 }
 
-fn location(tokens:&[Token],i:usize) -> (usize,usize) {
+pub(crate) fn location(tokens:&[Token],i:usize) -> (usize,usize) {
     let t=tokens[i];
     let mut len=t.end-t.start;
     if t.escaped && i+1<tokens.len() {

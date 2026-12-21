@@ -238,7 +238,9 @@ impl<'a> Legacy<'a> {
                 last = t[i+1].pair;
                 if matches!(name.as_str(),"linear-gradient"|"radial-gradient"|"conic-gradient"|
                     "repeating-linear-gradient"|"repeating-radial-gradient"|"repeating-conic-gradient"|"drop-shadow") {
-                    wide |= self.value(t,i+2,last,gradient || name != "drop-shadow");
+                    let mapped = self.features & 8 != 0 && name != "drop-shadow" &&
+                        crate::css_gradient::sampled(t,i+2,last);
+                    wide |= self.value(t,i+2,last,gradient || (name != "drop-shadow" && !mapped));
                 } else if !gradient && self.features & 8 != 0 &&
                     matches!(name.as_str(),"color"|"lab"|"lch"|"oklab"|"oklch") {
                     if let Some((text,clipped)) = crate::css_color::convert(&name,t,i+2,last,self.compact,self.syntax) {
@@ -708,7 +710,7 @@ pub fn color_text(raw: &str, full: bool) -> Option<String> {
 
 // CSS Color 4 §§5,7,8. Convert the six hue sectors to sRGB in the
 // interval [low, high]. HSL and HWB differ in how they set these endpoints.
-fn hue_rgb(mut hue: f64, low: f64, high: f64) -> [f64;3] {
+pub fn hue_rgb(mut hue: f64, low: f64, high: f64) -> [f64;3] {
     hue %= 360.0;
     if hue < 0.0 { hue += 360.0; }
     let sector = hue/60.0;
@@ -720,7 +722,7 @@ fn hue_rgb(mut hue: f64, low: f64, high: f64) -> [f64;3] {
     }
 }
 
-fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Option<String> {
+pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Option<String> {
     let name = t[open-1].raw.to_ascii_lowercase();
     let f = name.as_str();
     if !matches!(f,"rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "color") { return None; }
@@ -1053,6 +1055,15 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
             let n = scalar(t,i,end)?;
             next = n.end;
             time(n)?
+        }
+        "margin-top"|"margin-right"|"margin-bottom"|"margin-left"|
+        "padding-top"|"padding-right"|"padding-bottom"|"padding-left" if i == start => {
+            let n = scalar(t,i,end)?;
+            if n.end != end || !matches!(n.unit.to_ascii_lowercase().as_str(),
+                "px"|"em"|"ex"|"in"|"cm"|"mm"|"pt"|"pc") { return None; }
+            if property.starts_with("padding-") && n.number.starts_with('-') { return None; }
+            next = end;
+            dimension(n,false,false)?
         }
         "top" | "right" | "bottom" | "left" if i == start => {
             let n = scalar(t,i,end)?;

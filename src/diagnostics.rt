@@ -13,6 +13,11 @@ impl Log {
 
     pub fn add(&mut self, error: bool, at: usize, size: usize, text: &str,
                point: Option<(usize,usize)>, note: &str, suggestion: &str) {
+        self.add_id(error,at,size,text,point,note,suggestion,"");
+    }
+
+    pub fn add_id(&mut self, error: bool, at: usize, size: usize, text: &str,
+                  point: Option<(usize,usize)>, note: &str, suggestion: &str,id:&str) {
         if self.count >= 128 && (!error || self.failed) { return; }
         self.count += 1;
         self.failed = self.failed || error;
@@ -33,9 +38,22 @@ impl Log {
         quote(note,r);
         r.push(',');
         quote(suggestion,r);
-        if error { r.push_str(",\"error\",\"\""); }
-        else { r.push_str(",\"warning\",\"\""); }
+        r.push_str(if error {",\"error\","} else {",\"warning\","});
+        quote(id,r);
         r.push_str("]\n");
+    }
+
+    pub fn short_circuit(&mut self, at: usize, first: &str, second: &str) {
+        let mut message = String::from("Cannot use ");
+        quote(second,&mut message);
+        message.push_str(" with ");
+        quote(first,&mut message);
+        message.push_str(" without parentheses");
+        let mut note = String::new();
+        for part in ["Expressions of the form \"x ",first," y ",second,
+            " z\" are not allowed in JavaScript. You must disambiguate between \"(x ",first," y) ",second,
+            " z\" and \"x ",first," (y ",second," z)\" by adding parentheses."] { note.push_str(part); }
+        self.add(true,at,second.len(),&message,None,&note,"");
     }
 
     pub fn comment(&mut self, at: usize, end: usize) -> &'static str {

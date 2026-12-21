@@ -1,0 +1,116 @@
+use crate::lexer::Token;
+use crate::data::quote;
+use crate::diagnostics::Log;
+use crate::strict::location;
+
+const DATA:u8 = 0;
+const GET:u8 = 1;
+const SET:u8 = 2;
+const PROTOTYPE:u8 = 4;
+
+// Index each property by its opening token and separate static members
+// from instance members. Delay object checks until cover grammar has
+// distinguished assignment patterns from object initializers.
+pub struct Keys {
+    items: Vec<(usize,u8,String,usize,u8)>,
+    pub log: Log,
+}
+
+impl Keys {
+    pub fn new() -> Self { Self {items:Vec::new(),log:Log::new()} }
+
+    pub fn add(&mut self,src:&str,t:&[Token],open:usize,group:u8,start:usize,end:usize,kind:&str,colon:bool) {
+        let computed=&src[t[start].start..t[start].end]=="[";
+        if computed && end!=start+3 {return;}
+        let i=if computed {start+1} else {start};
+        let raw=&src[t[i].start..t[i].end];
+        let name=if raw.starts_with('"') || raw.starts_with('\'') {
+            let Some(points)=crate::js_string::decode(&raw[1..raw.len()-1]) else {return;};
+            let mut name=String::new();
+            for point in points {
+                let Some(c)=char::from_u32(point) else {return;};
+                name.push(c);
+            }
+            name
+        } else {
+            if computed || raw.starts_with('#') || raw.starts_with('\x60') ||
+                raw.starts_with('.') || raw.as_bytes()[0].is_ascii_digit() {return;}
+            String::from(raw)
+        };
+        let mut tag=match kind {"get"=>GET,"set"=>SET,_=>DATA};
+        if group==0 && name=="__proto__" {
+            // Only the literal PropertyName : AssignmentExpression form
+            // sets the prototype. A computed name always defines data.
+            if computed || !colon {return;}
+            tag=PROTOTYPE;
+        }
+        if group!=0 && name=="constructor" {return;}
+        self.items.push((open,group,name,i,tag));
+    }
+
+    pub fn validate(&mut self,t:&[Token],warn:bool) -> Result<(),&'static str> {
+        if self.items.len()<2 {return Ok(());}
+        self.items.sort_unstable();
+        let mut duplicates=Vec::new();
+        let mut prev_kind=self.items[0].4;
+        for i in 1..self.items.len() {
+            let prev=&self.items[i-1];
+            let next=&self.items[i];
+            let kind=next.4;
+            if prev.0==next.0 && prev.1==next.1 && prev.2==next.2 &&
+                !(next.1==0 && t[next.0].rest_assignment) {
+                if (prev_kind==GET && kind==SET) || (prev_kind==SET && kind==GET) {
+                    prev_kind=GET|SET;
+                    continue;
+                }
+                if kind==PROTOTYPE || warn {duplicates.push((next.3,i));}
+            }
+            prev_kind=kind;
+        }
+        duplicates.sort_unstable();
+        for (at,i) in duplicates {
+            let next=&self.items[i];
+            let point=Some(location(t,self.items[i-1].3));
+            let (pos,len)=location(t,at);
+            if next.4==PROTOTYPE {
+                self.log.add(true,pos,len,"Cannot specify the \"__proto__\" property more than once per object",
+                    point,"The earlier \"__proto__\" property is here:","");
+                crate::write_all(2,self.log.records.as_bytes());
+                return Err("");
+            }
+            let class=next.1!=0;
+            let noun=if class {"member "} else {"key "};
+            let mut msg=String::from("Duplicate ");
+            msg.push_str(noun);
+            quote(&next.2,&mut msg);
+            msg.push_str(if class {" in class body"} else {" in object literal"});
+            let mut note=String::from("The original ");
+            note.push_str(noun);
+            quote(&next.2,&mut note);
+            note.push_str(" is here:");
+            self.log.add_id(false,pos,len,&msg,point,&note,"",
+                if class {"duplicate-class-member"} else {"duplicate-object-key"});
+        }
+        Ok(())
+    }
+}
+
+pub fn attributes(log:&mut Log, attrs:&mut Vec<(String,usize,usize)>) {
+    if attrs.len()<2 {return;}
+    attrs.sort_unstable();
+    let mut repeated=Vec::new();
+    for i in 1..attrs.len() {
+        if attrs[i-1].0==attrs[i].0 { repeated.push((attrs[i].1,i)); }
+    }
+    repeated.sort_unstable();
+    for (at,i) in repeated {
+        let mut msg=String::from("Duplicate ");
+        quote(&attrs[i].0,&mut msg);
+        msg.push_str(" attribute in JSX element");
+        let mut note=String::from("The original ");
+        quote(&attrs[i].0,&mut note);
+        note.push_str(" attribute is here:");
+        log.add_id(false,at,attrs[i].2,&msg,Some((attrs[i-1].1,attrs[i-1].2)),
+            &note,"","duplicate-object-key");
+    }
+}

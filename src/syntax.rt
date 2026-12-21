@@ -523,7 +523,8 @@ pub fn object_key(src: &str, tokens: &mut [Token], fold: &mut Fold, start: usize
     let key = raw(src,tokens[i],&fold.pool);
     if !matches!(key.as_bytes()[0],34 | 39) { return; }
     let Some(name) = crate::fold::string_value(key) else { return; };
-    if name.is_empty() || name == "__proto__" || crate::unicode::name_end(&name,0) != name.len() { return; }
+    let integer=if let Ok(n)=name.parse::<u32>() { n<=2147483647 && name==n.to_string() } else {false};
+    if name.is_empty() || name == "__proto__" || (!integer && crate::unicode::name_end(&name,0) != name.len()) { return; }
     fold.pool.push(name);
     tokens[i].replacement = fold.pool.len();
     tokens[i].atom = false;

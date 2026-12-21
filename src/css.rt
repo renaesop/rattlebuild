@@ -801,6 +801,27 @@ impl Printer {
         let name = t[start].raw.to_ascii_lowercase();
         if !matches!(name.as_str(),"linear-gradient"|"radial-gradient"|"conic-gradient"|
             "repeating-linear-gradient"|"repeating-radial-gradient"|"repeating-conic-gradient") { return false; }
+        if let Some(expanded) = crate::css_gradient::expand(t,start+2,end-1,name.ends_with("conic-gradient"),
+            self.features,self.syntax,self.compact) {
+            let (a,b) = expanded.prelude;
+            let wrap = !self.compact && expanded.items.len()+usize::from(b > a) > 2;
+            if wrap { self.newline(); self.indent(depth+1); }
+            else if !self.compact { self.out.push(' '); }
+            self.out.push_str(t[start].raw);
+            self.out.push('(');
+            if a < b {
+                if wrap { self.newline(); self.indent(depth+2); }
+                self.values(t,a,b,false,"",false,0);
+            }
+            for (j,item) in expanded.items.iter().enumerate() {
+                if j != 0 || a < b { self.out.push(','); }
+                if wrap { self.newline(); self.indent(depth+2); }
+                else if !self.compact && (j != 0 || a < b) { self.out.push(' '); }
+                self.out.push_str(item);
+            }
+            self.out.push(')');
+            return true;
+        }
         // A gradient using only legacy colors already interpolates in
         // sRGB. Keep an explicit method when a stop uses a newer space
         // or is unresolved, since the implicit color space can differ.

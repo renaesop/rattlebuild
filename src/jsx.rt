@@ -411,6 +411,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     let mut mark = begin;
     let mut multiline = false;
     let mut props = false;
+    let mut attrs=Vec::new();
     let mut separate = true;
     let mut breaks = Vec::new();
     loop {
@@ -435,6 +436,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         mark = i;
         let mut key = String::new();
         i = name(src,state,i,false,&mut key)?;
+        if !state.collecting { attrs.push((key.clone(),mark,i-mark)); }
         let is_key = automatic && key == "key";
         if is_key {
             if at(b,i) != 61 {
@@ -487,6 +489,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         }
         mark = i;
     }
+    crate::properties::attributes(&mut state.log,&mut attrs);
     let lines = preserve && props && !compact && multiline;
     if lines {
         // A break anywhere in the opening tag puts every attribute on a

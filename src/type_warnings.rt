@@ -45,12 +45,51 @@ fn warn(src: &str, t: &[Token], i: usize, end: usize, out: &mut String) {
     out.push_str(",\"\",\"warning\",\"impossible-typeof\",\"\"]\n");
 }
 
+// A comparison, for example, returns a Boolean on normal completion.
+// Decide from the complete operand range, not the first or last token.
+// Plain primitive literals are common in generated code and are silent.
+fn coalescing(src: &str, t: &[Token], i: usize, out: &mut String) {
+    let start=t[i].left;
+    if start>=i || i-start>256 {return;}
+    let (a,b)=operand(t,start,i);
+    if a>=b || t[a].hidden {return;}
+    let first=t[a];
+    let unary=first.unary && first.right==b;
+    let right=unary && text(src,t,a)=="void";
+    let known=right || first.function_end==b || first.object_end==b ||
+        unary && matches!(text(src,t,a),"!" | "~" | "+" | "-" | "typeof" | "delete" | "++" | "--") ||
+        (a+1..b).any(|j| t[j].left==a && t[j].right==b &&
+            matches!(text(src,t,j),"+" | "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" |
+                "&" | "|" | "^" | ">" | ">=" | "<" | "<=" | "in" | "instanceof" | "==" | "!=" | "===" | "!=="));
+    if !known {return;}
+    let end=t[i-1].original+t[i-1].end-t[i-1].start;
+    if end<=t[start].original || end>t[i].original {return;}
+    out.push('[');
+    out.push_str(&t[i].original.to_string());
+    out.push_str(",2,");
+    quote(if right {"The \"??\" operator here will always return the right operand"}
+        else {"The \"??\" operator here will always return the left operand"},out);
+    out.push(',');
+    out.push_str(&t[start].original.to_string());
+    out.push(',');
+    out.push_str(&(end-t[start].original).to_string());
+    out.push(',');
+    quote(if right {
+        "The left operand of the \"??\" operator here will always be null or undefined, so it will never be returned. This usually indicates a bug in your code:"
+    } else {
+        "The left operand of the \"??\" operator here will never be null or undefined, so it will always be returned. This usually indicates a bug in your code:"
+    },out);
+    out.push_str(",\"\",\"warning\",\"suspicious-nullish-coalescing\",\"\"]\n");
+}
+
 pub fn check(src: &str, t: &[Token], out: &mut String) {
-    if !src.contains("typeof") { return; }
+    if !src.contains("typeof") && !src.contains("??") { return; }
     let mut braces = Vec::new();
     let mut switch_body = 0;
     for i in 0..t.len() {
         let op = t[i];
+        // Constant folding may already have removed the fallback.
+        if op.right>i+1 && text(src,t,i)=="??" {coalescing(src,t,i,out);}
         if op.hidden { continue; }
         match text(src,t,i) {
             "==" | "!=" | "===" | "!==" if op.right > i+1 => {

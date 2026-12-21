@@ -10,6 +10,9 @@ mod jsx_runtime;
 mod entities;
 mod parser;
 mod strict;
+mod class_rules;
+mod bindings;
+mod properties;
 mod requests;
 mod chunks;
 mod defines;
@@ -33,6 +36,7 @@ mod css_nesting;
 mod css_rules;
 mod css_min;
 mod css_color;
+mod css_gradient;
 mod css_calc;
 mod js_string;
 mod flow;
@@ -190,7 +194,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
-    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80))?;
+    let (mut plan, pool) = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records)?;
     if features & 4096 != 0 {
         for t in &tokens {
             if !t.atom || t.hidden { continue; }
