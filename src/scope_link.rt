@@ -42,7 +42,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
     let word=|i:usize| &src[t[i].start..t[i].end];
     let mut out=String::from("D");
-    for (s,_) in &bindings {
+    for (s,_,_) in &bindings {
         if !name(s) || graph.names.binary_search(s).is_ok() {return Ok(String::new());}
         out.push(' ');
         out.push_str(if *s==synthetic {allocated}else{s});

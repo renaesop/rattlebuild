@@ -1,0 +1,130 @@
+// Print a lazy CommonJS factory or the script that calls it. Resolution
+// and module ordering belong to the build graph. The parser determines
+// which wrapper parameters the emitted body actually references.
+use crate::{lexer,parser,requests,unicode};
+
+fn valid(name:&str)->bool {
+    parser::binding_name(name) && unicode::name_end(name,0)==name.len()
+}
+
+fn runtime(name:&str)->Result<String,&'static str> {
+    if !valid(name) {return Err("Invalid CommonJS helper name");}
+    let mut out=String::from("var ");
+    out.push_str(name);
+    // Publish the module before entering the body. During a cycle the
+    // current value of module.exports is visible, even if it was replaced.
+    // A throw invalidates only this factory's partially initialized module.
+    out.push_str(" = function(definition) {\n  var init = definition[({}).constructor.getOwnPropertyNames(definition)[0]], cache;\n");
+    out.push_str("  return function() {\n    if (cache) return cache.exports;\n    var mod = cache = { exports: {} };\n");
+    out.push_str("    try {\n      init.call(mod.exports, mod.exports, mod);\n      return mod.exports;\n");
+    out.push_str("    } catch (error) {\n      cache = void 0;\n      throw error;\n    }\n  };\n};\n");
+    Ok(out)
+}
+
+pub fn emit(input:&str)->Result<String,&'static str> {
+    if let Some(name)=input.strip_prefix("runtime ") {return runtime(name);}
+    let bad="Invalid CommonJS module header";
+    let (header,src)=input.split_once('\n').ok_or(bad)?;
+    let factory=header!="entry";
+    let mut out=String::from("=");
+    if factory {
+        let (helper,rest)=header.split_once(' ').ok_or(bad)?;
+        let (name,label)=rest.split_once(' ').ok_or(bad)?;
+        if !valid(helper) || !valid(name) || !label.starts_with('"') || !label.ends_with('"') {return Err(bad);}
+        out.push_str("var ");
+        out.push_str(name);
+        out.push_str(" = ");
+        out.push_str(helper);
+        out.push_str("({\n  ");
+        out.push_str(label);
+    }
+    let mut t=lexer::scan(src)?;
+    let mut g=requests::Graph::new(true);
+    g.names.push(String::from("exports"));
+    g.names.push(String::from("module"));
+    let (graph,bindings,ranges)=parser::link_scope(src,&mut t,g)?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut next=0;
+    let mut shadow=vec![0usize;2];
+    let mut parameters=0;
+    let mut used=Vec::new();
+    for i in 0..t.len()-1 {
+        graph.advance(&mut next,i,&mut shadow);
+        let raw=word(i);
+        // A multiline template or a continued string cannot be indented
+        // line by line. Keep the isolated module path for these bodies.
+        if t[i].escaped || t[i].with_stmt || raw=="eval" || raw.contains('\n') ||
+            !factory && matches!(raw,"this"|"arguments"|"return"|"new.target") {
+            return Ok(String::new());
+        }
+        if t[i].hidden {continue;}
+        if unicode::identifier(raw,0,true)!=0 {used.push((raw,i));}
+        // Definition analysis records assignment bases separately. A
+        // member write such as module.exports = x still reads module.
+        if !t[i].atom && graph.writes.binary_search(&i).is_err() {continue;}
+        if raw=="module" && i>=shadow[1] {parameters=2;}
+        if raw=="exports" && i>=shadow[0] && parameters==0 {parameters=1;}
+    }
+    if factory {
+        for (name,_,var) in &bindings {
+            if !*var {continue;}
+            if name=="module" {parameters=2;}
+            if name=="exports" && parameters==0 {parameters=1;}
+        }
+        for (name,_,var) in &bindings {
+            if *var {continue;}
+            if name=="exports" && parameters>0 || name=="module" && parameters>1 {return Ok(String::new());}
+        }
+        out.push_str(match parameters {2=>"(exports, module)",1=>"(exports)",_=>"()"});
+        out.push_str(" {\n");
+    } else {
+        if parameters!=0 {return Ok(String::new());}
+        // Entry declarations would share a scope with all factories.
+        // Return their names so the linker can isolate a conflicting entry.
+        for (name,_,_) in &bindings {
+            out.push_str(name);
+            out.push(' ');
+        }
+        out.push('\n');
+    }
+
+    // Widen single top-level declarations only when the declaration
+    // precedes every read and nobody can observe a write to a constant.
+    // A nested declaration or a read inside the initializer is a barrier.
+    used.sort_unstable();
+    let mut body=String::new();
+    let mut offset=0;
+    // A function declaration after a binding may be called before its
+    // initialization, even if the first textual reference comes later.
+    let hoisted=ranges.iter().any(|&(a,_)|word(a)=="function" ||
+        word(a)=="async" && word(a+1)=="function");
+    for &(a,b) in &ranges {
+        if hoisted || !matches!(word(a),"const"|"let") || b<a+3 || !valid(word(a+1)) ||
+            word(a+2)!="=" || (a+3..b).any(|i|word(i)==",") {continue;}
+        let key=word(a+1);
+        let Ok(mut pos)=used.binary_search(&(key,a+1)) else {continue;};
+        if pos>0 && used[pos-1].0==key {continue;}
+        pos+=1;
+        let mut safe=true;
+        while pos<used.len() && used[pos].0==key {
+            let i=used[pos].1;
+            if i>0 && matches!(word(i-1),"."|"?.") {pos+=1;continue;}
+            if i<b || !t[i].atom || graph.writes.binary_search(&i).is_ok() {safe=false;break;}
+            pos+=1;
+        }
+        if !safe {continue;}
+        body.push_str(&src[offset..t[a].start]);
+        body.push_str("var");
+        offset=t[a].end;
+    }
+    body.push_str(&src[offset..]);
+    if factory {
+        for line in body.lines() {
+            if !line.is_empty() {out.push_str("    ");}
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("  }\n});\n");
+    } else {out.push_str(&body);}
+    Ok(out)
+}

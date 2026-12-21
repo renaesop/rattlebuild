@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.37'
+export const version = '0.3.0-dev.38'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -4080,6 +4080,193 @@ function projectNativeImports(env,root,spec,edges) {
   return (env.compact?'':projectComment(root))+head+flat.code+tail
 }
 
+// A closed CommonJS subgraph can use one lazy factory per module. Keep
+// generated calls in the caller's scope. Static imports still initialize
+// before the entry body, including an unused import retained for effects.
+function projectCommonJS(env,root,modules,graph,out) {
+  const {format,options:o}=env
+  if(!root || root.exports.size || root.data || root.css || root.common && root.esm ||
+      env.compact || env.renamer?.pairs || o.globalName || o.keepNames || o.minifyIdentifiers ||
+      env.features&134217728 || env.frame.extra&4096 || o.charset==='ascii' ||
+      !modules.some(n=>n.common || n.requests.some(e=>e.kind==='require-call'))) return
+  // A standalone CommonJS file already has a host wrapper. Keep its
+  // module object, direct return value and directive prologue intact.
+  if(format==='cjs' && modules.length===1 && !root.requests.length) return
+  const required=new Set(),names=new Set(),loaders=new Map(),values=new Map(),starOnly=new Map(),dependencyNames=new Set()
+  for(const node of modules) {
+    if(node.indirect || node.importValues || node.injected || node.css || node.topLevelAwait ||
+        node!==root && !node.data && (node.esm || node.exports.size) ||
+        node.source?.startsWith('#!') || !node.data && node.code.includes('\\u')) return
+    for(const edge of node.requests) {
+      if(!graph.edges.has(edge)) continue
+      if(edge.dep.external || edge.dep.css || edge.dep.loader==='copy' || edge.star || edge.glob ||
+          !['require-call','import-statement'].includes(edge.kind)) return
+      if(edge.local) required.add(edge.dep)
+    }
+    for(const [local,{key,edge}] of node.imports) {
+      if(!graph.edges.has(edge)) continue
+      // A single namespace import can use its authored binding directly.
+      // An alias shared by multiple imports needs a fresh, uncaptured name.
+      starOnly.set(edge.dep,key===null && !starOnly.has(edge.dep)?local:null)
+    }
+    if(!node.data) for(const m of (node.source+'\n'+node.code).matchAll(/[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu)) {
+      names.add(m[0])
+      if(node!==root) dependencyNames.add(m[0])
+    }
+  }
+  if(required.has(root) && root.esm) return
+  function fresh(base) {
+    let name=base,i=1
+    while(names.has(name)) name=base+(++i)
+    names.add(name)
+    return name
+  }
+  function native(text) {
+    const bytes=encoder.encode(' '+text)
+    if(bytes.length>maxInput) return ''
+    bytes[0]=252
+    return run(env.module,bytes)
+  }
+  const helper=fresh('__commonJS'),bridge=fresh('__toESM')
+  const blocks=[],order=[],visited=new Set()
+  // Definition order follows the original source. The entry prelude below
+  // still runs every static import before evaluating any require call.
+  function visit(node) {
+    if(visited.has(node)) return
+    visited.add(node)
+    for(const edge of node.requests.filter(e=>graph.edges.has(e)).sort((a,b)=>a.position-b.position)) visit(edge.dep)
+    order.push(node)
+  }
+  visit(root)
+  for(const node of order) {
+    if(node.data) {
+      const keys=required.has(node)?new Set(['default']):graph.needed.get(node)
+      const value=projectStaticValue(env,node,out,keys)
+      if(value===undefined) return
+      if(!required.has(node)) {
+        values.set(node,{name:fresh(projectDefaultName(env,node)),value})
+        continue
+      }
+      values.set(node,{value})
+    }
+    if(node!==root || node.common || required.has(node)) {
+      const stem=projectDefaultName(env,node).slice(0,-8)
+      loaders.set(node,fresh('require_'+stem))
+    }
+  }
+  if(!loaders.size) return
+  let usesBridge=false
+  const print=source=>transformWith(env.module,source,{loader:'js',charset:o.charset},false,'Build').code
+  try {
+    for(const node of order) {
+      const symbol=loaders.get(node),data=values.get(node)
+      let code
+      if(data) {
+        if(!symbol) {
+          blocks.push(projectComment(node)+print('var '+data.name+'='+data.value+';'))
+          continue
+        }
+        let value=data.value
+        if(node.loader==='json' && value.startsWith('{') && /^\s*\{[ \t]*[\r\n]/.test(node.source))
+          value='{\n'+value.slice(1)
+        code=print('module.exports='+value+';')
+      } else {
+        const flat={...node}
+        projectRecords(env,flat,'',false)
+        const edits=[],before=[],bindings=new Map(),views=new Map()
+        for(const [local,b] of node.imports) {
+          const list=bindings.get(b.edge)??[]
+          list.push({local,key:b.key})
+          bindings.set(b.edge,list)
+        }
+        for(const edge of node.requests) {
+          if(!graph.edges.has(edge)) continue
+          const load=loaders.get(edge.dep)
+          if(edge.local) {
+            if(!load) return
+            edits.push('call '+edge.local+' '+load+'()')
+            continue
+          }
+          const items=bindings.get(edge)??[]
+          if(!load) {
+            const data=values.get(edge.dep)
+            if(!data?.name || items.some(item=>item.key!=='default')) return
+            for(const {local} of items) edits.push('read '+local+' '+data.name)
+          } else if(edge.dep.data) {
+            if(items.some(item=>item.key!=='default')) return
+            const value=fresh(projectDefaultName(env,edge.dep))
+            before.push('var '+value+' = '+load+'();')
+            for(const {local} of items) edits.push('read '+local+' '+value)
+          } else {
+            let value=views.get(edge.dep)
+            if(!value) {
+              const base=edge.path.split('/').pop().replace(/\.[^.]*$/,'').replace(/[^a-zA-Z0-9_$]+/g,'_')||'_'
+              value=starOnly.get(edge.dep)??fresh('import_'+base)
+              views.set(edge.dep,value)
+              before.push('var '+value+' = '+bridge+'('+load+'()'+(node.nodeMode?', 1':'')+');')
+              usesBridge=true
+            }
+            for(const {local,key} of items) {
+              if(key===null) {
+                if(local!==value) edits.push('read '+local+' '+value)
+                continue
+              }
+              const field=/^[$A-Z_a-z][$\w]*$/.test(key)?'.'+key:'['+jsQuoted(key)+']'
+              edits.push('read '+local+' '+value+field)
+            }
+          }
+        }
+        code=flat.code
+        if(edits.length) {
+          const input=edits.join('\n')+'\n\n'+code
+          if(encoder.encode(input).length>maxInput) return
+          const linked=projectExternalEdit(env,input)
+          if(!linked) return
+          code=print(linked.slice(1))
+        }
+        if(before.length) code=before.join('\n')+'\n'+code
+      }
+      const header=symbol?helper+' '+symbol+' '+jsQuoted(displayPath(node,'code')):'entry'
+      const result=native(header+'\n'+code)
+      if(!result) return
+      let body=result.slice(1)
+      if(!symbol) {
+        const end=body.indexOf('\n')
+        const conflict=body.slice(0,end).split(' ').some(name=>dependencyNames.has(name))
+        body=body.slice(end+1)
+        // Helpers would end the directive prologue. Isolate this body
+        // without forcing strict mode on unrelated CommonJS dependencies.
+        const strict=node.esm && format!=='esm'
+        if(conflict || strict || /["']use strict["']/.test(body))
+          body='(function() {\n'+(strict?'  "use strict";\n':'')+
+            body.trimEnd().split('\n').map(line=>line?'  '+line:line).join('\n')+'\n})();\n'
+      }
+      if(body) blocks.push(projectComment(node)+body)
+    }
+    const main=loaders.get(root)
+    let code=blocks.join('\n')
+    if(main) {
+      if(format==='esm') code+='export default '+main+'();\n'
+      else if(format==='cjs' && root.common) {
+        const result=fresh('__entry')
+        code+='var '+result+' = '+main+'();\nif(typeof module!=="undefined")module.exports='+result+
+          ';else if(typeof exports!=="undefined")({}).constructor.assign(exports,'+result+');\n'
+      } else code+=main+'();\n'
+    }
+    if(!env.omitRuntime) {
+      const runtime=native('runtime '+helper)
+      if(!runtime) return
+      code=runtime+(usesBridge?projectModuleBridge(env,bridge,root.nodeMode):'')+'\n'+code
+    }
+    if(format==='iife') return '(() => {\n'+
+      code.trimEnd().split('\n').map(line=>line?'  '+line:line).join('\n')+'\n})();\n'
+    return code
+  } catch(error) {
+    if(error instanceof SyntaxError || error instanceof RangeError) return
+    throw error
+  }
+}
+
 function projectDirectESM(node,needed) {
   return node.esm && !node.common && !node.data && !node.css && node.exports.size &&
     !node.requests.length && !node.indirect && [...needed.get(node)].every(key=>node.exports.get(key)?.local)
@@ -4158,7 +4345,7 @@ function projectJS(env,root,out,graph) {
   if(!split && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
       format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
-    const flat=native??projectScopeBundle(env,root,modules,graph,out)
+    const flat=native??projectCommonJS(env,root,modules,graph,out)??projectScopeBundle(env,root,modules,graph,out)
     if(flat!==undefined) return flat
   }
   // An isolated ESM needs no loader. Its exported local declarations
@@ -5026,10 +5213,24 @@ export async function build(options = {}) {
 }
 
 export function buildSync(options = {}) {
+  return syncBuild(options,false)
+}
+
+// Mirrors the internal bundle printer. It uses the same resolver, linker,
+// diagnostics and output files, with runtime declarations omitted at emission.
+export function printBundle(options) {
+  const input={...options}
+  if(!pluginObject(input.files) || input.write!==false || input.readFile!==undefined || input.plugins!==undefined)
+    fail('Build','The bundle printer requires a read-only virtual file map')
+  return syncBuild(input,true)
+}
+
+function syncBuild(options,omitRuntime) {
   if(options.plugins?.length) fail('Build','Cannot use plugins in synchronous API calls')
   if(!projectRequired(options)) return buildWith(compileSync(),options)
   if(options.plugins!==undefined && !Array.isArray(options.plugins)) fail('Build','"plugins" must be an array')
   const env=projectEnv(compileSync(),projectOptions(projectSnapshot(options)),null)
+  env.omitRuntime=omitRuntime
   try {
     if(!projectBuild(env).next().done) throw new Error('Unexpected asynchronous operation in buildSync')
   } catch(error){projectError(env.result,error)}
@@ -5213,7 +5414,7 @@ function defineWarnings({define},policy,warnings) {
 }
 
 const projectAPI=Object.freeze({build,buildSync,context,transform,transformSync,version,stop,
-  scanFirst,quoteCSSString,printLocalCSS,printJSON,printParsed,relativePath,stripDirPrefix,
+  scanFirst,quoteCSSString,printLocalCSS,printJSON,printParsed,printBundle,relativePath,stripDirPrefix,
   ESBUILD_PACKAGE_PATH,formatMessages,formatMessagesSync,
   analyzeMetafile,analyzeMetafileSync,get default(){return projectAPI}})
 export default projectAPI

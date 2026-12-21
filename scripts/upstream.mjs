@@ -194,7 +194,9 @@ function runBundles() {
     pending.filter(id=>id.startsWith('go-function/internal/bundler_tests/') &&
       id!=='go-function/internal/bundler_tests/bundler_test.go/TestMain').sort())
   for(const row of Checks) {
-    record('bundle-unix','bundle-unix/'+row.ID,compareBundle(row,compiler.buildSync))
+    // __expectBundledImpl sets OmitRuntimeForTests before scanning.
+    // Compare the complete output bytes, including every helper call.
+    record('bundle-unix','bundle-unix/'+row.ID,compareBundle(row,compiler.printBundle))
   }
   console.log('Unix bundle snapshots',groups['bundle-unix'],'unmapped parents',Pending.length)
 }

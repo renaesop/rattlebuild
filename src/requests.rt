@@ -461,7 +461,7 @@ impl Graph {
                 plan.push_str("}\n");
             } else {
                 let optional=kind=="require-call" && !handlers.is_empty() && handlers[handlers.len()-1].1;
-                record(plan,value,kind,&attrs,&local,assertion,optional)?;
+                record(plan,value,kind,&attrs,&local,assertion,optional,path)?;
             }
             pool.push(local);
             t[i].replacement = pool.len();
@@ -618,9 +618,11 @@ pub fn key(name: &str) -> Result<String, &'static str> {
     Ok(String::from(&decoded["string\n".len()..]))
 }
 
-fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool) -> Check {
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool, position:usize) -> Check {
     plan.push_str("I {\"path\":");
     text(path, plan)?;
+    plan.push_str(",\"position\":");
+    plan.push_str(&position.to_string());
     if optional {plan.push_str(",\"optional\":true");}
     plan.push_str(",\"kind\":");
     crate::data::quote(kind, plan);
@@ -718,5 +720,5 @@ pub fn statement(src: &str, t: &[Token], path: usize, end: usize, plan: &mut Str
     if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
         attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
     }
-    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false)
+    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false,path)
 }

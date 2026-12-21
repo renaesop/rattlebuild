@@ -178,6 +178,7 @@ console.log(code)
 - `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。命名空间支持对象和数组的解构导出。顶层 `export = value` 在模块主体执行完毕后赋给 `module.exports`。支持折叠常量成员和字符串值的 UTF-16 长度。动态初始化、成员写入或把枚举对象传给其他代码都可能阻止内联。这些变换后的源码映射仍待实现。
 - 文件构建和虚拟项目打包可以通过 Yarn Plug’n’Play 查找依赖和继承的 TypeScript 配置。解析器能读取 `.pnp.data.json`，也能从常见的 `.pnp.cjs` 和 `.pnp.js` 中提取静态清单数据，无需执行脚本。请使用已解压的依赖。暂不支持 ZIP 归档、`ignorePatternData` 和任意初始化代码。清单也受 256 KiB 输入上限约束，见[相关测试](test/pnp37.test.mjs)。
+- [CommonJS 打包](docs/parser-specs.md#commonjs-factories-and-entry-scope)可以推迟到首次 `require` 时才执行本地模块。重复调用共享导出对象，循环引用能读到已初始化的部分，加载失败后可以重试。新的输出逻辑适用于依赖都能在本地同步解析的模块图。混合导出、代码分割、源码映射和空白压缩仍走其他链接路径。
 - 文件构建会在 `node_modules` 之外查找最近的 `tsconfig.json` 或 `jsconfig.json`。用 `tsconfig` 或 `--tsconfig=project.json` 可以指定配置文件。文件配置支持通过相对路径、包或数组继承其他配置，解析模块时支持 `baseUrl`、`paths` 和 `${configDir}`。虚拟项目可直接把配置文件放入 `files`，见[配置测试](test/tsconfig32.test.mjs)。
 - `tsconfigRaw` 接收对象或含注释、末尾逗号的 JSON 字符串。支持 `useDefineForClassFields`、`alwaysStrict`、`strict`、`importsNotUsedAsValues`、`preserveValueImports`、`verbatimModuleSyntax` 和 JSX 工厂与运行时设置。TS 配置中早于 ES2022 的目标默认使用字段赋值语义。JS 语法降级由独立的 `target` 控制。使用内联配置时跳过配置文件查找及 `extends`。未指定 `baseUrl` 时，内联 `paths` 相对于工作目录。`tsconfig` 和 `tsconfigRaw` 不能同时传入。
 - 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **TSX component**，可切换经典转换、自动运行时和保留 JSX 三种模式。经典模式支持 `jsxFactory` 和 `jsxFragment`。设置 `jsx: "preserve"` 可保留 JSX 并擦除类型。设置 `jsx: "automatic"` 可自动导入运行时，`jsxDev` 附加源码位置，`jsxImportSource` 指定来源。启用 `minifySyntax` 后，未使用的 JSX 可以被移除，组件读取和属性里的调用仍按顺序执行。设置 `jsxSideEffects: true` 可保留工厂调用。Rattlebuild 扩展选项 `jsxRuntimeImports: false` 由调用者提供辅助函数。在虚拟项目中打包自动运行时时，请在 `files` 中提供运行时模块并设置 `bundle: true` 以解析包名。
@@ -245,10 +246,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.37 的 Wasm 为 1,679,599 字节，gzip 后为 627,807 字节。加上单独压缩的 JavaScript 接口共 703,246 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.38 的 Wasm 为 1,689,518 字节，gzip 后为 631,516 字节。加上单独压缩的 JavaScript 接口共 709,089 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev37-linux-test-run)中 15,521 项通过，814 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev38-linux-test-run)中 15,574 项通过，761 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

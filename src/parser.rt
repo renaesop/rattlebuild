@@ -374,7 +374,7 @@ pub(crate) fn rename_scope(src:&str,t:&mut [Token],closed:bool)->Result<crate::r
     program(&mut p,false)?;
     p.requests.leave(p.tokens.len());
     if closed && !src.contains("export") && !src.contains("import") {
-        for (name,_) in p.declarations.module_declarations() {p.requests.top_name(name);}
+        for (name,_,_) in p.declarations.module_declarations() {p.requests.top_name(name);}
     }
     p.requests.collect_names();
     Ok(p.requests)
@@ -383,7 +383,7 @@ pub(crate) fn rename_scope(src:&str,t:&mut [Token],closed:bool)->Result<crate::r
 // The linker analyzes the emitted JS, so generated helpers and lowered
 // declarations participate in capture checks along with authored names.
 pub(crate) fn link_scope(src:&str,t:&mut [Token],mut graph:crate::requests::Graph)
-    -> Result<(crate::requests::Graph,Vec<(String,usize)>,Vec<(usize,usize)>),&'static str> {
+    -> Result<(crate::requests::Graph,Vec<(String,usize,bool)>,Vec<(usize,usize)>),&'static str> {
     let fold=crate::fold::Fold::new(src,t,false,false);
     graph.defining=true;
     let mut p=Parser::new(src,t,fold,false,0,graph);
@@ -392,7 +392,7 @@ pub(crate) fn link_scope(src:&str,t:&mut [Token],mut graph:crate::requests::Grap
     p.requests.leave(p.tokens.len());
     p.requests.writes.sort_unstable();
     let mut names=Vec::new();
-    for (name,index) in p.declarations.module_declarations() {names.push((String::from(name),index));}
+    for (name,index,var) in p.declarations.module_declarations() {names.push((String::from(name),index,var));}
     Ok((p.requests,names,ranges))
 }
 
@@ -440,7 +440,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     let ranges = program(&mut p,shake)?;
     if !p.requests.active && ts_options & CHECK_IMPORT!=0 && p.tokens.iter().enumerate().any(|(i,t)|
         t.atom && !t.hidden && !t.key && t.right>i+2 && token_text(src,p.tokens,i)=="import" && token_text(src,p.tokens,i+1)=="(") {
-        for (name,i) in p.declarations.module_declarations() {
+        for (name,i,_) in p.declarations.module_declarations() {
             if !p.tokens[i].hidden && matches!(name,"require"|"Promise") {
                 p.fail_at(i,"Cannot lower dynamic import with a top-level binding named ",name,"")?;
             }

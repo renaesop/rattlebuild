@@ -61,7 +61,7 @@ pub fn convert(src:&str,compact:bool)->Option<String> {
             // Use BoundNames instead of looking for commas in a binding
             // pattern or a declaration's initializer.
             let mut found=false;
-            for (name,i) in &decls {
+            for (name,i,_) in &decls {
                 if *i>a && *i<end {
                     exports.push((name.clone(),name.clone(),name.clone()));
                     found=true;

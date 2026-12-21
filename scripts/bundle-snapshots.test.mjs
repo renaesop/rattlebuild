@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {snapshotOptions, compareBundle} from './bundle-snapshots.mjs'
-import {buildSync} from '../index.mjs'
+import {buildSync,printBundle} from '../index.mjs'
 
 const fixture={
   ID:'internal/bundler_tests/bundler_default_test.go/TestDemo',
@@ -90,4 +90,13 @@ test('unmapped settings or a missing fixture cannot silently use compiler defaul
     {Options:{ExtensionToLoader:{'.txt':'config.LoaderText'}}},
     {Options:{Write:true}},{Options:{OutputFormat:'config.Custom'}},
   ]) assert.throws(()=>snapshotOptions({...fixture,...changes}))
+})
+
+test('internal snapshots omit only runtime definitions, retaining the exact factory and call',()=>{
+  const input={...fixture,Files:{'/src/demo.js':'send(require("./m"))','/src/m.js':'exports.n=1'},
+    Expected:'---------- /out.js ----------\n// src/m.js\nvar require_m = __commonJS({\n  "src/m.js"(exports) {\n    exports.n = 1;\n  }\n});\n\n// src/demo.js\nsend(require_m());\n'}
+  assert.equal(compareBundle(input,printBundle),undefined)
+  assert.equal(compareBundle(input,buildSync),'Output differs')
+  assert.equal(compareBundle({...input,Expected:input.Expected.replace('require_m()', 'require_m')},printBundle),'Output differs')
+  assert.equal(compareBundle({...input,Expected:input.Expected.replace('exports.n = 1','exports.n = 2')},printBundle),'Output differs')
 })

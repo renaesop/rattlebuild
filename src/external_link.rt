@@ -38,7 +38,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     }
     let mut t=lexer::scan(src)?;
     let (graph,bindings,_)=parser::link_scope(src,&mut t,graph)?;
-    for (name,_) in &bindings {
+    for (name,_,_) in &bindings {
         if graph.names.binary_search(name).is_ok() {return Ok(String::new());}
     }
     let word=|i:usize| &src[t[i].start..t[i].end];
@@ -50,10 +50,12 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         graph.advance(&mut next,i,&mut shadow);
         let raw=word(i);
         if t[i].escaped || t[i].with_stmt || matches!(raw,"eval"|"export") {return Ok(String::new());}
-        if t[i].hidden || t[i].single_param || !t[i].atom {continue;}
+        if t[i].hidden || t[i].single_param {continue;}
+        let write=graph.writes.binary_search(&i).is_ok();
+        if !t[i].atom && !write {continue;}
         let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
         if i<shadow[slot] {continue;}
-        if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
+        if write && !matches!(word(i+1),"."|"["|"(") {return Ok(String::new());}
         let (_,kind,value)=edits[slot];
         out.push_str(&src[offset..t[i].start]);
         if kind=="call" {

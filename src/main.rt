@@ -60,11 +60,13 @@ mod module_format;
 mod esm_output;
 mod js_output;
 mod pnp;
+mod commonjs;
 
 // A one-byte header selects TS, compaction, bundling, JSX, pruning,
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 252 { return commonjs::emit(source); }
     if flags == 251 { return pnp::extract(source); }
     if flags == 250 { return external_link::emit(source); }
     if flags == 249 { return js_output::finish(source); }
