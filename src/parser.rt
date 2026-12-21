@@ -421,7 +421,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         crate::shake::prune(src, p.tokens, &ranges, keep, imports, &mut p.plan);
     }
     if syntax {
-        crate::syntax::unused(src,p.tokens,&mut p.fold,ts_options);
+        crate::syntax::unused(src,p.tokens,&mut p.fold,ts_options,compact);
         crate::flow::optimize(src,p.tokens,&mut p.fold.pool);
         p.classes.prune_blocks(src,p.tokens);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
@@ -520,15 +520,32 @@ impl<'a> Parser<'a> {
 
     fn name(&mut self) -> Check {
         if self.text(0).starts_with('#') {
-            return crate::class_rules::fail(self.tokens,self.pos,"Expected identifier but found ",self.text(0),"");
+            return self.fail_at(self.pos,"Expected identifier but found ",self.text(0),"");
         }
-        if !identifier(self.text(0)) { return module_error("Expected identifier but found ",self.text(0),""); }
+        if !identifier(self.text(0)) { return self.token_error("Expected identifier but found ",self.text(0),""); }
         self.pos += 1;
         Ok(())
     }
 
+    // An ambiguous angle in a TS module is recoverable. Keep preceding
+    // diagnostics in source order when a later token is a fatal error.
+    fn preceding_angles(&self) {
+        if self.angles.failed {crate::write_all(2,self.angles.records.as_bytes());}
+    }
+
+    fn fail_at(&self,i:usize,prefix:&str,name:&str,suffix:&str)->Check {
+        self.preceding_angles();
+        crate::class_rules::fail(self.tokens,i,prefix,name,suffix)
+    }
+
+    fn token_error(&self,prefix:&str,name:&str,suffix:&str)->Check {
+        if self.angles.failed {return self.fail_at(self.pos,prefix,name,suffix);}
+        module_error(prefix,name,suffix)
+    }
+
     fn error_at(&self, i:usize, message:&'static str) -> Check {
-        if self.ts_options & 134217728 == 0 { return Err(message); }
+        if self.ts_options & 134217728 == 0 && !self.angles.failed { return Err(message); }
+        self.preceding_angles();
         let (at,size)=crate::strict::location(self.tokens,i);
         let mut log=crate::diagnostics::Log::new();
         log.add(true,at,size,message,None,"","");
@@ -699,7 +716,7 @@ impl<'a> Parser<'a> {
         let name=token_text(self.src,self.tokens,i);
         if !binding_name(name) && !crate::strict::reserved(name) && name!="await" {
             if arrow {return self.error_at(i,"Invalid binding pattern");}
-            return crate::class_rules::fail(self.tokens,i,"Expected identifier but found ",name,"");
+            return self.fail_at(i,"Expected identifier but found ",name,"");
         }
         self.check_keyword_name(i)
     }
@@ -719,7 +736,7 @@ impl<'a> Parser<'a> {
                 if rest && object { self.tokens[self.pos-1].left = open; self.tokens[self.pos-1].key = true; }
                 if rest && object && !identifier(self.text(0)) {
                     if arrow {return self.error_at(self.pos,"Invalid binding pattern");}
-                    return crate::class_rules::fail(self.tokens,self.pos,"Expected identifier but found ",self.text(0),"");
+                    return self.fail_at(self.pos,"Expected identifier but found ",self.text(0),"");
                 }
                 if object && !rest && self.eat("[") {
                     self.expr(1)?;
@@ -800,7 +817,7 @@ impl<'a> Parser<'a> {
                 else if legacy && literal(self.text(0)) {self.pos+=1;}
                 else {
                     if !legacy && !binding_name(self.text(0)) {
-                        return module_error("Expected identifier but found ",self.text(0),"");
+                        return self.token_error("Expected identifier but found ",self.text(0),"");
                     }
                     self.name()?;
                 }
@@ -879,16 +896,20 @@ impl<'a> Parser<'a> {
         let lowering=self.ts_options & 2147483648u32!=0;
         let mut members=Vec::new();
         let class_start = class;
+        let mut static_init=false;
+        let mut computed=false;
         let named=self.pos==class+2;
         let assign = self.ts && self.ts_options & 16777216 != 0;
         self.type_parameters(true,true)?;
         let derived = self.eat("extends");
+        let heritage_start=self.pos;
         if derived {
             if self.text(0)=="(" { self.tokens[self.pos].pad=true; }
             self.expr(14)?;
             if self.ts && matches!(self.text(0),"<" | "<<") { self.type_arguments()?; }
         }
         let start = self.pos;
+        let heritage_end=start;
         if self.ts && self.eat("implements") {
             self.ty()?;
             while self.eat(",") { self.ty()?; }
@@ -926,6 +947,7 @@ impl<'a> Parser<'a> {
             }
             if !legacy && erased && !annotations.is_empty() {return Err("Decorators are not valid here");}
             if self.text(0) == "static" && self.text(1) == "{" {
+                static_init=true;
                 self.pos += 1;
                 if !annotations.is_empty() {return self.module_need(";");}
                 let outer = self.context;
@@ -1059,6 +1081,8 @@ impl<'a> Parser<'a> {
             }
             self.context = outer;
             if !erased {
+                if is_static && field_value!=0 {static_init=true;}
+                if key=="[" {computed=true;}
                 if named && key=="[" && self.ts_options & 134217728!=0 {
                     self.classes.computed_key(self.src,self.tokens,class+1,key_at+1,after_key-1);
                 }
@@ -1088,7 +1112,7 @@ impl<'a> Parser<'a> {
         self.tokens[self.pos - 1].block = true;
         if self.requests.defining { self.requests.leave(self.pos); }
         if (legacy || lowering) && (!members.is_empty() || !decorators.is_empty()) {
-            self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression});
+            self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,heritage:(heritage_start,heritage_end)});
         }
         self.classes.leave(self.tokens);
         self.strict.ranges.push((class_start,self.pos,class));
@@ -1307,6 +1331,7 @@ impl<'a> Parser<'a> {
             record.push(',');
             crate::data::quote(&text,&mut record);
             record.push_str(",-1,0,\"\",\";\",\"error\",\"\",\"\"]\n");
+            self.preceding_angles();
             crate::write_all(2,record.as_bytes());
             return Err("");
         }
@@ -1475,7 +1500,7 @@ impl<'a> Parser<'a> {
                     let name=token_text(self.src,self.tokens,i);
                     if !init {return self.error_at(i,"This destructuring pattern must be initialized");}
                     if matches!(name,"{"|"[") {return self.error_at(i,"This constant must be initialized");}
-                    return crate::class_rules::fail(self.tokens,i,"The constant ",name," must be initialized");
+                    return self.fail_at(i,"The constant ",name," must be initialized");
                 }
                 if !var && self.ts_options & 1048576!=0 {self.tokens[keyword].left=self.pos;}
                 return Ok(());
@@ -1495,7 +1520,7 @@ impl<'a> Parser<'a> {
         let mut prefix=String::from("Expected ");
         crate::data::quote(expected,&mut prefix);
         prefix.push_str(" but found ");
-        crate::class_rules::fail(self.tokens,self.pos,&prefix,spelling,"")
+        self.fail_at(self.pos,&prefix,spelling,"")
     }
 
     fn loop_expression(&mut self,for_await:bool) -> Check {
@@ -1676,7 +1701,7 @@ impl<'a> Parser<'a> {
         let mut unique=arrow || matches!(self.context,Context::Method|Context::DerivedConstructor);
         while !self.eat(")") {
             if self.text(0)=="@" {
-                if annotations.is_none() {return module_error("Expected identifier but found ",self.text(0),"");}
+                if annotations.is_none() {return self.token_error("Expected identifier but found ",self.text(0),"");}
                 if !self.ts {return Err("Parameter decorators are not allowed in JavaScript");}
                 if self.ts_options & 536870912==0 {
                     return self.decorator_error(self.pos,"Parameter decorators only work when experimental decorators are enabled",None,
@@ -1760,7 +1785,7 @@ impl<'a> Parser<'a> {
         let mut prefix = String::from("Expected ");
         crate::data::quote(token, &mut prefix);
         prefix.push_str(" but found ");
-        module_error(&prefix, self.text(0), "")
+        self.token_error(&prefix, self.text(0), "")
     }
 
     fn local_name(&mut self) -> Check {
@@ -2010,6 +2035,13 @@ impl<'a> Parser<'a> {
         } else {
             named = self.pos;
             self.bindings(&mut items, false)?;
+            if self.ts && !items.is_empty() && self.tokens[named+1].newline {
+                self.tokens[named].multiline=true;
+                self.tokens[self.pos-1].multiline=true;
+                for item in &items {
+                    if token_text(self.src,self.tokens,item.end)=="," {self.tokens[item.end].multiline=true;}
+                }
+            }
             if !self.eat("from") { kind = "E"; }
         }
         let mut path = 0;
@@ -2366,9 +2398,9 @@ impl<'a> Parser<'a> {
             !matches!(self.text(0),"{"|"*"|"var"|"let"|"const"|"import") {
             if self.text(0)=="async" && !self.tokens[self.pos].escaped {
                 if self.text(1)=="function" {return self.error_at(self.pos+1,"Unexpected newline after \"async\"");}
-                return crate::class_rules::fail(self.tokens,self.pos+1,"Expected \"function\" but found ",self.text(1),"");
+                return self.fail_at(self.pos+1,"Expected \"function\" but found ",self.text(1),"");
             }
-            return crate::class_rules::fail(self.tokens,self.pos,"Unexpected ",self.text(0),"");
+            return self.fail_at(self.pos,"Unexpected ",self.text(0),"");
         }
         // ExpressionStatement excludes "let [" even across a newline.
         // In a single-statement body "let" followed by a line break
@@ -2739,7 +2771,7 @@ impl<'a> Parser<'a> {
                 let shorthand = identifier(self.text(0));
                 let key = self.pos;
                 if self.text(0).starts_with('#') || self.text(0).starts_with('\x60') {
-                    return crate::class_rules::fail(self.tokens,self.pos,"Expected identifier but found ",self.text(0),"");
+                    return self.fail_at(self.pos,"Expected identifier but found ",self.text(0),"");
                 }
                 if self.eat("[") {
                     self.tokens[key].key=true;
@@ -2749,7 +2781,7 @@ impl<'a> Parser<'a> {
                     self.tokens[key].key = true;
                     self.pos += 1;
                 } else {
-                    return crate::class_rules::fail(self.tokens,self.pos,"Expected identifier but found ",self.text(0),"");
+                    return self.fail_at(self.pos,"Expected identifier but found ",self.text(0),"");
                 }
                 let kind=if method==key {""} else {token_text(self.src,self.tokens,method)};
                 self.properties.add(self.src,self.tokens,open,0,key,self.pos,kind,self.text(0)==":");
@@ -3136,11 +3168,11 @@ impl<'a> Parser<'a> {
         } else if first.starts_with('#') {
             // RelationalExpression : PrivateIdentifier in ShiftExpression.
             if !allow_in || min>9 {
-                return crate::class_rules::fail(self.tokens,start,"Unexpected ",first,"");
+                return self.fail_at(start,"Unexpected ",first,"");
             }
             self.pos+=1;
             if self.text(0)!="in" {
-                return crate::class_rules::fail(self.tokens,self.pos,"Expected \"in\" but found ",self.text(0),"");
+                return self.fail_at(self.pos,"Expected \"in\" but found ",self.text(0),"");
             }
             self.classes.reference(start,start);
         } else if first == "super" {
@@ -3169,7 +3201,7 @@ impl<'a> Parser<'a> {
                 while a<b && self.tokens[a].group_end==b { a+=1; b-=1; }
                 if b>=a+3 && token_text(self.src,self.tokens,b-1).starts_with('#') &&
                     self.tokens[b-2].left==a && self.tokens[b-2].right==b {
-                    return crate::class_rules::fail(self.tokens,b-1,"Deleting the private name ",
+                    return self.fail_at(b-1,"Deleting the private name ",
                         token_text(self.src,self.tokens,b-1)," is forbidden");
                 }
                 if a+1==b && identifier(token_text(self.src,self.tokens,a)) &&
@@ -3270,7 +3302,7 @@ impl<'a> Parser<'a> {
                 target = Target::Invalid;
             }
         } else {
-            return module_error("Unexpected ",if first.starts_with("}") { "}" } else { first },"");
+            return self.token_error("Unexpected ",if first.starts_with("}") { "}" } else { first },"");
         }
         let mut string_tail = 0;
         let mut short_circuit = "";

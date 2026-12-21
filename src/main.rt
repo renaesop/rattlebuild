@@ -226,7 +226,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
     let decorated = if !jsx.preserve && source.contains('@') {
-        decorators::lower(source,&tokens,ts_options,flags & 1 != 0)?
+        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,targets & (1<<23)!=0)?
     } else { None };
     let source = if let Some(ref js) = decorated {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering decorators"); }

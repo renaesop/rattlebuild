@@ -309,19 +309,220 @@ fn empty_call(src:&str,t:&mut [Token],fold:&mut Fold,i:usize,minify:bool) {
     }
 }
 
+// PropertyDefinitionEvaluation evaluates a shorthand as a read of the
+// identifier. Only move a parameter read across inert initializers. In
+// particular, ToPropertyKey and copying a spread can invoke user code.
+fn object_alias(src:&str,t:&mut [Token],fold:&mut Fold,params:usize,decl:usize,next:usize,
+                open:usize,compact:bool)->bool {
+    let Some(parts)=properties(src,t,&fold.pool,open) else {return false;};
+    let text=|i:usize|&src[t[i].start..t[i].end];
+    let alias=text(decl+1);
+    let value=text(decl+3);
+    let param=|s:&str|(params+1..decl-2).any(|j|text(j)==s && s!=",");
+    if !param(value) || alias=="__proto__" || alias.as_bytes().iter().any(|b|*b>=240) {return false;}
+    let mut read=0;
+    let mut shorthand=false;
+    for (start,stop) in parts {
+        let name=text(start);
+        let key=t[start].key && name!="[";
+        let short=key && stop==start+1;
+        let pair=key && stop==start+3 && text(start+1)==":" && t[start+2].atom;
+        if (short && name==alias) || (pair && text(start+2)==alias) {
+            if read!=0 {return false;}
+            read=stop-1;
+            shorthand=short;
+            continue;
+        }
+        if (start..stop).any(|j|text(j)==alias && !(j==start && pair)) {return false;}
+        if read!=0 {continue;}
+        if short && param(name) {continue;}
+        if pair && (param(text(start+2)) || primitive(text(start+2))) {continue;}
+        if key && stop==start+5 && text(start+1)=="(" && text(start+2)==")" &&
+            text(start+3)=="{" && text(start+4)=="}" {continue;}
+        return false;
+    }
+    if read==0 {return false;}
+    let mut replacement=String::new();
+    if shorthand {
+        replacement.push_str(alias);
+        replacement.push_str(if compact {":"}else{": "});
+    }
+    replacement.push_str(value);
+    fold.pool.push(replacement);
+    t[read].replacement=fold.pool.len();
+    clean(&mut t[decl..next]);
+    true
+}
+
+// A comma expression calls its final value without a receiver. A fresh
+// lexical binding has the same call semantics, except for direct eval.
+// A property initializer must remain detached when the alias itself is
+// called, but can be substituted before a further property selection.
+fn local_call(src:&str,t:&mut [Token],decl:usize,next:usize,stop:usize,b:usize,param:bool)->bool {
+    let text=|i:usize|&src[t[i].start..t[i].end];
+    let init=decl+3;
+    let name=text(decl+1);
+    if !t[next].expr_stmt || b<next+3 || name=="eval" {return false;}
+    if b>=next+7 && t[next].paren_end==next+5 && text(next+1)=="0" && text(next+2)=="," &&
+        text(next+3)==name && t[next+3].atom && text(next+5)=="(" && t[next+5].right==b {
+        let direct=param && stop==init+1 && text(init)!="eval" && !(next+5..b).any(|j|text(j)==name);
+        clean(&mut t[next..next+3]);
+        clean(&mut t[next+4..next+5]);
+        if direct {
+            t[next+3]=t[init];
+            clean(&mut t[decl..next]);
+        }
+        return true;
+    }
+    if !param || text(next)!=name || !t[next].atom || !matches!(text(next+1),"."|"[") ||
+        !matches!(text(init+1),"."|"[") || t[init+1].right!=stop ||
+        (init..b).any(|j|j!=next && text(j)==name) {return false;}
+    let args=t[next+1].right;
+    if args<=next+1 || args>=b || text(args)!="(" || t[args].left!=next || t[args].right!=b {return false;}
+    clean(&mut t[decl..init]);
+    t[stop-1].finish=false;
+    t[stop-1].semi=false;
+    clean(&mut t[stop..next+1]);
+    true
+}
+
+// Adjacent lexical declarations share a block environment and initialize
+// left to right. A copy may flow through a second binding, but an update
+// cannot move past an intervening read or coercion.
+fn adjacent(src:&str,t:&mut [Token],fold:&mut Fold,decl:usize,next:usize,end:usize,param:bool) {
+    let text=|i:usize|&src[t[i].start..t[i].end];
+    let second=t[next].statement_end;
+    if second<=next+3 || second>=end-1 || text(next+2)!="=" ||
+        !crate::parser::binding_name(text(next+1)) {return;}
+    let first=if text(next-1)==";" {next-1}else{next};
+    let stop=if text(second-1)==";" {second-1}else{second};
+    let last=if text(end-2)==";" {end-2}else{end-1};
+    let x=text(decl+1);
+    let y=text(next+1);
+    let ret=matches!(text(second),"return"|"throw") && t[second].statement_end==end-1;
+    if first==decl+4 && stop==next+4 && text(next+3)==x && text(decl+3)!=y {
+        if param && !(second..end-1).any(|j|text(j)==x) {
+            fold.pool.push(String::from(text(decl+3)));
+            t[next+3].replacement=fold.pool.len();
+            clean(&mut t[decl..next]);
+            return;
+        }
+        if ret && last==second+6 && text(second+1)=="[" && text(second+2)==x &&
+            text(second+3)=="," && text(second+4)==y && text(second+5)=="]" {
+            fold.pool.push(String::from(x));
+            t[second+4].replacement=fold.pool.len();
+            clean(&mut t[next..second]);
+            return;
+        }
+    }
+    if ret && stop==next+5 && matches!(text(next+3),"++"|"--") && text(next+4)==x &&
+        last==second+2 && text(second+1)==y && !(decl..next).any(|j|text(j)==y) {
+        t[next]=t[second];
+        t[next+3].pad=true;
+        clean(&mut t[next+1..next+3]);
+        t[stop-1].semi=t[last-1].semi;
+        t[stop-1].finish=t[last-1].finish;
+        clean(&mut t[stop..last]);
+        return;
+    }
+    let mut head=next;
+    while head<end-1 && t[head].in_list && &src[t[head].start..t[head].end]==&src[t[decl].start..t[decl].end] {
+        let limit=t[head].statement_end;
+        if limit<=head+1 || limit>end-1 {break;}
+        if &src[t[head-1].start..t[head-1].end]==";" {t[head-1].hidden=true;}
+        t[head-1].finish=false;
+        t[head-1].semi=false;
+        fold.pool.push(String::from(","));
+        t[head].replacement=fold.pool.len();
+        t[head].in_list=false;
+        t[head].statement_end=0;
+        t[decl].statement_end=limit;
+        head=limit;
+    }
+}
+
+// Consecutive declarators can form a single member expression. Keep the
+// original tokens for every access, so computed keys, calls and getters
+// execute once in program order. No name can occur outside its definition
+// and the immediately following read (including in any computed key).
+fn local_chain(src:&str,t:&mut [Token],decl:usize,end:usize) {
+    let text=|i:usize|&src[t[i].start..t[i].end];
+    let mut stmt=decl;
+    let mut head=decl;
+    let mut parts:Vec<(usize,usize,usize)>=Vec::new();
+    loop {
+        let limit=t[stmt].statement_end;
+        let init=head+3;
+        if limit<=init || limit>=end-1 || text(head+2)!="=" ||
+            !crate::parser::binding_name(text(head+1)) || !t[init].atom ||
+            !crate::parser::binding_name(text(init)) || matches!(text(init),"eval"|"require"|"async") {return;}
+        let mut i=init+1;
+        if let Some(&(prev,_,_))=parts.last() {
+            if text(init)!=text(prev) {return;}
+        } else if i+1<limit && text(i)=="(" && text(i+1)==")" && t[i].right==i+2 {
+            i+=2;
+        }
+        while i<limit {
+            if text(i)=="." && i+1<limit && t[i].right==i+2 {i+=2;}
+            else if text(i)=="[" && i+2<limit && t[i+1].atom && t[i].right==i+3 {i+=3;}
+            else {break;}
+        }
+        parts.push((head+1,init,i));
+        if i<limit && text(i)=="," {head=i;continue;}
+        if i!=limit && !(i+1==limit && text(i)==";") {return;}
+        stmt=limit;
+        if !t[stmt].in_list {return;}
+        if !matches!(text(stmt),"let"|"const") {break;}
+        head=stmt;
+    }
+    if parts.len()<2 || !matches!(text(stmt),"return"|"throw") || t[stmt].statement_end!=end-1 {return;}
+    let b=if text(end-2)==";" {end-2}else{end-1};
+    let (last,_,stop)=parts[parts.len()-1];
+    if stmt+2!=b || text(stmt+1)!=text(last) || !t[stmt+1].atom {return;}
+    for &(name,_,_) in &parts {
+        if (decl..b).filter(|&i|text(i)==text(name)).count()!=2 {return;}
+    }
+    t[decl]=t[stmt];
+    clean(&mut t[decl+1..parts[0].1]);
+    for i in 1..parts.len() {
+        let prev=parts[i-1].2;
+        t[prev-1].finish=false;
+        t[prev-1].semi=false;
+        clean(&mut t[prev..parts[i].1+1]);
+    }
+    t[stop-1].finish=t[b-1].finish;
+    t[stop-1].semi=t[b-1].semi;
+    clean(&mut t[stop..b]);
+}
+
 // A lexical declaration at function entry followed by one statement
 // gives us a small region with no incoming jumps. Keep the binding if
 // another scope, a write or an unrecognized expression might observe it.
-fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u32) {
+fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u32,compact:bool) {
     let end=t[open].function_end;
     let decl=open+1;
     let init=decl+3;
     if open==0 || end<=init+2 || end-open>128 || end>=t.len() || !t[end-1].function_close ||
         !t[decl].in_list || !matches!(raw(src,t[decl],&fold.pool),"let"|"const") {return;}
     let next=t[decl].statement_end;
-    if next<=init || next>=end-1 || !t[next].in_list || t[next].statement_end!=end-1 {return;}
+    if next<=init || next>=end-1 || !t[next].in_list {return;}
     let text=|i:usize|&src[t[i].start..t[i].end];
-    if text(open)!="{" || text(open-1)!=")" || text(decl+2)!="=" || !t[init].atom {return;}
+    if text(open)!="{" || text(decl+2)!="=" || !t[init].atom {return;}
+    let b=if text(end-2)==";" {end-2} else {end-1};
+    let stop=if text(next-1)==";" {next-1} else {next};
+    // The operand is read before suspension. Never move the read
+    // across an earlier await/yield, or into a later statement.
+    if stop==init+1 && next+2==b && t[next].statement_end==end-1 &&
+        matches!(text(next),"await"|"yield") && t[next+1].atom &&
+        text(decl+1)==text(next+1) && text(init)!=text(decl+1) &&
+        crate::parser::binding_name(text(init)) && crate::parser::binding_name(text(decl+1)) &&
+        !t[decl..end].iter().any(|x|x.hidden || x.escaped || x.jsx || x.replacement!=0 || x.module_marker || x.pure || x.resource) {
+        fold.pool.push(String::from(text(init)));
+        t[next+1].replacement=fold.pool.len();
+        clean(&mut t[decl..next]);
+        return;
+    }
+    if text(open-1)!=")" {return;}
     let Some(params)=(open.saturating_sub(66)..open).find(|&j|t[j].param_end==open) else {return;};
     if text(params)!="(" || t[params..end].iter().any(|x|x.hidden || x.escaped || x.jsx ||
         x.replacement!=0 || x.module_marker || x.pure || x.resource) {return;}
@@ -334,7 +535,20 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
     let alias=text(decl+1);
     if !crate::parser::binding_name(alias) || parameter(alias) {return;}
     let value=text(init);
-    let stop=if text(next-1)==";" {next-1} else {next};
+    if matches!(text(next),"let"|"const") || (init+1..stop).any(|j|text(j)==",") {
+        let adjacent_bindings=matches!(text(next),"let"|"const");
+        let param=parameter(value);
+        local_chain(src,t,decl,end);
+        if adjacent_bindings && !t[decl+1].hidden {adjacent(src,t,fold,decl,next,end,param);}
+        return;
+    }
+    if t[next].statement_end!=end-1 {return;}
+    let object=stop==init+1 && matches!(text(next),"return"|"throw") && next+1<b &&
+        t[next+1].object_end==b;
+    if t[next].expr_stmt && local_call(src,t,decl,next,stop,b,parameter(value)) {return;}
+    if object && object_alias(src,t,fold,params,decl,next,next+1,compact) {return;}
+    let text=|i:usize|&src[t[i].start..t[i].end];
+    let parameter=|s:&str|(params+1..open-1).any(|j|text(j)==s && s!=",");
     let literal=primitive(value) || (value=="undefined" && fold.unbound(value));
     let call=stop==init+3 && text(init+1)=="(" && t[init+1].right==stop &&
         crate::parser::binding_name(value) && !matches!(value,"eval"|"require"|"async");
@@ -350,7 +564,6 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
     if read==0 {return;}
     let ret=matches!(text(next),"return"|"throw");
     let a=if ret {next+1} else {next};
-    let b=if text(end-2)==";" {end-2} else {end-1};
     if a>=b || read>=b {return;}
     let first=text(a);
     let op=text(a+1);
@@ -1062,7 +1275,7 @@ fn boolean_calls(src:&str,t:&mut [Token],fold:&mut Fold,dynamic:bool) {
     }
 }
 
-pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32) {
+pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32, compact:bool) {
     let dynamic = tokens.iter().any(|t| t.with_stmt);
     boolean_calls(src,tokens,fold,dynamic);
     let forward=!dynamic && !src.contains("caller") && !src.contains("eval") && !src.contains("/*!") && !src.contains("//!") &&
@@ -1080,7 +1293,7 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
         if !tokens[i].hidden && !tokens[i].jsx {
             if tokens[i].group_end>i {empty_call(src,tokens,fold,i,true);}
             if forward && tokens[i].block && tokens[i].function_end>i {
-                inline_local(src,tokens,fold,i,unsupported);
+                inline_local(src,tokens,fold,i,unsupported,compact);
                 forward_call(src,tokens,fold,i);
             }
             if tokens[i].hidden {continue;}

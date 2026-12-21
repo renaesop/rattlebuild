@@ -2,7 +2,7 @@
 import { build, formatMessagesSync, version } from '../index.mjs'
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
-import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { delimiter, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 // Stage all files in their destination directories before replacing any.
 // Resolve symlinks on inputs only. An output must not follow a symlink
@@ -70,13 +70,14 @@ async function main(args, opts) {
   let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
       opts[key] = minify[2] !== 'false'
     } else if (arg==='--bundle'||arg==='--bundle=true') bundle=true
     else if (arg==='--bundle=false') bundle=false
+    else if (/^--preserve-symlinks(?:=(?:true|false))?$/.test(arg)) opts.preserveSymlinks=!arg.endsWith('=false')
     else if (arg==='--splitting'||arg==='--splitting=true') opts.splitting=true
     else if (arg==='--splitting=false') opts.splitting=false
     else if (arg.startsWith('--chunk-names=')) opts.chunkNames=arg.slice(14)
@@ -141,28 +142,35 @@ async function main(args, opts) {
   }
   const root = realpathSync(process.cwd())
   const inputs = new Set()
+  const paths = new Map()
+  // NODE_PATH supplements local packages without expanding the CLI read root.
+  if(process.env.NODE_PATH) opts.nodePaths=process.env.NODE_PATH.split(delimiter)
+    .filter(name=>name && !outside(relative(root,resolve(root,name))))
   function readFile(name) {
     const path = resolve(root,name)
     if (outside(relative(root,path))) throw new Error('Input escapes working directory')
     const stat = statSync(path,{throwIfNoEntry:false})
     if (!stat || stat.isDirectory()) return
-    if (!stat.isFile() || outside(relative(root,realpathSync(path)))) throw new Error('Invalid input path')
-    const fd = openSync(path,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const actual=realpathSync(path)
+    if (!stat.isFile() || outside(relative(root,actual))) throw new Error('Invalid input path')
+    const fd = openSync(actual,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const opened = fstatSync(fd)
       if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error('Input changed during open')
       if (opened.size > 262144) throw new Error('Input exceeds 256 KiB')
-      const actual=realpathSync(path)
-      if(outside(relative(root,actual))) throw new Error('Invalid input path')
+      if(realpathSync(path)!==actual || realpathSync(actual)!==actual) throw new Error('Input changed during open')
       const checked=statSync(actual)
       if(checked.dev!==opened.dev || checked.ino!==opened.ino) throw new Error('Input changed during open')
       inputs.add(actual)
+      paths.set(name,relative(root,actual))
       const bytes=readFileSync(fd)
       if(bytes.length>262144) throw new Error('Input exceeds 256 KiB')
       return bytes
     } finally { closeSync(fd) }
   }
 
+  // Report only the target associated with the bytes already read.
+  readFile.realpath=name=>paths.get(name)
   readFile.readDir=name=>{
     const dir=resolve(root,name)
     if(outside(relative(root,dir))) throw new Error('Input escapes working directory')

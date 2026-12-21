@@ -166,7 +166,8 @@ console.log(code)
 
 [解析器规范对照表](docs/parser-specs.md)列出 ECMA-262 与 W3C CSS 规范的具体条款、对应的 Rattle 源码及回归测试。
 
-- **TypeScript 模块文件**　对 `.mts` 和 `.cts` 文件，`transform` 传入 `loader: 'default'` 和对应的 `sourcefile` 后，会采用与自动加载文件相同的语法限制。可用 `value as T` 和 `<T,>(v: T) => v` 避免歧义。显式传入 `loader: 'ts'` 则按普通 TypeScript 解析。后续致命语法错误仍可能遮蔽前面的歧义诊断。
+- **旧式装饰器**　方法可以读到装饰器替换后的类，静态初始化期间读到原始类。同时包含计算成员名和静态初始化的类仍会保留原有内部绑定。
+- **TypeScript 模块文件**　对 `.mts` 和 `.cts` 文件，`transform` 传入 `loader: 'default'` 和对应的 `sourcefile` 后，会采用与自动加载文件相同的语法限制。可用 `value as T` 和 `<T,>(v: T) => v` 避免歧义。显式传入 `loader: 'ts'` 则按普通 TypeScript 解析。后续常见的声明、分隔符和表达式错误会保留先前的歧义诊断，其他多错误组合仍可能与上游有差异。
 - **dev.21 加载器变更**　`json` 和 `text` 的 `transform`、`transformSync` 默认输出 CommonJS。原先使用默认导入的代码请显式传入 `format: 'esm'`。JSON 对象的普通标识符键也可以具名导入，和默认导出中对应的属性共享同一个值。无法用作局部变量名的键请通过默认导出读取。
 - `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。命名空间支持对象和数组的解构导出。顶层 `export = value` 在模块主体执行完毕后赋给 `module.exports`。完整的枚举内联和这些变换后的源码映射仍待实现。
@@ -199,7 +200,7 @@ console.log(code)
 - `minifySyntax: true` 可简化部分常量表达式、条件分支、返回语句和 CSS 属性值。例如 `if (ready) run(6 * 7);` 会生成 `ready && run(42);`。在示例页选择 **Conditional calls** 或 **Style sheet** 可以单独切换语法简化和紧凑排版。
 - `minifyWhitespace: true` 控制紧凑排版。`minify: true` 同时启用两项，单项显式设置为 `false` 可关闭对应功能。CLI 支持 `--minify-syntax`、`--minify-whitespace` 和 `--minify --minify-syntax=false`。尚未实现标识符重命名。
 - 打包和 IIFE 转换默认开启保守的 Tree Shaking。转换单个文件时可设置 `treeShaking: true`。压缩会移除空白和注释，包括许可证注释。保留必要的许可声明。
-- 浏览器及 Node.js 共用一份 Wasm。提供 `transformSync`、`buildSync` 和 `stop()`。命令行支持标准输入或多个文件入口。多个入口需指定 `--outdir`。依赖和包描述文件的读取范围限制在工作目录内，符号链接指向的文件也受此限制。
+- 浏览器及 Node.js 共用一份 Wasm。提供 `transformSync`、`buildSync` 和 `stop()`。命令行支持标准输入或多个文件入口。多个入口需指定 `--outdir`。依赖和包描述文件的读取范围限制在工作目录内，符号链接指向的文件也受此限制。文件构建默认按真实路径识别模块。使用 `--preserve-symlinks` 或 `preserveSymlinks: true` 时保留链接路径，并相对链接所在目录解析依赖。命令行优先查找本地依赖，然后查找 `NODE_PATH` 中位于工作目录内的目录。
 
 ```sh
 printf 'const n: number = 42' | node bin/rattlebuild.mjs --loader=ts --minify
@@ -217,10 +218,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.22 的 Wasm 为 1,449,873 字节，gzip 后为 548,018 字节。加上单独压缩的 JavaScript 接口共 601,558 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.23 的 Wasm 为 1,471,382 字节，gzip 后为 554,018 字节。加上单独压缩的 JavaScript 接口共 608,825 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev22-linux-test-run)中 14,790 项通过，970 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev23-linux-test-run)中 14,855 项通过，905 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

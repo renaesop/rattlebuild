@@ -1151,6 +1151,14 @@ fn decimal(t: &[Token], start: usize, mut i: usize, end: usize) -> Option<(usize
     if !fraction.is_empty() { out.push('.'); out.push_str(fraction); }
     else if integer.is_empty() { out.push('0'); }
     out.push_str(&raw[j..]);
+    // CSS Syntax 3 §4.3.13. A second ".<digit>" starts a new
+    // number, as in gap:0.0.5em. Removing the first fractional
+    // part must not let that second dot join the new integer.
+    if fraction.is_empty() && j == raw.len() && i+2 < end &&
+        t[i+1].raw == "." && !t[i+1].space && !t[i+1].comment &&
+        !t[i+2].space && !t[i+2].comment && at(t[i+2].raw.as_bytes(),0).is_ascii_digit() {
+        out.push(' ');
+    }
     Some((i+1,out))
 }
 

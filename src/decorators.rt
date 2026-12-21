@@ -25,6 +25,9 @@ pub struct Class {
     pub decorators:Vec<usize>,
     pub members:Vec<Member>,
     pub expression:bool,
+    pub static_init:bool,
+    pub computed:bool,
+    pub heritage:(usize,usize),
 }
 
 type Edit=(usize,usize,String);
@@ -41,6 +44,10 @@ struct Pass<'a> {
     edits:Vec<Edit>,
     prefix:String,
     legacy:bool,
+    apply:String,
+    param:String,
+    default_name:String,
+    before_link:bool,
     key_helper:bool,
     parameter_helper:bool,
     member_helper:bool,
@@ -65,6 +72,16 @@ impl<'a> Pass<'a> {
             self.captures.push((value,expr));
             return call;
         }
+        if self.legacy {
+            // Array entries and arguments accept AssignmentExpressions.
+            // Preserve the grouping of a comma expression so one decorator
+            // cannot turn into several entries with different call order.
+            let after=self.t[at].right;
+            if self.raw(at+1)=="(" && !self.t[at+2..after-1].iter().any(|t|t.sequence) {
+                return String::from(&self.src[self.t[at+2].start..self.t[after-2].end]);
+            }
+            return String::from(&self.src[self.t[at+1].start..end]);
+        }
         expr
     }
 
@@ -72,14 +89,17 @@ impl<'a> Pass<'a> {
         let mut out=String::from("[");
         for at in items {
             if out.len()!=1 {out.push(',');}
+            if self.legacy {out.push('\n');}
             out.push_str(&self.decorator(*at,erase));
         }
         for (index,at) in params {
             self.parameter_helper=true;
             if out.len()!=1 {out.push(',');}
+            if self.legacy {out.push('\n');}
             let value=self.decorator(*at,true);
-            out.push_str(&join(&[&self.prefix,"param(",&index.to_string(),",",&value,")"]));
+            out.push_str(&join(&[&self.param,"(",&index.to_string(),",",&value,")"]));
         }
+        if self.legacy && out.len()>1 {out.push('\n');}
         out.push(']');
         out
     }
@@ -111,11 +131,33 @@ impl<'a> Pass<'a> {
         let raw=self.raw(c.class+1);
         let anonymous=matches!(raw,"{" | "extends" | "<" | "implements");
         let index=c.class.to_string();
-        let name=if anonymous || c.expression {join(&[&self.prefix,"default",&index])} else {String::from(raw)};
+        let name=if anonymous && c.default && self.legacy {self.default_name.clone()}
+            else if anonymous || c.expression {join(&[&self.prefix,"default",&index])} else {String::from(raw)};
         let mut head=String::new();
-        let mut tail=String::from(";");
+        let mut tail=String::new();
+        let mut stop=self.t[c.class].end;
+        let mut mutable=false;
         let mut params:&[(usize,usize)]=&[];
         if self.legacy {
+            // The class decorator's result replaces the binding read by
+            // methods and deferred initializers. A named class expression
+            // would shadow it with the original immutable constructor.
+            mutable=!c.decorators.is_empty() || c.members.iter().any(|m|m.constructor && !m.params.is_empty());
+            // Initializers can observe the constructor during evaluation.
+            // Computed keys precede initialization, so retain a named
+            // declaration if they are interleaved with static initializers.
+            if c.static_init && c.computed {mutable=false;}
+            let (from,to)=c.heritage;
+            if mutable && c.static_init && from<to {
+                // Evaluate the heritage in its original lexical context
+                // before releasing the class binding from its TDZ.
+                let base=join(&[&self.prefix,"base",&index]);
+                let lo=self.t[from].start;
+                let hi=self.t[to-1].end;
+                head.push_str(&join(&["const ",&base,"=(",&self.src[lo..hi],");"]));
+                self.edits.push((lo,hi,base));
+            }
+            if mutable {tail.push(';');}
             // TS Handbook: instance members first, then static members,
             // constructor parameters and finally the class itself.
             for static_ in [false,true] {
@@ -125,13 +167,13 @@ impl<'a> Pass<'a> {
                     let key=self.key(m,&mut head);
                     let list=self.list(&m.decorators,&m.params,true);
                     let target=if static_ {""} else {".prototype"};
-                    tail.push_str(&join(&[&self.prefix,"apply(",&list,",",&name,target,",",&key,
+                    tail.push_str(&join(&[&self.apply,"(",&list,",",&name,target,",",&key,
                         if m.method {",1);"} else {",2);"}]));
                 }
             }
             if !params.is_empty() || !c.decorators.is_empty() {
                 let list=self.list(&c.decorators,params,false);
-                tail.push_str(&join(&[&name,"=",&self.prefix,"apply(",&list,",",&name,");"]));
+                tail.push_str(&join(&[&name,"=",&self.apply,"(",&list,",",&name,");"]));
             }
             if !self.captures.is_empty() {
                 let mut block=String::from(";static{");
@@ -145,6 +187,7 @@ impl<'a> Pass<'a> {
                 self.captures.clear();
             }
         } else {
+            tail.push(';');
             let list=self.list(&c.decorators,&[],false);
             let values=join(&[&self.prefix,"values",&index]);
             let state=join(&[&self.prefix,"state",&index]);
@@ -208,10 +251,24 @@ impl<'a> Pass<'a> {
             head.push_str(&join(&["let ",&name,"="]));
             tail.push_str(&join(&["return ",&name,";})()"]));
         }
+        if mutable {
+            head.push_str("let ");
+            head.push_str(&name);
+            if !anonymous {stop=self.t[c.class+1].end;}
+            if c.static_init {
+                // Establish the original value before the first user
+                // initializer. The surrounding let is later reassigned.
+                head.push(';');
+                head.push_str(&name);
+                let here=self.t[self.t[c.class].class_body].end;
+                self.edits.push((here,here,join(&["static{",&name,"=this;}"])));
+            }
+            head.push('=');
+        }
         head.push_str("class");
-        if anonymous && !c.expression {head.push(' ');head.push_str(&name);head.push(' ');}
-        if c.default {tail.push_str(&join(&["export{",&name," as default};"]));}
-        self.edits.push((self.t[c.start].start,self.t[c.class].end,head));
+        if anonymous && !c.expression && !mutable {head.push(' ');head.push_str(&name);head.push(' ');}
+        if c.default {tail.push_str(&join(&["export{\n",&name," as default\n};"]));}
+        self.edits.push((self.t[c.start].start,stop,head));
         let end=self.t[c.end-1].end;
         self.edits.push((end,end,tail));
         Ok(())
@@ -219,8 +276,8 @@ impl<'a> Pass<'a> {
 
     fn helpers(&self,out:&mut String) {
         let p=self.prefix.as_str();
-        if self.parameter_helper {
-            out.push_str(&join(&["\nfunction ",p,"param(i,d){return (target,key)=>{d(target,key,i)}}"]));
+        if self.parameter_helper && !self.before_link {
+            out.push_str(&join(&["\nfunction ",&self.param,"(i,d){return (target,key)=>{d(target,key,i)}}"]));
         }
         if self.key_helper {
             out.push_str(&join(&["\nfunction ",p,"key(k){
@@ -238,7 +295,8 @@ impl<'a> Pass<'a> {
                 return key
             }"]));
         }
-        out.push_str(&join(&["\nfunction ",p,"apply"]));
+        if self.legacy && self.before_link {return;}
+        out.push_str(&join(&["\nfunction ",&self.apply]));
         if self.legacy {
             out.push_str("(list,target,key,kind){
                 const O=({}).constructor;
@@ -318,7 +376,7 @@ impl<'a> Pass<'a> {
     }
 }
 
-pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool)->Result<Option<String>,&'static str>{
+pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool)->Result<Option<String>,&'static str>{
     if options & (536870912 | 2147483648u32)==0 || !tokens.iter().any(|t| &src[t.start..t.end]=="@") {return Ok(None);}
     let mut t=Vec::new();
     for token in tokens {t.push(*token);}
@@ -338,7 +396,11 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool)->Result<Option<String
     let mut serial=0usize;
     for index in taken {if index==serial {serial+=1;}}
     let prefix=join(&["__rbD",&serial.to_string(),"_"]);
-    let mut pass=Pass{src,t:&t,edits:Vec::new(),prefix,legacy:options & 536870912!=0,
+    let legacy=options & 536870912!=0;
+    let apply=if legacy {crate::lower_class::fresh(src,&t,"__decorateClass")} else {join(&[&prefix,"apply"])};
+    let param=if legacy {crate::lower_class::fresh(src,&t,"__decorateParam")} else {String::new()};
+    let default_name=if legacy {crate::lower_class::fresh(src,&t,"stdin_default")} else {String::new()};
+    let mut pass=Pass{src,t:&t,edits:Vec::new(),prefix,legacy,apply,param,default_name,before_link,
         parameter_helper:false,key_helper:false,member_helper:false,captures:Vec::new()};
     for c in &classes {pass.class(c)?;}
     pass.edits.sort_unstable();

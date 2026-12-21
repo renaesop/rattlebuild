@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.22'
+export const version = '0.3.0-dev.23'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -1385,7 +1385,7 @@ function projectRequired(o) {
   return o.inject!==undefined || ['default','local-css','global-css','base64','dataurl','binary','empty'].includes(o.stdin?.loader) ||
     o.files && (o.bundle===true || Object.keys(o.files).some(name=>name.endsWith('.module.css'))) ||
     Object.values(o.entryPoints??{}).some(item=>typeof (item?.in??item)==='string' && (item?.in??item).includes('*')) || ['splitting','entryNames','chunkNames','define','drop','alias','mainFields','conditions','packages','banner','footer','publicPath'].some(key=>o[key]!==undefined) ||
-    o.logLevel!==undefined && !!o.stdin || o.write===true || o.metafile!==undefined || o.nodePaths!==undefined || o.outExtension!==undefined ||
+    o.logLevel!==undefined && !!o.stdin || o.write===true || o.metafile!==undefined || o.preserveSymlinks!==undefined || o.nodePaths!==undefined || o.outExtension!==undefined ||
     o.stdin && o.outfile!==undefined && !o.files || o.plugins !== undefined || o.absWorkingDir !== undefined || o.stdin?.resolveDir !== undefined ||
     (!o.files && !o.readFile && o.entryPoints !== undefined) || o.bundle === false && o.entryPoints !== undefined ||
     o.external !== undefined || o.platform !== undefined || o.loader !== undefined || o.outdir !== undefined && !o.files
@@ -1473,6 +1473,30 @@ function projectSystem(o) {
     }
     watch(file)
     return fs.statSync(file,{throwIfNoEntry:false})?.isFile() === true
+  }
+  let physicalRoot
+  function identity(file) {
+    if(o.preserveSymlinks) return file
+    if(fs) {
+      const real=fs.realpathSync(file)
+      // Keep the caller's spelling of the working directory in paths
+      // underneath it, even when the working directory is itself a link.
+      if(physicalRoot===undefined) {
+        try {physicalRoot=fs.realpathSync(cwd)} catch {physicalRoot=cwd}
+      }
+      if(physicalRoot===cwd) return real
+      const name=path.relative(physicalRoot,real)
+      return name==='..'||name.startsWith('..'+path.sep)||path.isAbsolute(name)?real:absolute(name)
+    }
+    // Virtual filenames are final unless the input provider has already
+    // resolved a link. Reuse the bytes from that lookup for the target.
+    if(!o.readFile || !Object.hasOwn(o.readFile,'realpath') || typeof o.readFile.realpath!=='function') return file
+    const target=o.readFile.realpath(relative(file))
+    if(target===undefined) return file
+    const real=absolute(target),name=relative(real)
+    if(name==='..'||name.startsWith('../')||path?.isAbsolute(name)) throw new Error('Path escapes virtual root')
+    if(!cache.has(real)) cache.set(real,cache.get(file))
+    return real
   }
   function read(file) {
     if (cache.has(file)) return cache.get(file)
@@ -1563,16 +1587,16 @@ function projectSystem(o) {
       for(const t of targets) if(t.temp && (!t.installed || !t.saved || committed)) fs.rmSync(t.temp,{recursive:true,force:true})
     }
   }
-  return {cwd,fs,path,virtual,absolute,relative,dirname,read,has,watch,watchPlugin,watched,inputs,commit,removeStale}
+  return {cwd,fs,path,virtual,absolute,relative,dirname,read,has,identity,watch,watchPlugin,watched,inputs,commit,removeStale}
 }
 
 function projectOptions(o) {
   const keys = [...jsxKeys,'splitting','entryNames','chunkNames','define','drop','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
-    'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
+    'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','preserveSymlinks','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
     'logLevel','logOverride','target','supported','keepNames','charset','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveFormatting']
   for (const key of Object.keys(o)) if (o[key]!==undefined && !keys.includes(key)) fail('Build','Invalid option in build() call: "'+key+'"')
-  for (const key of ['splitting','allowOverwrite','write','bundle','treeShaking','metafile']) if (o[key]!==undefined && typeof o[key] !== 'boolean') fail('Build','Expected boolean '+key)
+  for (const key of ['splitting','allowOverwrite','preserveSymlinks','write','bundle','treeShaking','metafile']) if (o[key]!==undefined && typeof o[key] !== 'boolean') fail('Build','Expected boolean '+key)
   if(o.inject!==undefined && (!Array.isArray(o.inject) || o.inject.some(s=>typeof s!=='string' || !s || s.includes('\0')))) fail('Build','Invalid inject paths')
   if(o.splitting) {
     if(!o.outdir) fail('Build','Code splitting requires "outdir"')
@@ -1851,6 +1875,7 @@ function projectPackages(sys,o) {
   }
   function finish(file) {
     if(!file) return
+    file=sys.identity(file)
     const pkg=scope(dirname(file))
     return {path:file,sideEffects:pkg?.data.sideEffects!==false,
       nodeMode:/\.[cm]?[jt]s$/.test(file) && (/\.(?:mts|mjs)$/.test(file) || pkg?.data.type==='module' && !/\.(?:cts|cjs)$/.test(file))}
@@ -2245,6 +2270,9 @@ function projectBindings(node,lines) {
     } else if (type==='A') edge.star=true
     else throw new Error('Invalid module record')
   }
+  // Direct eval can access the CommonJS wrapper even when the module
+  // never refers to exports or module through a static identifier.
+  if(node.importValues && !node.esm && !node.nodeMode && !node.exports.size) node.common=true
   for(const [name,binding] of node.exports) {
     if(node.imports.has(binding.local)) node.exports.set(name,node.imports.get(binding.local))
   }
@@ -2495,24 +2523,74 @@ function* projectVisit(env,ref,depth=0) {
     if(node.css) node.code=projectCSS(env,node)
     else {
       if(env.injected && !node.data) projectInjectBindings(env.injected,node)
-      const explicit=new Set(node.exports.keys())
-      for (const edge of node.requests) if(edge.star) {
-        if(edge.dep.common || edge.dep.external || edge.dep.dynamicStar) node.dynamicStar=true
-        for(const [key] of edge.dep.exports) {
-          if(key==='default'||explicit.has(key)) continue
-          if(node.exports.has(key) && node.exports.get(key)?.edge.dep!==edge.dep) node.exports.set(key,null)
-          else node.exports.set(key,{edge,key})
-        }
-      }
-      for(const binding of [...node.imports.values(),...node.exports.values()]) {
-        const dep=binding?.edge?.dep
-        if(dep?.styleStub && binding.key==='*') continue
-        if(dep && !dep.common && !dep.external && !dep.dynamicStar && (dep.esm || dep.exports.size || dep.css)) requireExport(dep,binding.key)
-      }
+      ;(env.pendingLinks??=[]).push(node)
     }
   }
   node.loading=false
+  if(depth===0 && env.pendingLinks?.length) projectLinkModules(env.pendingLinks)
   return node
+}
+
+// Linking waits for the entire dependency graph of each entry. An edge
+// back to a module still being parsed can refer to an indirect export.
+function projectLinkModules(nodes) {
+  const parents=new Map(), pending=new Set(nodes)
+  for(const node of nodes) {
+    node.explicit=new Map(node.exports)
+    node.origins=new Map()
+    for(const edge of node.requests) {
+      if(!pending.has(edge.dep)) continue
+      if(!parents.has(edge.dep)) parents.set(edge.dep,new Set())
+      parents.get(edge.dep).add(node)
+    }
+  }
+  // A name can transition from unknown to one binding, then to ambiguous.
+  // Keep the first edge to reach that binding so a star cycle cannot create
+  // two getters that just forward to each other.
+  for(const node of pending) {
+    pending.delete(node)
+    let changed=false
+    function offer(key,binding,origin) {
+      if(origin===undefined) return
+      const old=node.origins.get(key)
+      if(old===null || old && old.node===origin?.node && old.name===origin.name) return
+      const result=old?null:origin
+      node.origins.set(key,result)
+      node.exports.set(key,result?binding:null)
+      changed=true
+    }
+    for(const [name,binding] of node.explicit) {
+      if(!binding.edge) {
+        offer(name,binding,{node,name:binding.local})
+        continue
+      }
+      const {edge:{dep},key}=binding
+      if(key==='*' || !dep.origins || dep.common || dep.dynamicStar && !dep.exports.has(key) ||
+          !dep.esm && !dep.exports.size) offer(name,binding,{node:dep,name:key})
+      else offer(name,binding,dep.origins.get(key))
+    }
+    for(const edge of node.requests) if(edge.star) {
+      const dep=edge.dep
+      if(!node.dynamicStar && (dep.common || dep.external || dep.dynamicStar)) node.dynamicStar=changed=true
+      for(const [key,binding] of dep.exports) {
+        if(key==='default' || node.explicit.has(key)) continue
+        const origin=dep.origins?dep.origins.get(key):{node:dep,name:binding?.local??key}
+        offer(key,{edge,key},origin)
+      }
+    }
+    if(changed) for(const parent of parents.get(node)??[]) pending.add(parent)
+  }
+  for(const node of nodes) {
+    for(const binding of [...node.imports.values(),...node.explicit.values()]) {
+      const dep=binding?.edge?.dep
+      if(!dep || dep.common || dep.external || dep.styleStub && binding.key==='*') continue
+      if(dep.dynamicStar && !dep.exports.has(binding.key)) continue
+      if(dep.esm || dep.exports.size || dep.css) requireExport(dep,binding.key)
+    }
+    for(const key of node.explicit.keys()) if(!node.origins.has(key)) throw new Error('Circular re-export of '+key+' in '+node.path)
+    delete node.explicit
+  }
+  nodes.length=0
 }
 
 // Join the token maps generated by the native JS/TS printer. Generated
@@ -2853,7 +2931,10 @@ function projectJS(env,root,out,graph) {
   for (const node of modules) {
     const id=ids.get(node),cache=id+'c',mod=id+'m'
     const params=[],args=[],props=[]
-    if (node.common) {
+    // Put eval-visible bindings one scope outside the body. A local
+    // lexical declaration can shadow either name without redeclaration.
+    const evalScope=node.common && node.importValues
+    if (node.common && !evalScope) {
       params.push('module','exports')
       args.push(mod,mod+'.exports')
     }
@@ -2903,6 +2984,7 @@ function projectJS(env,root,out,graph) {
     const onError=esm?cache+'={failed:true,error:error}':cache+'=void 0'
     const before='var '+cache+';function '+id+'(){if('+cache+'){'+failed+'return '+cache+'.exports}'+nl+
       declare+mod+'='+cache+'={exports:{}'+(esm?',failed:false':'')+'};try{'+nl+(inside?'':run+nl)+
+      (evalScope?'var module='+mod+',exports=module.exports;'+nl:'')+
       '(function('+params.join(',')+'){'+(node.common?'':'"use strict";')+initialize+nl
     const after=nl+'}).call('+
       [node.common?mod+'.exports':'void 0',...args].join(',')+');'+nl+
@@ -3308,6 +3390,20 @@ function* projectBuild(env) {
       }
     }
     projectCheck(state)
+  }
+  if(result.metafile) {
+    // Record each input after its dependencies, independent of chunk
+    // generation order. Mark it on entry to terminate cycles.
+    const {inputs}=result.metafile
+    const ordered=new Map(),seen=new Set()
+    function visit(node) {
+      if(node.external || seen.has(node)) return
+      seen.add(node)
+      for(const {dep} of node.requests) visit(dep)
+      if(Object.hasOwn(inputs,node.label)) ordered.set(node.label,inputs[node.label])
+    }
+    for(const {node} of entries) visit(node)
+    result.metafile.inputs=Object.fromEntries(ordered)
   }
 }
 
