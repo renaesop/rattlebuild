@@ -123,25 +123,36 @@ fn property(out: &mut String, name: &str, ascii: bool) {
 // ParenthesizedExpression returns its Reference unchanged. An atom
 // needs no surrounding group. A whole expression statement has no outer
 // operator, but must not become a directive, block, or declaration.
-fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize) -> bool {
+fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: bool) -> bool {
     // Decorator syntax only permits an unparenthesized reference or
     // call. Let the decorator parser decide when the group is optional.
     if i > 0 && spelling(src,&tokens[i-1],pool) == "@" { return false; }
     let open = tokens[i];
     let end = open.paren_end;
     if end < i+3 || end >= tokens.len() || end-i > 256 || open.hidden ||
-        spelling(src,&tokens[end-1],pool) != ")" || tokens[i..end].iter().any(|t|
-            t.hidden || t.replacement != 0 || t.jsx || t.init || t.pure) { return false; }
+        spelling(src,&tokens[end-1],pool) != ")" || tokens[i+1].hidden || tokens[end-1].hidden ||
+        tokens[i..end].iter().any(|t| t.replacement != 0 || t.jsx || t.init || t.pure) { return false; }
     let first = spelling(src,&tokens[i+1],pool);
     if matches!(first,"let" | "function" | "class" | "{") ||
         first == "async" && spelling(src,&tokens[i+2],pool) == "function" { return false; }
     if first.starts_with("'") || first.starts_with('"') || tokens[i+1].function_end == end-1 { return false; }
     if first == "async" && spelling(src,&tokens[end],pool) == "of" { return false; }
+    let erased=tokens[i..end].iter().any(|t| t.hidden);
+    if erased && !ts {return false;}
+    // IsIdentifierRef on a parenthesized assignment target is false.
+    // Removing the last pair can change the name seen by a class's
+    // static initializer or given to an anonymous function or arrow.
+    if matches!(spelling(src,&tokens[end],pool),"="|"&&="|"||="|"??=") && end+1<tokens.len() {
+        let rhs=tokens[end+1];
+        if rhs.hidden || rhs.function_end>end+1 ||
+            matches!(spelling(src,&rhs,pool),"("|"class"|"async"|"function") {return false;}
+    }
     if end == i+3 && tokens[i+1].atom { return true; }
     // Reordered statements may carry old parser indices. Check that
     // the closing delimiter still belongs to this group.
     let mut depth = 1;
     for j in i+1..end-1 {
+        if tokens[j].hidden {continue;}
         match spelling(src,&tokens[j],pool) {
             "(" => depth += 1,
             ")" => { depth -= 1; if depth == 0 { return false; } }
@@ -149,6 +160,29 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize) -> bo
         }
     }
     if depth != 1 { return false; }
+    // The arms of a ConditionalExpression are AssignmentExpressions.
+    // TS cover grammar retains grouping until a possible return type
+    // has been disambiguated. Drop only a complete arm, never a comma
+    // expression or a grouped subexpression with a following operator.
+    if ts && open.group_end==end {
+        let text=|j:usize| spelling(src,&tokens[j],pool);
+        let prev=if i>0 {text(i-1)}else{""};
+        let boundary=matches!(text(end),""|";"|","|":"|")"|"]"|"}");
+        if boundary && !(i+1..end-1).any(|j| !tokens[j].hidden && text(j)=="in") {
+            if prev=="?" && text(end)==":" && tokens[end].pad && tokens[i-1].right>end {return true;}
+            if prev==":" && tokens[i-1].pad {return true;}
+            // A complete conditional or a call with erased type
+            // arguments also fits directly on an assignment RHS.
+            let statement=open.expr_stmt && (open.statement_end==end || open.statement_end==end+1 && text(end)==";");
+            if statement || prev=="=" {
+                for j in i+2..end-1 {
+                    if !tokens[j].hidden && tokens[j].left==i+1 && tokens[j].right==end-1 &&
+                        (text(j)=="?" || erased && text(j)=="(") {return true;}
+                }
+            }
+        }
+    }
+    if erased {return false;}
     if open.expr_stmt && (open.statement_end == end ||
         (open.statement_end == end+1 && spelling(src,&tokens[end],pool) == ";")) { return true; }
     // Multiplicative, additive and shift expressions bind more tightly
@@ -357,7 +391,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             }
         }
         let omit = if index < export_end || ctor[index]&OMIT_NEW!=0 { true }
-        else if !preserve && !keep_angle && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index) {
+        else if !preserve && !keep_angle && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index,flags & 1!=0) {
             omitted.push(t.paren_end-1);
             true
         } else if omitted.last() == Some(&index) {

@@ -1,12 +1,13 @@
 {
   "name": "rattlebuild",
-  "version": "0.3.0-dev.15",
+  "version": "0.3.0-dev.16",
   "description": "Small native Rattle and WebAssembly compiler for JS, TS, JSX and CSS",
   "type": "module",
   "exports": "./index.mjs",
   "files": [
     "dist/rattlebuild.wasm",
     "index.mjs",
+    "lib/",
     "NOTICE",
     "licenses"
   ],

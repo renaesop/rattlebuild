@@ -18,6 +18,11 @@ impl Log {
 
     pub fn add_id(&mut self, error: bool, at: usize, size: usize, text: &str,
                   point: Option<(usize,usize)>, note: &str, suggestion: &str,id:&str) {
+        self.record(error,at,size,text,point,note,suggestion,id,"");
+    }
+
+    fn record(&mut self, error: bool, at: usize, size: usize, text: &str,
+              point: Option<(usize,usize)>, note: &str, suggestion: &str,id:&str, note_fix:&str) {
         if self.count >= 128 && (!error || self.failed) { return; }
         self.count += 1;
         self.failed = self.failed || error;
@@ -40,6 +45,11 @@ impl Log {
         quote(suggestion,r);
         r.push_str(if error {",\"error\","} else {",\"warning\","});
         quote(id,r);
+        if !note_fix.is_empty() {
+            // Optional namespace, extra notes, then the first note's fix.
+            r.push_str(",\"file\",null,");
+            quote(note_fix,r);
+        }
         r.push_str("]\n");
     }
 
@@ -78,13 +88,20 @@ impl Log {
         self.add(true,end,close.len(),&message,Some((start,open.len())),&note,"");
     }
 
-    pub fn jsx_text(&mut self, offset: usize, raw: &str) {
+    pub fn jsx_text(&mut self, offset: usize, raw: &str, tsx: bool, arrow: Option<&(usize,usize,String)>) {
         for (i,b) in raw.as_bytes().iter().enumerate() {
             if *b == 62 {
-                self.add(false,offset+i,1,"The character \">\" is not valid inside a JSX element",
-                    None,"Did you mean to escape it as \"{'>'}\" instead?","{'>'}");
+                let message="The character \">\" is not valid inside a JSX element";
+                if let Some((start,len,fix)) = arrow {
+                    if i>0 && raw.as_bytes()[i-1]==b'=' {
+                        self.record(true,offset+i,1,message,Some((*start,*len)),
+                            "TypeScript's TSX syntax interprets arrow functions with a single generic type parameter as an opening JSX element. If you want it to be interpreted as an arrow function instead, you need to add a trailing comma after the type parameter to disambiguate:","","",fix);
+                        continue;
+                    }
+                }
+                self.add(tsx,offset+i,1,message,None,"Did you mean to escape it as \"{'>'}\" instead?","{'>'}");
             } else if *b == 125 {
-                self.add(false,offset+i,1,"The character \"}\" is not valid inside a JSX element",
+                self.add(tsx,offset+i,1,"The character \"}\" is not valid inside a JSX element",
                     None,"Did you mean to escape it as \"{'}'}\" instead?","{'}'}");
             }
         }

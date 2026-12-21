@@ -13,6 +13,10 @@ fn join(parts: &[&str]) -> String {
     s
 }
 
+fn numeric_key(key:&str) -> bool {
+    !key.is_empty() && (key.starts_with('.') || key.as_bytes()[0].is_ascii_digit())
+}
+
 fn quoted(key: &str) -> String {
     let mut s = String::new();
     crate::data::quote(key,&mut s);
@@ -57,6 +61,7 @@ struct Lower<'a> {
     dots: Vec<usize>,
     prefix: String,
     features: u32,
+    shadow_global: bool,
 }
 
 // Use the parser's call metadata: `object.super()` and method keys
@@ -347,6 +352,11 @@ impl<'a> Lower<'a> {
     // references become real assignment targets through an accessor pair.
     // This also handles postfix updates and nested destructuring patterns.
     fn emit(&self, start: usize, end: usize, slots: &[Slot<'a>], init: &str, depth: usize) -> ResultOf<String> {
+        self.emit_named(start,end,slots,init,depth,None)
+    }
+
+    fn emit_named(&self, start: usize, end: usize, slots: &[Slot<'a>], init: &str, depth: usize,
+                  field: Option<(usize,&str)>) -> ResultOf<String> {
         if start >= end { return Ok(String::new()); }
         if depth > 96 { return Err("Class lowering nesting limit exceeded"); }
         let mut out = String::new();
@@ -424,22 +434,38 @@ impl<'a> Lower<'a> {
                 i = close+1;
             } else if self.t[i].class_body != 0 {
                 let open = self.t[i].class_body;
-                let elements = self.elements(open)?;
+                let mut elements = Vec::new();
+                let mut empty = Vec::new();
                 let mut lower = false;
-                for e in &elements {
+                for e in self.elements(open)? {
+                    // Empty statements have no observable evaluation. Removing
+                    // an empty static block never has to run generated code or
+                    // change the class declaration into a lexical assignment.
+                    if e.block && self.features & 4 != 0 &&
+                        (e.body+1..e.end-1).all(|k| self.raw(k) == ";") {
+                        empty.push(e);
+                        continue;
+                    }
                     let feature = if self.raw(e.key).starts_with('#') { 2 }
                         else if e.block { 4 } else if e.body == 0 { 1 } else { 0 };
-                    if self.features & feature != 0 || e.accessor == 4 || !self.parameters(e)?.is_empty() { lower = true; }
+                    if self.features & feature != 0 || e.accessor == 4 || !self.parameters(&e)?.is_empty() { lower = true; }
+                    elements.push(e);
                 }
                 if !lower {
-                    if init.is_empty() {i+=1;continue;}
+                    if init.is_empty() && empty.is_empty() {i+=1;continue;}
                     // The heritage expression belongs to the outer scope.
                     // The nested constructor has its own super binding.
                     out.push_str(&self.src[copied..self.t[i].end]);
                     out.push(' ');
                     out.push_str(&self.emit(i+1,open,slots,init,depth+1)?);
                     i=self.pairs[open]+1;
-                    out.push_str(&self.emit(open,i,slots,"",depth+1)?);
+                    let mut cursor = open;
+                    for block in empty {
+                        out.push_str(&self.emit(cursor,block.start,slots,"",depth+1)?);
+                        out.push(' ');
+                        cursor = block.end;
+                    }
+                    out.push_str(&self.emit(cursor,i,slots,"",depth+1)?);
                     copied=self.t[i-1].end;
                     continue;
                 }
@@ -469,7 +495,8 @@ impl<'a> Lower<'a> {
                 out.push_str(&self.src[copied..self.t[from].start]);
                 let name = if named { self.raw(i+1) } else { "" };
                 if decl { out.push_str(&join(&["let ",name,"="])); }
-                out.push_str(&self.class(i,open,&elements,name,default,slots,init,depth+1)?);
+                let hint = match field { Some((at,key)) if at == i && !named => key, _ => "" };
+                out.push_str(&self.class(i,open,&elements,name,default,slots,init,depth+1,hint)?);
                 if decl || default { out.push(';'); }
                 if decl && default { out.push_str(&join(&["export {",name," as default};"])); }
                 i = self.pairs[open]+1;
@@ -481,7 +508,7 @@ impl<'a> Lower<'a> {
     }
 
     fn class(&self, start: usize, open: usize, elements: &[Element], name: &str, default: bool,
-             outer: &[Slot<'a>], parent_init: &str, depth: usize) -> ResultOf<String> {
+             outer: &[Slot<'a>], parent_init: &str, depth: usize, field_key: &str) -> ResultOf<String> {
         let derived = self.raw(start+1) == "extends" || self.raw(start+2) == "extends";
         let assign = self.features & ASSIGN_FIELDS != 0;
         let p = self.id(start);
@@ -520,8 +547,15 @@ impl<'a> Lower<'a> {
         // Keep the generated built-in accesses outside the class's name
         // environment. Older ES2015 hosts may not expose globalThis.
         let g = join(&[&self.prefix,"g"]);
-        let mut before = join(&["const ",&g,
-            "=typeof globalThis==='undefined'?{Object:({}).constructor,Symbol,Reflect,WeakMap,TypeError}:globalThis;"]);
+        // typeof on a lexical binding in its temporal dead zone throws.
+        // When globalThis can be local, omit that lookup entirely. Delay
+        // references to helpers that may never be needed by this class.
+        let builtins=if self.shadow_global {
+            "{Object:({}).constructor,Symbol,get Reflect(){return Reflect},get WeakMap(){return WeakMap},get TypeError(){return TypeError}}"
+        } else {
+            "typeof globalThis==='undefined'?{Object:({}).constructor,Symbol,Reflect,WeakMap,TypeError}:globalThis"
+        };
+        let mut before = join(&["const ",&g,"=",builtins,";"]);
         let mut argument = String::new();
         let mut after = String::new();
         let mut body = String::new();
@@ -659,7 +693,7 @@ impl<'a> Lower<'a> {
                     body.push_str(&join(&["[(",&key,"=",&g,".Reflect.ownKeys({[",&expr,"]:0})[0],",&p,"key)](){}"]));
                 }
                 key
-            } else if raw.starts_with('"') || raw.starts_with('\'') || raw.as_bytes()[0].is_ascii_digit() {
+            } else if raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw) {
                 String::from(raw)
             } else { quoted(raw) };
             let end = if self.raw(e.end-1) == ";" { e.end-1 } else { e.end };
@@ -667,12 +701,25 @@ impl<'a> Lower<'a> {
             let mut value = String::from("void 0");
             if e.after < end {
                 let first = e.after+1;
-                value = self.emit(first,end,&slots,"",depth)?;
-                // NamedEvaluation for anonymous function initializers.
-                if (!assign || raw.starts_with('#') || e.accessor==4) &&
-                    (self.t[first].function_end == end || (self.t[first].class_body != 0 &&
-                    self.pairs[self.t[first].class_body]+1 == end)) {
-                    value = join(&["({[",&key,"]:",&value,"})[",&key,"]"]);
+                // FieldDefinitionEvaluation uses the already converted key,
+                // including private names and Symbols. Carry it into a lowered
+                // class before its own static initializers execute.
+                let mut head = first;
+                let mut last = end;
+                while head+2 < last && self.t[head].group_end == last { head += 1; last -= 1; }
+                let infer = !assign || raw.starts_with('#') || e.accessor==4;
+                let class = self.t[head].class_body != 0 && self.pairs[self.t[head].class_body]+1 == last;
+                let hint = if infer && class { Some((head,key.as_str())) } else { None };
+                value = self.emit_named(first,end,&slots,"",depth,hint)?;
+                // A literal key lets the engine infer the class name before
+                // installing a static name accessor. Keep "__proto__" computed
+                // to avoid invoking the object-literal prototype setter.
+                if infer && (self.t[head].function_end == last || class) {
+                    if class && raw != "[" && crate::fold::string_value(&key).as_deref() != Some("__proto__") {
+                        value = join(&["({",&key,":",&value,"})[",&key,"]"]);
+                    } else {
+                        value = join(&["({[",&key,"]:",&value,"})[",&key,"]"]);
+                    }
                 }
             }
             let statement = if e.accessor == 4 && !raw.starts_with('#') {
@@ -703,8 +750,8 @@ impl<'a> Lower<'a> {
         }
         if has_static { body.push_str(&join(&["static [",&p,"s](){",&statics,"}"])); }
         let header = self.emit(start+1,open,outer,parent_init,depth)?;
-        before.push_str(&join(&["const ",&c,"=(0,class ",&header,"{",&body,"});",&after]));
-        if name.is_empty() {
+        let mut inferred_key = String::from(field_key);
+        if name.is_empty() && field_key.is_empty() {
             // Parentheses around an anonymous class preserve named
             // evaluation, but member assignments and sequences do not.
             let mut at = start;
@@ -714,22 +761,52 @@ impl<'a> Lower<'a> {
                 last += 1;
             }
             let mut inferred = String::new();
-            if default || (at >= 2 && self.raw(at-2) == "export" && self.raw(at-1) == "default") {
+            let whole = matches!(self.raw(last),"" | ";" | "," | ")" | "]" | "}" | ":");
+            if default || (whole && at >= 2 && self.raw(at-2) == "export" && self.raw(at-1) == "default") {
                 inferred.push_str("default");
-            } else if at >= 2 && matches!(self.raw(at-1),"=" | "||=" | "&&=" | "??=") &&
+            } else if whole && at >= 2 && matches!(self.raw(at-1),"=" | "||=" | "&&=" | "??=") &&
                 (at == 2 || !matches!(self.raw(at-3),"." | "?.")) &&
                 crate::unicode::identifier(self.raw(at-2),0,true) != 0 {
                 inferred.push_str(self.raw(at-2));
-            } else if at >= 2 && self.t[at-2].key && self.raw(at-1) == ":" {
+            } else if whole && at>=5 && self.raw(at-1)==":" && self.raw(at-2)=="]" &&
+                self.pairs[at-2]==at-5 && self.t[at-5].key && matches!(self.raw(at-4),"!"|"-") &&
+                numeric_key(self.raw(at-3)) {
+                // Negative numeric keys and minified boolean literals.
+                inferred_key=join(&[self.raw(at-4),self.raw(at-3)]);
+            } else if whole && at>=4 && self.raw(at-1)==":" && self.raw(at-2)=="]" &&
+                self.pairs[at-2]==at-4 && self.t[at-4].key {
+                // Literal computed keys are already side-effect-free. In
+                // particular ["__proto__"] has ordinary named evaluation.
+                let key=self.raw(at-3);
+                if key.starts_with('"') || key.starts_with('\'') || numeric_key(key) ||
+                    matches!(key,"true"|"false"|"null") {
+                    inferred_key=String::from(key);
+                }
+            } else if whole && at >= 2 && self.t[at-2].key && self.raw(at-1) == ":" {
                 let key = self.raw(at-2);
                 if key.starts_with('"') || key.starts_with('\'') {
                     inferred = crate::fold::string_value(key).ok_or("Invalid object property")?;
+                } else if numeric_key(key) {
+                    // The spelling of a numeric literal need not equal its
+                    // canonical ToPropertyKey value (e.g. 1e4 or 0x1f).
+                    inferred_key=String::from(key);
                 } else { inferred.push_str(key); }
+                if inferred == "__proto__" { inferred.clear(); }
             }
-            if !inferred.is_empty() && inferred != "__proto__" {
-                before.push_str(&join(&["if(",&c,".name===\"\")",&g,".Object.defineProperty(",&c,",\"name\",{value:",
-                    &quoted(&inferred),",configurable:true});"]));
-            }
+            if !inferred.is_empty() { inferred_key = quoted(&inferred); }
+        }
+        before.push_str(&join(&["const ",&c,"=(0,class ",&header,"{",&body,"});",&after]));
+        if !inferred_key.is_empty() {
+            // An own method or accessor named "name" replaces the default
+            // non-writable name. Never invoke a user getter to test for it.
+            // A computed key is already a PropertyKey. Let SetFunctionName
+            // on an arrow handle Symbol descriptions without string coercion.
+            let value = if inferred_key.starts_with('"') || inferred_key.starts_with('\'') {
+                inferred_key
+            } else { join(&["({[",&inferred_key,"]:()=>0})[",&inferred_key,"].name"]) };
+            before.push_str(&join(&["if(",&g,".Object.getOwnPropertyDescriptor(",&c,
+                ",\"name\").writable===false)",&g,".Object.defineProperty(",&c,",\"name\",{value:",
+                &value,",configurable:true});"]));
         }
         if has_static { before.push_str(&join(&[&p,"static.call(",&c,");"])); }
         let param = if argument.is_empty() { String::new() } else { join(&[&p,"arg"]) };
@@ -778,10 +855,13 @@ pub fn lower(src: &str, tokens: &[Token], features: u32) -> ResultOf<Option<Stri
     let mut pairs = Vec::new();
     let mut dots = Vec::new();
     let mut prefix = String::from("__rbC");
+    let mut shadow_global=false;
     for (i,t) in tokens.iter().enumerate() {
         let raw = &src[t.start..t.end];
         pairs.push(0usize);
         dots.push(0usize);
+        if raw=="globalThis" && !t.key && (!t.atom || t.single_param) &&
+            (i==0 || !matches!(&src[tokens[i-1].start..tokens[i-1].end],"."|"?.")) {shadow_global=true;}
         if raw.starts_with("__rbC") {
             while prefix.len() <= raw.len() { prefix.push('_'); }
         }
@@ -805,7 +885,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32) -> ResultOf<Option<Stri
         }
     }
     if !stack.is_empty() { return Err("Unclosed class delimiter"); }
-    let pass = Lower { src,t:tokens,pairs,dots,prefix,features };
+    let pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
     let original = &src[tokens[0].start..tokens[end-1].end];

@@ -281,6 +281,18 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         return if ascii || jsx.ascii {es5::ascii(result)} else {Ok(result)};
     }
     if !bundle { return Ok(code); }
+    // A module containing only reads and calls can share the script
+    // wrapper when linking removes all of its side-effect imports. Be
+    // conservative about writes, scopes, direct eval and lexical this.
+    if ts_options & 67108864!=0 && plan.lines().any(|line| line=="S") &&
+        tokens.iter().all(|t| {
+            if t.hidden || t.start==t.end {return true;}
+            let word=&source[t.start..t.end];
+            !matches!(word,"this"|"arguments"|"eval"|"delete"|"function"|"class"|"async"|"await"|"yield"|"new") &&
+                (t.atom || t.key || matches!(word,";"|"("|")"|"["|"]"|"."|"?."|","|"!"|"&&"|"||"|"??"|"+"|"-"|"*"|"/"))
+        }) {
+        plan.push_str("P\n");
+    }
     // A blank line ends the record stream, including an empty one.
     if plan.is_empty() { plan.push('\n'); }
     plan.push('\n');

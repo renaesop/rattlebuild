@@ -16,6 +16,7 @@ pub struct State {
     pub collecting: bool,
     pragma: [usize;3],
     pub replaying: bool,
+    arrow_hint: Option<(usize,usize,String)>,
     effects: bool,
     factory: String,
     fragment: String,
@@ -31,7 +32,7 @@ impl State {
         Self { pool: Vec::new(), start: 0, newline: false, preserve: false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
-            collecting: false, replaying: false, effects: false,
+            collecting: false, replaying: false, arrow_hint: None, effects: false,
             factory: String::new(), fragment: String::new() }
     }
 
@@ -106,7 +107,8 @@ impl State {
         let mut end = crate::unicode::name_end(src,i);
         if i == src.len() { msg.push_str("end of file"); }
         else {
-            if i == end { end += src[i..].chars().next().unwrap().len_utf8(); }
+            if src[i..].starts_with("=>") {end=i+2;}
+            else if i == end { end += src[i..].chars().next().unwrap().len_utf8(); }
             if src.as_bytes()[i] == 8 { msg.push_str("\"\\b\""); }
             else { crate::data::quote(&src[i..end],&mut msg); }
         }
@@ -126,7 +128,7 @@ impl State {
     }
 }
 
-fn spaces(src: &str, state: &mut State, mut i: usize) -> Position {
+pub fn spaces(src: &str, state: &mut State, mut i: usize) -> Position {
     let b = src.as_bytes();
     loop {
         if at(b,i).is_ascii_whitespace() || at(b,i) == 11 { i += 1; }
@@ -335,7 +337,7 @@ fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
 
 // Find the outer terminator before handing the type to the same reader
 // as ordinary instantiation expressions. An arrow's '>' is not a closer.
-fn arguments(src: &str, start: usize) -> Position {
+fn arguments(src: &str, start: usize, state:&mut State) -> Position {
     let b = src.as_bytes();
     let mut depth = 0;
     let mut i = start;
@@ -348,7 +350,8 @@ fn arguments(src: &str, start: usize) -> Position {
                 i += 1;
             }
             i += 1;
-        } else if c == 61 && at(b,i) == 62 { i += 1; }
+        } else if c==b'/' && matches!(at(b,i),b'/'|b'*') {i=spaces(src,state,i-1)?;}
+        else if c == 61 && at(b,i) == 62 { i += 1; }
         else if c == 60 {
             depth += 1;
             if depth > 96 { return Err("Type nesting limit exceeded"); }
@@ -368,6 +371,17 @@ fn arguments(src: &str, start: usize) -> Position {
     Err("Missing closing type argument delimiter")
 }
 
+// Scanning JSX can encounter a lexical error before the parser sees
+// an earlier malformed generic arrow. Only on that error path, probe
+// the prefix with the type reader. Never diagnose a speculative parse.
+pub fn check_arrow(src:&str, start:usize, end:usize, state:&mut State) {
+    let prefix=&src[start..end];
+    let Ok(tokens)=crate::lexer::scan(prefix) else {return;};
+    let mut r=crate::types::Reader::new(prefix,&tokens,0);
+    if r.parameters().is_err() || r.signature().is_err() || matches!(r.text(0),""|":"|"=>"|";"|"}"|",") {return;}
+    state.expected(src,start+tokens[r.end().pos].start,"\"=>\"");
+}
+
 pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8,
                tokens: &mut Vec<Token>, state: &mut State) -> Position {
     if depth > 64 { return Err("JSX nesting limit exceeded"); }
@@ -385,7 +399,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         state.runtime.reserved.push_str(tag.split('.').next().unwrap_or(""));
         state.runtime.reserved.push(' ');
     }
-    if mode & 1 != 0 && !tag.is_empty() && at(b,i) == b'<' { i = arguments(src, i)?; }
+    if mode & 1 != 0 && !tag.is_empty() && at(b,i) == b'<' { i = arguments(src, i,state)?; }
     let mut call = out.len();
     if preserve {
         out.push('<');
@@ -524,6 +538,19 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     i += 1;
     let body = i;
     if !closed {
+        // A single bare type parameter has JSX opening-tag grammar in
+        // TSX. A nested type reference can look like another JSX tag,
+        // so keep the enclosing hint until its element actually closes.
+        let tsx=mode & 1!=0;
+        let hint=tsx && !props && !tag.is_empty() && at(b,body)==b'(';
+        let previous_hint=if hint {
+            let previous=std::mem::take(&mut state.arrow_hint);
+            let mut fix=String::from("<");
+            fix.push_str(&tag);
+            fix.push_str(",>");
+            state.arrow_hint=Some((start,body-start,fix));
+            previous
+        } else {None};
         if preserve { out.push('>'); }
         loop {
             if i >= b.len() {
@@ -561,12 +588,16 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
             } else {
                 let begin = i;
                 while i < b.len() && b[i] != b'<' && b[i] != b'{' { i += 1; }
-                if !state.collecting { state.log.jsx_text(begin,&src[begin..i]); }
+                // The collection pass may stop at an unclosed element.
+                // Report TSX errors there too, keeping JSX warnings for
+                // replay so each is emitted exactly once.
+                if tsx || !state.collecting {state.log.jsx_text(begin,&src[begin..i],tsx,state.arrow_hint.as_ref());}
                 if preserve { out.push_str(&src[begin..i]); }
                 else { text_child(&src[begin..i],out); }
             }
             if out.len() > before { count += 1; }
         }
+        if hint { state.arrow_hint=previous_hint; }
     } else if preserve {
         if !compact && !lines { out.push(' '); }
         out.push_str("/>");

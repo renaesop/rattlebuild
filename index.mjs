@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.15'
+export const version = '0.3.0-dev.16'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -83,12 +83,12 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
   }
   for (const record of text.split('\n')) {
     if (!record) continue
-    const [offset,length,message,prev,size,note,suggestion,level = 'warning',code,namespace,extraNotes] = JSON.parse(record)
+    const [offset,length,message,prev,size,note,suggestion,level = 'warning',code,namespace,extraNotes,noteSuggestion] = JSON.parse(record)
     const id = code ?? (level === 'error' ? '' : suggestion ? 'unsupported-css-property' : 'css-syntax-error')
     const severity = level === 'error' ? level : policy?.overrides.get(id) ?? level
     if (severity !== 'warning' && severity !== 'error') continue
     const item = {id,pluginName:'',text:message,location:location(offset,length,suggestion,namespace),
-      notes:note ? [{text:note,location:location(prev,size)}] : [],detail:undefined}
+      notes:note ? [{text:note,location:location(prev,size,noteSuggestion)}] : [],detail:undefined}
     if(extraNotes) for(const [start,len,text] of extraNotes) item.notes.push({text,location:location(start,len)})
     diagnostics.push(item)
     if (severity === 'error') errors.push(item)
@@ -1419,7 +1419,9 @@ function projectSystem(o) {
         if (t.parent !== fs.realpathSync(t.dir)) throw new Error('Output directory changed')
         outputPath(t.dest)
         if (fs.existsSync(t.dest)) {
-          fs.renameSync(t.dest,path.join(t.temp,'old'))
+          // Keep the published name readable while staging a rollback.
+          // rename(new, dest) then replaces it in one filesystem operation.
+          fs.linkSync(t.dest,path.join(t.temp,'old'))
           t.saved=true
         }
         fs.renameSync(path.join(t.temp,'new'),t.dest)
@@ -1430,16 +1432,16 @@ function projectSystem(o) {
       return written
     } catch (error) {
       for (const t of targets.reverse()) {
-        if (!t.installed && !t.saved) continue
+        if (!t.installed) continue
         if (fs.realpathSync(t.dir)!==t.parent) continue
         if (t.saved) {
           fs.renameSync(path.join(t.temp,'old'),t.dest)
           t.saved=false
-        } else if (t.installed) fs.unlinkSync(t.dest)
+        } else fs.unlinkSync(t.dest)
       }
       throw error
     } finally {
-      for(const t of targets) if(t.temp && (!t.saved || committed)) fs.rmSync(t.temp,{recursive:true,force:true})
+      for(const t of targets) if(t.temp && (!t.installed || !t.saved || committed)) fs.rmSync(t.temp,{recursive:true,force:true})
     }
   }
   return {cwd,fs,path,virtual,absolute,relative,dirname,read,has,watch,watchPlugin,watched,inputs,commit,removeStale}
@@ -2005,6 +2007,7 @@ function projectBindings(node,lines) {
   for (const line of lines) {
     const [type,key,name]=line.split(' ')
     if (type==='S') node.esm=true
+    else if(type==='P') node.scriptSafe=true
     else if (type==='C') node.common=true
     else if (type==='I') {
       edge=JSON.parse(line.slice(2))
@@ -2283,7 +2286,9 @@ function projectJS(env,root,out,graph) {
     const node=single[0]
     return projectJoin(env,root,out,[{node,before:compact?'':projectComment(node),after:''}],'')
   }
-  if (!split && modules.length===1 && (!root.esm || format==='esm') && !root.exports.size && !root.imports.size &&
+  const onlyStyles=!split && root.scriptSafe && format==='iife' && !root.common && root.requests.length &&
+    root.requests.every(e=>e.dep.css && !e.dep.classes && !e.dep.styleStub && !e.local && !e.bound)
+  if (!split && modules.length===1 && (!root.esm || format==='esm' || onlyStyles) && !root.exports.size && !root.imports.size &&
       root.requests.every(e=>!e.local && (e.dep.css || e.dep.external))) {
     const head=imports(root).map(({dep})=>format==='esm'?'import '+spec(dep)+';':'require('+spec(dep)+');')
     const before=head.join(nl)+(head.length?nl:'')
@@ -2522,6 +2527,11 @@ function projectDestination(env,entry,node,base,graph) {
   const {options:o,sys}=env
   if(o.outfile) return sys.absolute(o.outfile)
   if(!o.outdir) return '<stdout>'
+  if(node.loader==='copy'){
+    const suffix=/\.[^./\\]+$/.exec(node.path)?.[0]??''
+    return projectPath(env,o.entryNames??'[dir]/[name]',projectEntryName(env,entry,node,base),suffix,
+      o.entryNames?.includes('[hash]')?projectAssetHash(node.asset.contents):'')
+  }
   const ext=node.css?'.css':'.js'
   const hash=o.entryNames?.includes('[hash]')?projectContentHash([graph.queue.map(projectSignature),
     o.banner,o.footer,o.format,o.publicPath,env.compact,o.outExtension]):''
@@ -2651,7 +2661,7 @@ function projectMetadata(env,root,graph,file) {
     if(node.common) info.format='cjs'
     else if(node.exports.size||node.imports.size) info.format='esm'
     Object.defineProperty(meta.inputs,node.label,{value:info,enumerable:true,configurable:true})
-    inputs.push([node.label,{bytesInOutput:encoder.encode(node.code).length}])
+    inputs.push([node.label,{bytesInOutput:node.loader==='copy'?node.bytes:encoder.encode(node.code).length}])
   }
   const name=file.path==='<stdout>'?file.path:env.sys.relative(file.path)
   Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,
@@ -2703,6 +2713,10 @@ function* projectBuild(env) {
   })
   for(const graph of parts) {
     const {root:node,path}=graph
+    if(node?.loader==='copy'){
+      projectMetadata(env,node,graph,add(path,node.asset.contents))
+      continue
+    }
     const styles=projectStyles(node,graph.edges,o.splitting)
     for(const dep of graph.queue) {
       if(dep.asset && !assets.has(dep)) {
@@ -2768,7 +2782,7 @@ export async function context(options={}) {
     await hooks.dispose()
     throw error
   }
-  let previous=new Map(),firstWatch=true,trigger
+  let previous=new Map(),firstWatch=true,trigger,serving,server,watcher,startingWatch,notify
   async function execute(job) {
     try {
       await hooks.start(job.result)
@@ -2794,10 +2808,19 @@ export async function context(options={}) {
       firstWatch=false
     }
     if(reported.errors.length) throw pluginFailure(reported)
+    if(!closing){
+      server?.publish(job.files)
+      notify?.(job.files)
+    }
     return job.result
   }
   function rebuild() {
     if(closing) return Promise.reject(new Error('Cannot rebuild'))
+    if(startingWatch)return startingWatch.then(rebuild)
+    if(watcher){
+      if(!active)active=watcher.call('rebuild').finally(()=>{active=undefined})
+      return active
+    }
     if(!active) {
       env=projectEnv(module,settings,hooks)
       const job=env
@@ -2807,13 +2830,32 @@ export async function context(options={}) {
     return active
   }
   async function cancel() {
+    if(startingWatch)await startingWatch
+    if(watcher)return watcher.call('cancel')
     if(active && !env.state.finished) env.state.canceled=true
     await active?.catch(()=>{})
   }
-  async function watch({delay=0}={}) {
+  async function watch(options={}) {
+    const {delay=0}=options
     if(closing) throw new Error('Cannot watch')
-    if(timer) throw new Error('Watch mode has already been enabled')
+    if(timer || watcher || startingWatch) throw new Error('Watch mode has already been enabled')
     if(!Number.isInteger(delay) || delay<0) throw new Error('Invalid watch delay')
+    if(env.sys.fs && env.write && (settings.outfile||settings.outdir) && !settings.plugins?.length) {
+      const {isMainThread}=process.getBuiltinModule('node:worker_threads')
+      startingWatch=import('./lib/watch.mjs').then(async({startWatching,observe})=>{
+        if(!isMainThread){notify=options[observe];return}
+        await active?.catch(()=>{})
+        if(closing)throw new Error('Cannot watch')
+        const next=startWatching({...settings,absWorkingDir:env.sys.cwd},delay,files=>{
+          if(!closing)server?.publish(files)
+        })
+        await next.ready
+        watcher=next
+      })
+      try{await startingWatch}finally{startingWatch=undefined}
+      if(closing)throw new Error('Cannot watch')
+      if(watcher)return
+    }
     watchDelay=delay
     timer=setInterval(()=>{
       if(closing || active) return
@@ -2831,14 +2873,40 @@ export async function context(options={}) {
     },60)
     rebuild().catch(()=>{})
   }
+  async function serve(options={}) {
+    if(closing)throw new Error('Cannot serve')
+    if(serving)throw new Error('Serve mode has already been enabled')
+    if(!env.sys.path)throw new Error('Serve mode requires Node.js')
+    if(!pluginObject(options))throw new Error('Expected an object for serve options')
+    const config={...options}
+    if(pluginObject(config.cors)){
+      config.cors={...config.cors}
+      if(Array.isArray(config.cors.origin))config.cors.origin=[...config.cors.origin]
+    }
+    const pending=import('./lib/serve.mjs').then(async({startServe})=>{
+      if(closing)throw new Error('Cannot serve')
+      const listener=await startServe(config,settings,env.sys,rebuild)
+      if(closing){
+        await listener.close()
+        throw new Error('Cannot serve')
+      }
+      server=listener
+      return listener.result
+    })
+    serving=pending
+    try {return await pending}
+    catch(error){serving=undefined;throw error}
+  }
   function dispose() {
     if (!closing) {
       clearInterval(timer)
-      closing=Promise.resolve(active).catch(()=>{}).then(()=>hooks.dispose())
+      closing=Promise.allSettled([active,serving,server?.close(),startingWatch]).then(async()=>{
+        try{await watcher?.close()}finally{await hooks.dispose()}
+      })
     }
     return closing
   }
-  return {rebuild,cancel,watch,dispose}
+  return {rebuild,cancel,watch,serve,dispose}
 }
 
 export async function build(options = {}) {

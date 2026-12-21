@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**520,625 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**532,286 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -116,6 +116,31 @@ Async builds support `onStart`, `onResolve`, `onLoad`, `onEnd`, `onDispose` and 
 
 In Node.js, entry points without `files` or `readFile` may read real files, including absolute paths and imports outside the working directory. Specifying `outfile` or `outdir` enables disk output by default for those builds. Use `write: false` to receive the output files in memory. Supply `files: {}` for a virtual graph with no implicit filesystem access. Plugins are trusted JavaScript with the permissions of the host. The CLI keeps its separate working-directory restrictions.
 
+### Local development server
+
+In Node.js, `ctx.serve()` builds on request. It listens on IPv4 loopback by default. Set `port: 0` to have the OS pick a port. Without `servedir`, it serves the generated outputs under the URL root.
+
+```js
+import { context } from './index.mjs'
+
+const ctx = await context({
+  stdin: { contents: 'const n: number = 42', loader: 'ts' },
+  outfile: 'out/app.js',
+  write: false
+})
+try {
+  const { hosts, port } = await ctx.serve({ port: 0 })
+  const response = await fetch(`http://${hosts[0]}:${port}/app.js`)
+  console.log(await response.text())
+} finally {
+  await ctx.dispose()
+}
+```
+
+For file entry points, call `await ctx.watch()` to rebuild on edits. An EventSource connected to `/esbuild` receives a `change` event listing added, removed and updated paths. A `copy` entry keeps its original bytes and extension. Plugin-free disk watches started on the main thread use a Node worker. Plugins and in-memory builds run in the calling thread. Keep the package's `lib/` folder for these Node APIs.
+
+Use the server for local development with trusted inputs. Set `servedir` only to a dedicated public folder containing the output directory. An explicit `fallback` file is also public. Keep secrets outside both paths. HTTPS needs both `keyfile` and `certfile`. Cross-origin access requires an explicit `cors.origin`. See the [server tests](test/serve.test.mjs) for examples.
+
 ### Split ES modules
 
 ```js
@@ -179,14 +204,14 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 ## Size
 
-The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI and development tools are separate from the browser payload.
+The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.15 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.16 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,251,428 | 13,978,850 |
-| Wasm, gzip | 477,090 | 3,726,180 |
-| Wasm + JS | 1,396,398 | 14,032,885 |
-| Wasm + JS, gzip | 520,625 | 3,741,507 |
+| Wasm | 1,282,485 | 13,978,850 |
+| Wasm, gzip | 487,938 | 3,726,180 |
+| Wasm + JS | 1,430,553 | 14,032,885 |
+| Wasm + JS, gzip | 532,286 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -238,11 +263,11 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev15-linux-test-run) records 13,959 passing and 1,352 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev16-linux-test-run) records 14,051 passing and 1,260 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 
-The portable runtime only needs the two files above. The [compiler workflow](https://github.com/renaesop/rattlebuild/actions/workflows/compiler.yml) can build a branch on Ubuntu and optionally compare it with the last Linux baseline. The strict upstream workflow remains separate. Rebuilding requires x86-64 Linux with AVX2, Git, Bash, curl, tar, zstd, sha256sum, Node.js and npm.
+Browser transforms only need the two runtime files above. The [compiler workflow](https://github.com/renaesop/rattlebuild/actions/workflows/compiler.yml) can build a branch on Ubuntu and optionally compare it with the last Linux baseline. The strict upstream workflow remains separate. Rebuilding requires x86-64 Linux with AVX2, Git, Bash, curl, tar, zstd, sha256sum, Node.js and npm.
 
 ```sh
 npm ci --ignore-scripts

@@ -52,6 +52,31 @@ console.log(result.outputFiles[0].text)
 
 在 Node.js 中，未提供 `files` 或 `readFile` 的文件入口可以读取磁盘上的绝对路径和工作目录以外的依赖。为这些构建指定 `outfile` 或 `outdir` 时默认写盘。设置 `write: false` 可在内存中取得输出。使用 `files: {}` 可将内置文件解析限制在虚拟文件中。插件本身以宿主权限执行，请只使用可信插件。命令行仍保留独立的工作目录限制。
 
+## 本地开发服务器
+
+Node.js 中的 `ctx.serve()` 收到请求后会执行构建。默认只监听本机 IPv4 回环地址，设置 `port: 0` 可由系统分配端口。不指定 `servedir` 时，生成文件直接挂在 URL 根路径。
+
+```js
+import { context } from './index.mjs'
+
+const ctx = await context({
+  stdin: { contents: 'const n: number = 42', loader: 'ts' },
+  outfile: 'out/app.js',
+  write: false
+})
+try {
+  const { hosts, port } = await ctx.serve({ port: 0 })
+  const response = await fetch(`http://${hosts[0]}:${port}/app.js`)
+  console.log(await response.text())
+} finally {
+  await ctx.dispose()
+}
+```
+
+使用文件入口时，可以调用 `await ctx.watch()` 监听修改。通过 EventSource 连接 `/esbuild` 后，`change` 事件会列出新增、删除和更新的输出路径。`copy` 入口保留原始字节与扩展名。在主线程启动且不含插件的磁盘写入监听会使用独立的 Node 工作线程。插件和内存构建在调用方线程运行。使用这些 Node 接口时请保留包内的 `lib/` 目录。
+
+开发服务器适用于本地可信项目。`servedir` 应指向包含输出目录的专用公开目录，显式指定的 `fallback` 文件也会对外提供。请将敏感文件放在这些路径之外。启用 HTTPS 需要同时指定 `keyfile` 和 `certfile`，允许跨域读取需显式配置 `cors.origin`。更多用法见[服务测试](test/serve.test.mjs)。
+
 ## 打包 CSS Modules
 
 在示例页选择 **CSS Modules** 查看局部选择器。下面的构建会生成 JS 和 CSS 两份输出。JS 导出的 `name` 为 `card_title`，CSS 选择器为 `.theme .card_title`。
@@ -162,10 +187,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.15 的 Wasm 为 1,251,428 字节，gzip 后为 477,090 字节。加上单独压缩的 JavaScript 接口共 520,625 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.16 的 Wasm 为 1,282,485 字节，gzip 后为 487,938 字节。加上单独压缩的 JavaScript 接口共 532,286 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev15-linux-test-run)中 13,959 项通过，1,352 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev16-linux-test-run)中 14,051 项通过，1,260 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

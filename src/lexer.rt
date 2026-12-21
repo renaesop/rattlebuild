@@ -353,22 +353,21 @@ pub fn first(source: &str) -> Result<String, &'static str> {
 
 // TSX has no prefix angle assertions. A comma, default or constraint
 // distinguishes a type parameter list from a tag with a boolean attribute.
-fn generic_arrow(src: &str, mut i: usize) -> bool {
+fn generic_arrow(src: &str, mut i: usize, state:&mut crate::jsx::State) -> Result<bool,&'static str> {
     let b = src.as_bytes();
+    i=crate::jsx::spaces(src,state,i)?;
     loop {
-        while at(b,i).is_ascii_whitespace() { i += 1; }
         let start = i;
         i = crate::unicode::name_end(src,i);
-        if start == i { return false; }
+        if start == i { return Ok(false); }
         let part = &src[start..i];
-        while at(b,i).is_ascii_whitespace() { i += 1; }
+        i=crate::jsx::spaces(src,state,i)?;
         if part != "const" || crate::unicode::identifier(src,i,true) == 0 { break; }
     }
-    if matches!(at(b,i), b',' | b'=') { return true; }
-    if !src[i..].starts_with("extends") || crate::unicode::identifier(src,i+7,false) != 0 { return false; }
-    i += 7;
-    while at(b,i).is_ascii_whitespace() { i += 1; }
-    !matches!(at(b,i), b'/' | b'>' | b'=' | 0)
+    if matches!(at(b,i), b',' | b'=') { return Ok(true); }
+    if !src[i..].starts_with("extends") || crate::unicode::identifier(src,i+7,false) != 0 { return Ok(false); }
+    i=crate::jsx::spaces(src,state,i+7)?;
+    Ok(!matches!(at(b,i), b'/' | b'>' | b'=' | 0))
 }
 
 // In JSX mode only, copy ordinary JS unchanged and lower elements at expression
@@ -378,6 +377,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
     if depth > 64 { return Err("JSX nesting limit exceeded"); }
     let jsx = mode & 8 != 0;
     let tsx = mode & 9 == 9;
+    let mut generic=None;
     let lower = jsx && !state.preserve;
     let mut type_line = false;
     let mut pure = false;
@@ -446,8 +446,10 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             if lower { output.push_str(&source[copied..i]); }
             return Ok(i);
         }
-        if jsx && c == b'<' && (before_value(prev) || (tsx && newline && type_line)) &&
-            !(tsx && generic_arrow(source,i+1)) {
+        let element=jsx && c == b'<' && (before_value(prev) || (tsx && newline && type_line));
+        if element && tsx && generic_arrow(source,i+1,state)? {
+            generic=Some(i);
+        } else if element {
             if lower { output.push_str(&source[copied..i]); }
             state.start = i;
             state.newline = newline;
@@ -461,7 +463,13 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             continue;
         }
         if c == b'/' && before_value(prev) {
-            i = regex(bytes, i)?;
+            match regex(bytes,i) {
+                Ok(end)=>i=end,
+                Err(error)=>{
+                    if let Some(head)=generic {crate::jsx::check_arrow(source,head,i,state);}
+                    return Err(error);
+                }
+            }
         } else if c == 39 || c == 34 || c == 96 || continuation {
             let quote = if continuation { 96 } else { c };
             if continuation { templates.pop(); }
@@ -524,6 +532,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
         }
         let statement = text == ")" && heads.pop().unwrap_or(false);
         if tsx {
+            if matches!(text,";"|"=>") {generic=None;}
             // A type-only declaration can end before a JSX statement.
             // A colon in a method signature or conditional cannot.
             if text == "=" { type_line = earlier == "type"; }

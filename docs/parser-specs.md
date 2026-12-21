@@ -171,6 +171,16 @@ The global [undefined property](https://tc39.es/ecma262/multipage/global-object.
 
 The [CSS nesting selector](https://www.w3.org/TR/css-nesting-1/#nest-selector) can affect specificity. After checking specificity, the [CSS rule pass](../src/css_rules.rt) can move independent longhands across an inlined rule. [Ordering tests](../test/css-compat15.test.mjs) cover conflicts, shorthands, logical properties, fallback sequences, custom properties and intervening rules.
 
+### Object properties, class names and TSX diagnostics
+
+The [left-hand-side expression grammar](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-left-hand-side-expressions) distinguishes `new F()?.x` from `new F?.x`. [Constructor tests](../test/ecma262.test.mjs) count each completed argument list at its own nesting level, allow grouped optional chains and check the location of an invalid `?.`.
+
+[CopyDataProperties](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-copydataproperties) reads enumerable own properties in key order. [Object tests](../test/object-compat16.test.mjs) cover getter receivers, method home objects, computed keys and the special prototype setter. The optimization examines at most 256 tokens per literal. A pure-call annotation authorizes dropping a call through a bare identifier, including that identifier lookup. Arguments can still have effects.
+
+[Assignment evaluation](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-assignment-operators-runtime-semantics-evaluation), [class definition evaluation](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-runtime-semantics-classdefinitionevaluation) and [DefineField](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-definefield) determine when an anonymous class receives its name. [Class tests](../test/class-compat16.test.mjs) check what a static initializer observes. [Name tests](../test/class-name16.test.mjs) cover numeric and literal computed keys. Dynamic keys of object literals and simultaneous shadowing of several built-ins remain limitations.
+
+The [TypeScript JSX rules](https://www.typescriptlang.org/docs/handbook/jsx.html) and [conditional expression grammar](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-conditional-operator) guide the [arrow tests](../test/ts-compat16.test.mjs). The [TSX note tests](../test/tsx-note16.test.mjs) require the replacement range to cover the original opening tag and keep ordinary JSX escaping suggestions on the offending character.
+
 ## Verification
 
 Run the focused tests with `node --test test/lower*.test.mjs test/target.test.mjs test/arrow-grammar.test.mjs test/using.test.mjs test/type-grammar.test.mjs test/minify*.test.mjs test/ecma262.test.mjs test/css*.test.mjs test/types.test.mjs test/ts-*.test.mjs test/tsconfig.test.mjs test/js-*.test.mjs test/module-format.test.mjs test/log-override.test.mjs test/jsx.test.mjs test/numbers-more.test.mjs test/unicode.test.mjs`. Run `npm test` for the project suite. Use the [isolated upstream runner](../test/upstream/README.md) for the separate esbuild compatibility check.

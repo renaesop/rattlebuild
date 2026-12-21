@@ -69,3 +69,22 @@ test('ECMA-262 optional chains cannot directly tag templates',()=>{
   invalid('a?.b`x`','a?.b.c`y`','a?.()`x`')
   value('const a={b:()=>1};return (a?.b)`x`',1)
 })
+
+test('ECMA-262 constructors must finish before an optional chain starts',()=>{
+  const message='Cannot use an unparenthesized optional chain inside the target of "new"'
+  for(const source of ['new F?.slot','new F?.[key]','new F?.(value)','new F.slot?.()','new (F?.slot)?.x','new new F()?.x']){
+    assert.throws(()=>new Function(source),SyntaxError)
+    for(const minify of [false,true])assert.throws(()=>transformSync(source,{minify}),error=>{
+      assert.equal(error.errors[0].text,message)
+      assert.equal(error.errors[0].location.column,source.lastIndexOf('?.'))
+      assert.equal(error.errors[0].location.length,2)
+      return true
+    })
+  }
+  value('const o={C:class{constructor(v){this.x=v}}};return new (o?.C)(42).x',42)
+  value('class F {x=7};return new F()?.x',7)
+  value('const obj={k:"C"}, ns={C:class{}};return new ns[obj?.k]() instanceof ns.C',true)
+  value('class F{constructor(){return class{get x(){return 42}}}};return new new F()()?.x',42)
+  assert.throws(()=>transformSync('new F<T>?.(a)',{loader:'ts'}),{message})
+  assert.equal(transformSync('new F<Thing>()?.x',{loader:'ts'}).code,'new F()?.x;\n')
+})

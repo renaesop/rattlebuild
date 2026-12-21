@@ -489,7 +489,7 @@ impl<'a> Parser<'a> {
         }
         let mut r = crate::types::Reader::new(self.src,self.tokens,self.pos+ahead);
         if r.parameters().is_err() || r.text(0) != "(" { return false; }
-        r.definite_arrow() || self.arrow_at(r.end().pos - self.pos)
+        r.definite_arrow() || self.arrow_at(r.end().pos - self.pos,false)
     }
 
     fn ty(&mut self) -> Check {
@@ -2623,9 +2623,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn arrow(&self) -> bool { self.arrow_at(0) }
-
-    fn arrow_at(&self, offset: usize) -> bool {
+    fn arrow_at(&self, offset: usize, before_colon: bool) -> bool {
         let mut depth = 0;
         let mut i = offset;
         loop {
@@ -2642,7 +2640,7 @@ impl<'a> Parser<'a> {
                         // After '?' the colon can belong to the enclosing
                         // conditional. A typed arrow in the consequent must
                         // leave a second separator outside its own body.
-                        if self.pos==0 || token_text(self.src,self.tokens,self.pos-1)!="?" {return true;}
+                        if !before_colon {return true;}
                         let mut at=r.end().pos;
                         let mut groups=0;
                         let mut questions=0;
@@ -2655,6 +2653,15 @@ impl<'a> Parser<'a> {
                                     groups-=1;
                                 }
                                 ";" | "," if groups==0 => break,
+                                "<" | "<<" if groups==0 => {
+                                    // A comma in a type argument list does
+                                    // not end the enclosing concise body.
+                                    let mut args=crate::types::Reader::new(self.src,self.tokens,at);
+                                    if args.arguments(true).is_ok() && args.can_follow_arguments() {
+                                        at=args.end().pos;
+                                        continue;
+                                    }
+                                }
                                 "?" if groups==0 => questions+=1,
                                 ":" if groups==0 => {
                                     if questions==0 {return true;}
@@ -2673,7 +2680,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn arrow_body(&mut self, start: usize, min: u8, allow_in: bool) -> Check {
+    fn arrow_body(&mut self, start: usize, min: u8, allow_in: bool, before_colon: bool) -> Check {
         // ArrowFunction is an AssignmentExpression, not a PrimaryExpression.
         if min > 1 { return Err("Unexpected \"=>\""); }
         if self.text(0) == "=>" && self.tokens[self.pos].newline { return Err("Unexpected newline before \"=>\""); }
@@ -2691,7 +2698,7 @@ impl<'a> Parser<'a> {
         if self.text(0) != "{" {
             let saved=self.begin_body(start,async_arrow,false);
             self.declarations.enter(start,true);
-            self.expr_in(1,allow_in)?;
+            self.expr_context(1,allow_in,before_colon)?;
             self.declarations.leave();
             self.requests.leave(self.pos);
             self.restore_body(saved);
@@ -2786,6 +2793,10 @@ impl<'a> Parser<'a> {
     }
 
     fn expr_in(&mut self, min: u8, allow_in: bool) -> Check {
+        self.expr_context(min,allow_in,false)
+    }
+
+    fn expr_context(&mut self, min: u8, allow_in: bool, before_colon: bool) -> Check {
         self.enter()?;
         let start = self.pos;
         let first = self.text(0);
@@ -2842,17 +2853,17 @@ impl<'a> Parser<'a> {
             self.generics()?;
             self.tokens[self.pos].pad = true;
             self.arrow_parameters(true)?;
-            self.arrow_body(start,min,allow_in)?;
+            self.arrow_body(start,min,allow_in,before_colon)?;
             self.tokens[start].function_end = self.pos;
         } else if async_token && self.ts_options & 268435456 != 0 && self.text(1)=="<" &&
             self.text(2)=="const" && !self.tokens[self.pos+1].newline {
             return self.error_at(self.pos+2,"Unexpected \"const\"");
         } else if async_token && self.text(1) == "(" && !self.tokens[self.pos+1].newline {
             self.pos += 1;
-            if self.arrow() && !(start > 0 && token_text(self.src,self.tokens,start-1) == "new") {
+            if self.arrow_at(0,before_colon) && !(start > 0 && token_text(self.src,self.tokens,start-1) == "new") {
                 self.tokens[self.pos].pad = true;
                 self.arrow_parameters(true)?;
-                self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
+                self.arrow_body(start,min,allow_in,before_colon)?; self.tokens[start].function_end = self.pos;
             } else {
                 let open=self.pos;
                 self.pos += 1;
@@ -2870,21 +2881,21 @@ impl<'a> Parser<'a> {
             }
             self.tokens[self.pos+1].single_param = true;
             self.pos += 2;
-            self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
+            self.arrow_body(start,min,allow_in,before_colon)?; self.tokens[start].function_end = self.pos;
         } else if self.ts && first == "<" {
             if self.generic_arrow(0) {
                 self.generics()?;
                 self.arrow_parameters(false)?;
-                self.arrow_body(start,min,allow_in)?;
+                self.arrow_body(start,min,allow_in,before_colon)?;
                 self.tokens[start].function_end = self.pos;
             } else {
                 self.type_arguments()?;
-                let operand = if self.text(0) == "(" && self.arrow() { min } else { 14 };
+                let operand = if self.text(0) == "(" && self.arrow_at(0,before_colon) { min } else { 14 };
                 self.expr_in(operand,allow_in)?;
             }
-        } else if min == 1 && first == "(" && self.arrow() {
+        } else if min == 1 && first == "(" && self.arrow_at(0,before_colon) {
             self.arrow_parameters(false)?;
-            self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
+            self.arrow_body(start,min,allow_in,before_colon)?; self.tokens[start].function_end = self.pos;
         } else if self.eat("(") {
             self.expr(1)?;
             let group = self.text(0) != ",";
@@ -3036,7 +3047,7 @@ impl<'a> Parser<'a> {
             if min == 1 && self.text(0) == "=>" {
                 if !matches!(target,Target::Simple) { return Err("Invalid binding pattern"); }
                 self.tokens[start].single_param = true;
-                self.arrow_body(start,min,allow_in)?;
+                self.arrow_body(start,min,allow_in,before_colon)?;
                 self.tokens[start].function_end = self.pos;
                 target = Target::Invalid;
             }
@@ -3059,7 +3070,30 @@ impl<'a> Parser<'a> {
                 else { self.member_name(start)?; }
                 if !chain { target = Target::Simple; }
             } else if !updated && self.eat("?.") {
-                if !chain { first_chain = suffix; }
+                if !chain {
+                    // NewExpression excludes OptionalExpression. Each
+                    // argument list at this level completes one pending
+                    // constructor. Calls inside keys and groups have a
+                    // different left edge.
+                    let mut outer=start;
+                    while outer>0 && self.tokens[outer-1].unary && token_text(self.src,self.tokens,outer-1)=="new" {
+                        outer-=1;
+                    }
+                    if outer<start {
+                        let mut pending=start-outer;
+                        for j in start+1..suffix {
+                            if self.tokens[j].left==start && self.tokens[j].right>j &&
+                                token_text(self.src,self.tokens,j)=="(" {
+                                pending-=1;
+                                if pending==0 {break;}
+                            }
+                        }
+                        if pending!=0 {
+                            return self.error_at(suffix,"Cannot use an unparenthesized optional chain inside the target of \"new\"");
+                        }
+                    }
+                    first_chain = suffix;
+                }
                 chain = true;
                 target = Target::Invalid;
                 if self.ts && matches!(self.text(0), "<" | "<<") {
@@ -3130,14 +3164,18 @@ impl<'a> Parser<'a> {
                 let mid = self.pos;
                 self.pos += 1;
                 if op == "?" {
-                    self.expr(1)?;
+                    // The true arm requires a colon. In a nested test
+                    // the false arm can still precede the outer colon.
+                    // A call or a group starts a fresh expression context.
+                    self.expr_context(1,true,true)?;
                     self.need(":")?;
                     self.tokens[self.pos-1].pad = true;
-                    self.expr_in(1,allow_in)?;
+                    self.expr_context(1,allow_in,before_colon)?;
                 } else {
                     let right = rank == 1 || op == "**";
                     // Coalescing consumes BitwiseORExpression on its right.
-                    self.expr_in(if op == "??" { 5 } else if right { rank } else { rank + 1 },allow_in)?;
+                    self.expr_context(if op == "??" { 5 } else if right { rank } else { rank + 1 },
+                        allow_in,rank==1 && before_colon)?;
                     if op == "+" {
                         string_tail = self.fold.add(self.src,self.tokens,start,mid,self.pos,string_tail);
                     } else {
