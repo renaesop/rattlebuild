@@ -2,7 +2,7 @@
 
 [在线试用](https://renaesop.github.io/rattlebuild/) · [英文文档](README.md) · [发布文件](https://github.com/renaesop/rattlebuild/releases)
 
-用 Rattle 实现的轻量级 JavaScript 和 TypeScript 转换器，可在浏览器和 Node.js 中运行。词法分析、语法解析、类型擦除、JSX 转换、Tree Shaking、源码映射和代码输出都在 Wasm 中完成。JavaScript 负责加载模块和连接内存中的文件。
+用 Rattle 实现的轻量级 JavaScript 和 TypeScript 转换器，可在浏览器和 Node.js 中运行。词法分析、语法解析、类型擦除、JSX 转换、Tree Shaking、源码映射和代码输出都在 Wasm 中完成。JavaScript 负责加载 Wasm、连接模块、调用插件和读写文件。
 
 ## 试用
 
@@ -24,6 +24,34 @@ const { code } = await transform('const n: number = 42;', {
 console.log(code) // const n=42;
 ```
 
+## 用插件加载虚拟模块
+
+在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **Virtual plugin**。同一份插件也可以在 Node.js 中使用。
+
+```js
+import { build } from './index.mjs'
+
+const result = await build({
+  files: {},
+  stdin: { contents: 'import { factor } from "virtual:settings"; export const answer = 21 * factor' },
+  plugins: [{
+    name: 'settings',
+    setup(build) {
+      build.onResolve({ filter: /^virtual:settings$/ }, () => ({ path: 'settings', namespace: 'virtual' }))
+      build.onLoad({ filter: /^settings$/, namespace: 'virtual' }, () => ({
+        loader: 'ts', contents: 'export const factor: number = 2',
+      }))
+    },
+  }],
+  bundle: true, format: 'esm', write: false,
+})
+console.log(result.outputFiles[0].text)
+```
+
+异步构建支持 `onStart`、`onResolve`、`onLoad`、`onEnd`、`onDispose` 和 `build.resolve`。用 `context(options)` 创建上下文后，可调用 `rebuild()`、`cancel()`、`watch()` 和 `dispose()`。同时发起的重建共享一次构建。取消后，请等待 `cancel()` 完成再重建。成功构建会在 `onEnd` 前写盘。监听采用轮询方式，使用完请在 `finally` 中调用 `await ctx.dispose()`。
+
+在 Node.js 中，未提供 `files` 或 `readFile` 的文件入口可以读取磁盘上的绝对路径和工作目录以外的依赖。为这些构建指定 `outfile` 或 `outdir` 时默认写盘。设置 `write: false` 可在内存中取得输出。使用 `files: {}` 可将内置文件解析限制在虚拟文件中。插件本身以宿主权限执行，请只使用可信插件。命令行仍保留独立的工作目录限制。
+
 ## 支持范围
 
 [解析器规范对照表](docs/parser-specs.md)列出 ECMA-262 与 W3C CSS 规范的具体条款、对应的 Rattle 源码及回归测试。
@@ -37,7 +65,8 @@ console.log(code) // const n=42;
 - 支持在现代运行时保留 `using` 和 `await using` 的资源释放语义。暂不向旧版 JavaScript 降级，打包时仍不支持顶层异步模块。
 - JS 和 TS 转换可用 `charset: "ascii"` 转义标识符和字符串。带标签模板的原始文本中可能保留 `</script>`，在 HTML 中请使用独立脚本文件。
 - CSS 支持 `@scope`、嵌套规则、关键帧、自定义属性、媒体查询、数学表达式和 URL。语法压缩会化简部分 `calc()`，保留依赖变量、取值范围或单位换算的表达式。使用 `charset: "ascii"` 转义非 ASCII 字符，使用 `preserveFormatting: true` 保留原文。文件结束时遇到未闭合的块或函数会保留内容并警告，未闭合的注释会抛出语法错误，可从 `partialCode` 查看已恢复的 CSS。部分括号不匹配仍会中断转换。
-- `build` 接收标准输入或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，部分导入及 ESM 打包导出仍是初始值快照。
+- `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，部分导入及 ESM 打包导出仍是初始值快照。
+- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。CSS 和 JSX 打包映射、完整的 CSS Modules 组合、包导出规则、拆包和开发服务器仍待实现。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
 - 单文件转换支持 `format: 'cjs'` 和 `format: 'iife'`，外部静态依赖使用运行时 `require`。IIFE 的 `globalName` 可使用标识符及字面属性路径。支持 `keepNames` 保留部分函数与类的推断名称。格式转换暂时不保留源码位置。
 - `transform` 和 `build` 的 `logOverride` 可关闭指定警告或把它提升为错误。例如 `logOverride: { 'css-syntax-error': 'error' }` 会保留 CSS 的位置和备注。语法错误仍会中断编译。
 - `minifySyntax: true` 可简化部分常量表达式、条件分支、返回语句和 CSS 属性值。例如 `if (ready) run(6 * 7);` 会生成 `ready && run(42);`。在示例页选择 **Conditional calls** 或 **Style sheet** 可以单独切换语法简化和紧凑排版。
@@ -53,14 +82,14 @@ node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js
 node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"compilerOptions":{"useDefineForClassFields":false}}'
 ```
 
-每个源文件上限 256 KiB。标识符采用 Unicode 17.0 字符表，部分转义关键字和模块名尚不支持。当前导出是快照，尚未支持循环依赖、实时绑定、完整的语法降级、插件或全部 esbuild 选项。部分语法可能报错或产生语义差异，请勿将编译器用于验证不受信任的输入。
+每个源文件上限 256 KiB。标识符采用 Unicode 17.0 字符表，部分转义关键字和模块名尚不支持。当前导出是快照，通用循环依赖、实时绑定、语法降级、插件行为及 esbuild 选项尚未完全兼容。部分语法可能报错或产生语义差异，请勿将编译器用于验证不受信任的输入。
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.6 的 Wasm 为 696,567 字节，gzip 后为 275,207 字节。加上单独压缩的 JavaScript 接口共 287,056 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.7 的 Wasm 为 725,878 字节，gzip 后为 286,335 字节。加上单独压缩的 JavaScript 接口共 317,164 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev6-linux-test-run)中 9,136 项通过，3,332 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对，报告缺失的用例和新增回归。在两者清零前，严格检查保持失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev7-linux-test-run)中 9,279 项通过，3,189 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对，报告缺失的用例和新增回归。在两者清零前，严格检查保持失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

@@ -105,7 +105,7 @@ fn scan<'a>(src: &'a str, log: &mut Log) -> ResultOf<Vec<Token<'a>>> {
                 else if b[i] == 92 { i = escape(b, i); }
                 else { break; }
             }
-            if at(b, i) == b'(' && src[start..i].eq_ignore_ascii_case("url") {
+            if at(b, i) == b'(' && url_name(&src[start..i]) {
                 let mut j = i + 1;
                 while whitespace(at(b, j)) { j += 1; }
                 // Quoted URLs with additional modifiers are functions.
@@ -192,8 +192,12 @@ pub fn string(raw: &str) -> bool {
     raw.len() > 1 && starts_string(raw) && closed(raw, raw.as_bytes()[0])
 }
 
+fn url_name(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("url") || (raw.contains('\\') && decode(raw).eq_ignore_ascii_case("url"))
+}
+
 fn url(raw: &str) -> bool {
-    raw.len() >= 4 && raw.as_bytes()[..4].eq_ignore_ascii_case(b"url(")
+    if let Some((name,_)) = raw.split_once('(') { url_name(name) } else { false }
 }
 
 fn closed(raw: &str, delimiter: u8) -> bool {
@@ -205,7 +209,8 @@ fn closed(raw: &str, delimiter: u8) -> bool {
 
 fn url_value(raw: &str) -> String {
     let end = if closed(raw, b')') { raw.len()-1 } else { raw.len() };
-    let body = raw[4..end].trim_start_matches(|c: char| c.is_ascii() && whitespace(c as u8));
+    let start = raw.find('(').unwrap() + 1;
+    let body = raw[start..end].trim_start_matches(|c: char| c.is_ascii() && whitespace(c as u8));
     if starts_string(body) {
         let end = body.trim_end().len();
         return decode(&body[1..end - 1]);
@@ -217,6 +222,180 @@ fn url_value(raw: &str) -> String {
         else { i += 1; }
     }
     decode(&body[..i])
+}
+
+// CSS Syntax §4.3.4 / §4.3.6. A quoted URL is a function whose argument
+// is a string. It may still have separate tokens when a comment follows
+// the string. Do not treat whitespace between the name and '(' as a call.
+fn request_path(t: &[Token], i: usize, end: usize, allow_string: bool) -> Option<(String,usize)> {
+    if i >= end || t[i].bad_url { return None; }
+    let raw = t[i].raw;
+    if allow_string && string(raw) { return Some((decode(&raw[1..raw.len()-1]), i+1)); }
+    if url(raw) && closed(raw,b')') { return Some((url_value(raw), i+1)); }
+    if i+3 < end && t[i+1].raw == "(" && !t[i+1].space && !t[i+1].comment &&
+        t[i+1].pair == i+3 && !synthetic(t,i+3) && url_name(raw) && string(t[i+2].raw) {
+        let text = t[i+2].raw;
+        return Some((decode(&text[1..text.len()-1]), i+4));
+    }
+    None
+}
+
+fn token_end(t: &[Token], next: usize) -> usize {
+    let last = t[next-1];
+    if synthetic(t,next-1) { last.offset } else { last.offset+last.raw.len() }
+}
+
+fn request_record(out: &mut String, kind: &str, path: &str, start: usize, end: usize) {
+    out.push_str("{\"path\":");
+    crate::data::quote(path,out);
+    out.push_str(",\"kind\":");
+    crate::data::quote(kind,out);
+    out.push_str(",\"start\":");
+    out.push_str(&start.to_string());
+    out.push_str(",\"end\":");
+    out.push_str(&end.to_string());
+}
+
+// CSS Cascade §2.1. Preserve raw CSS for re-emission, including escapes
+// in layer names, grouping in feature queries, and media query lists.
+fn import_conditions(src: &str, t: &[Token], mut i: usize, end: usize, out: &mut String) {
+    if i >= end { return; }
+    let stop = token_end(t,end);
+    out.push_str(",\"conditions\":");
+    crate::data::quote(&src[t[i].offset..stop],out);
+    for name in ["layer","supports"] {
+        if i >= end || !decode(t[i].raw).eq_ignore_ascii_case(name) { continue; }
+        let call = i+1 < end && t[i+1].raw == "(" && !t[i+1].space && !t[i+1].comment;
+        if !call && name == "supports" { break; }
+        out.push_str(if name == "layer" { ",\"layer\":" } else { ",\"supports\":" });
+        if call {
+            let close = t[i+1].pair;
+            let inner = &src[t[i+1].offset+1..t[close].offset];
+            crate::data::quote(inner.trim_matches(|c:char| c.is_ascii() && whitespace(c as u8)),out);
+            i = close+1;
+        } else { out.push_str("\"\""); i += 1; }
+    }
+    if i < end {
+        out.push_str(",\"media\":");
+        crate::data::quote(&src[t[i].offset..stop],out);
+    }
+}
+
+fn value_requests(t: &[Token], mut i: usize, end: usize, out: &mut String) {
+    while i < end {
+        if let Some((path,next)) = request_path(t,i,end,false) {
+            request_record(out,"url-token",&path,t[i].offset,token_end(t,next));
+            out.push_str("}\n");
+            i = next;
+        } else { i += 1; }
+    }
+}
+
+fn composition(t: &[Token], begin: usize, mut end: usize) -> Option<String> {
+    if end >= begin+2 && t[end-2].raw == "!" && decode(t[end-1].raw).eq_ignore_ascii_case("important") {
+        end -= 2;
+    }
+    let mut i = begin;
+    while i < end && ident_token(t[i].raw) && !url(t[i].raw) {
+        if i > begin && decode(t[i].raw).eq_ignore_ascii_case("from") {
+            if let Some((path,next)) = request_path(t,i+1,end,true) {
+                if next == end { return Some(path); }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModuleScope { Plain, Rules, Class, Other }
+
+// CSS Modules composition is only meaningful for a list of single-class
+// selectors. An intervening style selector makes nested classes ineligible.
+fn module_scope(t: &[Token], mut i: usize, end: usize, parent: ModuleScope, rule: &str) -> ModuleScope {
+    if parent == ModuleScope::Plain { return parent; }
+    if !rule.is_empty() {
+        return if parent == ModuleScope::Rules && !keyframes(rule) { parent } else { ModuleScope::Other };
+    }
+    if parent == ModuleScope::Class && end == i+1 && t[i].raw == "&" { return parent; }
+    while i < end {
+        let mut close = end;
+        if t[i].raw == ":" && i+1 < end && !t[i+1].space && matches!(t[i+1].raw,"local"|"global") {
+            i += 2;
+            if parent == ModuleScope::Class && i == end { return parent; }
+            if i < end && t[i].raw == "(" && !t[i].space && !t[i].comment {
+                close = t[i].pair;
+                i += 1;
+            }
+        }
+        if parent != ModuleScope::Rules || i+1 >= close || t[i].raw != "." || t[i+1].space ||
+            !ident_token(t[i+1].raw) || url(t[i+1].raw) { return ModuleScope::Other; }
+        i += 2;
+        if close < end {
+            if i != close { return ModuleScope::Other; }
+            i += 1;
+        }
+        if i == end { return ModuleScope::Class; }
+        if t[i].raw != "," { return ModuleScope::Other; }
+        i += 1;
+    }
+    ModuleScope::Other
+}
+
+// Walk rules and declarations separately. URLs in selectors, at-rule
+// preludes and import conditions do not initiate asset loads.
+fn rule_requests(src: &str, t: &[Token], mut begin: usize, end: usize, root: bool, scope: ModuleScope, out: &mut String) {
+    let mut imports_allowed = root;
+    let mut seen_import = false;
+    while begin < end {
+        let first = t[begin].raw;
+        if first == ";" || first.starts_with("/*") { begin += 1; continue; }
+        let declaration = !root && begin+1 < end && t[begin+1].raw == ":" && ident_token(first);
+        let custom = declaration && custom_property(first);
+        let mut i = begin;
+        while i < end && t[i].raw != ";" && (custom || t[i].raw != "{") { i = t[i].pair+1; }
+        let block = i < end && t[i].raw == "{";
+        let next = if i < end { t[i].pair+1 } else { end };
+        let name = if first.starts_with('@') { decode(first).to_ascii_lowercase() } else { String::new() };
+        if name == "@import" {
+            seen_import = true;
+            if imports_allowed && !block {
+                if let Some((path,after)) = request_path(t,begin+1,i,true) {
+                    request_record(out,"import-rule",&path,t[begin].offset,token_end(t,next));
+                    import_conditions(src,t,after,i,out);
+                    out.push_str("}\n");
+                }
+            }
+        } else {
+            if name != "@charset" && (name != "@layer" || block || seen_import) { imports_allowed = false; }
+            if block {
+                if !name.is_empty() && !known_rule(&name) { value_requests(t,i+1,next-1,out); }
+                else {
+                    let inner = module_scope(t,begin,i,scope,&name);
+                    rule_requests(src,t,i+1,next-1,false,inner,out);
+                }
+            } else if declaration {
+                if scope == ModuleScope::Class && decode(first).eq_ignore_ascii_case("composes") {
+                    if let Some(path) = composition(t,begin+2,i) {
+                        request_record(out,"composes-from",&path,t[begin].offset,token_end(t,next));
+                        out.push_str("}\n");
+                    } else { value_requests(t,begin+2,i,out); }
+                } else { value_requests(t,begin+2,i,out); }
+            }
+        }
+        begin = next;
+    }
+}
+
+pub fn requests(source: &str, local: bool) -> Result<String,&'static str> {
+    let mut log = Log::new();
+    let bom = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut t = scan(&source[bom..],&mut log)?;
+    if bom != 0 { for token in &mut t { token.offset += bom; } }
+    let mut out = String::new();
+    let scope = if local { ModuleScope::Rules } else { ModuleScope::Plain };
+    rule_requests(source,&t,0,t.len()-1,true,scope,&mut out);
+    Ok(out)
 }
 
 fn combinator(s: &str) -> bool { matches!(s, ">" | "+" | "~") }

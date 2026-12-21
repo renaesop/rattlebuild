@@ -30,22 +30,46 @@ export function loadGroups(dir, file, names, marker = 'main().catch(', isolated)
     ? {...console,error:() => {}} : console)
 }
 
-// The upstream CLI runner imports generated code. A rejected promise
-// can outlive its test. Require a positive result AND a clean process
-// exit so a late exception cannot abort the suite or count as a pass.
+// The pinned JS runner's main() normally installs its own watchdog. Calls
+// that can keep a watcher, a nested process or an independent promise alive
+// need an external deadline. Selection changes only where a test runs.
+export function needsIsolation(fn) {
+  return /\.context\s*\(|\bnew\s+Promise\b|\bchild_process\b/.test(Function.prototype.toString.call(fn))
+}
+
+export function runJSIsolated(dir,file,group,name,timeout=file==='plugin-tests'?300000:180000) {
+  return runChild(fileURLToPath(import.meta.url),dir,['--js',file,group,name],timeout,true)
+}
+
+// A rejected promise can outlive its test. Require a positive result AND
+// a clean process exit so a late exception cannot count as a pass.
 export function runIsolated(script,dir,index,timeout=125000) {
+  return runChild(script,dir,[String(index)],timeout,false)
+}
+
+function runChild(script,dir,args,timeout,js) {
   return new Promise((resolve,reject)=>{
-    const child = fork(script,[String(index)],{
-      cwd:dir,execArgv:[],stdio:['ignore','ignore','ignore','ipc']
+    // A watch test can launch another Node process. On POSIX give the test
+    // its own process group so a timed-out grandchild is not left running.
+    const grouped = js && process.platform !== 'win32'
+    const child = fork(script,args,{
+      cwd:dir,execArgv:[],stdio:['ignore','ignore','ignore','ipc'],detached:grouped
     })
-    let received = 0, passed = false, timedOut = false
+    let received = 0, result, timedOut = false
+    function stop() {
+      if (grouped && child.pid) {
+        try { process.kill(-child.pid,'SIGKILL'); return }
+        catch (error) { if (error.code !== 'ESRCH') reject(error) }
+      }
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
     const timer = setTimeout(()=>{
       timedOut = true
-      child.kill('SIGKILL')
+      stop()
     },timeout)
     child.on('message',value=>{
       received++
-      passed = value === true
+      result = value
     })
     child.once('error',error=>{
       clearTimeout(timer)
@@ -53,16 +77,46 @@ export function runIsolated(script,dir,index,timeout=125000) {
     })
     child.once('close',(code,signal)=>{
       clearTimeout(timer)
-      resolve(!timedOut && code === 0 && !signal && received === 1 && passed)
+      if (grouped) stop()
+      const clean = !timedOut && code === 0 && !signal && received === 1
+      if (!js) return resolve(clean && result === true)
+      if (clean && result === 'complete') return resolve()
+      if (timedOut || result === 'timeout') reject(new Error('Upstream JS test timed out'))
+      else if (received !== 1) reject(new Error(received ? 'Duplicate upstream JS result' : 'Upstream JS test exited without a result'))
+      else if (result === 'assertion') reject(new Error('Upstream JS assertion failed'))
+      else if (result === 'exception') reject(new Error('Upstream JS test threw or rejected'))
+      else reject(new Error('Upstream JS test exited abnormally'))
     })
   })
 }
 
 if (process.send && process.argv[1] === fileURLToPath(import.meta.url)) {
   const dir = process.cwd()
-  const index = Number(process.argv[2])
-  assert.ok(Number.isSafeInteger(index) && index >= 0)
-  const folder = join(dir,'scripts','.isolated-' + index)
-  const {tests} = loadGroups(dir,'end-to-end-tests',['tests'],'main()',folder)
-  process.send(await tests[index]() === true)
+  if (process.argv[2] === '--js') {
+    const [file,group,name] = process.argv.slice(3)
+    assert.ok(file === 'js-api-tests' || file === 'plugin-tests')
+    assert.match(group,/^[a-zA-Z_$][\w$]*$/)
+    assert.match(name,/^[a-zA-Z_$][\w$]*$/)
+    const tests = loadGroups(dir,file,[group])[group]
+    assert.ok(Object.hasOwn(tests,name))
+    const api = {...await import('../index.mjs'),ESBUILD_PACKAGE_PATH:join(root,'index.mjs')}
+    const testDir = join(dir,'scripts','.'+file,name)
+    const fn = tests[name]
+    try {
+      await fn({esbuild:api,testDir})
+      process.send('complete')
+    } catch (error) {
+      // Do not send local paths, source text or object details to the parent.
+      // A failed test may leave an active server behind. Exit after IPC flush.
+      const category = error?.code === 'ERR_ASSERTION' ? 'assertion'
+        : /^Timeout after /.test(error?.message) ? 'timeout' : 'exception'
+      process.send(category,()=>process.exit(1))
+    }
+  } else {
+    const index = Number(process.argv[2])
+    assert.ok(Number.isSafeInteger(index) && index >= 0)
+    const folder = join(dir,'scripts','.isolated-' + index)
+    const {tests} = loadGroups(dir,'end-to-end-tests',['tests'],'main()',folder)
+    process.send(await tests[index]() === true)
+  }
 }

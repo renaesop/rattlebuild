@@ -9,6 +9,8 @@ mod jsx;
 mod jsx_runtime;
 mod entities;
 mod parser;
+mod requests;
+mod type_warnings;
 mod lower;
 mod lower_class;
 mod lower_async;
@@ -39,12 +41,14 @@ mod module_format;
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
     if flags == 121 { return global_name::emit(source,features); }
+    if flags == 122 || flags == 123 { return css::requests(source,flags == 123); }
     let format = features & 3145728;
     let records = bundle || format != 0;
     let keep_names = features & 524288 != 0 || format != 0;
     // alwaysStrict applies to JS as well. TS field and import policies
     // only affect TS/TSX, including mixed-language module graphs.
-    let ts_options = features & (if flags & 1 != 0 { 62914560 } else { 33554432 });
+    // The high bit selects structured import records for plugin graphs.
+    let ts_options = features & (67108864 | if flags & 1 != 0 { 62914560 } else { 33554432 });
     let features = (features & 524287) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
     if flags == 58 { return lexer::first(source); }
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
@@ -164,7 +168,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             }
         }
     }
+    let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none();
+    let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
     let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options)?;
+    if original_positions && normalized.is_empty() {
+        type_warnings::check(source,&tokens,&mut jsx.log.records);
+    }
     if records && keep_names {
         // Anonymous default exports acquire the name "default" before
         // class static evaluation. Avoid the temporary binding's name.

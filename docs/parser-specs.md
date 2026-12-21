@@ -31,6 +31,12 @@ Known gaps include binding checks in nested patterns, strict mode, script versus
 
 [NamedEvaluation](https://tc39.es/ecma262/multipage/syntax-directed-operations.html#sec-runtime-semantics-namedevaluation) assigns an inferred function or class name before static initialization. [Module format tests](../test/module-format.test.mjs) check anonymous default exports, destructuring defaults, member assignment and live CommonJS getters. The [string exotic object rules](https://tc39.es/ecma262/multipage/ordinary-and-exotic-objects-behaviours.html#sec-stringgetownproperty) define index reads in UTF-16 code units. [Expression tests](../test/js-expressions-more.test.mjs) check surrogate pairs and ensure assignments and deletes remain references.
 
+### Module resolution and diagnostics
+
+[ModuleRequests](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-static-semantics-modulerequests) and [EvaluateImportCall](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-evaluateimportcall) guide attribute decoding and evaluation order. [BlockDeclarationInstantiation](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-blockdeclarationinstantiation) guides lexical shadowing. [Native request tracking](../src/requests.rt) distinguishes syntax from a locally bound CommonJS `require`. Literal calls are linked at build time and executed only at their original call site. [Request tests](../test/module-requests.test.mjs) also cover [import.meta](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-import-meta), supported in ESM output.
+
+The [plugin API](https://esbuild.github.io/plugins/) defines the resolution kinds and callback lifecycle. [Hook tests](../test/plugin-hooks.test.mjs) and [project tests](../test/project.test.mjs) exercise opaque plugin data, cancellation, watch recovery, output replacement and source maps. [Semicolon diagnostics](../test/js-syntax-location.test.mjs) use original UTF-8 byte offsets. [Typeof checks](../src/type_warnings.rt) follow the [typeof operator](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-typeof-operator) for possible strings and allow the legacy host result `unknown`.
+
 ## JavaScript target lowering
 
 The API converts [target](https://esbuild.github.io/api/#target) and [supported](https://esbuild.github.io/api/#supported) settings into a feature mask. Thresholds for supported transforms follow the pinned [esbuild compatibility data](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/compat/js_table.go). The compiler parses the emitted JavaScript after type erasure, JSX transformation and import processing. A pass that changes the source invalidates the old token ranges. The next pass uses a new parse, including a final validation before printing.
@@ -46,6 +52,8 @@ The API converts [target](https://esbuild.github.io/api/#target) and [supported]
 The compatibility runner preserves upstream expected output verbatim. A helper implementation that evaluates correctly can still fail an exact output comparison. Runtime tests use separate hand-written inputs with literal expected values.
 
 ## CSS
+
+[CSS request tests](../test/plugin-css.test.mjs) cover quoted and unquoted [URL tokens](https://www.w3.org/TR/css-syntax-3/#consume-a-url-token), escapes and the separate [CSS Modules composition convention](https://github.com/css-modules/css-modules/blob/master/docs/composition.md). [Stylesheet build tests](../test/css-build.test.mjs) check how [conditional imports](https://www.w3.org/TR/css-cascade-5/#at-import) combine media, feature queries and layer ordering. The parser reports UTF-8 byte ranges. The host rewrites only those ranges, rejects internal composition it cannot preserve and hoists external imports.
 
 | Module | What to check | Implementation |
 | --- | --- | --- |

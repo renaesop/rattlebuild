@@ -2,7 +2,7 @@
 // installForTests/buildBinary entry points would otherwise build esbuild.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { loadGroups,runIsolated } from './upstream-child.mjs'
+import { loadGroups,needsIsolation,runJSIsolated,runIsolated } from './upstream-child.mjs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -52,7 +52,8 @@ async function runJS() {
         const testDir = join(dir, 'scripts', '.' + file, name)
         mkdirSync(testDir, {recursive:true})
         try {
-          await fn({esbuild:api, testDir})
+          if (needsIsolation(fn)) await runJSIsolated(dir,file,group,name)
+          else await fn({esbuild:api, testDir})
           record(group,id)
         } catch (error) {
           record(group,id,String(error))

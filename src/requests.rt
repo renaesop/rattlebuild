@@ -1,0 +1,317 @@
+// ModuleRequests, EvaluateImportCall, and host CommonJS references. The
+// line protocol is JSON even for escaped newlines and lone UTF-16 surrogates.
+use crate::lexer::Token;
+
+type Check = Result<(), &'static str>;
+
+struct Scope {
+    start: usize,
+    end: usize,
+    parent: usize,
+    var: usize,
+    mask: u8,
+}
+
+// Keep the parser's scopes in source order. Resolve only once all names
+// are known: later declarations shadow earlier uses, including a var in
+// an inner block. Parameter defaults precede the body var environment.
+pub struct Graph {
+    pub active: bool,
+    scopes: Vec<Scope>,
+    current: usize,
+}
+
+impl Graph {
+    pub fn new(active: bool) -> Self {
+        let mut g = Self { active, scopes: Vec::new(), current: 0 };
+        g.enter(0, true);
+        g
+    }
+
+    pub fn enter(&mut self, start: usize, function: bool) {
+        if !self.active {
+            return;
+        }
+        let index = self.scopes.len();
+        let var = if function { index } else { self.scopes[self.current].var };
+        self.scopes.push(Scope { start, end: 0, parent: self.current, var, mask: 0 });
+        self.current = index;
+    }
+
+    pub fn leave(&mut self, end: usize) {
+        if !self.active {
+            return;
+        }
+        self.scopes[self.current].end = end;
+        self.current = self.scopes[self.current].parent;
+    }
+
+    pub fn bind(&mut self, name: &str, hoist: bool) {
+        if !self.active {
+            return;
+        }
+        let bit = match name {
+            "require" => 1,
+            "module" => 2,
+            "exports" => 4,
+            _ => return,
+        };
+        let index = if hoist { self.scopes[self.current].var } else { self.current };
+        self.scopes[index].mask |= bit;
+    }
+
+    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>) -> Check {
+        if !self.active {
+            return Ok(());
+        }
+        self.leave(t.len());
+        let mut occupied = Vec::new();
+        for token in t.iter() {
+            let name = &src[token.start..token.end];
+            if name.starts_with("__rb_request") {
+                occupied.push(name);
+            }
+        }
+        occupied.sort_unstable();
+        let mut serial = 0usize;
+        let mut next = 0;
+        let mut shadow = [0usize; 3];
+        let mut common = false;
+        for i in 0..t.len() - 1 {
+            while next < self.scopes.len() && self.scopes[next].start <= i {
+                let scope = &self.scopes[next];
+                for j in 0..3 {
+                    if scope.mask & (1 << j) != 0 && scope.end > shadow[j] {
+                        shadow[j] = scope.end;
+                    }
+                }
+                next += 1;
+            }
+            if t[i].hidden || !t[i].atom {
+                continue;
+            }
+            let name = raw(src, t, i);
+            if (name == "exports" && i >= shadow[2])
+                || (name == "module"
+                    && i >= shadow[1]
+                    && ((matches!(raw(src, t, i + 1), "." | "?.") && raw(src, t, i + 2) == "exports")
+                        || (raw(src, t, i + 1) == "[" && matches!(raw(src, t, i + 2), "\"exports\"" | "'exports'"))))
+            {
+                common = true;
+            }
+            let dynamic = name == "import";
+            if !dynamic && (name != "require" || i < shadow[0]) {
+                continue;
+            }
+            if i > 0 && raw(src, t, i - 1) == "new" && t[i - 1].unary {
+                continue;
+            }
+            let resolve = !dynamic && raw(src, t, i + 1) == "." && raw(src, t, i + 2) == "resolve";
+            let mut open = if resolve { i + 3 } else { i + 1 };
+            while open < t.len() && t[open].hidden {
+                open += 1;
+            }
+            if raw(src, t, open) != "(" || t[open].left != i || t[open].right <= open + 2 {
+                continue;
+            }
+            let close = t[open].right - 1;
+            let path = open + 1;
+            if t[path].hidden {
+                continue;
+            }
+            // The parser can already have folded 'a' + 'b' to a single
+            // token. Reading its source span alone would resolve just 'a'.
+            let value =
+                if t[path].replacement == 0 { raw(src, t, path) } else { pool[t[path].replacement - 1].as_str() };
+            if !literal(value) {
+                continue;
+            }
+            let mut after = path + 1;
+            while after < close && t[after].hidden {
+                after += 1;
+            }
+            let mut attrs = String::new();
+            if after < close {
+                if raw(src, t, after) != "," {
+                    continue;
+                }
+                after += 1;
+                if after < close && (!dynamic || !options(src, t, after, close, &mut attrs)?) {
+                    continue;
+                }
+            }
+            let kind = if dynamic {
+                "dynamic-import"
+            } else if resolve {
+                "require-resolve"
+            } else {
+                "require-call"
+            };
+            let mut local = String::new();
+            loop {
+                local.clear();
+                local.push_str("__rb_request");
+                local.push_str(&serial.to_string());
+                serial += 1;
+                if occupied.binary_search(&local.as_str()).is_err() {
+                    break;
+                }
+            }
+            record(plan, value, kind, &attrs, &local)?;
+            pool.push(local);
+            t[i].replacement = pool.len();
+            // Retain the original call delimiters and any following chain.
+            for k in i + 1..close {
+                if k != open {
+                    t[k].hidden = true;
+                    t[k].finish = false;
+                    t[k].semi = false;
+                }
+            }
+            t[open].multiline = false;
+            t[close].multiline = false;
+        }
+        if common {
+            plan.push_str("C\n");
+        }
+        Ok(())
+    }
+}
+
+fn raw<'a>(src: &'a str, t: &[Token], i: usize) -> &'a str {
+    if i >= t.len() {
+        return "";
+    }
+    &src[t[i].start..t[i].end]
+}
+
+fn literal(s: &str) -> bool {
+    s.starts_with('"') || s.starts_with('\'') || (s.starts_with('`') && s.ends_with('`'))
+}
+
+fn text(s: &str, out: &mut String) -> Check {
+    let body = &s[1..s.len() - 1];
+    if !body.contains('\\') && !body.contains('\r') {
+        crate::data::quote(body, out);
+        return Ok(());
+    }
+    // js_string::describe decodes JS escapes into a framed JSON string.
+    let decoded = crate::js_string::describe(s)?;
+    out.push_str(&decoded["string\n".len()..]);
+    Ok(())
+}
+
+// Compare decoded keys by code unit even if a key isn't a scalar string.
+// Identifiers have already been normalized by the lexer.
+pub fn key(name: &str) -> Result<String, &'static str> {
+    let mut quoted = String::new();
+    if literal(name) {
+        quoted.push_str(name);
+    } else {
+        crate::data::quote(name, &mut quoted);
+    }
+    let decoded = crate::js_string::describe(&quoted)?;
+    Ok(String::from(&decoded["string\n".len()..]))
+}
+
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str) -> Check {
+    plan.push_str("I {\"path\":");
+    text(path, plan)?;
+    plan.push_str(",\"kind\":");
+    crate::data::quote(kind, plan);
+    plan.push_str(",\"with\":{");
+    plan.push_str(attrs);
+    plan.push('}');
+    if !local.is_empty() {
+        plan.push_str(",\"local\":");
+        crate::data::quote(local, plan);
+    }
+    plan.push_str("}\n");
+    Ok(())
+}
+
+// Dynamic import options can be arbitrary expressions. Only replace
+// ordinary string entries. Getters, spreads and computed names must run.
+fn attributes(
+    src: &str,
+    t: &[Token],
+    mut i: usize,
+    end: usize,
+    dynamic: bool,
+    out: &mut String,
+) -> Result<Option<usize>, &'static str> {
+    if raw(src, t, i) != "{" {
+        return Ok(None);
+    }
+    i += 1;
+    while i < end && raw(src, t, i) != "}" {
+        let key = raw(src, t, i);
+        if raw(src, t, i + 1) != ":" || !literal(raw(src, t, i + 2)) {
+            return Ok(None);
+        }
+        // ObjectLiteral's __proto__ setter ignores string values and
+        // creates no own property. A static WithClause has no such setter.
+        let proto = dynamic
+            && (key == "__proto__" || (literal(key) && crate::fold::string_value(key).as_deref() == Some("__proto__")));
+        if !proto {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            if literal(key) {
+                text(key, out)?;
+            } else if crate::unicode::identifier(key, 0, true) != 0 {
+                crate::data::quote(key, out);
+            } else {
+                return Ok(None);
+            }
+            out.push(':');
+            text(raw(src, t, i + 2), out)?;
+        }
+        i += 3;
+        if raw(src, t, i) != "," {
+            break;
+        }
+        i += 1;
+    }
+    if i >= end || raw(src, t, i) != "}" {
+        return Ok(None);
+    }
+    Ok(Some(i + 1))
+}
+
+fn options(src: &str, t: &[Token], start: usize, end: usize, out: &mut String) -> Result<bool, &'static str> {
+    if raw(src, t, start) != "{" {
+        return Ok(false);
+    }
+    let mut i = start + 1;
+    if raw(src, t, i) != "}" {
+        if !matches!(raw(src, t, i), "with" | "'with'" | "\"with\"" | "assert" | "'assert'" | "\"assert\"")
+            || raw(src, t, i + 1) != ":"
+        {
+            return Ok(false);
+        }
+        let Some(after) = attributes(src, t, i + 2, end, true, out)? else {
+            return Ok(false);
+        };
+        i = after;
+        if raw(src, t, i) == "," {
+            i += 1;
+        }
+    }
+    if raw(src, t, i) != "}" {
+        return Ok(false);
+    }
+    i += 1;
+    if raw(src, t, i) == "," {
+        i += 1;
+    }
+    Ok(i == end)
+}
+
+pub fn statement(src: &str, t: &[Token], path: usize, end: usize, plan: &mut String) -> Check {
+    let mut attrs = String::new();
+    if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
+        attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
+    }
+    record(plan, raw(src, t, path), "import-statement", &attrs, "")
+}

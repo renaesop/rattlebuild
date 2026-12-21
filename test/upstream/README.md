@@ -19,7 +19,7 @@ node scripts/compat-summary.mjs
 
 The strict command returns a nonzero status while any check fails or coverage is incomplete. Local failure details and pending items are written to `.tools/upstream.json`. Use `--go-literals`, `--js` or `--cli` after `npm run test:upstream --` to diagnose one group. A partial run cannot establish parity.
 
-- The JS API and plugin test tables are loaded in memory. The final call to the upstream installer is replaced with a return of the tables. Original test functions receive the local Rattlebuild module. Assertions and expected values stay intact.
+- The JS API and plugin test tables are loaded in memory. The final call to the upstream installer is replaced with a return of the tables. Original test functions receive the local Rattlebuild module. Assertions and expected values stay intact. Cases using contexts, explicit promise waits or child processes run in isolated children. The runner requires a success message and clean exit before the deadline. Premature exits and timeouts count as failures.
 - The CLI adapter uses the original end-to-end test functions with the local executable. Each runs in a separate child process and temporary directory. A passing result requires both the upstream success value and a clean exit. An unhandled rejection, timeout or early exit fails that test without terminating the other cases. Two Wasm CLI tests additionally need an independent native esbuild 0.28.2 executable at `ESBUILD_NATIVE_REFERENCE` to generate comparison output. CI verifies the Linux binary digest. Without it those two checks remain pending. There is no official Wasm dependency.
 - A Go standard library AST reader inventories all 34 Go test files and 1,400 top-level test functions. It extracts 9,615 direct comparisons. For 7,932 output comparisons the runner compares emitted text byte for byte. For 1,331 CSS parser checks it also compares the complete expected diagnostic text, including notes and empty logs. The 289 CSS printer checks include 34 ASCII cases and 28 string quoting cases. These comparisons cover individual assertions. Parent Go tests can contain many more assertions, generated inputs and internal compiler checks.
 - Two assignment-semantics adapters enable `useDefineForClassFields: false` for 64 original TypeScript comparisons. One also specifies a JS target. For 17 more CSS comparisons the expected log is a local string binding. The reader only accepts direct, unconditional calls after a single declaration with no mutations or unrelated uses.
@@ -37,6 +37,30 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 ## Remaining work
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
+
+## v0.3.0-dev.7 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 12,468 checks. All 12,468 previously tracked IDs ran again. Of these, 143 changed from failing to passing. No previous pass regressed. The file and plugin builds use Rattle request records and JavaScript host callbacks.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go CSS printer and parser comparisons | 1,001 | 1 |
+| Go CSS syntax minification | 591 | 27 |
+| Go JS lexer comparisons | 289 | 1 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 3,173 | 722 |
+| Go JS, TS and JSX syntax minification | 832 | 588 |
+| Go JSX output comparisons | 442 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 809 | 525 |
+| Go automatic JSX output and diagnostic comparisons | 40 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 94 | 416 |
+| Go TS assignment semantics | 48 | 16 |
+| JS API test tables | 1,019 | 254 |
+| Plugin test tables | 90 | 7 |
+| Wasm CLI tests | 6 | 7 |
+| End-to-end CLI tests | 845 | 625 |
+| **Executed** | **9,279** | **3,189** |
+
+The strict runner exited with status 1. The 1,400 parent Go functions, 1,442 unmapped helper calls and 33 Make targets still overlap. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The JS runner additionally isolates tests with contexts, explicit promise waits or child processes.
 
 ## v0.3.0-dev.6 Linux test run
 

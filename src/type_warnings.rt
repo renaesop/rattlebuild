@@ -1,0 +1,80 @@
+use crate::data::quote;
+use crate::lexer::Token;
+
+fn text<'a>(src: &'a str, t: &[Token], i: usize) -> &'a str {
+    if i >= t.len() { "" } else { &src[t[i].start..t[i].end] }
+}
+
+// Only unwrap parentheses that enclose the whole operand. An expression
+// starting with typeof can still be an addition or a nested comparison.
+fn operand(t: &[Token], mut i: usize, mut end: usize) -> (usize,usize) {
+    while i < end && t[i].group_end == end {
+        i += 1;
+        end -= 1;
+    }
+    (i,end)
+}
+
+fn is_typeof(src: &str, t: &[Token], i: usize, end: usize) -> bool {
+    let (a,b) = operand(t,i,end);
+    a < b && t[a].unary && t[a].right == b && text(src,t,a) == "typeof"
+}
+
+fn warn(src: &str, t: &[Token], i: usize, end: usize, out: &mut String) {
+    let (a,b) = operand(t,i,end);
+    if b != a+1 { return; }
+    let raw = text(src,t,a);
+    if !(raw.starts_with('"') || raw.starts_with('\'') || raw.starts_with('`')) { return; }
+    let Some(value) = crate::fold::string_value(raw) else { return; };
+    // ECMA-262 §13.5.3 plus esbuild's compatibility exception for
+    // "unknown" returned by legacy host objects.
+    if matches!(value.as_str(),"undefined"|"object"|"boolean"|"number"|"bigint"|
+        "string"|"symbol"|"function"|"unknown") { return; }
+    let mut message = String::from("The \"typeof\" operator will never evaluate to ");
+    quote(&value,&mut message);
+    out.push('[');
+    out.push_str(&t[a].original.to_string());
+    out.push(',');
+    out.push_str(&raw.len().to_string());
+    out.push(',');
+    quote(&message,out);
+    out.push_str(",-1,0,");
+    quote(if value == "null" {
+        "The expression \"typeof x\" actually evaluates to \"object\" in JavaScript, not \"null\". You need to use \"x === null\" to test for null."
+    } else { "" },out);
+    out.push_str(",\"\",\"warning\",\"impossible-typeof\",\"\"]\n");
+}
+
+pub fn check(src: &str, t: &[Token], out: &mut String) {
+    if !src.contains("typeof") { return; }
+    let mut braces = Vec::new();
+    let mut switch_body = 0;
+    for i in 0..t.len() {
+        let op = t[i];
+        if op.hidden { continue; }
+        match text(src,t,i) {
+            "==" | "!=" | "===" | "!==" if op.right > i+1 => {
+                if is_typeof(src,t,op.left,i) {
+                    warn(src,t,i+1,op.right,out);
+                } else if is_typeof(src,t,i+1,op.right) {
+                    warn(src,t,op.left,i,out);
+                }
+            }
+            "switch" if text(src,t,i+1) == "(" && i+2 < t.len() => {
+                let a = i+2;
+                let end = if t[a].group_end > a { t[a].group_end } else { t[a].right };
+                if end > a && text(src,t,end) == ")" && text(src,t,end+1) == "{" && is_typeof(src,t,a,end) {
+                    switch_body = end+1;
+                }
+            }
+            "{" => braces.push(i == switch_body),
+            "}" => { braces.pop(); }
+            "case" if braces.last() == Some(&true) && i+1 < t.len() => {
+                let a = i+1;
+                let end = if t[a].group_end > a { t[a].group_end } else { a+1 };
+                if text(src,t,end) == ":" { warn(src,t,a,end,out); }
+            }
+            _ => {}
+        }
+    }
+}

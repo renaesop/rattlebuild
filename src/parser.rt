@@ -94,6 +94,7 @@ struct Parser<'a> {
     bundle: bool,
     module: bool,
     plan: String,
+    requests: crate::requests::Graph,
     imports: Vec<Import>,
     module_bindings: Vec<&'a str>,
     fold: crate::fold::Fold,
@@ -107,7 +108,7 @@ pub fn ts_end(src: &str, tokens: &mut [Token], pos: usize, statement: bool) -> R
     let fold = crate::fold::Fold::new("",&tokens[..1],false,false);
     let mut p = Parser { src, fold, tokens, pos, target: Target::Invalid,
         context: Context::Top, await_mode: 2, ts:true, ts_options:0, depth:0, bundle:false,
-        module:false, plan:String::new(), imports:Vec::new(), module_bindings:Vec::new(), default_name:"" };
+        module:false, plan:String::new(), requests:crate::requests::Graph::new(false), imports:Vec::new(), module_bindings:Vec::new(), default_name:"" };
     if statement { p.statement()?; } else { p.expr(1)?; }
     Ok(p.pos)
 }
@@ -116,7 +117,8 @@ pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
-    let mut p = Parser { src, fold, tokens, pos: 0, target: Target::Invalid, context: Context::Top, await_mode: 2, ts, ts_options, depth: 0, bundle, module: false, plan: String::new(), imports: Vec::new(), module_bindings: Vec::new(), default_name };
+    let mut p = Parser { src, fold, tokens, pos: 0, target: Target::Invalid, context: Context::Top, await_mode: 2, ts, ts_options, depth: 0, bundle, module: false, plan: String::new(),
+        requests:crate::requests::Graph::new(bundle && ts_options & 67108864 != 0), imports: Vec::new(), module_bindings: Vec::new(), default_name };
     let mut ranges = Vec::new();
     while p.text(0) != "" {
         let start = p.pos;
@@ -132,6 +134,13 @@ pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
     let force_strict = ts_options & 33554432 != 0;
     if p.module || strict || force_strict { check_strict(src,p.tokens)?; }
     if !p.imports.is_empty() { p.elide_imports()?; }
+    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool)?;
+    // ImportMeta is supplied by the host of the output module. Mark it
+    // once so the linker can require an ESM output without scanning text.
+    if p.requests.active && p.module && p.tokens.iter().any(|t|
+        t.module_marker && !t.hidden && &src[t.start..t.end]=="import") {
+        p.plan.push_str("M\n");
+    }
     if shake {
         let mut roots = String::new();
         if keep == "*" {
@@ -289,8 +298,11 @@ impl<'a> Parser<'a> {
         self.erase(r.end())
     }
 
-    fn pattern(&mut self, module: bool) -> Check {
-        self.binding(module,false,&mut Vec::new())
+    fn pattern(&mut self, module: bool, var: bool) -> Check {
+        let mut names = Vec::new();
+        self.binding(module,false,&mut names)?;
+        for name in names { self.requests.bind(name,var); }
+        Ok(())
     }
 
     // BoundNames includes names in nested patterns, but excludes keys,
@@ -321,8 +333,10 @@ impl<'a> Parser<'a> {
                         let key = self.text(0);
                         self.name()?;
                         if self.eat(":") { self.binding(module,arrow,names)?; }
-                        else if arrow { names.push(key); }
-                        else if module { self.module_bindings.push(key); }
+                        else {
+                            if arrow || self.requests.active { names.push(key); }
+                            if module { self.module_bindings.push(key); }
+                        }
                     }
                 } else { self.binding(module,arrow,names)?; }
                 if arrow && object && (self.text(0) == "(" ||
@@ -339,8 +353,8 @@ impl<'a> Parser<'a> {
                 if !identifier(self.text(0)) || matches!(self.text(0),"true" | "false" | "null" | "this" | "super") {
                     return Err("Invalid binding pattern");
                 }
-                names.push(self.text(0));
             }
+            if arrow || self.requests.active { names.push(self.text(0)); }
             if module { self.module_bindings.push(self.text(0)); }
             self.name()?;
         }
@@ -390,7 +404,9 @@ impl<'a> Parser<'a> {
                 self.context = Context::Method;
                 let mode = self.await_mode;
                 self.await_mode = 0;
+                self.requests.enter(self.pos,true);
                 self.block()?;
+                self.requests.leave(self.pos);
                 self.await_mode = mode;
                 self.context = outer;
                 self.tokens[self.pos - 1].finish = true;
@@ -436,6 +452,7 @@ impl<'a> Parser<'a> {
                 self.parameter_list(constructor, false, &mut properties)?;
                 if self.ts && self.text(0) != "{" {
                     self.end()?;
+                    self.requests.leave(self.pos);
                     erased = true;
                 } else {
                     if erased { return Err("Unexpected method body in type-only member"); }
@@ -447,7 +464,10 @@ impl<'a> Parser<'a> {
                         let open = self.pos;
                         let mode = self.await_mode;
                         self.await_mode = 0;
+                        self.requests.enter(open,true);
                         self.property_body(properties, derived)?;
+                        self.requests.leave(self.pos);
+                        self.requests.leave(self.pos);
                         self.await_mode = mode;
                         self.tokens[open].function_end = self.pos;
                         self.tokens[self.pos-1].function_close = true;
@@ -611,7 +631,30 @@ impl<'a> Parser<'a> {
             self.tokens[self.pos - 1].semi = true;
             return Ok(());
         }
-        if !self.tokens[self.pos].newline { return self.module_need(";"); }
+        if !self.tokens[self.pos].newline {
+            // ECMA-262 Automatic Semicolon Insertion cannot end the
+            // statement here. Generated sources have no original offsets.
+            if self.ts_options & 134217728 == 0 { return self.module_need(";"); }
+            let token = self.tokens[self.pos];
+            let mut size = token.end - token.start;
+            if token.escaped && self.pos+1 < self.tokens.len() {
+                // Identifier normalization shortened this token but left
+                // all following trivia untouched, including at EOF.
+                let next = self.tokens[self.pos+1];
+                size = next.original - token.original - (next.start - token.end);
+            }
+            let mut text = String::from("Expected \";\" but found ");
+            crate::data::quote(self.text(0),&mut text);
+            let mut record = String::from("[");
+            record.push_str(&token.original.to_string());
+            record.push(',');
+            record.push_str(&size.to_string());
+            record.push(',');
+            crate::data::quote(&text,&mut record);
+            record.push_str(",-1,0,\"\",\";\",\"error\",\"\",\"\"]\n");
+            crate::write_all(2,record.as_bytes());
+            return Err("");
+        }
         // Keep automatic semicolon insertion when newlines disappear.
         self.tokens[self.pos - 1].semi = true;
         Ok(())
@@ -651,7 +694,10 @@ impl<'a> Parser<'a> {
         let open = self.pos;
         let outer = self.await_mode;
         self.await_mode = if asynchronous { 1 } else { 0 };
+        self.requests.enter(open,true);
         self.block()?;
+        self.requests.leave(self.pos);
+        self.requests.leave(self.pos); // parameters
         self.await_mode = outer;
         self.tokens[open].function_end = self.pos;
         self.tokens[self.pos-1].function_close = true;
@@ -659,6 +705,7 @@ impl<'a> Parser<'a> {
     }
 
     fn block(&mut self) -> Check {
+        self.requests.enter(self.pos,false);
         self.need("{")?;
         self.tokens[self.pos - 1].block = true;
         while !self.eat("}") {
@@ -667,18 +714,20 @@ impl<'a> Parser<'a> {
             self.statement()?;
         }
         self.tokens[self.pos - 1].block = true;
+        self.requests.leave(self.pos);
         Ok(())
     }
 
     fn variables(&mut self, exported: bool, in_loop: bool) -> Check {
         let init = self.text(0) == "const";
+        let var = self.text(0) == "var";
         let module = (self.depth == 1 && !in_loop) ||
             (self.text(0) == "var" && matches!(self.context, Context::Top));
         self.pos += 1;
         loop {
             let first = self.module_bindings.len();
             let binding = self.pos;
-            self.pattern(module)?;
+            self.pattern(module,var)?;
             if exported {
                 for i in first..self.module_bindings.len() {
                     let name = self.module_bindings[i];
@@ -738,6 +787,7 @@ impl<'a> Parser<'a> {
             if !binding_name(name) { return module_error("Expected identifier but found ",name,""); }
             self.pos += 1;
             names.push(name);
+            self.requests.bind(name,false);
             if self.depth == 1 && !in_loop { self.module_bindings.push(name); }
             self.annotation()?;
             let initialized = self.eat("=");
@@ -790,6 +840,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parameter_list(&mut self, constructor: bool, arrow: bool, properties: &mut String) -> Check {
+        self.requests.enter(self.pos,false);
         self.need("(")?;
         let mut names = Vec::new();
         if self.ts && self.text(0) == "this" && self.text(1) == ":" {
@@ -811,6 +862,7 @@ impl<'a> Parser<'a> {
             if !rest && first != self.pos {
                 self.hide(first);
                 if self.text(0) == "constructor" { return Err("Invalid parameter property"); }
+                self.requests.bind(self.text(0),false);
                 properties.push_str(self.text(0));
                 properties.push(' ');
                 self.name()?;
@@ -822,7 +874,8 @@ impl<'a> Parser<'a> {
             if self.eat("=") { self.expr(1)?; }
             if !self.eat(",") { self.need(")")?; break; }
         }
-        if names.len() > 1 {
+        for name in &names { self.requests.bind(name,false); }
+        if arrow && names.len() > 1 {
             names.sort_unstable();
             for i in 1..names.len() {
                 if names[i-1] == names[i] { return Err("Duplicate arrow parameter"); }
@@ -931,7 +984,9 @@ impl<'a> Parser<'a> {
         let mut keys = Vec::new();
         while !self.eat("}") {
             let key = self.text(0);
-            if module_name(key) { keys.push(String::from(key)); }
+            if self.requests.active && (module_name(key) || module_string(key)) {
+                keys.push(crate::requests::key(key)?);
+            } else if module_name(key) { keys.push(String::from(key)); }
             else if module_string(key) {
                 keys.push(crate::fold::string_value(key).ok_or("Invalid import attribute name")?);
             } else { return module_error("Expected identifier but found ", key, ""); }
@@ -946,6 +1001,9 @@ impl<'a> Parser<'a> {
         for i in 1..keys.len() {
             if keys[i-1] == keys[i] {
                 let prefix = if assertion { "Duplicate import assertion " } else { "Duplicate import attribute " };
+                if self.requests.active {
+                    if let Some(key)=crate::fold::string_value(&keys[i]) { return module_error(prefix,&key,""); }
+                }
                 return module_error(prefix, &keys[i], "");
             }
         }
@@ -965,6 +1023,7 @@ impl<'a> Parser<'a> {
         let name = self.text(0);
         self.local_name()?;
         self.module_need("=")?;
+        let call = self.pos;
         let require = self.text(0) == "require" && self.text(1) == "(";
         if require {
             self.pos += 2;
@@ -983,7 +1042,13 @@ impl<'a> Parser<'a> {
         self.end()?;
         if erased { self.hide(start); return Ok(()); }
         if self.bundle {
-            if require { return Err("Bundling require imports is unsupported"); }
+            if require {
+                if !self.requests.active { return Err("Bundling require imports is unsupported"); }
+                self.tokens[call].atom=true;
+                self.tokens[call+1].left=call;
+                self.tokens[call+1].right=call+4;
+            }
+            self.requests.bind(name,false);
             if export { self.export_name(name, name); }
         }
         self.module_bindings.push(name);
@@ -1199,7 +1264,9 @@ impl<'a> Parser<'a> {
             if self.bundle {
                 plan.push_str(&self.plan[cursor..m.plan]);
                 cursor = m.plan;
-                if m.path != 0 {
+                if m.path != 0 && self.requests.active {
+                    crate::requests::statement(self.src,self.tokens,m.path,m.end,&mut plan)?;
+                } else if m.path != 0 {
                     if m.path + 1 < m.end && matches!(token_text(self.src, self.tokens, m.path+1), "with" | "assert") {
                         return Err("Import attributes are unsupported in bundles");
                     }
@@ -1232,6 +1299,7 @@ impl<'a> Parser<'a> {
                     if !(module_name(name) || name == "*") || !module_name(alias) {
                         return Err("Unsupported module binding");
                     }
+                    if m.kind == "B" { self.requests.bind(alias,false); }
                     Self::record(&mut plan, m.kind, name, alias);
                 }
             }
@@ -1347,10 +1415,12 @@ impl<'a> Parser<'a> {
                 self.end()?;
                 self.hide(start);
                 self.plan.truncate(plan_start);
+                self.requests.leave(self.pos);
                 if init { self.tokens[start+1].init = false; init = false; }
             } else {
                 if self.depth == 1 && module_name(name) { self.module_bindings.push(name); }
                 self.function_body(start,async_fn)?;
+                self.requests.bind(name,false);
                 if async_fn { self.tokens[function].function_end = self.pos; }
             }
             self.context = outer;
@@ -1358,6 +1428,7 @@ impl<'a> Parser<'a> {
             let class = self.pos-1;
             if !default || !matches!(self.text(0), "{" | "extends" | "<" | "implements") {
                 if self.depth == 1 { self.module_bindings.push(self.text(0)); }
+                self.requests.bind(self.text(0),false);
                 self.name()?;
             }
             self.class_body(class)?;
@@ -1377,8 +1448,14 @@ impl<'a> Parser<'a> {
             self.need("(")?;
             self.sequence(true)?;
             self.need(")")?;
+            if self.tokens[start].with_stmt {
+                self.requests.enter(self.pos,false);
+                self.requests.bind("require",false);
+            }
             self.statement()?;
+            if self.tokens[start].with_stmt { self.requests.leave(self.pos); }
         } else if self.eat("for") {
+            self.requests.enter(self.pos,false);
             let for_await = self.eat("await");
             if for_await { self.resource_await()?; }
             self.need("(")?;
@@ -1406,10 +1483,12 @@ impl<'a> Parser<'a> {
             self.need(")")?;
             if for_await { self.tokens[start].right = self.pos; }
             self.statement()?;
+            self.requests.leave(self.pos);
         } else if self.eat("switch") {
             self.need("(")?;
             self.sequence(true)?;
             self.need(")")?;
+            self.requests.enter(self.pos,false);
             self.need("{")?;
             while !self.eat("}") {
                 if self.eat("case") {
@@ -1418,16 +1497,19 @@ impl<'a> Parser<'a> {
                 } else if self.eat("default") { self.need(":")?; }
                 else { self.tokens[self.pos].in_list = true; self.statement()?; }
             }
+            self.requests.leave(self.pos);
         } else if self.eat("try") {
             self.block()?;
             let caught = self.eat("catch");
             if caught {
+                self.requests.enter(self.pos,false);
                 if self.eat("(") {
-                    self.pattern(false)?;
+                    self.pattern(false,false)?;
                     self.annotation()?;
                     self.need(")")?;
                 }
                 self.block()?;
+                self.requests.leave(self.pos);
             }
             if self.eat("finally") { self.block()?; }
             else if !caught { return Err("Expected catch or finally"); }
@@ -1472,7 +1554,18 @@ impl<'a> Parser<'a> {
     fn list(&mut self, close: &str, object: bool) -> Check {
         let open = self.pos-1;
         let lines = self.tokens[self.pos].newline && self.text(0) != close;
+        let import_call = self.requests.active && close==")" && open>0 && self.tokens[open-1].atom &&
+            token_text(self.src,self.tokens,open-1)=="import";
+        if import_call && open>=2 && self.tokens[open-2].unary && token_text(self.src,self.tokens,open-2)=="new" {
+            return Err("Cannot use new with import()");
+        }
+        if import_call && self.text(0)==")" { return Err("Expected an import path"); }
+        let mut arguments=0;
         while !self.eat(close) {
+            if import_call {
+                arguments+=1;
+                if arguments>2 || self.text(0)=="..." { return Err("Invalid dynamic import arguments"); }
+            }
             if close == "]" && self.eat(",") { continue; }
             if self.eat("...") {
                 let spread = self.pos-1;
@@ -1563,6 +1656,10 @@ impl<'a> Parser<'a> {
         // ArrowFunction is an AssignmentExpression, not a PrimaryExpression.
         if min > 1 { return Err("Unexpected \"=>\""); }
         if self.text(0) == "=>" && self.tokens[self.pos].newline { return Err("Unexpected newline before \"=>\""); }
+        if self.tokens[self.pos-1].single_param {
+            self.requests.enter(self.pos-1,false);
+            self.requests.bind(token_text(self.src,self.tokens,self.pos-1),false);
+        }
         self.need("=>")?;
         let async_arrow = token_text(self.src,self.tokens,start) == "async" &&
             token_text(self.src,self.tokens,start+1) != "=>";
@@ -1570,6 +1667,7 @@ impl<'a> Parser<'a> {
             let outer = self.await_mode;
             self.await_mode = if async_arrow { 1 } else { 0 };
             self.expr_in(1,allow_in)?;
+            self.requests.leave(self.pos);
             self.await_mode = outer;
             return Ok(());
         }
@@ -1732,21 +1830,33 @@ impl<'a> Parser<'a> {
             return Ok(());
         } else if self.eat("class") {
             let class = self.pos-1;
-            if !matches!(self.text(0), "{" | "extends" | "<" | "implements") { self.name()?; }
+            self.requests.enter(self.pos,false);
+            if !matches!(self.text(0), "{" | "extends" | "<" | "implements") {
+                self.requests.bind(self.text(0),false);
+                self.name()?;
+            }
             self.class_body(class)?;
+            self.requests.leave(self.pos);
         } else if first == "function" || (first == "async" && self.text(1) == "function" && !self.tokens[start+1].newline) {
             self.eat("async");
             self.need("function")?;
             self.eat("*");
-            if !matches!(self.text(0), "(" | "<") { self.name()?; }
+            let name=self.text(0);
+            if !matches!(name, "(" | "<") { self.name()?; }
             self.generics()?;
             let outer = self.context;
             self.context = Context::Function;
             self.params()?;
+            self.requests.bind(name,false);
             self.function_body(start,first == "async")?;
             self.context = outer;
             self.tokens[start].function_end = self.pos;
-        } else if self.bundle && first == "import" {
+        } else if self.requests.active && first=="import" && self.tokens[start].module_marker {
+            // ECMA-262 ImportMeta is one MetaProperty. The property itself
+            // is not assignable, but a following member expression can be.
+            if self.tokens[start+2].escaped { return Err("Unexpected escaped import.meta"); }
+            self.pos+=3;
+        } else if self.bundle && first == "import" && !(self.requests.active && self.text(1)=="(") {
             return Err("Dynamic imports and asynchronous modules are not supported");
         } else if identifier(first) || literal(first) {
             self.tokens[start].atom = true;

@@ -4,9 +4,9 @@
 [![Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml/badge.svg)](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)
 [Playground](https://renaesop.github.io/rattlebuild/) · [Releases](https://github.com/renaesop/rattlebuild/releases) · [中文](README.zh-CN.md)
 
-An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. A small JavaScript host loads the module and links virtual files.
+An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**287,056 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**317,164 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -84,16 +84,44 @@ const { outputFiles } = await build({
 console.log(outputFiles[0].text) // ES module exporting answer = 42
 ```
 
+### Load a virtual module with a plugin
+
+Choose **Virtual plugin** in the [playground](https://renaesop.github.io/rattlebuild/). This example uses the same in-memory plugin in Node.js or the browser.
+
+```js
+import { build } from './index.mjs'
+
+const result = await build({
+  files: {},
+  stdin: { contents: 'import { factor } from "virtual:settings"; export const answer = 21 * factor' },
+  plugins: [{
+    name: 'settings',
+    setup(build) {
+      build.onResolve({ filter: /^virtual:settings$/ }, () => ({ path: 'settings', namespace: 'virtual' }))
+      build.onLoad({ filter: /^settings$/, namespace: 'virtual' }, () => ({
+        loader: 'ts', contents: 'export const factor: number = 2',
+      }))
+    },
+  }],
+  bundle: true, format: 'esm', write: false,
+})
+console.log(result.outputFiles[0].text)
+```
+
+Async builds support `onStart`, `onResolve`, `onLoad`, `onEnd`, `onDispose` and `build.resolve`. Use `context(options)` for `rebuild()`, `cancel()`, polling with `watch()` and cleanup with `dispose()`. Await cancellation before starting a replacement build. Concurrent rebuilds share one job. Successful disk writes happen before `onEnd`. Always dispose a watch context in a `finally` block.
+
+In Node.js, entry points without `files` or `readFile` may read real files, including absolute paths and imports outside the working directory. Specifying `outfile` or `outdir` enables disk output by default for those builds. Use `write: false` to receive the output files in memory. Supply `files: {}` for a virtual graph with no implicit filesystem access. Plugins are trusted JavaScript with the permissions of the host. The CLI keeps its separate working-directory restrictions.
+
 ## Size
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.6 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.7 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 696,567 | 13,978,850 |
-| Wasm, gzip | 275,207 | 3,726,180 |
-| Wasm + JS | 734,765 | 14,032,885 |
-| Wasm + JS, gzip | 287,056 | 3,741,507 |
+| Wasm | 725,878 | 13,978,850 |
+| Wasm, gzip | 286,335 | 3,726,180 |
+| Wasm + JS | 829,151 | 14,032,885 |
+| Wasm + JS, gzip | 317,164 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -108,13 +136,14 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - Modern runtimes can run preserved `using` and `await using` declarations. The compiler does not lower resource disposal to older JavaScript. Top-level asynchronous modules remain unsupported in bundles.
 - The JS and TS transforms support `charset: "ascii"` for strings and identifiers. Escaping does not cover all syntax. A tagged template can contain a literal `</script>` in its raw text. Load generated code from a separate file when embedding in HTML.
 - The CSS loader handles scope preludes, nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Syntax minification simplifies supported `calc()` expressions and retains unresolved variables and mixed units where needed. Use `charset: "ascii"` to escape non-ASCII CSS text. At EOF, unfinished CSS blocks and functions retain their values and produce a warning with source locations. An unterminated comment raises a syntax error with the recovered CSS in `partialCode`. Some mismatched delimiters still stop compilation.
-- `logOverride` can silence or promote supported warnings in `transform` and `build`. Supported keys include `css-syntax-error`, `invalid-@layer`, `unsupported-@namespace`, `unsupported-css-property` and `bigint`. A promoted error keeps its original location, notes and suggestion. Fatal syntax errors still abort compilation.
+- `logOverride` can silence or promote supported warnings in `transform` and `build`. Supported keys include `css-syntax-error`, `invalid-@layer`, `unsupported-@namespace`, `unsupported-css-property` `impossible-typeof` and `bigint`. A promoted error keeps its original location, notes and suggestion. Fatal syntax errors still abort compilation.
 - Formatted output is the default. Compact printing removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
-- `build` accepts `stdin` or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. Each entry has its own bundle. Choose `esm`, `cjs` or `iife` via `format`. Mutable CommonJS exports use getters. Some imports and ESM bundle exports still capture their initial value.
+- `build` accepts `stdin`, disk entries in Node.js or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. Each entry has its own bundle. Choose `esm`, `cjs` or `iife` via `format`. Mutable CommonJS exports use getters. Some imports and ESM bundle exports still capture their initial value.
+- The file and plugin linker uses Rattle request records for static imports, import attributes, literal `require`, dynamic import, CSS `@import` and `url()`. It preserves separate module identities for namespaces, suffixes and attribute sets. The JS host joins native JS/TS source mappings across module wrappers. CSS and JSX bundle maps, package exports, full CSS Modules composition, code splitting and a dev server are unsupported. Plugin filters use JavaScript regular expressions with checks for several unsupported Go patterns. Async plugins cannot run in `buildSync`.
 - Standalone `transform` accepts `format: 'cjs'` and `format: 'iife'`. External static imports become runtime `require` calls. IIFE output can assign to a `globalName` identifier or a path of literal properties. The compiler rejects executable fragments and prototype traversal in these paths. `keepNames` preserves inferred names on supported function and class transformations. Module format conversion cannot currently preserve source positions.
 - `treeShaking` defaults to true for bundles and IIFE transforms, and false for other transforms. The Rattle pass follows references to selected exports. It conservatively keeps calls, property reads and classes. Direct eval, preserved JSX and large inputs can disable pruning.
 - `transformSync` and `buildSync` use the same module. Use Node.js 22.22 or initialize with an async call first. `stop()` drops the shared compiled module. Each request has isolated Wasm memory.
-- Source files are limited to 256 KiB each. Unicode identifiers use the Unicode 17.0 tables. Some escaped keywords and module names are unsupported. Complete target lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, circular dependencies, plugins and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
+- Source files are limited to 256 KiB each. Unicode identifiers use the Unicode 17.0 tables. Some escaped keywords and module names are unsupported. Complete target lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, general circular dependencies, full plugin compatibility and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
 
 ## CLI
 
@@ -131,7 +160,7 @@ The CLI reads stdin or one entry file. Relative imports are restricted to the wo
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev6-linux-test-run) records 9,136 passing and 3,332 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev7-linux-test-run) records 9,279 passing and 3,189 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 
