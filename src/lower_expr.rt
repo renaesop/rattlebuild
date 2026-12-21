@@ -16,6 +16,9 @@ struct Rewrite {
     short: usize,
     discard: bool,
     suspended: bool,
+    start: usize,
+    inline: bool,
+    slot: usize,
 }
 
 struct Lower<'a> {
@@ -32,7 +35,11 @@ struct Lower<'a> {
     undefined: bool,
     direct_eval: bool,
     locals: Vec<usize>,
-    declarations: Vec<(String,usize)>,
+    declarations: Vec<(String,usize,bool)>,
+    scopes: Vec<usize>,
+    names: Vec<String>,
+    occupied: Vec<&'a str>,
+    next: usize,
 }
 
 fn cat(parts: &[&str]) -> String {
@@ -78,8 +85,8 @@ fn power(left: &str, right: &str, features:u32) -> String {
 }
 
 fn nullish(name: &str, yes: &str, no: &str) -> String {
-    // Loose comparison would incorrectly match document.all.
-    cat(&[name,"===null||",name,"===void 0?",yes,":",no])
+    // Match the default esbuild assumption about document.all.
+    cat(&[name,"==null?",yes,":",no])
 }
 
 fn required(op: &str, features: u32) -> bool {
@@ -230,6 +237,136 @@ impl<'a> Lower<'a> {
         0
     }
 
+    // An unbound identifier follows esbuild's ordinary-binding assumption.
+    // An access, call, or more complicated value must be captured once.
+    fn simple(&self,a:usize,b:usize)->bool {
+        a+1==b && self.tokens[a].atom && !matches!(self.text(a),"super"|"import")
+    }
+
+    // NamedEvaluation applies even through parentheses. Passing a
+    // function/class to a parameter keeps an anonymous value anonymous.
+    fn infers_name(&self,a:usize,b:usize)->bool {
+        let (start,end)=self.ungroup(a,b);
+        self.tokens[start].function_end==end || self.text(start)=="class"
+    }
+
+    // Keep the conditional grouped where the surrounding operator binds
+    // more tightly or can alter the assignment expression grammar.
+    fn group(&self,edit:Rewrite,s:String)->String {
+        let i=edit.start;
+        let end=edit.end;
+        if self.text(end)=="??" && self.features&16!=0 ||
+            self.tokens[i].expr_stmt && self.tokens[i].statement_end==end+1 && self.text(end)==";" ||
+            i>0 && (self.tokens[i-1].group_end==end+1 ||
+                matches!(self.text(i-1),"return" | "throw" | "=" | "=>" | ":" | "?" | ",") &&
+                matches!(self.text(end),";" | "" | "}" | "," | ")" | "]" | ":")) {
+            s
+        } else {cat(&["(",&s,")"])}
+    }
+
+    // At each optional step we have either a plain value or a Reference.
+    // Calls on a Reference stay in the receiver-aware lowering below.
+    fn inline_slots(&self,e:Rewrite)->Option<usize> {
+        if e.short!=0 || e.suspended || e.pair || self.direct_eval {return None;}
+        let op=self.text(e.op);
+        let mut n=if self.simple(e.base,e.op) {0}else{1};
+        if matches!(op,"??=" | "||=" | "&&=") {
+            if n!=0 {
+                let key=self.member(e.base,e.op);
+                if key==0 || self.text(key)!="." || self.text(e.base)=="super" || self.infers_name(e.base,key) {return None;}
+                if self.text(e.base)=="this" && key==e.base+1 {n=0;}
+                if op=="??=" && self.features&16!=0 {n+=1;}
+            }
+            return Some(n);
+        }
+        if !matches!(op,"?."|"??") {return None;}
+        if n!=0 && self.infers_name(e.base,e.op) {return None;}
+        if op=="??" {
+            // A yield introduced by async lowering is not an ordinary
+            // assignment expression we can move into a generated scope.
+            if self.features&128!=0 && self.suspended(e.op,e.end) {return None;}
+            return Some(n);
+        }
+        let (a,b)=self.ungroup(e.base,e.op);
+        let inner=self.heads[a];
+        let mut member=self.member(a,b)!=0 || inner!=0 && self.edits[inner-1].pair && self.edits[inner-1].end==b;
+        let mut j=e.op;
+        while j<e.end {
+            let dot=self.text(j)=="?.";
+            let call=self.text(if dot {j+1}else{j})=="(";
+            if dot && call && member {return None;}
+            if dot && j!=e.op {n+=1;}
+            if n>32 || self.tokens[j].right<=j || self.tokens[j].right>e.end {return None;}
+            member=!call;
+            j=self.tokens[j].right;
+        }
+        Some(n)
+    }
+
+    fn inline_chain(&self,e:Rewrite,depth:usize)->Result<String,&'static str> {
+        let mut value=self.range(e.base,e.op,depth)?;
+        let mut slot=e.slot;
+        let mut j=e.op;
+        loop {
+            let mut end=self.tokens[j].right;
+            while end<e.end && self.text(end)!="?." {end=self.tokens[end].right;}
+            let simple=j==e.op && self.simple(e.base,e.op);
+            let base=if simple {value.as_str()}else{self.names[slot].as_str()};
+            let mut out=String::new();
+            if simple {out.push_str(base);}
+            else {
+                out.push('(');out.push_str(base);out.push('=');out.push_str(&value);out.push(')');
+                slot+=1;
+            }
+            // Like esbuild use the short null test (excluding the web
+            // legacy document.all exception to ordinary loose equality).
+            out.push_str(if e.deleting && end==e.end {"==null?true:delete "}else{"==null?void 0:"});
+            let next=self.text(j+1);
+            if next=="(" && base=="eval" {out.push_str("(0,eval)");}
+            else {out.push_str(base);}
+            if !matches!(next,"("|"[") {
+                if base.as_bytes()[0].is_ascii_digit() {out.push(' ');}
+                out.push('.');
+            }
+            out.push_str(&self.range(j+1,end,depth)?);
+            if end==e.end {return Ok(self.group(e,out));}
+            value=out;
+            j=end;
+        }
+    }
+
+    fn inline_binary(&self,e:Rewrite,rhs:&str,depth:usize)->Result<String,&'static str> {
+        let op=self.text(e.op);
+        let simple=self.simple(e.base,e.op);
+        let mut slot=e.slot;
+        let mut read;
+        let target;
+        if simple || op=="??" {
+            read=self.range(e.base,e.op,depth)?;
+            target=read.clone();
+        } else {
+            let key=self.member(e.base,e.op);
+            let access=self.range(key,e.op,depth)?;
+            let base=self.range(e.base,key,depth)?;
+            if base=="this" {
+                target=cat(&[&base,&access]);
+                read=target.clone();
+            } else {
+                let name=&self.names[slot];
+                slot+=1;
+                read=cat(&["(",name,"=",&base,")",&access]);
+                target=cat(&[name,&access]);
+            }
+        }
+        if op=="??" || op=="??=" && self.features&16!=0 {
+            let value=if simple {target.as_str()} else {self.names[slot].as_str()};
+            if !simple {read=cat(&["(",value,"=",&read,")"]);}
+            let fallback=if op=="??=" {cat(&[&target,"=",rhs])}else{String::from(rhs)};
+            return Ok(self.group(e,cat(&[&read,"!=null?",value,":",&fallback])));
+        }
+        Ok(self.group(e,cat(&[&read,&op[..2],"(",&target,"=",rhs,")"])))
+    }
+
     fn assign(&self, edit: Rewrite, op: &str, lhs: &str, rhs: &str) -> String {
         if op == "**=" { return cat(&["(",lhs,"=",&power(lhs,rhs,self.features),")"]); }
         let write = cat(&["(",lhs,"=",rhs,")"]);
@@ -246,6 +383,7 @@ impl<'a> Lower<'a> {
         let mid = edit.op;
         let end = edit.end;
         let rhs = self.range(mid+1,end,depth)?;
+        if edit.inline {return self.inline_binary(edit,&rhs,depth);}
         if matches!(op,"**" | "**=") && !self.math {
             return Err("Cannot lower exponentiation with a shadowed Math or RangeError binding");
         }
@@ -262,7 +400,7 @@ impl<'a> Lower<'a> {
             return Ok(self.assign(edit,op,self.text(left),&rhs));
         }
         let key = self.member(left,right);
-        if key == 0 || self.text(left) == "super" {
+        if key == 0 || self.text(left) == "super" && key==left+1 {
             return Err("Unsupported assignment reference during operator lowering");
         }
         if !edit.suspended { self.moved(mid+1,end)?; }
@@ -272,15 +410,21 @@ impl<'a> Lower<'a> {
             let lhs = cat(&[&base,self.text(key),self.text(key+1)]);
             return Ok(capture(edit,&base,&object,&self.assign(edit,op,&lhs,&rhs)));
         }
-        if !self.reflect { return Err("Cannot lower computed assignment with a shadowed Reflect binding"); }
+        if !self.reflect && self.features & crate::es5::TARGET==0 { return Err("Cannot lower computed assignment with a shadowed Reflect binding"); }
         // GetValue performs ToPropertyKey once and retains the converted
         // key for PutValue. Object literal evaluation handles both symbols
         // and strings, including "__proto__". A nullish base must throw
         // before invoking a key object's conversion methods.
         let index = self.range(key+1,right-1,depth)?;
         let name=temporary(&self.key,edit);
-        let converted = cat(&["Reflect.ownKeys({[",&name,"]:0})[0]"]);
-        let property = nullish(&base,&name,&converted);
+        let converted = if self.features & crate::es5::TARGET!=0 {
+            // ES5 lacks computed object literals. defineProperty performs
+            // the same one-time conversion, including the __proto__ key.
+            cat(&["(function(o){var c=({}).constructor;return c.getOwnPropertyNames(o)[0]||",
+                "(c.getOwnPropertySymbols&&c.getOwnPropertySymbols(o)[0])||\"\"})",
+                "(({}).constructor.defineProperty({},",&name,",{}))"])
+        } else { cat(&["Reflect.ownKeys({[",&name,"]:0})[0]"]) };
+        let property = cat(&[&base,"===null||",&base,"===void 0?",&name,":",&converted]);
         let lhs = cat(&[&base,"[",&name,"]"]);
         let body = cat(&[&name,"=", &property,",",&self.assign(edit,op,&lhs,&rhs)]);
         if edit.suspended {
@@ -292,7 +436,16 @@ impl<'a> Lower<'a> {
         Ok(bind(&names,&args,&body))
     }
 
+    fn apply(&self)->Result<&'static str,&'static str> {
+        // Reflect is newer than ES5. Use an ordinary function's built-in
+        // apply and call so a property on the callee cannot intercept.
+        if self.features & crate::es5::TARGET!=0 {return Ok("(function(){}).apply.call(");}
+        if !self.reflect {return Err("Cannot lower optional method with a shadowed Reflect binding");}
+        Ok("Reflect.apply(")
+    }
+
     fn optional(&self, edit: Rewrite, depth: usize) -> Result<String,&'static str> {
+        if edit.inline {return self.inline_chain(edit,depth);}
         let first = edit.op;
         let end = self.tokens[first].chain_end;
         if edit.short!=0 && !edit.pair {
@@ -332,17 +485,15 @@ impl<'a> Lower<'a> {
             // Return a forwarding tag. Leave the original template at its
             // call site so GetTemplateObject caches the same array, and so
             // all substitutions evaluate before a non-callable tag throws.
-            if !self.reflect {return Err("Cannot lower grouped tag with a shadowed Reflect binding");}
-            let wrapper=cat(&["(...",&self.key,")=>Reflect.apply(",&self.value,"[0],",&self.value,"[1],",&self.key,")"]);
+            let wrapper=cat(&["function(){return ",self.apply()?,&self.value,"[0],",&self.value,"[1],arguments)}"]);
             return Ok(bind(&self.value,&result,&wrapper));
         }
         if edit.call == 0 { return Ok(result); }
         // Parentheses end short-circuiting but retain a method Reference.
         // Evaluate arguments even when attempting to call undefined.
-        if !self.reflect { return Err("Cannot lower grouped method with a shadowed Reflect binding"); }
         let args = self.range(edit.call+1,edit.end-1,depth)?;
         let name=temporary(&self.value,edit);
-        let call = cat(&["Reflect.apply(",&name,"[0],",&name,"[1],[",&args,"])"]);
+        let call = cat(&[self.apply()?,&name,"[0],",&name,"[1],[",&args,"])"]);
         Ok(capture(edit,&name,&result,&call))
     }
 
@@ -361,8 +512,7 @@ impl<'a> Lower<'a> {
         let mut current = if call {
             let args = self.range(step+2,j-1,depth)?;
             let invocation = if method {
-                if !self.reflect { return Err("Cannot lower optional method with a shadowed Reflect binding"); }
-                cat(&["Reflect.apply(",&value,",",&receiver,",[",&args,"])"])
+                cat(&[self.apply()?,&value,",",&receiver,",[",&args,"])"])
             } else {
                 // A parameter named differently from eval makes eval?.()
                 // an indirect call, even when its argument is a string.
@@ -408,15 +558,14 @@ impl<'a> Lower<'a> {
     }
 
     // Repeated evaluations in different invocations must never share
-    // slots. Stop at the innermost active function. Non-block async
+    // slots. Stop at the innermost active function. Expression-bodied
     // arrows get their own declaration list and an explicit return.
     fn scope(&self,start:usize,end:usize) -> Option<(usize,usize)> {
-        let mut at=start;
-        loop {
+        for &at in self.scopes.iter().rev() {
+            if at>start {continue;}
             let owner=self.tokens[at];
             if owner.function_end>=end {
-                if self.text(at)!="async" { return None; }
-                let mut arrow=at+1;
+                let mut arrow=if self.text(at)=="async" && self.text(at+1)!="=>" {at+1} else {at};
                 if self.text(arrow)=="(" {
                     let mut nesting=1;
                     arrow+=1;
@@ -432,9 +581,56 @@ impl<'a> Lower<'a> {
                 return None;
             }
             if owner.in_list && owner.statement_end>=end {return Some((at,0));}
-            if at==0 {return None;}
-            at-=1;
         }
+        None
+    }
+
+    fn reserve(&mut self,e:Rewrite,count:usize)->bool {
+        if count==0 {return true;}
+        let Some((mut at,arrow_end))=self.scope(e.start,e.end) else {return false;};
+        if arrow_end==0 {
+            if !self.tokens[at].expr_stmt && !matches!(self.text(at),"return"|"throw"|"var"|"let"|"const"|"if"|"for"|"while"|"switch") {
+                return false;
+            }
+            // Place var declarations in the function body and keep all
+            // directives intact. Don't cross a parameter or class scope.
+            for &j in self.scopes.iter().rev() {
+                if j<at && self.tokens[j].function_end>=e.end {
+                    if self.text(j)!="{" {return false;}
+                    at=j+1;
+                    while at<e.start && (self.text(at).starts_with('"') || self.text(at).starts_with('\'')) &&
+                        self.tokens[at].statement_end==at+2 && self.text(at+1)==";" {at+=2;}
+                    break;
+                }
+            }
+        }
+        if self.locals.is_empty() {self.locals=vec![0;self.tokens.len()];}
+        if self.locals[at]==0 {
+            self.declarations.push((String::new(),arrow_end,false));
+            self.locals[at]=self.declarations.len();
+        }
+        let local=&mut self.declarations[self.locals[at]-1];
+        let d=&mut local.0;
+        if local.2 {d.pop();d.push(',');}
+        else {d.push_str("var ");}
+        local.2=true;
+        for k in 0..count {
+            if k!=0 {d.push(',');}
+            loop {
+                let n=self.next;
+                self.next+=1;
+                let mut name=String::from("_");
+                name.push((b'a'+(n%26) as u8) as char);
+                if n>=26 {name.push_str(&(n/26).to_string());}
+                if self.occupied.binary_search(&name.as_str()).is_err() {
+                    d.push_str(&name);
+                    self.names.push(name);
+                    break;
+                }
+            }
+        }
+        d.push(';');
+        true
     }
 
     fn register(&mut self, op: usize) -> Result<(), &'static str> {
@@ -478,12 +674,12 @@ impl<'a> Lower<'a> {
                 end = b;
                 deleting = true;
             } else if a < start && self.text(b) == "(" && self.tokens[b].right > b &&
-                !(a > 0 && self.text(a-1) == "new") {
+                self.text(end-1)!=")" && !(a > 0 && self.text(a-1) == "new") {
                 start = a;
                 call = b;
                 pair = true;
                 end = self.tokens[b].right;
-            } else if a < start && self.text(b) == "?." && self.text(b+1) == "(" {
+            } else if a < start && self.text(b) == "?." && self.text(b+1) == "(" && self.text(end-1)!=")" {
                 pair = true;
             } else if a < start && self.tokens[b].tight && self.text(b).starts_with('\x60') {
                 start=a;
@@ -525,15 +721,20 @@ impl<'a> Lower<'a> {
                 }
                 if self.locals.is_empty() {self.locals=vec![0;self.tokens.len()];}
                 if self.locals[at]==0 {
-                    self.declarations.push((String::new(),arrow_end));
+                    self.declarations.push((String::new(),arrow_end,false));
                     self.locals[at]=self.declarations.len();
                 }
-                self.declarations[self.locals[at]-1].0.push_str(&cat(&["let ",&names,";"]));
+                let local=&mut self.declarations[self.locals[at]-1];
+                local.0.push_str(&cat(&["let ",&names,";"]));
+                local.2=false;
                 suspended=true;
             }
         }
         let previous = self.heads[start];
-        self.edits.push(Rewrite { op, end, previous, deleting, pair, base, call,tag,short,discard,suspended });
+        let mut edit=Rewrite { op, end, previous, deleting, pair, base, call,tag,short,discard,suspended,start,
+            inline:false,slot:self.names.len() };
+        if let Some(n)=self.inline_slots(edit) {edit.inline=self.reserve(edit,n);}
+        self.edits.push(edit);
         self.heads[start] = self.edits.len();
         Ok(())
     }
@@ -552,11 +753,17 @@ pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String
     let direct_eval=src.contains("eval") && tokens.iter().enumerate().any(|(i,t)|
         t.atom && &src[t.start..t.end]=="eval" && i+1<tokens.len() &&
         !matches!(&src[tokens[i+1].start..tokens[i+1].end],"?." | "." | "["));
+    let mut occupied=Vec::new();
+    for t in tokens {
+        let word=&src[t.start..t.end];
+        if word.starts_with('_') {occupied.push(word);}
+    }
+    occupied.sort_unstable();
     let mut state = Lower {
         src, tokens, features, heads:Vec::new(), edits:Vec::new(),
         object:cat(&[&stem,"o"]), key:cat(&[&stem,"k"]), value:cat(&[&stem,"v"]),
         math:true, reflect:true,locals:Vec::new(),declarations:Vec::new(),
-        direct_eval,
+        direct_eval, occupied,names:Vec::new(),next:0,scopes:Vec::new(),
         undefined:!direct_eval && tokens.iter().enumerate().all(|(i,t)|
             &src[t.start..t.end]!="undefined" || (t.atom && i+1<tokens.len() &&
                 &src[tokens[i+1].start..tokens[i+1].end]=="?.")),
@@ -565,6 +772,16 @@ pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String
     for i in 0..tokens.len() {
         state.heads.push(0);
         let text = state.text(i);
+        // Track enclosing statement lists and function scopes in one
+        // pass instead of rescanning the file for every temporary.
+        while let Some(&at)=state.scopes.last() {
+            let owner=tokens[at];
+            if owner.function_end>i || owner.in_list && owner.statement_end>i {break;}
+            state.scopes.pop();
+        }
+        if tokens[i].function_end>i || tokens[i].in_list && tokens[i].statement_end>i {
+            state.scopes.push(i);
+        }
         if tokens[i].with_stmt { dynamic = true; }
         if matches!(text,"Math" | "RangeError" | "Reflect") && !tokens[i].key &&
             !(i > 0 && matches!(state.text(i-1),"." | "?.")) &&

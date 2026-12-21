@@ -1,0 +1,57 @@
+use crate::diagnostics::Log;
+use crate::lexer::Token;
+
+fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    if i>=t.len() {return "";}
+    &src[t[i].start..t[i].end]
+}
+
+pub(crate) fn report(log:&mut Log,t:&[Token],i:usize,feature:&str) {
+    let mut message=String::from("Transforming ");
+    message.push_str(feature);
+    message.push_str(" to the configured target environment is not supported yet");
+    let (at,len)=crate::strict::location(t,i);
+    log.add(true,at,len,&message,None,"","");
+}
+
+// Explicit feature overrides only affect their own syntax. In particular
+// disabling generators still permits native async functions and for-await.
+// Async lowering needs a generator only when that lowering is requested.
+pub fn check(src:&str,t:&mut [Token],extra:u8,features:u32)->Result<(),&'static str> {
+    let mut log=Log::new();
+    let mut reported_star=None;
+    for (i,token) in t.iter().enumerate() {
+        if token.hidden {continue;}
+        let word=text(src,t,i);
+        // Only the declaration parser records an end index on const/let.
+        // Properties, TypeScript assertions and the identifier let are not
+        // declarations. Synthetic import bindings already selected var.
+        if extra & 8!=0 && token.left>i && matches!(word,"const"|"let") {
+            report(&mut log,t,i,word);
+        }
+        if extra & 4==0 {continue;}
+        if word=="async" && token.function_end>i && !token.single_param {
+            let star=if text(src,t,i+1)=="function" {i+2} else {i+1};
+            if text(src,t,star)=="*" {
+                if features & 256!=0 {
+                    report(&mut log,t,i,"async generator functions");
+                    reported_star=Some(star);
+                }
+            } else if features & 128!=0 {report(&mut log,t,i,"async functions");}
+        }
+        // Method generators set unary on the leading star. Declaration and
+        // expression generators attach the star directly to "function".
+        if word=="*" && reported_star!=Some(i) && (token.unary ||
+            token.tight && i>0 && text(src,t,i-1)=="function") {
+            report(&mut log,t,i,"generator functions");
+        }
+        if word=="for" && token.right>i && text(src,t,i+1)=="await" && features & 384==384 {
+            report(&mut log,t,i+1,"for-await loops");
+        }
+    }
+    if log.failed {
+        crate::write_all(2,log.records.as_bytes());
+        return Err("");
+    }
+    Ok(())
+}

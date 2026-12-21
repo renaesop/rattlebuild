@@ -33,6 +33,7 @@ struct Runtime<'a> {
     parents: Vec<(String,String)>,
     floor: usize,
     changed: bool,
+    unsupported_lexical: bool,
 }
 
 fn id(s: &str) -> bool {
@@ -98,7 +99,7 @@ fn number(n: f64) -> String {
     n.to_string()
 }
 
-pub fn lower(src: &str, tokens: &[Token]) -> Result<Option<String>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], unsupported_lexical:bool) -> Result<Option<String>, &'static str> {
     if tokens.len()<4 || !(src.contains("enum") || src.contains("namespace") || src.contains("module")) {
         return Ok(None);
     }
@@ -119,7 +120,7 @@ pub fn lower(src: &str, tokens: &[Token]) -> Result<Option<String>, &'static str
     if !stack.is_empty() { return Ok(None); }
     let mut work=Vec::new();
     work.extend_from_slice(tokens);
-    let mut rt = Runtime { src, tokens, work, pairs, members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false };
+    let mut rt = Runtime { src, tokens, work, pairs, members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0)?);
@@ -472,7 +473,9 @@ impl<'a> Runtime<'a> {
             out.push_str(&join(&["var ",key,"="]));
             if pure { out.push_str("/* @__PURE__ */ "); }
         } else if !existing {
-            out.push_str(if depth==0 {"var "} else {"let "});
+            // A child declaration is inside the enclosing namespace's
+            // generated function. A user block lacks that scope boundary.
+            out.push_str(if depth==0 || self.unsupported_lexical && !parent.is_empty() {"var "} else {"let "});
             out.push_str(key);out.push(';');
         }
         out.push_str(&join(&["((",&param,")=>{",&body]));
@@ -556,7 +559,7 @@ impl<'a> Runtime<'a> {
                 let expr=self.rewrite(rhs,limit,path,param,false)?;
                 let offset=body.len();
                 if exported {body.push_str(param);body.push('.');}
-                else {body.push_str("const ");}
+                else {body.push_str(if self.unsupported_lexical {"var "} else {"const "});}
                 body.push_str(&join(&[key,"=",&expr,";"]));
                 if exported || require {runtime=true;}
                 else {
@@ -570,6 +573,14 @@ impl<'a> Runtime<'a> {
             }
             runtime=true;
             if exported && matches!(kind,"let" | "const" | "var") {
+                // An exported namespace binding becomes a property write,
+                // so check its declaration before losing its source token.
+                if self.unsupported_lexical && !ambient && kind!="var" {
+                    let mut log=crate::diagnostics::Log::new();
+                    crate::feature_checks::report(&mut log,self.tokens,first,kind);
+                    crate::write_all(2,log.records.as_bytes());
+                    return Err("");
+                }
                 let mut j=first+1;
                 while j<last && self.text(j)!=";" {
                     let key=self.text(j);

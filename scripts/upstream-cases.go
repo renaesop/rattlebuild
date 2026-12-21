@@ -24,15 +24,16 @@ type jsxOptions struct {
 }
 
 type check struct {
-	ID        string
-	Helper    string
-	Input     string
-	Expected  string
-	Target    int    `json:",omitempty"`
-	CSS       string `json:",omitempty"`
-	Log       string
-	Surrogate *uint16     `json:",omitempty"`
-	JSX       *jsxOptions `json:",omitempty"`
+	ID          string
+	Helper      string
+	Input       string
+	Expected    string
+	Target      int      `json:",omitempty"`
+	CSS         string   `json:",omitempty"`
+	Unsupported []string `json:",omitempty"`
+	Log         string
+	Surrogate   *uint16     `json:",omitempty"`
+	JSX         *jsxOptions `json:",omitempty"`
 }
 
 type inventory struct {
@@ -179,7 +180,7 @@ func cssLogCall(call *ast.CallExpr) bool {
 		return false
 	}
 	switch id.Name {
-	case "expectPrinted", "expectPrintedMinify", "expectPrintedMangle", "expectPrintedMangleMinify":
+	case "expectPrinted", "expectPrintedMinify", "expectPrintedMangle", "expectPrintedMangleMinify", "expectPrintedLocal":
 		return true
 	}
 	return false
@@ -249,18 +250,34 @@ func fixedArgument(body *ast.BlockStmt, call *ast.CallExpr, slot int, accepts fu
 // Evaluate only direct fixture statements made from string constants. Use
 // object identity for shadowing, and give up on a block at unknown control
 // flow, writes through aliases, helper variables, or indirect calls.
-type bindings map[*ast.Object]string
+// Only the range index can supply an integer formatting argument.
+// In particular, a numeric-looking string is still a string in Go.
+type fixtureValue struct {
+	text    string
+	isIndex bool
+	index   int
+}
+
+type bindings map[*ast.Object]fixtureValue
 
 func (env bindings) text(expr ast.Expr) (string, bool) {
 	switch x := expr.(type) {
 	case *ast.Ident:
 		v, ok := env[x.Obj]
-		return v, ok
+		return v.text, ok && !v.isIndex
 	case *ast.ParenExpr:
 		return env.text(x.X)
 	case *ast.CallExpr:
 		if qualified(x, "fmt", "Sprintf") && len(x.Args) == 2 {
 			format, a := env.text(x.Args[0])
+			if id, ok := x.Args[1].(*ast.Ident); ok && env[id.Obj].isIndex {
+				// Width and conversion are fixed. Never evaluate an arbitrary
+				// Go formatting program or a dynamic allocation size.
+				if a && strings.Count(format, "%") == 1 && strings.Contains(format, "%08X") && len(format) <= 262136 {
+					return fmt.Sprintf(format, env[id.Obj].index), true
+				}
+				return "", false
+			}
 			value, b := env.text(x.Args[1])
 			if a && b && strings.Count(format, "%") == 1 && strings.Contains(format, "%s") && len(format)+len(value) <= 262144 {
 				return strings.Replace(format, "%s", value, 1), true
@@ -280,6 +297,36 @@ func (env bindings) text(expr ast.Expr) (string, bool) {
 		return literal(expr)
 	}
 	return "", false
+}
+
+// Map only whole, statically known JSFeature expressions. Dropping one
+// operand of a bitmask would silently run a different comparison.
+func jsUnsupported(n ast.Expr) []string {
+	switch x := n.(type) {
+	case *ast.ParenExpr:
+		return jsUnsupported(x.X)
+	case *ast.BinaryExpr:
+		if x.Op == token.OR {
+			a, b := jsUnsupported(x.X), jsUnsupported(x.Y)
+			if len(a) > 0 && len(b) > 0 {
+				return append(a, b...)
+			}
+		}
+	case *ast.SelectorExpr:
+		if id, ok := x.X.(*ast.Ident); ok && id.Name == "compat" && id.Obj == nil {
+			name := map[string]string{
+				"TopLevelAwait": "top-level-await", "ImportAssertions": "import-assertions", "ImportAttributes": "import-attributes",
+				"AsyncAwait": "async-await", "AsyncGenerator": "async-generator", "ForAwait": "for-await", "Generator": "generator",
+				"Decorators": "decorators", "ClassField": "class-field", "ClassStaticField": "class-static-field",
+				"ClassPrivateField": "class-private-field", "ClassPrivateStaticField": "class-private-static-field",
+				"ConstAndLet": "const-and-let",
+			}[x.Sel.Name]
+			if name != "" {
+				return []string{name}
+			}
+		}
+	}
+	return nil
 }
 
 func cssUnsupported(n ast.Expr) string {
@@ -441,7 +488,7 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 			local[id.Obj] = true
 			delete(slices, id.Obj)
 			if v, ok := env.text(x.Rhs[0]); ok {
-				env[id.Obj] = v
+				env[id.Obj] = fixtureValue{text: v}
 			} else {
 				delete(env, id.Obj)
 				if list, ok := stringSlice(x.Rhs[0]); ok {
@@ -470,12 +517,12 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 				local[key] = true
 				if len(v.Values) == 1 {
 					if val, ok := env.text(v.Values[0]); ok {
-						env[key] = val
+						env[key] = fixtureValue{text: val}
 					} else {
 						return out, false
 					}
 				} else if d.Tok == token.VAR {
-					env[key] = ""
+					env[key] = fixtureValue{}
 				} else {
 					return out, false
 				}
@@ -547,7 +594,7 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 				if !ok {
 					return out, false
 				}
-				env[id.Obj] = value
+				env[id.Obj] = fixtureValue{text: value}
 			}
 		case *ast.ForStmt:
 			if inLoop {
@@ -559,9 +606,9 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 			}
 			out[call] = variants
 		case *ast.RangeStmt:
-			key, blank := x.Key.(*ast.Ident)
+			key, named := x.Key.(*ast.Ident)
 			id, ok := x.Value.(*ast.Ident)
-			if inLoop || x.Tok != token.DEFINE || !blank || key.Name != "_" || !ok || id.Obj == nil {
+			if inLoop || x.Tok != token.DEFINE || !named || (key.Name != "_" && key.Obj == nil) || !ok || id.Obj == nil {
 				return out, false
 			}
 			list, _ := stringSlice(x.X)
@@ -572,8 +619,11 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 				return out, false
 			}
 			expanded := make(map[*ast.CallExpr][]*ast.CallExpr)
-			for _, value := range list {
-				inner := bindings{id.Obj: value}
+			for index, value := range list {
+				inner := bindings{id.Obj: {text: value}}
+				if key.Name != "_" {
+					inner[key.Obj] = fixtureValue{isIndex: true, index: index}
+				}
 				for k, v := range env {
 					inner[k] = v
 				}
@@ -661,6 +711,16 @@ func main() {
 						}
 					case "js_parser", "js_printer":
 						switch ident.Name {
+						case "expectPrintedWithUnsupportedFeatures", "expectPrintedWithUnsupportedFeaturesTS", "expectParseErrorWithUnsupportedFeatures":
+							if group == "js_parser" && len(call.Args) == 4 {
+								features := jsUnsupported(call.Args[1])
+								input, a := literal(call.Args[2])
+								expected, b := literal(call.Args[3])
+								if len(features) > 0 && a && b {
+									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Unsupported: features})
+									return true
+								}
+							}
 						case "expectPrintedTarget", "expectPrintedTargetASCII", "expectPrintedTargetMinify", "expectPrintedTargetMangle",
 							"expectPrintedMangleTarget", "expectPrintedTargetTS", "expectPrintedTargetExperimentalDecoratorTS", "expectPrintedAssignSemanticsTargetTS", "expectParseErrorTarget", "expectParseErrorTargetASCII", "expectParseErrorTargetTS":
 							// The target is a separate integer argument. Preserve every
@@ -730,7 +790,7 @@ func main() {
 							take = group == "js_printer" && len(call.Args) == 3
 						case "expectPrintedJSXMinify", "expectPrintedJSXASCII", "expectPrintedJSXSideEffects":
 							take = len(call.Args) == 3
-						case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedAssignSemanticsTS", "expectPrintedTSX", "expectPrintedASCII", "expectPrintedMinifyASCII":
+						case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedAssignSemanticsTS", "expectPrintedMangleAssignSemanticsTS", "expectPrintedTSX", "expectPrintedASCII", "expectPrintedMinifyASCII":
 							take = len(call.Args) == 3
 						}
 					case "css_printer":
@@ -741,6 +801,9 @@ func main() {
 					case "css_parser":
 						take = cssLogCall(call)
 						switch ident.Name {
+						case "expectPrintedWithAllPrefixes":
+							take = len(call.Args) == 4
+							css = "prefixes"
 						case "expectPrintedLower", "expectPrintedLowerMangle", "expectPrintedLowerMinify":
 							take = len(call.Args) == 4
 							css = "all"

@@ -7,7 +7,12 @@ type Check = Result<(), &'static str>;
 // ECMA-262 AssignmentTargetType. An object/array can only be
 // reinterpreted as an assignment pattern by plain assignment.
 #[derive(Clone, Copy)]
-enum Target { Invalid, Simple, Pattern }
+enum Target {
+    Invalid, Simple, Pattern, Default,
+    // An array or object literal may become an AssignmentPattern later.
+    // Keep the first violation until its grammar role is known.
+    BadPattern(usize,&'static str),
+}
 
 // Arrows capture these capabilities. Ordinary functions establish a new
 // context for their parameters and body, including inside class elements.
@@ -103,6 +108,8 @@ fn function_restriction(src: &str, tokens: &[Token], i: usize, label: bool,
 // Parse before emitting. Type-only tokens are marked in place, so a failed
 // parse can never return a partially rewritten module.
 struct Parser<'a> {
+    original: &'a str,
+    legacy_loops: Vec<(usize,usize)>,
     src: &'a str,
     tokens: &'a mut [Token],
     pos: usize,
@@ -129,6 +136,7 @@ struct Parser<'a> {
     plan: String,
     requests: crate::requests::Graph,
     imports: Vec<Import>,
+    exported: Vec<usize>,
     module_bindings: Vec<&'a str>,
     fold: crate::fold::Fold,
     default_name: &'a str,
@@ -164,8 +172,8 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
         p.statement()?;
         if shake { ranges.push((start, p.pos)); }
     }
-    if p.tokens.iter().any(|t| t.cover_name && !t.rest_assignment) {
-        return Err("Invalid shorthand property initializer");
+    if let Some(i)=p.tokens.iter().position(|t| t.cover_name && !t.rest_assignment) {
+        p.error_at(i,"Unexpected \"=\"")?;
     }
     let directive=p.directive(0);
     let force_strict = p.ts_options & 33554432 != 0;
@@ -174,6 +182,26 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
     p.properties.validate(p.tokens,p.ts_options & 134217728 != 0)?;
     p.classes.validate(p.src,p.tokens,p.ts_options & 134217728 != 0)?;
     if !p.imports.is_empty() { p.elide_imports()?; }
+    // Type-only and erased exports must not reserve a runtime name.
+    // The bundle linker reports conflicts while assembling the module.
+    if !p.bundle {
+        for clause in &p.imports {
+            if matches!(clause.kind,"E"|"X") {
+                for item in &clause.items {
+                    if item.keep {p.exported.push(item.end-1);}
+                }
+            }
+        }
+        if p.exported.len()>1 {
+            let mut names=Vec::new();
+            for &i in &p.exported {
+                let raw=token_text(p.src,p.tokens,i);
+                let name=if module_string(raw) {p.alias_value(i,false)?} else {String::from(raw)};
+                names.push((name,i));
+            }
+            crate::bindings::unique_names(p.tokens,&mut names,"export")?;
+        }
+    }
     Ok(ranges)
 }
 
@@ -193,19 +221,21 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new())
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src)
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
     let requests=crate::requests::Graph::new(bundle && ts_options & 67108864 != 0);
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,requests);
+    p.original=original;
     p.bundle=bundle;
     p.default_name=default_name;
     p.requests.live_imports=p.requests.active && ts_options & 2 != 0;
     let ranges = program(&mut p,shake)?;
+    if ts_options & 134217728!=0 {p.declarations.warn(p.tokens,warnings);}
     warnings.push_str(&p.classes.warnings);
     warnings.push_str(&p.properties.log.records);
     let strict = p.directive(0).is_some();
@@ -238,6 +268,23 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
     } else if optimize {
         crate::syntax::normal(src,p.tokens,&mut p.fold);
+        // Annex B.3.5 evaluates the initializer once before the RHS.
+        // Emit that assignment immediately before a standalone loop. Keep
+        // labels and single-statement bodies intact, and retain the original
+        // token ranges for all expressions (including nested function bodies).
+        for &(head,separator) in &p.legacy_loops {
+            let binding=head+3;
+            if p.tokens[head].hidden || p.tokens[binding].hidden || p.tokens[separator].hidden {continue;}
+            let name=token_text(src,p.tokens,binding);
+            let mut prefix=String::from(if compact {"for(var "} else {"for (var "});
+            prefix.push_str(name);
+            prefix.push_str(" in");
+            p.fold.pool.push(prefix);
+            p.tokens[separator].replacement=p.fold.pool.len();
+            for t in &mut p.tokens[head..binding] { t.hidden=true; }
+            p.tokens[separator-1].semi=true;
+            p.tokens[separator-1].finish=true;
+        }
     }
     // Flow optimization can replace the whole first statement. Attach
     // program-level metadata only after those token moves have finished.
@@ -279,12 +326,12 @@ impl<'a> Parser<'a> {
     fn new(src:&'a str,tokens:&'a mut [Token],fold:crate::fold::Fold,ts:bool,
            ts_options:u32,requests:crate::requests::Graph) -> Self {
         Self {
-            src,tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
+            src,original:src,legacy_loops:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
             jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
             properties:crate::properties::Keys::new(),bundle:false,module:false,default_name:"",
-            plan:String::new(),imports:Vec::new(),module_bindings:Vec::new(),
+            plan:String::new(),imports:Vec::new(),exported:Vec::new(),module_bindings:Vec::new(),
         }
     }
 
@@ -457,15 +504,26 @@ impl<'a> Parser<'a> {
         self.erase(r.end())
     }
 
-    fn pattern(&mut self, module: bool, var: bool) -> Check {
+    fn pattern(&mut self, module: bool, var: bool, constant: bool, exported: bool) -> Check {
         let mut names = Vec::new();
         self.binding(module,false,&mut names)?;
         for (name,i) in names {
             if !var && name=="let" { return self.error_at(i,"Cannot use \"let\" as an identifier here:"); }
+            if exported && !self.bundle {self.exported.push(i);}
             self.requests.bind(name,var);
-            self.declarations.bind(name,i,var);
+            if constant {self.declarations.constant(name,i);}
+            else {self.declarations.bind(name,i,var);}
         }
         Ok(())
+    }
+
+    fn check_binding_identifier(&self,i:usize,arrow:bool) -> Check {
+        let name=token_text(self.src,self.tokens,i);
+        if !binding_name(name) && !crate::strict::reserved(name) && name!="await" {
+            if arrow {return self.error_at(i,"Invalid binding pattern");}
+            return crate::class_rules::fail(self.tokens,i,"Expected identifier but found ",name,"");
+        }
+        self.check_keyword_name(i)
     }
 
     // BoundNames includes names in nested patterns, but excludes keys,
@@ -481,7 +539,10 @@ impl<'a> Parser<'a> {
                 if !object && self.eat(",") { continue; }
                 let rest = self.eat("...");
                 if rest && object { self.tokens[self.pos-1].left = open; self.tokens[self.pos-1].key = true; }
-                if rest && object && !identifier(self.text(0)) { return Err("Invalid binding pattern"); }
+                if rest && object && !identifier(self.text(0)) {
+                    if arrow {return self.error_at(self.pos,"Invalid binding pattern");}
+                    return crate::class_rules::fail(self.tokens,self.pos,"Expected identifier but found ",self.text(0),"");
+                }
                 if object && !rest && self.eat("[") {
                     self.expr(1)?;
                     self.need("]")?;
@@ -497,7 +558,7 @@ impl<'a> Parser<'a> {
                         self.name()?;
                         if self.eat(":") { self.binding(module,arrow,names)?; }
                         else {
-                            self.check_keyword_name(self.pos-1)?;
+                            self.check_binding_identifier(self.pos-1,arrow)?;
                             self.strict.name(self.pos-1,key,true);
                             names.push((key,self.pos-1));
                             if module { self.module_bindings.push(key); }
@@ -509,18 +570,15 @@ impl<'a> Parser<'a> {
                     return Err("Invalid binding pattern");
                 }
                 if rest && self.text(0) == "=" { return Err("A rest argument cannot have a default initializer"); }
-                if rest && self.text(0) == "," { return Err("Unexpected \",\" after rest pattern"); }
+                if rest && self.text(0) == "," {
+                    return self.error_at(self.pos,if arrow {"Invalid binding pattern"} else {"Unexpected \",\" after rest pattern"});
+                }
                 if self.eat("=") { self.expr(1)?; }
                 if !self.eat(",") { self.need(close)?; break; }
             }
         } else {
-            if arrow {
-                if !binding_name(self.text(0)) && !crate::strict::reserved(self.text(0)) && self.text(0)!="await" {
-                    return Err("Invalid binding pattern");
-                }
-            }
             let name=self.text(0);
-            self.check_keyword_name(self.pos)?;
+            self.check_binding_identifier(self.pos,arrow)?;
             self.strict.name(self.pos,name,true);
             names.push((name,self.pos));
             if module { self.module_bindings.push(self.text(0)); }
@@ -1174,20 +1232,24 @@ impl<'a> Parser<'a> {
     }
 
     fn variables(&mut self, exported: bool, in_loop: bool) -> Check {
+        let keyword=self.pos;
         let init = self.text(0) == "const";
         let var = self.text(0) == "var";
         let module = (self.depth == 1 && !in_loop) ||
             (self.text(0) == "var" && matches!(self.context, Context::Top));
         self.pos += 1;
+        let first_binding=self.pos;
+        let mut missing=None;
+        let mut initializer=None;
         loop {
             let first = self.module_bindings.len();
             let binding = self.pos;
-            self.pattern(module,var)?;
+            self.pattern(module,var,init,exported)?;
             if self.ts && self.pos==binding+1 && !self.tokens[self.pos].newline && self.eat("!") {
                 self.tokens[self.pos-1].hidden=true;
                 if self.text(0)!=":" { return self.module_need(":"); }
             }
-            if exported {
+            if exported && self.bundle {
                 for i in first..self.module_bindings.len() {
                     let name = self.module_bindings[i];
                     self.export_name(name, name);
@@ -1197,20 +1259,96 @@ impl<'a> Parser<'a> {
             if self.eat("=") {
                 let equals = self.pos-1;
                 self.expr_in(1, !in_loop)?;
-                if in_loop && var && self.text(0)=="in" {self.strict.issues.push((equals,Issue::Initializer));}
+                initializer=Some(equals);
                 if token_text(self.src,self.tokens,binding) == "{" {
                     self.tokens[binding].object_end = equals;
                     self.tokens[equals].right = self.pos;
                 }
-            } else if init && !(in_loop && matches!(self.text(0), "of" | "in")) {
-                if self.ts {
-                    let name=token_text(self.src,self.tokens,binding);
-                    if matches!(name,"{" | "[") { return self.error_at(binding,"This constant must be initialized"); }
-                    return module_error("The constant ",name," must be initialized");
-                }
-                return Err("Missing const initializer");
+            } else if missing.is_none() && (init || matches!(token_text(self.src,self.tokens,binding),"{"|"[")) {
+                missing=Some(binding);
             }
-            if !self.eat(",") { break; }
+            if !self.eat(",") {
+                // ECMA-262 14.7.5. Loop declarations bind a single pattern,
+                // even if BoundNames includes more than one identifier.
+                if in_loop && (self.text(0)=="in" || self.is_of()) {
+                    let of=self.is_of();
+                    if binding!=first_binding {
+                        return self.error_at(binding,if of {"for-of loops must have a single declaration"}
+                            else {"for-in loops must have a single declaration"});
+                    }
+                    if let Some(equals)=initializer {
+                        if of || !var || matches!(token_text(self.src,self.tokens,binding),"{"|"[") {
+                            return self.error_at(equals,if of {"for-of loop variables cannot have an initializer"}
+                                else {"for-in loop variables cannot have an initializer"});
+                        }
+                        // Annex B.3.5 only extends sloppy for-in with a
+                        // simple var binding. A later export can forbid it.
+                        self.strict.issues.push((equals,Issue::Initializer));
+                    }
+                } else if let Some(i)=missing {
+                    let name=token_text(self.src,self.tokens,i);
+                    if !init {return self.error_at(i,"This destructuring pattern must be initialized");}
+                    if matches!(name,"{"|"[") {return self.error_at(i,"This constant must be initialized");}
+                    return crate::class_rules::fail(self.tokens,i,"The constant ",name," must be initialized");
+                }
+                if !var && self.ts_options & 1048576!=0 {self.tokens[keyword].left=self.pos;}
+                return Ok(());
+            }
+        }
+    }
+
+    fn is_of(&self) -> bool {
+        self.text(0)=="of" && !self.tokens[self.pos].escaped
+    }
+
+    // Escapes contribute to an IdentifierName but cannot spell the
+    // contextual terminal "of". Report the spelling before normalization.
+    fn loop_separator(&self,expected:&str) -> Check {
+        let (at,len)=crate::strict::location(self.tokens,self.pos);
+        let spelling=self.original.get(at..at+len).unwrap_or(self.text(0));
+        let mut prefix=String::from("Expected ");
+        crate::data::quote(expected,&mut prefix);
+        prefix.push_str(" but found ");
+        crate::class_rules::fail(self.tokens,self.pos,&prefix,spelling,"")
+    }
+
+    fn loop_expression(&mut self,for_await:bool) -> Check {
+        let first=self.pos;
+        self.expr_in(1,false)?;
+        let comma=self.text(0)==",";
+        while self.eat(",") {
+            self.tokens[self.pos-1].sequence=true;
+            self.expr_in(1,false)?;
+        }
+        let of=self.is_of();
+        if !of && (for_await || self.text(0)!="in") {return Ok(());}
+        let word=token_text(self.src,self.tokens,first);
+        if of && word=="let" && !self.tokens[first].escaped {
+            return self.error_at(first,"\"let\" must be wrapped in parentheses to be used as an expression here:");
+        }
+        if of && !for_await && first+1==self.pos && word=="async" && !self.tokens[first].escaped {
+            return self.error_at(first,"For loop initializers cannot start with \"async of\"");
+        }
+        if comma {return self.error_at(first,"Invalid assignment target");}
+        match self.target {
+            Target::Pattern=>self.assignment_patterns(first),
+            Target::BadPattern(i,text)=>return self.error_at(i,text),
+            Target::Simple=>{},
+            _=>return self.error_at(first,"Invalid assignment target"),
+        }
+        self.protect_target(first,self.pos);
+        // Printing canonical identifiers must not change the loop grammar.
+        if of && self.tokens[first].escaped && (word=="let" || (!for_await && first+1==self.pos && word=="async")) {
+            self.fold.pool.push(String::from(if word=="let" {"(let)"} else {"(async)"}));
+            self.tokens[first].replacement=self.fold.pool.len();
+        }
+        if of && word=="(" && self.tokens[first].group_end==self.pos && first+3<self.pos &&
+            token_text(self.src,self.tokens,first+1)=="let" &&
+            (matches!(token_text(self.src,self.tokens,first+2),"."|"[") || token_text(self.src,self.tokens,first+2).starts_with('`')) {
+            self.tokens[first].hidden=true;
+            self.tokens[self.pos-1].hidden=true;
+            self.fold.pool.push(String::from("(let)"));
+            self.tokens[first+1].replacement=self.fold.pool.len();
         }
         Ok(())
     }
@@ -1443,12 +1581,35 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn export_alias(&mut self) -> Check {
+    // ModuleExportName string literals must be well-formed UTF-16.
+    // JS source escapes can split a single code point across two halves.
+    fn alias_value(&self,i:usize,import:bool) -> Result<String,&'static str> {
+        let raw=token_text(self.src,self.tokens,i);
+        let mut name=String::new();
+        for point in crate::js_string::decode(&raw[1..raw.len()-1]).ok_or("Invalid module name")? {
+            let Some(c)=char::from_u32(point) else {
+                let mut text=String::from(if import {"This import"} else {"This export"});
+                text.push_str(" alias is invalid because it contains the unpaired Unicode surrogate U+");
+                let mut escape=String::new();
+                crate::js_string::escape(&mut escape,point,false);
+                text.push_str(&escape[2..]);
+                let mut log=crate::diagnostics::Log::new();
+                let (at,len)=crate::strict::location(self.tokens,i);
+                log.add(true,at,len,&text,None,"","");
+                crate::write_all(2,log.records.as_bytes());
+                return Err("");
+            };
+            name.push(c);
+        }
+        Ok(name)
+    }
+
+    fn export_alias(&mut self,import:bool) -> Check {
         let name = self.text(0);
         if module_string(name) {
-            let inner = &name[1..name.len()-1];
-            if module_name(inner) && crate::unicode::name_end(inner,0) == inner.len() {
-                self.fold.pool.push(String::from(inner));
+            let inner = self.alias_value(self.pos,import)?;
+            if module_name(&inner) && crate::unicode::name_end(&inner,0) == inner.len() {
+                self.fold.pool.push(inner);
                 self.tokens[self.pos].replacement = self.fold.pool.len();
             } else { self.tokens[self.pos].module_alias = true; }
         } else if !module_name(name) {
@@ -1478,11 +1639,11 @@ impl<'a> Parser<'a> {
             let erased = self.type_specifier(import);
             if erased { self.pos += 1; }
             let name = self.text(0);
-            self.export_alias()?;
+            self.export_alias(import)?;
             if !import && !binding_name(name) && invalid_local.is_empty() { invalid_local = name; }
             if self.eat("as") {
                 let alias = self.text(0);
-                if import { self.local_name()?; } else { self.export_alias()?; }
+                if import { self.local_name()?; } else { self.export_alias(false)?; }
                 if alias == name { self.hide(self.pos-2); }
             } else if import {
                 if !binding_name(name) { return self.module_need("as"); }
@@ -1505,19 +1666,26 @@ impl<'a> Parser<'a> {
     // WithClause and the older same-line 'assert' form share the entries
     // grammar. Compare the decoded keys, including string escapes.
     fn attributes(&mut self) -> Check {
-        let assertion = self.text(0) == "assert" && !self.tokens[self.pos].newline;
+        let assertion = self.text(0) == "assert" && !self.tokens[self.pos].escaped && !self.tokens[self.pos].newline;
         if !assertion && self.text(0) != "with" { return Ok(()); }
+        let keyword=self.pos;
         self.pos += 1;
         self.module_need("{")?;
         let mut keys = Vec::new();
         while !self.eat("}") {
             let key = self.text(0);
-            if self.requests.active && (module_name(key) || module_string(key)) {
-                keys.push(crate::requests::key(key)?);
-            } else if module_name(key) { keys.push(String::from(key)); }
-            else if module_string(key) {
-                keys.push(crate::fold::string_value(key).ok_or("Invalid import attribute name")?);
-            } else { return module_error("Expected identifier but found ", key, ""); }
+            if !module_name(key) && !module_string(key) {
+                return module_error("Expected identifier but found ",key,"");
+            }
+            keys.push((crate::requests::key(key)?,self.pos));
+            if self.fold.syntax && module_string(key) {
+                if let Some(name)=crate::fold::string_value(key) {
+                    if module_name(&name) && crate::unicode::name_end(&name,0)==name.len() {
+                        self.fold.pool.push(name);
+                        self.tokens[self.pos].replacement=self.fold.pool.len();
+                    }
+                }
+            }
             self.pos += 1;
             self.module_need(":")?;
             if !module_string(self.text(0)) { return module_error("Expected string but found ", self.text(0), ""); }
@@ -1525,16 +1693,8 @@ impl<'a> Parser<'a> {
             if !self.eat(",") { self.module_need("}")?; break; }
             if self.text(0) == "}" { self.tokens[self.pos-1].hidden = true; }
         }
-        keys.sort_unstable();
-        for i in 1..keys.len() {
-            if keys[i-1] == keys[i] {
-                let prefix = if assertion { "Duplicate import assertion " } else { "Duplicate import attribute " };
-                if self.requests.active {
-                    if let Some(key)=crate::fold::string_value(&keys[i]) { return module_error(prefix,&key,""); }
-                }
-                return module_error(prefix, &keys[i], "");
-            }
-        }
+        crate::bindings::unique_names(self.tokens,&mut keys,if assertion {"assert"} else {"with"})?;
+        self.tokens[keyword].right=self.pos;
         Ok(())
     }
 
@@ -1569,6 +1729,7 @@ impl<'a> Parser<'a> {
         if !matches!(self.text(0), ";" | "" | "}") && !self.tokens[self.pos].newline { return self.module_need(";"); }
         self.end()?;
         if erased { self.hide(start); return Ok(()); }
+        if export && !self.bundle {self.exported.push(call-2);}
         if self.bundle {
             if require {
                 if !self.requests.active { return Err("Bundling require imports is unsupported"); }
@@ -1580,7 +1741,8 @@ impl<'a> Parser<'a> {
             if export { self.export_name(name, name); }
         }
         self.module_bindings.push(name);
-        self.fold.pool.push(String::from("const"));
+        let kind=if self.ts_options & 1048576!=0 {"var"} else {"const"};
+        self.fold.pool.push(String::from(kind));
         self.tokens[if export { start+1 } else { start }].replacement = self.fold.pool.len();
         if !export && !require {
             self.imports.push(Import { start, end: self.pos, path: 0, named: 0,
@@ -1649,7 +1811,7 @@ impl<'a> Parser<'a> {
         if self.eat("*") {
             let at = self.pos-1;
             if self.eat("as") {
-                self.export_alias()?;
+                self.export_alias(false)?;
                 items.push(Binding { start: at, end: self.pos, keep: true });
             } else { kind = "A"; }
             self.module_need("from")?;
@@ -1997,6 +2159,14 @@ impl<'a> Parser<'a> {
         }
         let async_fn = !self.tokens[self.pos].escaped && self.text(0) == "async" && self.text(1) == "function" && !self.tokens[self.pos+1].newline;
         let declaration = async_fn || matches!(self.text(0), "class" | "function");
+        if export && !self.ts && !default && !declaration &&
+            !matches!(self.text(0),"{"|"*"|"var"|"let"|"const"|"import") {
+            if self.text(0)=="async" && !self.tokens[self.pos].escaped {
+                if self.text(1)=="function" {return self.error_at(self.pos+1,"Unexpected newline after \"async\"");}
+                return crate::class_rules::fail(self.tokens,self.pos+1,"Expected \"function\" but found ",self.text(1),"");
+            }
+            return crate::class_rules::fail(self.tokens,self.pos,"Unexpected ",self.text(0),"");
+        }
         // ExpressionStatement excludes "let [" even across a newline.
         // In a single-statement body "let" followed by a line break
         // and a name can instead end an ordinary expression statement.
@@ -2097,7 +2267,7 @@ impl<'a> Parser<'a> {
             self.resources(false,false)?;
             self.end()?;
         } else if let_decl || (export && self.text(0) == "let") || matches!(self.text(0), "const" | "var") {
-            self.variables(export && self.bundle, false)?;
+            self.variables(export, false)?;
             self.end()?;
         } else if self.text(0) == "function" || async_fn {
             let function = self.pos;
@@ -2127,6 +2297,7 @@ impl<'a> Parser<'a> {
                 self.requests.leave(self.pos);
                 if init { self.tokens[start+1].init = false; init = false; }
             } else {
+                if export && !default && !self.bundle {self.exported.push(id);}
                 if self.depth == 1 && module_name(name) { self.module_bindings.push(name); }
                 // Top-level functions inside function bodies and class
                 // static blocks are var-scoped. A nested block is lexical.
@@ -2146,6 +2317,7 @@ impl<'a> Parser<'a> {
         } else if self.eat("class") {
             let class = self.pos-1;
             if !default || !matches!(self.text(0), "{" | "extends" | "<" | "implements") {
+                if export && !default && !self.bundle {self.exported.push(self.pos);}
                 if self.depth == 1 { self.module_bindings.push(self.text(0)); }
                 let name=self.text(0);
                 self.check_keyword_name(self.pos)?;
@@ -2175,7 +2347,10 @@ impl<'a> Parser<'a> {
                 self.requests.enter(self.pos,false);
                 if self.requests.defining { return Err("Cannot use define or drop inside a with statement"); }
                 self.requests.bind("require",false);
+                let dynamic=self.declarations.dynamic;
+                self.declarations.dynamic=true;
                 self.statement()?;
+                self.declarations.dynamic=dynamic;
                 self.requests.leave(self.pos);
             } else { self.loop_body(start)?; }
         } else if self.eat("for") {
@@ -2185,20 +2360,22 @@ impl<'a> Parser<'a> {
             if for_await { self.resource_await()?; }
             self.need("(")?;
             if for_await && self.text(0)==";" {return self.error_at(self.pos,"Unexpected \";\"");}
-            let left = self.pos;
+            let let_decl=self.text(0)=="let" && !self.tokens[self.pos].escaped &&
+                (matches!(self.text(1),"["|"{") || (identifier(self.text(1)) && !matches!(self.text(1),"in"|"instanceof")));
             if self.resource_head(true) {
                 self.resources(true,for_await)?;
-            } else if matches!(self.text(0), "let" | "const" | "var") {
-                self.variables(false, true)?;
-            } else if self.text(0) != ";" { self.sequence(false)?; }
-            if matches!(self.text(0),"of" | "in") && matches!(token_text(self.src,self.tokens,left),"[" | "{") {
-                self.assignment_patterns(left);
+            } else if let_decl || matches!(self.text(0),"const"|"var") {
+                self.variables(false,true)?;
+                if site==StatementSite::List && !for_await && self.text(0)=="in" && self.pos>start+5 &&
+                    token_text(self.src,self.tokens,start+2)=="var" && token_text(self.src,self.tokens,start+4)=="=" {
+                    self.legacy_loops.push((start,self.pos));
+                }
+            } else if self.text(0)!=";" {self.loop_expression(for_await)?;}
+            if for_await {self.tokens[start].left=self.pos;}
+            if self.text(0)=="of" && !self.is_of() {
+                return self.loop_separator(if for_await {"of"} else {";"});
             }
-            if matches!(self.text(0),"of" | "in") && !matches!(token_text(self.src,self.tokens,left),"let"|"const"|"var") {
-                self.protect_target(left,self.pos);
-            }
-            if for_await { self.tokens[start].left = self.pos; }
-            if for_await && self.text(0) != "of" { return self.need("of"); }
+            if for_await && !self.is_of() {return self.need("of");}
             if self.eat("of") {
                 self.expr(1)?;
             } else if self.eat("in") {
@@ -2296,6 +2473,7 @@ impl<'a> Parser<'a> {
             self.sequence(true)?;
             self.end()?;
         }
+        if default && !self.bundle && !self.tokens[export_at].hidden {self.exported.push(export_at+1);}
         self.tokens[start].statement_end = self.pos;
         if init && declaration { self.tokens[self.pos - 1].semi = true; }
         if self.pos > start && self.tokens[self.pos - 1].block {
@@ -2308,20 +2486,26 @@ impl<'a> Parser<'a> {
     fn list(&mut self, close: &str, object: bool) -> Check {
         let open = self.pos-1;
         let lines = self.tokens[self.pos].newline && self.text(0) != close;
-        let import_call = self.requests.active && close==")" && open>0 && self.tokens[open-1].atom &&
+        let import_call = close==")" && open>0 && self.tokens[open-1].atom &&
             token_text(self.src,self.tokens,open-1)=="import";
         if import_call && open>=2 && self.tokens[open-2].unary && token_text(self.src,self.tokens,open-2)=="new" {
-            return Err("Cannot use new with import()");
+            return self.error_at(open-1,"Cannot use an \"import\" expression here without parentheses:");
         }
-        if import_call && self.text(0)==")" { return Err("Expected an import path"); }
+        if import_call && self.text(0)==")" {return self.error_at(self.pos,"Unexpected \")\"");}
         let mut arguments=0;
+        let mut separator=0;
+        let mut pattern=Target::Pattern;
         while !self.eat(close) {
             if import_call {
                 arguments+=1;
-                if arguments>2 || self.text(0)=="..." { return Err("Invalid dynamic import arguments"); }
+                if self.text(0)=="..." {return self.error_at(self.pos,"Unexpected \"...\"");}
+                if arguments>2 {return self.error_at(self.pos,"Invalid dynamic import arguments");}
             }
             if close == "]" && self.eat(",") { continue; }
-            if self.eat("...") {
+            let mut element=None;
+            let rest=self.eat("...");
+            if rest {
+                element=Some(self.pos);
                 let spread = self.pos-1;
                 self.expr(1)?;
                 if object {
@@ -2352,8 +2536,9 @@ impl<'a> Parser<'a> {
                 } else if shorthand || literal(self.text(0)) {
                     self.tokens[key].key = true;
                     self.pos += 1;
-                } else if self.text(0)=="@" {return module_error("Expected identifier but found ",self.text(0),"");}
-                else { return Err("Expected object key"); }
+                } else {
+                    return crate::class_rules::fail(self.tokens,self.pos,"Expected identifier but found ",self.text(0),"");
+                }
                 let kind=if method==key {""} else {token_text(self.src,self.tokens,method)};
                 self.properties.add(self.src,self.tokens,open,0,key,self.pos,kind,self.text(0)==":");
                 if self.fold.syntax {
@@ -2361,8 +2546,9 @@ impl<'a> Parser<'a> {
                 }
                 self.generics()?;
                 if method!=key && self.text(0)!="(" {return self.need("(");}
-                if self.eat(":") { self.expr(1)?; }
+                if self.eat(":") { element=Some(self.pos); self.expr(1)?; }
                 else if self.text(0) == "(" {
+                    if matches!(pattern,Target::Pattern) {pattern=Target::BadPattern(method,"Invalid assignment target");}
                     let outer = self.context;
                     self.context = Context::Method;
                     self.tokens[self.pos].tight = true;
@@ -2380,7 +2566,7 @@ impl<'a> Parser<'a> {
                 else if shorthand && self.eat("=") {
                     // CoverInitializedName is only legal after the
                     // enclosing expression is reinterpreted as a pattern.
-                    self.tokens[open].cover_name = true;
+                    self.tokens[self.pos-1].cover_name = true;
                     self.check_keyword_name(key)?;
                     self.strict.name(key,token_text(self.src,self.tokens,key),false);
                     let equals=self.pos-1;
@@ -2398,13 +2584,38 @@ impl<'a> Parser<'a> {
                     if self.requests.defining || self.requests.live_imports { self.tokens[key].atom = true; }
                 }
             } else {
+                element=Some(self.pos);
                 self.expr(1)?;
+            }
+            // Object and array expressions are cover grammar. Invalid rest
+            // positions do not matter in an initializer or member base.
+            if close!=")" && matches!(pattern,Target::Pattern) {
+                if let Some(i)=element {
+                    pattern=match self.target {
+                        Target::Simple=>Target::Pattern,
+                        Target::Pattern if !rest || !object=>Target::Pattern,
+                        Target::Default if !rest=>Target::Pattern,
+                        Target::BadPattern(at,text)=>Target::BadPattern(at,text),
+                        _=>Target::BadPattern(i,"Invalid assignment target"),
+                    };
+                }
+                if rest && self.text(0)=="," {
+                    pattern=Target::BadPattern(self.pos,"Unexpected \",\" after rest pattern");
+                }
             }
             if self.ts && close==")" && self.text(0)==":" { return self.error_at(self.pos,"Unexpected \":\""); }
             if !self.eat(",") { self.need(close)?; break; }
+            if import_call && arguments==1 && self.text(0)!=")" {separator=self.pos-1;}
             self.tokens[self.pos-1].multiline = lines;
         }
+        // Keep the argument separator on the import keyword. The opening
+        // parenthesis separately carries the CallExpression bounds.
+        if import_call {
+            self.tokens[open-1].left=separator;
+            self.tokens[open-1].right=self.pos;
+        }
         if object { self.tokens[open].object_end = self.pos; }
+        if close!=")" {self.target=pattern;}
         if lines {
             self.tokens[open].multiline = true;
             self.tokens[self.pos-1].multiline = true;
@@ -2479,7 +2690,9 @@ impl<'a> Parser<'a> {
             token_text(self.src,self.tokens,start+1) != "=>";
         if self.text(0) != "{" {
             let saved=self.begin_body(start,async_arrow,false);
+            self.declarations.enter(start,true);
             self.expr_in(1,allow_in)?;
+            self.declarations.leave();
             self.requests.leave(self.pos);
             self.restore_body(saved);
             return Ok(());
@@ -2507,9 +2720,13 @@ impl<'a> Parser<'a> {
         let mut a=i;
         let mut b=end;
         while a<b && self.tokens[a].group_end==b {a+=1;b-=1;}
-        if a+1==b && matches!(token_text(self.src,self.tokens,a),"eval"|"arguments") &&
-            !(i>0 && token_text(self.src,self.tokens,i-1)=="delete") {
-            self.strict.issues.push((a,Issue::Assignment));
+        if a+1==b && !(i>0 && token_text(self.src,self.tokens,i-1)=="delete") {
+            let name=token_text(self.src,self.tokens,a);
+            if matches!(name,"eval"|"arguments") {self.strict.issues.push((a,Issue::Assignment));}
+            if self.ts_options & 134217728!=0 && self.position==Position::Body &&
+                !matches!(self.context,Context::Initializer) && identifier(name) {
+                self.declarations.write(name,a);
+            }
         }
         if !self.requests.defining { return; }
         while i < end {
@@ -2528,6 +2745,7 @@ impl<'a> Parser<'a> {
         let mut i = start;
         while i < self.pos {
             let token = self.tokens[i];
+            if token.cover_name {self.tokens[i].rest_assignment=true;}
             // An initializer or computed access is a value expression.
             if token.right > i && matches!(token_text(self.src,self.tokens,i),"=" | "[" | "(") {
                 i = token.right;
@@ -2575,6 +2793,7 @@ impl<'a> Parser<'a> {
         let mut unary_left = false;
         let mut chain = false;
         let mut updated = false;
+        if first=="in" {return self.error_at(start,"Unexpected \"in\"");}
         if first == "import" && self.text(1) == "." && self.text(2) == "meta" {
             self.module = true;
             self.tokens[start].module_marker = true;
@@ -2681,10 +2900,10 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat("[") {
             self.list("]", false)?;
-            target = Target::Pattern;
+            target = self.target;
         } else if self.eat("{") {
             self.list("}", true)?;
-            target = Target::Pattern;
+            target = self.target;
         } else if first.starts_with('#') {
             // RelationalExpression : PrivateIdentifier in ShiftExpression.
             if !allow_in || min>9 {
@@ -2883,6 +3102,9 @@ impl<'a> Parser<'a> {
                 let op = self.text(0);
                 let rank = precedence(op);
                 if rank < min || (op == "in" && !allow_in) { break; }
+                if op=="=" {
+                    if let Target::BadPattern(i,text)=target {return self.error_at(i,text);}
+                }
                 if rank == 1 && !matches!(target,Target::Simple) && !(op == "=" && matches!(target,Target::Pattern)) {
                     return Err("Invalid assignment target");
                 }
@@ -2903,7 +3125,7 @@ impl<'a> Parser<'a> {
                         mixed.short_circuit(self.tokens[self.pos].original,short_circuit,op);
                     } else { short_circuit = op; }
                 }
-                target = Target::Invalid;
+                target = if op=="=" {Target::Default} else {Target::Invalid};
                 unary_left = false;
                 let mid = self.pos;
                 self.pos += 1;

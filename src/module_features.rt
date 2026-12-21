@@ -1,0 +1,138 @@
+use crate::lexer::Token;
+use crate::diagnostics::Log;
+
+fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    &src[t[i].start..t[i].end]
+}
+
+fn migration(log:&mut Log,keyword:Token) {
+    log.add_id(false,keyword.original,keyword.end-keyword.start,
+        "The \"assert\" keyword is not supported in the configured target environment",
+        None,"Did you mean to use \"with\" instead of \"assert\"?","with","assert-to-with");
+}
+
+// EvaluateImportCall evaluates the specifier before the options. Only
+// discard a record of literal data. A read, a spread, a computed key or
+// an accessor can execute user code, even if the import eventually fails.
+fn literal_record(src:&str,t:&[Token],start:usize,last:usize)->bool {
+    if last<=start+1 || text(src,t,start)!="{" || t[start].object_end!=last {return false;}
+    let mut i=start+1;
+    while i<last-1 {
+        if !t[i].key || text(src,t,i)=="[" || i+2>=last-1 || text(src,t,i+1)!=":" {return false;}
+        i+=2;
+        let value=text(src,t,i);
+        if value=="{" {
+            let after=t[i].object_end;
+            if after>=last || !literal_record(src,t,i,after) {return false;}
+            i=after;
+        } else if value.starts_with('"') || value.starts_with('\'') || matches!(value,"null"|"true"|"false") ||
+                  value.as_bytes()[0].is_ascii_digit() {
+            i+=1;
+        } else {return false;}
+        if i<last-1 {
+            if text(src,t,i)!="," {return false;}
+            i+=1;
+        }
+    }
+    i==last-1
+}
+
+pub fn lower(src:&str,t:&mut [Token],unsupported:u8,records:&mut String)->Result<(),&'static str> {
+    let mut log=Log::new();
+    let mut i=0;
+    while i+1<t.len() {
+        let keyword=t[i];
+        let after=keyword.right;
+        if keyword.hidden || after<=i+2 || after>=t.len() {i+=1;continue;}
+        let word=text(src,t,i);
+        if word=="import" && keyword.atom && !keyword.key && keyword.left>i && keyword.left+1<after &&
+            text(src,t,i+1)=="(" && text(src,t,after-1)==")" && text(src,t,keyword.left)=="," {
+            let arg=keyword.left+1;
+            let mut end=after-1;
+            if text(src,t,end-1)=="," {end-=1;}
+            if unsupported==3 {
+                if !literal_record(src,t,arg,end) {
+                    return Err("Using an arbitrary value as the second argument to \"import()\" is not possible in the configured target environment");
+                }
+                for tok in &mut t[keyword.left..after-1] {tok.hidden=true;}
+            } else if unsupported==1 && t[arg].object_end==end && arg+3<end && t[arg+1].key &&
+                text(src,t,arg+1)=="assert" && text(src,t,arg+2)==":" && text(src,t,arg+3)=="{" {
+                migration(&mut log,t[arg+1]);
+            }
+        } else if i>0 && matches!(word,"assert"|"with") && text(src,t,i+1)=="{" && text(src,t,after-1)=="}" &&
+            (text(src,t,i-1).starts_with('"') || text(src,t,i-1).starts_with('\'')) {
+            // The parser marked the clause range after checking keys,
+            // values and duplicates. Hidden tokens retain the ASI boundary.
+            if (word=="assert" && unsupported&1!=0) || (word=="with" && unsupported&2!=0) {
+                if word=="assert" && unsupported==1 {migration(&mut log,keyword);}
+                for tok in &mut t[i..after] {tok.hidden=true;}
+                i=after;
+                continue;
+            }
+        }
+        i+=1;
+    }
+    records.push_str(&log.records);
+    Ok(())
+}
+
+// Expose both literal import paths without duplicating the test. The
+// original parentheses group the conditional under await, .then(), etc.
+// A subsequent parse formats the new calls and their attribute records.
+pub fn split(src:&str,t:&mut [Token],pool:&mut Vec<String>)->bool {
+    let mut changed=false;
+    for i in 0..t.len() {
+        let call=t[i];
+        let close=call.right;
+        if call.hidden || !call.atom || call.key || close<=i+7 || close>=t.len() ||
+            text(src,t,i)!="import" || text(src,t,i+1)!="(" || text(src,t,close-1)!=")" {continue;}
+        let mut end=if call.left>i {call.left} else {close-1};
+        if text(src,t,end-1)=="," {end-=1;}
+        if end<i+7 {continue;}
+        let q=end-4;
+        if text(src,t,q)!="?" || t[q].left!=i+2 || t[q].right!=end || !t[q+2].pad ||
+            text(src,t,q+2)!=":" {continue;}
+        let yes=text(src,t,q+1);
+        let no=text(src,t,q+3);
+        if !matches!(yes.as_bytes()[0],34|39) || !matches!(no.as_bytes()[0],34|39) ||
+            t[i..end].iter().any(|x| x.hidden || x.replacement!=0 || x.jsx) {continue;}
+        let raw=&src[call.end..t[close-1].start];
+        if raw.contains("/*") || raw.contains("//") {continue;}
+        let mut options=String::new();
+        if call.left>i {
+            let start=call.left+1;
+            // Match the module graph's string-valued option grammar,
+            // including when target lowering already hid the options.
+            if start+1>=close-1 || text(src,t,start+1)=="}" ||
+                !matches!(crate::requests::options(src,t,start,close-1,&mut String::new()),Ok(true)) {continue;}
+            if !t[call.left].hidden {
+                let mut offset=t[call.left].start;
+                for key in &t[start..close-1] {
+                    if key.key && key.replacement!=0 {
+                        options.push_str(&src[offset..key.start]);
+                        options.push_str(&pool[key.replacement-1]);
+                        offset=key.end;
+                    }
+                }
+                options.push_str(&src[offset..t[close-1].start]);
+            }
+        }
+        for at in [q+1,q+3] {
+            let mut value=String::from("import(");
+            value.push_str(text(src,t,at));
+            value.push_str(&options);
+            value.push(')');
+            pool.push(value);
+            t[at].replacement=pool.len();
+        }
+        t[i].hidden=true;
+        for token in &mut t[end..close-1] {token.hidden=true;}
+        if call.expr_stmt && (call.statement_end==close || (call.statement_end==close+1 && text(src,t,close)==";"))
+            && !matches!(text(src,t,i+2),"{"|"function"|"async"|"class") {
+            t[i+1].hidden=true;
+            t[close-1].hidden=true;
+        }
+        changed=true;
+    }
+    changed
+}

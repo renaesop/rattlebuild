@@ -85,6 +85,17 @@ pub fn type_end(t: &[Token], i: usize, end: usize) -> usize {
     j
 }
 
+// CSS Nesting §3 forbids a type selector after '&'. In an ordinary
+// selector list one invalid member puts the entire prelude in recovery
+// mode. Skip attribute and function contents, whose grammars differ.
+pub fn invalid_suffix(t: &[Token], mut i: usize, end: usize) -> bool {
+    while i+1 < end {
+        if t[i].raw=="&" && !t[i+1].space && type_end(t,i+1,end)>i+1 {return true;}
+        i=if t[i].pair>i {t[i].pair+1} else {i+1};
+    }
+    false
+}
+
 impl<'a,'b> Context<'a,'b> {
     fn need_is(&mut self, i: usize) {
         if !self.use_is && self.warned.len() < 128 && !self.warned.contains(&i) {

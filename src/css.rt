@@ -570,6 +570,9 @@ impl Printer {
         let mut extra_parens = 0;
         let mut selector_groups = Vec::new();
         let mut of_start = end;
+        let multiline = !self.compact && if selector {
+            !crate::css_nesting::invalid_suffix(tokens,begin,end)
+        } else { wrap != 0 };
         while i < end {
             let t = tokens[i];
             let s = t.raw;
@@ -613,7 +616,7 @@ impl Printer {
                 else if i == of_start { space = !self.compact || ident_token(s); }
                 else if (prev == "@charset" && string(s)) || (prev == "@layer" && s == ",") { space = true; }
                 else if prev == "," && s != "," {
-                    newline = !self.compact && (selector || wrap != 0) && nesting == 0 &&
+                    newline = multiline && nesting == 0 &&
                         !(s == "/" && i+1 < end && tokens[i+1].raw == "/");
                     space = !self.compact && !newline;
                 } else if matches!(prev, "(" | "[") || matches!(s, ")" | "]" | ",") { space = false; }

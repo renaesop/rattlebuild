@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.13'
+export const version = '0.3.0-dev.14'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['bigint','class-name-will-throw','duplicate-class-member','duplicate-object-key','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','bigint','class-name-will-throw','duplicate-class-member','duplicate-object-key','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides}
@@ -53,7 +53,8 @@ function logPolicy(options, scope) {
 function readDiagnostics(text, input, file, warnings, partialCode, policy) {
   const bytes = input.subarray(input.sourceOffset)
   const errors = [], diagnostics = []
-  const css = (input[input.flagIndex] & 56) === 48
+  const flag = input[input.flagIndex]
+  const css = (flag & 56) === 48 || flag === 124 || flag === 125
   const starts = [0]
   for (let i = 0; i < bytes.length; i++) {
     if (bytes[i] === 13 && bytes[i+1] === 10) i++
@@ -198,7 +199,7 @@ function defineHeader({define,drop},scope) {
   return String.fromCharCode(48+Number(!!drop?.includes('debugger'))+2*Number(!!drop?.includes('console')))+text+'\0'
 }
 
-function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false, features = 0, definitions = '') {
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false, features = 0, definitions = '', extra = 0) {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
   const data = dataLoaders.indexOf(loader)
   if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
@@ -214,6 +215,12 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
   if (definitions && data < 0) {
     header=definitions+header
     features|=1073741824
+  }
+  if (extra && data<0) {
+    // Extended JS options precede the define and JSX headers. Include
+    // them in sourceOffset so diagnostics still index only the input.
+    features|=65536
+    header=String.fromCharCode(48+extra)+header
   }
   const flags = mode + 64 * Number(jsxSettings) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
@@ -253,10 +260,14 @@ function inlineBase64(text) {
 // as major and minor components, so e.g. Node 16.10 follows 16.9.
 // The rows follow esbuild v0.28.2 internal/compat/js_table.go. The class
 // and async passes handle related features as a group.
-const engines = ['es','chrome','edge','firefox','ios','node','safari','deno','opera']
-const baseTarget = [2015,51,18,53,11,6,11,1,38]
+const engines = ['es','chrome','edge','firefox','ios','node','safari','deno','opera','ie']
+const baseTarget = [2015,51,18,53,11,6,11,1,38,Infinity]
 const featureTargets = [
   // feature, mask, ES, Chrome, Edge, Firefox, iOS, Node, Safari, Deno, Opera
+  ['import-assertions',0,Infinity,91,91,Infinity,Infinity,16.14,Infinity,1.17,Infinity],
+  ['import-attributes',0,Infinity,123,123,138,17.2,'18.20',17.2,1.37,109],
+  ['generator',0,2015,50,13,53,10,6,10,1,37],
+  ['const-and-let',0,2015,49,14,51,11,6,11,1,36],
   ['from-base64',0,Infinity,140,140,133,18.2,25,18.2,'2.5',124],
   ['function-name-configurable',0,2015,43,12,38,10,4,10,1,30],
   ['decorators',2147483648,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity],
@@ -300,11 +311,11 @@ const cssTargets=[
   ['gradient-interpolation',32,0,111,111,137,16.2,0,16.2,0,97],
   ['gradient-midpoints',64,0,40,79,36,7,0,7,0,27],
   ['hwb',128,0,101,101,96,15,0,15,0,87],
-  ['inline-style',256,0,0,0,0,0,0,0,0,0],
+  ['inline-style',256,0,0,0,0,0,0,0,0,0,0],
   ['inset-property',512,0,87,87,66,14.5,0,14.1,0,73],
   ['media-range',1024,0,104,104,63,16.4,0,16.4,0,91],
   ['modern-rgb-hsl',2048,0,66,79,52,12.2,0,12.1,0,53],
-  ['rebecca-purple',4096,0,38,12,33,8,0,9,0,25],
+  ['rebecca-purple',4096,0,38,12,33,8,0,9,0,25,11],
 ]
 
 // Inline configuration has no file system or module resolution. Only
@@ -366,7 +377,7 @@ function jsxConfig(options, c) {
     jsxImportSource:options.jsxImportSource ?? jsxImportSource}
 }
 
-function compilerFeatures({target, supported, keepNames = false}, scope, config) {
+function compilerFeatures({target, supported, keepNames = false}, scope, config, frame) {
   if (typeof keepNames !== 'boolean') fail(scope,'Expected a boolean "keepNames" option')
   if (keepNames) {
     const targets = Array.isArray(target) ? target : [target]
@@ -375,7 +386,7 @@ function compilerFeatures({target, supported, keepNames = false}, scope, config)
     const incompatible = targets.some(name=>{
       const match = typeof name === 'string' && /^([a-z]+)([0-9]+)/.exec(name)
       const index = match ? engines.indexOf(match[1]) : -1
-      return index >= 0 && name !== 'es6' && +match[2] < minimum[index+2]
+      return index >= 0 && name !== 'es6' && +match[2] < (minimum[index+2] ?? Infinity)
     })
     if (override ? supported['function-name-configurable'] === false : incompatible) {
       const count = Object.keys(supported ?? {}).length
@@ -384,7 +395,7 @@ function compilerFeatures({target, supported, keepNames = false}, scope, config)
       fail(scope,'The "keep names" setting cannot be used with the configured target environment (' + label + extra + ')')
     }
   }
-  let mask = targetFeatures({target,supported}) | (keepNames ? 524288 : 0)
+  let mask = targetFeatures({target,supported},false,frame) | (keepNames ? 524288 : 0)
   if (config.verbatimModuleSyntax === true || ['preserve','error'].includes(config.importsNotUsedAsValues)) mask |= 4194304
   if (config.verbatimModuleSyntax === true || config.preserveValueImports === true) mask |= 8388608
   // The TS target determines the default field policy, independently
@@ -406,11 +417,18 @@ function globalPrefix(module, name, format, features, compact, charset) {
   catch (error) { throw new SyntaxError('Invalid global identifier: ' + error.message) }
 }
 
-function targetFeatures({target, supported},css=false) {
+const extraFeatures=new Map([['import-assertions',1],['import-attributes',2],['generator',4],['const-and-let',8]])
+function targetFeatures({target, supported},css=false,frame={}) {
   const rows=css?cssTargets:featureTargets
   if (target === undefined && supported === undefined) return 0
   const versions = new Map()
   function note(engine,major,minor) {
+    // Some Node syntax shipped on older release lines and subsequently
+    // disappeared. The minimum version alone cannot express these gaps.
+    if (!css && engines[engine]==='node') {
+      if (major>=22) frame.extra|=1
+      if (major===19 || major===20 && minor<10) frame.extra|=2
+    }
     const old=versions.get(engine)
     if (!old || old[0]>major || old[0]===major && old[1]>minor) versions.set(engine,[major,minor])
   }
@@ -433,14 +451,34 @@ function targetFeatures({target, supported},css=false) {
     }
   }
   let mask = 0
+  if (css) {
+    // Prefix requirements are independent of syntax overrides. Send the
+    // oldest requested version per browser in tenths. The pinned prefix
+    // table has no thresholds beyond a single minor digit.
+    const browsers=['chrome','edge','firefox','ie','ios','opera','safari']
+    const values=browsers.map(name=>{
+      const v=versions.get(engines.indexOf(name))
+      return v ? Math.min(v[0],999)*10+Math.min(v[1],9) : -1
+    })
+    if (values.some(v=>v>=0)) {
+      css.header=values.map(v=>v<0?'x':String(v)).join(',')+'\n'
+      mask|=8192
+    }
+  }
   for (const [engine,[major,minor]] of versions) {
     if (!css && major < baseTarget[engine]) mask |= 134217728
     if (major === Infinity) continue
     for (const row of rows) {
       if (row[0] && supported && Object.hasOwn(supported,row[0])) continue
-      const [first,second=0] = String(row[engine + 2]).split('.').map(Number)
-      if (major < first || major === first && minor < second) mask |= row[1]
+      const [first,second=0] = String(row[engine + 2] ?? Infinity).split('.').map(Number)
+      if (major < first || major === first && minor < second) {
+        mask |= row[1]
+        if (!css && extraFeatures.has(row[0])) frame.extra |= extraFeatures.get(row[0])
+      }
     }
+  }
+  if (!css && supported) for (const [name,bit] of extraFeatures) {
+    if (Object.hasOwn(supported,name)) frame.extra=supported[name] ? frame.extra & ~bit : frame.extra | bit
   }
   for (const [name,bit] of rows) {
     if (name && supported && Object.hasOwn(supported,name) && !supported[name]) mask |= bit
@@ -468,6 +506,14 @@ export async function quoteCSSString(value) {
   const input = inputFor(value, 'css', false, false)
   input[0] = 56
   return run(await compile(),input)
+}
+
+// Parse a module stylesheet before the linker's local name allocation.
+export async function printLocalCSS(source) {
+  const input=inputFor(source,'css',false,false,false,'','','<stdin>',false,false,false,16384)
+  const warnings=[]
+  const code=run(await compile(),input,warnings,'<stdin>')
+  return {code,warnings}
 }
 
 // A JSON expression as printed in a standalone JavaScript statement.
@@ -501,7 +547,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if(options.platform!==undefined && !['browser','node','neutral'].includes(options.platform)) fail(scope,'Invalid platform')
   const definitions=defineHeader(options,scope)
   const css=['css','local-css','global-css'].includes(options.loader)
-  let features = css ? targetFeatures(options,true) : compilerFeatures(options,'Transform',config)
+  const frame={}
+  let features = css ? targetFeatures(options,frame) : compilerFeatures(options,'Transform',config,frame)
   const {format,globalName} = options
   if (format !== undefined && !['cjs','esm','iife'].includes(format)) fail('Transform','Invalid format')
   const prefix = globalPrefix(module,globalName,format,features,compact,options.charset)
@@ -524,28 +571,28 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   for(const key of ['banner','footer']) if(options[key]!==undefined && typeof options[key]!=='string') fail(scope,'"'+key+'" must be a string')
   if(['base64','binary','dataurl','empty'].includes(loader)) {
     const item={loader,path:sourcefile,exports:new Map()}
-    projectData({options,features},item,source)
+    projectData({options,features,frame},item,source)
     const value=item.expression
     const code=format==='esm'?'export default '+value:format==='iife'?prefix+
       (features & 134217728?'(function(){return '+value+'})()':'(() => '+value+')()'):'module.exports = '+value
     return {code:projectDecorate(code+';\n',options.banner,options.footer),warnings:[]}
   }
   if (source instanceof Uint8Array) source = new TextDecoder('utf-8',{fatal:true}).decode(source)
+  const warnings = []
   if(loader==='local-css'||loader==='global-css') {
     const item={loader,source,path:sourcefile,exports:new Map()}
-    projectLocalCSS({module,styleNames:new Set()},item)
+    projectLocalCSS({module,frame,styleNames:new Set(),warnings,policy,standalone:true},item)
     source=item.source
     loader='css'
   }
   const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
-  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features,definitions)
+  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features,definitions,frame.extra)
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8') {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
   }
   if (sourcemap) input[input.flagIndex] |= 64
   if (preserveFormatting) input[input.flagIndex] |= 128
-  const warnings = []
   if(scope==='Transform') defineWarnings(options,policy,warnings)
   let result = run(module, input, warnings, sourcefile, policy)
   if (prefix && loader !== 'css') {
@@ -631,7 +678,7 @@ function origin(binding) {
 // The Rattle parser emits import and export records separately from the code.
 // Link the acyclic graph in dependency order and resolve stars after explicit
 // exports so an explicit alias always wins, independent of source order.
-function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax, features, policy) {
+function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax, features, policy, options, extra) {
   const done = new Map()
   const visiting = new Set()
   const styles = new Map()
@@ -644,10 +691,14 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     const loader = ext === '.txt' ? 'text' : ext.replace(/^\.m?/, '')
     const source = sources.get(path)
     if (loader === 'css') {
-      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false, false, '', '', path, syntax),warnings,path,policy))
+      if (!styles.has(path)) {
+        const style={}
+        const mask=targetFeatures(options,style)
+        styles.set(path,run(module,inputFor(source,loader,minify,false,false,style.header??'','',path,syntax,false,false,mask),warnings,path,policy))
+      }
       return {css:true}
     }
-    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features),warnings,path,policy)
+    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features,'',extra),warnings,path,policy)
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
     visiting.add(path)
@@ -725,7 +776,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     }
     if (treeShaking && !dataLoaders.includes(node.loader)) {
       const roots = [...keep].join(' ') + '\n' + [...node.imports.keys()].join(' ') + '\n'
-      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax, false, false, features))
+      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax, false, false, features,'',extra))
       const boundary = result.indexOf('\n\n')
       if (boundary < 0) throw new Error('Missing module header')
       const used = new Set()
@@ -741,7 +792,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
   const nl = minify ? '' : '\n'
   const chunks = []
   const legacy=!!(features & 134217728)
-  const declare=legacy?'var ':'const '
+  const declare=legacy || extra&8?'var ':'const '
   for (const node of graph) {
     const args = [...node.imports.keys()].join(',')
     const values = [...node.imports.values()].map(reference).join(',')
@@ -763,7 +814,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     // Invoke a strict function for ESM so the host's receiver never
     // becomes top-level this. The module may shadow Object locally.
     const head = node.esm ? 'function(' + args + '){"use strict";' : '(' + args + ')=>{'
-    chunks.push('const ' + node.id + '=Object.freeze((' + head + nl + node.code +
+    chunks.push(declare + node.id + '=Object.freeze((' + head + nl + node.code +
       nl + ';return {__proto__:null' + (props.length ? ',' + props.join(',') : '') + '}})(' + values + '));')
   }
   if (format === 'esm') {
@@ -786,7 +837,8 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
 function buildWith(module, options) {
   const policy = logPolicy(options,'Build')
   const config = rawConfig(options.tsconfigRaw,'Build')
-  const features = compilerFeatures(options,'Build',config)
+  const frame={}
+  const features = compilerFeatures(options,'Build',config,frame)
   if (options.stdin !== undefined) {
     const {stdin, write = false, bundle = false, outfile, ...rest} = options
     if (write !== false) throw new Error('Expected write: false')
@@ -859,7 +911,7 @@ function buildWith(module, options) {
   }
   const jsx = jsxHeader(jsxConfig(options,config),'Build')
   for (const {entry, path} of entries) {
-    const {js, css} = link(module, sources, entry, compact, treeShaking, format, prefix, warnings, jsx, syntax, features, policy)
+    const {js, css} = link(module, sources, entry, compact, treeShaking, format, prefix, warnings, jsx, syntax, features, policy, options, frame.extra)
     if (js !== undefined) emit(path, js)
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path
@@ -1751,12 +1803,14 @@ function projectLocalCSS(env,node) {
   while(env.styleNames.has(name)) name=base+(++n)
   env.styleNames.add(name)
   const bytes=inputFor(node.source,'css',false,false,false,'', '',node.label)
-  const prefix=encoder.encode(name+'_\n')
+  const prefix=encoder.encode(name+(env.standalone?'_!\n':'_\n'))
   const input=new Uint8Array(bytes.length+prefix.length)
   input[0]=node.loader==='global-css'?125:124
   input.set(prefix,1)
   input.set(bytes.subarray(1),prefix.length+1)
-  const output=run(env.module,input)
+  input.flagIndex=0
+  input.sourceOffset=prefix.length+1
+  const output=run(env.module,input,env.warnings??env.result?.warnings,node.label??node.path,env.policy)
   const end=output.indexOf('\n')
   if(end<0) throw new Error('Invalid CSS module record')
   node.classes=JSON.parse(output.slice(0,end)).exports
@@ -1766,7 +1820,7 @@ function projectLocalCSS(env,node) {
     if(key!=='default') node.exports.set(key,{local:'__rb_styles['+JSON.stringify(key)+']'})
   }
   const entries=Object.entries(node.classes).map(([k,v])=>'['+JSON.stringify(k)+']:'+JSON.stringify(v))
-  node.classCode='const __rb_styles={'+entries.join(',')+'};'
+  node.classCode=(env.features&134217728 || env.frame.extra&8?'var ':'const ')+'__rb_styles={'+entries.join(',')+'};'
 }
 
 function projectCSSRequests(module,source,local) {
@@ -1805,7 +1859,7 @@ function projectData(env,item,contents) {
     item.expression=item.value===undefined?'new Uint8Array(['+bytes.join(',')+'])':
       'Uint8Array.fromBase64('+JSON.stringify(item.value)+')'
   } else item.expression=loader==='empty'?'{}':JSON.stringify(item.value)
-  item.code=(env.features&134217728?'var ':'const ')+'__rb_data='+item.expression+';'
+  item.code=(env.features&134217728 || env.frame.extra&8?'var ':'const ')+'__rb_data='+item.expression+';'
   item.exports.set('default',{local:'__rb_data'})
   item.data=true
   return true
@@ -1924,7 +1978,7 @@ function projectCSS(env,node) {
 
 function projectRecords(env,node,roots='') {
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,env.jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864 | (env.options.splitting?268435456:0),env.definitions)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864 | (env.options.splitting?268435456:0),env.definitions,env.frame.extra)
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
@@ -2195,7 +2249,7 @@ function projectComment(node) {
 function projectJS(env,root,out,graph) {
   const {format,options:o,compact}=env
   const legacy=!!(env.features & 134217728)
-  const declare=legacy?'var ':'const '
+  const declare=legacy || env.frame.extra&8?'var ':'const '
   const callback=value=>legacy?'function(){return '+value+'}':'()=>'+value
   const wrapper=legacy?'(function(){':'(()=>{'
   const {edges,needed,queue}=graph
@@ -2390,6 +2444,7 @@ function projectJS(env,root,out,graph) {
 function projectEnv(module,options,hooks) {
   const sys=projectSystem(options)
   let features
+  const frame={}
   const config=rawConfig(options.tsconfigRaw,'Build')
   const bundle=options.bundle ?? !!options.files
   const format=options.format ?? (options.splitting?'esm':options.platform==='node'?'cjs':options.platform==='neutral'||options.files?'esm':'iife')
@@ -2397,7 +2452,7 @@ function projectEnv(module,options,hooks) {
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
   return {module,options,hooks,sys,definitions:defineHeader(options,'Build'),styleNames:new Set(),resolve:projectPackages(sys,options),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),
-    get features(){return features??=compilerFeatures(options,'Build',config)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
+    frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build'),...minification(options)}
 }
 
@@ -2809,7 +2864,7 @@ export function buildSync(options = {}) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'bigint':6,'class-name-will-throw':8,'duplicate-class-member':14,'duplicate-object-key':15,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'duplicate-class-member':14,'duplicate-object-key':15,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-nullish-coalescing':28,
   'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {
@@ -2982,6 +3037,6 @@ function defineWarnings({define},policy,warnings) {
 }
 
 const projectAPI=Object.freeze({build,buildSync,context,transform,transformSync,version,stop,
-  scanFirst,quoteCSSString,printJSON,printParsed,ESBUILD_PACKAGE_PATH,formatMessages,formatMessagesSync,
+  scanFirst,quoteCSSString,printLocalCSS,printJSON,printParsed,ESBUILD_PACKAGE_PATH,formatMessages,formatMessagesSync,
   analyzeMetafile,analyzeMetafileSync,get default(){return projectAPI}})
 export default projectAPI

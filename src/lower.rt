@@ -8,12 +8,24 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
     let mut bigint = false;
     let mut pass = 0;
     let mut lowered_resources=false;
+    let mut check_await=features & 8192 != 0;
     let mut groups = 0;
     loop {
         if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
         let mut tokens = lexer::scan(&code)?;
         let (_,pool) = parser::parse(&code,&mut tokens,false,false,"",false,"","",
             false,false,false,false,Vec::new(),0)?;
+        // Module strictness applies even to unreachable awaits. Only
+        // after validation can we remove those keywords, and we must do
+        // so before resources synthesize asynchronous disposal code.
+        if check_await {
+            check_await=false;
+            if tokens.iter().any(|t| t.module_marker && raw(&code,*t)=="await") {
+                code=dead_await(&code,&tokens)?;
+                changed=true;
+                continue;
+            }
+        }
         if pass==0 && features & 32768 != 0 && tokens.iter().any(|token| token.resource) {
             if lowered_resources {return Err("Incomplete resource lowering");}
             lowered_resources=true;
@@ -40,7 +52,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 6 if features & crate::es5::TARGET!=0 => crate::es5::lower(&code,&tokens,flags & 2!=0)?,
                 2 | 3 | 4 | 5 => None,
                 _ => {
-                    if features & crate::es5::TARGET!=0 {crate::es5::check(&code,&tokens,ascii)?;}
+                    if features & crate::es5::TARGET!=0 {crate::es5::check(&code,&tokens,ascii,features)?;}
                     if !changed { return Ok(None); }
                     if flags & 64 != 0 { return Err("Source maps for target lowering are unsupported"); }
                     if flags & 128 != 0 { return Err("Cannot preserve formatting during target lowering"); }
@@ -59,6 +71,93 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
 
 fn raw<'a>(src: &'a str, token: lexer::Token) -> &'a str {
     &src[token.start..token.end]
+}
+
+// Determine truthiness and nullishness only when the entire condition
+// has a known result. A name such as undefined may be locally bound.
+fn condition(src:&str,t:&[lexer::Token],mut a:usize,mut b:usize)->Option<(bool,bool)> {
+    let mut boolean=false;
+    let mut invert=false;
+    while a<b {
+        let word=raw(src,t[a]);
+        if t[a].group_end==b {a+=1;b-=1;continue;}
+        // A sequence evaluates to its last operand. Keep the whole
+        // sequence in place, including calls and any live await in it.
+        if t[a].paren_end==b && a+3<b && raw(src,t[b-3])=="," {a=b-2;b-=1;continue;}
+        if a+2<b && t[b-2].sequence {a=b-1;continue;}
+        if t[a].unary && t[a].right==b {
+            if word=="!" {boolean=true;invert=!invert;a+=1;continue;}
+            if word=="void" {return Some((invert,!boolean));}
+        }
+        if a+1!=b || !t[a].atom {return None;}
+        return Some((crate::fold::literal_truth(word)? != invert,!boolean && word=="null"));
+    }
+    None
+}
+
+// ECMA-262 14.6, 13.13 and 13.14. Mark half-open intervals for the
+// unselected arms. The statement boundaries already resolve dangling
+// else and the padded colons are the parser's conditional separators.
+fn dead_await(src:&str,t:&[lexer::Token])->Result<String,&'static str> {
+    let mut ends=vec![0usize;t.len()];
+    let mut questions=Vec::new();
+    for i in 0..t.len()-1 {
+        let token=t[i];
+        let word=raw(src,token);
+        if token.if_body>i+2 {
+            let yes=token.if_body;
+            let split=t[yes].statement_end;
+            if let Some((take,_))=condition(src,t,i+2,yes-1) {
+                if !take {ends[yes]=split;}
+                else if split>yes && split<token.statement_end && raw(src,t[split])=="else" {
+                    ends[split+1]=token.statement_end;
+                }
+            }
+        } else if word=="?" && token.right>i {
+            questions.push(i);
+        } else if word==":" && token.pad {
+            if let Some(q)=questions.pop() {
+                if let Some((take,_))=condition(src,t,t[q].left,q) {
+                    if take {ends[i+1]=t[q].right;}
+                    else {ends[q+1]=i;}
+                }
+            }
+        } else if matches!(word,"&&"|"||"|"??") && token.right>i {
+            if let Some((truth,nullish))=condition(src,t,token.left,i) {
+                if (word=="&&" && !truth) || (word=="||" && truth) || (word=="??" && !nullish) {
+                    ends[i+1]=token.right;
+                }
+            }
+        }
+    }
+    let mut out=String::new();
+    let mut from=0;
+    let mut until=0;
+    for i in 0..t.len()-1 {
+        if ends[i]>until {until=ends[i];}
+        let token=t[i];
+        if !token.module_marker || raw(src,token)!="await" {continue;}
+        if i>=until {return Err("Top-level await is not available in the configured target environment");}
+        out.push_str(&src[from..token.start]);
+        from=token.end;
+        // Removing a unary operator can expose a declaration at statement
+        // start, or turn delete of a value into delete of an identifier.
+        let mut start=i;
+        while start>0 && t[start-1].group_end>i {start-=1;}
+        if token.unary && (matches!(raw(src,t[i+1]),"{"|"class"|"function"|"async"|"let") ||
+            start>0 && raw(src,t[start-1])=="delete") {
+            out.push_str("void");
+        }
+        // ForOfStatement disallows a bare 'async' loop target, unlike
+        // ForAwaitOfStatement. Parentheses preserve the assignment target.
+        if i>0 && raw(src,t[i-1])=="for" && t[i-1].left==i+3 && raw(src,t[i+2])=="async" {
+            out.push_str(&src[from..t[i+2].start]);
+            out.push_str("(async)");
+            from=t[i+2].end;
+        }
+    }
+    out.push_str(&src[from..]);
+    Ok(out)
 }
 
 // GetTemplateObject caches per syntactic site. Keep the receiver of a

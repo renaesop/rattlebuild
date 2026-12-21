@@ -35,6 +35,9 @@ mod shake;
 mod data;
 mod css;
 mod css_modules;
+mod css_prefix;
+mod module_features;
+mod feature_checks;
 mod css_nesting;
 mod css_rules;
 mod css_min;
@@ -59,6 +62,13 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if flags == 121 { return global_name::emit(source,features); }
     if flags == 124 || flags == 125 { return css_modules::emit(source,flags == 124); }
     if flags == 122 || flags == 123 { return css::requests(source,flags == 123); }
+    let extra=if flags & 32 == 0 && features & 65536 != 0 {
+        let tag=crate::lexer::at(source.as_bytes(),0);
+        if tag<48 || tag>63 {return Err("Invalid JS feature header");}
+        source=&source[1..];
+        tag-48
+    } else {0};
+    let features=features & !65536;
     let mut definitions = if features & 1073741824 != 0 {
         let (options,tail) = defines::header(source)?;
         source = tail;
@@ -79,12 +89,17 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let es5 = features & es5::TARGET != 0;
     let print_syntax = print_syntax && !es5;
     let features = (features & (524287 | es5::TARGET)) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
+    // The outer frame's TS and define bits have been consumed. Carry explicit syntax overrides through the final reparse.
+    let features=features | (if es5 && extra & 4 == 0 {536870912} else {0}) |
+        (if es5 && extra & 8 == 0 {1073741824} else {0});
     if flags == 58 { return lexer::first(source); }
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
     if flags & 32 != 0 {
         return match flags & 24 {
             0 => data::emit(source, true, bundle, format),
             8 => data::emit(source, false, bundle, format),
+            16 if features & 16384 != 0 => css_modules::print_local(source,flags),
+            16 if features & 8192 != 0 => css_prefix::emit(source,flags,features),
             16 => css::emit_for_target(source, flags, features),
             24 => {
                 let mut out = String::new();
@@ -163,13 +178,14 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let source = if normalized.is_empty() { source } else { normalized.as_str() };
     let runtime = if flags & 1 != 0 && !jsx.preserve &&
         (source.contains("enum") || source.contains("namespace") || source.contains("module")) {
-        ts_runtime::lower(source,&tokens)?
+        ts_runtime::lower(source,&tokens,extra & 8 != 0)?
     } else { None };
     let source = if let Some(ref js) = runtime {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering TypeScript runtime declarations"); }
         tokens = lexer::scan(js)?;
         js.as_str()
     } else { source };
+    let ts_options = ts_options | (if extra & 8 != 0 { 1048576 } else { 0 });
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 } else { ts_options };
     let decorated = if !jsx.preserve && source.contains('@') {
         decorators::lower(source,&tokens,ts_options,flags & 1 != 0)?
@@ -199,8 +215,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
-    let (mut plan, pool) = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records)?;
-    if es5 { es5::check(source,&tokens,ascii || jsx.ascii)?; }
+    let (mut plan, mut pool) = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records,original)?;
+    if extra & 3 != 0 && !records {
+        module_features::lower(source,&mut tokens,extra & 3,&mut jsx.log.records)?;
+    }
+    if !es5 && extra & 12 != 0 { feature_checks::check(source,&mut tokens,extra,features)?; }
+    if es5 { es5::check(source,&tokens,ascii || jsx.ascii,features)?; }
     if features & 4096 != 0 {
         for t in &tokens {
             if !t.atom || t.hidden { continue; }
@@ -235,26 +255,27 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             tokens[end-1].default_end = true;
         }
     }
-    let lowered = if features == 0 { None } else {
+    let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
+    let lowered = if !split && features == 0 && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
-        let default_var=es5 && records && tokens.iter().any(|t| t.init);
+        let default_var=(es5 || extra & 8 != 0) && records && tokens.iter().any(|t| t.init);
         let js=if default_var {
             es5::default_export(js,&default_name)?
         } else {js};
         // Parser-only mangling can run independently of printer shortening.
-        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,default_var)?
+        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,default_var || split)?
     };
     let code = if let Some(result) = lowered { result }
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };
     let code = if es5 && (ascii || jsx.ascii) { es5::ascii(code)? } else { code };
     if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
     if format != 0 {
-        let converted=module_format::convert(&plan,&code,format == 2097152,flags & 2 != 0,jsx.ascii || ascii,print_syntax,es5)?;
+        let converted=module_format::convert(&plan,&code,format == 2097152,flags & 2 != 0,jsx.ascii || ascii,print_syntax,es5 || extra & 8 != 0)?;
         if !es5 {return Ok(converted);}
         // Format conversion can introduce getter and wrapper arrows.
         let result=if converted.contains("=>") {
-            lower::apply(converted.clone(),es5::TARGET,flags & 2,jsx.ascii || ascii,false,false)?.unwrap_or(converted)
+            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false)?.unwrap_or(converted)
         } else {converted};
         return if ascii || jsx.ascii {es5::ascii(result)} else {Ok(result)};
     }

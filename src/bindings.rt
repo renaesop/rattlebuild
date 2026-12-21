@@ -9,18 +9,21 @@ pub struct Table<'a> {
     variables: Vec<(usize,&'a str,usize)>,
     scopes: Vec<(usize,usize,bool)>,
     current: usize,
+    writes: Vec<(usize,&'a str,usize)>,
+    pub dynamic: bool,
 }
 
 const LEXICAL:u8 = 0;
 const PARAMETER:u8 = 1;
 const BLOCK_FUNCTION:u8 = 2;
 const TOP_FUNCTION:u8 = 3;
+const CONSTANT:u8 = 4;
 
 impl<'a> Table<'a> {
     pub fn new() -> Self {
         let mut scopes=Vec::new();
         scopes.push((0,0,true));
-        Self { lexical:Vec::new(),variables:Vec::new(),scopes,current:0 }
+        Self { lexical:Vec::new(),variables:Vec::new(),scopes,current:0,writes:Vec::new(),dynamic:false }
     }
 
     pub fn enter(&mut self, key:usize, isolated:bool) {
@@ -34,6 +37,44 @@ impl<'a> Table<'a> {
     pub fn bind(&mut self,name:&'a str,i:usize,var:bool) {
         if var { self.variables.push((self.current,name,i)); }
         else { self.lexical.push((self.scopes[self.current].0,name,i,LEXICAL)); }
+    }
+
+    pub fn constant(&mut self,name:&'a str,i:usize) {
+        self.lexical.push((self.scopes[self.current].0,name,i,CONSTANT));
+    }
+
+    pub fn write(&mut self,name:&'a str,i:usize) {
+        if !self.dynamic { self.writes.push((self.current,name,i)); }
+    }
+
+    // Resolve after validation so a later lexical declaration can shadow
+    // an earlier one throughout the block. Do not infer a capture across
+    // function environments or the dynamic object environment of 'with'.
+    pub fn warn(&self,tokens:&[Token],out:&mut String) {
+        if self.writes.is_empty() || !self.lexical.iter().any(|d| d.3==CONSTANT) {return;}
+        let mut log=crate::diagnostics::Log::new();
+        for &(mut id,name,i) in &self.writes {
+            loop {
+                let (scope,parent,isolated)=self.scopes[id];
+                if let Ok(k)=self.lexical.binary_search_by_key(&(scope,name),|d| (d.0,d.1)) {
+                    let (_,_,binding,kind)=self.lexical[k];
+                    if kind==CONSTANT {
+                        let mut text=String::from("This assignment will throw because ");
+                        quote(name,&mut text);
+                        text.push_str(" is a constant");
+                        let mut note=String::from("The symbol ");
+                        quote(name,&mut note);
+                        note.push_str(" was declared a constant here:");
+                        let (at,len)=crate::strict::location(tokens,i);
+                        log.add_id(false,at,len,&text,Some(crate::strict::location(tokens,binding)),&note,"","assign-to-constant");
+                    }
+                    break;
+                }
+                if isolated {break;}
+                id=parent;
+            }
+        }
+        out.push_str(&log.records);
     }
 
     // Annex B permits a var redeclaration of a simple catch parameter.
@@ -64,7 +105,7 @@ impl<'a> Table<'a> {
             let (other,key,first,prev)=self.lexical[i-1];
             // strict.rt handles duplicate ordinary block functions and
             // module-level function pairs with the strictness source note.
-            if scope==other && name==key && (kind!=prev || kind==LEXICAL) && at<issue.0 {
+            if scope==other && name==key && (kind!=prev || kind==LEXICAL || kind==CONSTANT) && at<issue.0 {
                 issue=(at,first,name);
             }
         }
@@ -98,4 +139,38 @@ impl<'a> Table<'a> {
         crate::write_all(2,log.records.as_bytes());
         Err("")
     }
+}
+
+// ECMA-262 16.2. ExportedNames includes local declarations, aliases,
+// namespace re-exports and "default". Export-star has no explicit name.
+// Import keys instead use code units, so keep the normalized JSON spelling
+// through comparison (including unpaired surrogates in attribute keys).
+pub fn unique_names(tokens:&[Token],entries:&mut [(String,usize)],kind:&str) -> Result<(),&'static str> {
+    entries.sort_unstable();
+    let mut duplicate=None;
+    let mut at=tokens.len();
+    for i in 1..entries.len() {
+        if entries[i-1].0==entries[i].0 && entries[i].1<at {
+            duplicate=Some(i);
+            at=entries[i].1;
+        }
+    }
+    let Some(index)=duplicate else {return Ok(());};
+    let mut name=String::new();
+    let raw=&entries[index].0;
+    let exported=kind=="export";
+    if exported {quote(raw,&mut name);}
+    else if let Some(value)=crate::fold::string_value(raw) {quote(&value,&mut name);}
+    else {name.push_str(raw);}
+    let mut text=String::from(if exported {"Multiple exports with the same name "}
+        else if kind=="assert" {"Duplicate import assertion "} else {"Duplicate import attribute "});
+    text.push_str(&name);
+    let mut note=String::from(if exported {"The name "} else {"The first "});
+    note.push_str(&name);
+    note.push_str(if exported {" was originally exported here:"} else {" was here:"});
+    let (pos,len)=crate::strict::location(tokens,at);
+    let mut log=crate::diagnostics::Log::new();
+    log.add(true,pos,len,&text,Some(crate::strict::location(tokens,entries[index-1].1)),&note,"");
+    crate::write_all(2,log.records.as_bytes());
+    Err("")
 }

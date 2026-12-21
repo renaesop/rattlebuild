@@ -346,7 +346,7 @@ fn attributes(
     Ok(Some(i + 1))
 }
 
-fn options(src: &str, t: &[Token], start: usize, end: usize, out: &mut String) -> Result<bool, &'static str> {
+pub fn options(src: &str, t: &[Token], start: usize, end: usize, out: &mut String) -> Result<bool, &'static str> {
     if raw(src, t, start) != "{" {
         return Ok(false);
     }

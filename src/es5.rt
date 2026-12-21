@@ -49,7 +49,10 @@ fn report(log:&mut Log,t:Token,feature:&str) {
 
 // A token's syntactic owner distinguishes formal parameters and patterns
 // from calls, array literals, property names, and ordinary groupings.
-pub fn check(src:&str,t:&[Token],ascii:bool)->Result<(),&'static str> {
+pub fn check(src:&str,t:&[Token],ascii:bool,features:u32)->Result<(),&'static str> {
+    // Explicit syntax opt-ins apply both before and after lowering.
+    let generators=features & (1<<29)!=0;
+    let lexical=features & (1<<30)!=0;
     let mut log=Log::new();
     let links=pairs(src,t);
     let mut stack:Vec<(usize,u8)>=Vec::new();
@@ -76,10 +79,12 @@ pub fn check(src:&str,t:&[Token],ascii:bool)->Result<(),&'static str> {
             log.add(true,tok.original,word.len(),&message,None,"","");
         }
         if !property && word=="class" && tok.class_body>i {report(&mut log,tok,"class syntax");}
-        if !property && matches!(word,"let"|"const") && !tok.atom && !matches!(next,":" | "," | ")" | "}" | ";" | "=") &&
+        if !lexical && !property && matches!(word,"let"|"const") && !tok.atom && !matches!(next,":" | "," | ")" | "}" | ";" | "=") &&
             (tok.statement_end>i || prev=="export" || kind==4) {report(&mut log,tok,word);}
         if !property && word=="async" && tok.function_end>i && next!="=>" {report(&mut log,tok,"async functions");}
-        if word=="*" && (prev=="function" || tok.unary && !t[j].hidden) {report(&mut log,tok,"generator functions");}
+        if !generators && word=="*" && ((prev=="function" && tok.tight) || tok.unary && !t[j].hidden) {
+            report(&mut log,tok,"generator functions");
+        }
         if !property && word=="new" && next=="." && text(src,t,j+1)=="target" {report(&mut log,tok,"new.target");}
         if word=="of" && kind==4 && !property && !tok.atom && !matches!(prev,"("| "var" | "let" | "const" | "=") {
             report(&mut log,tok,"for-of loops");

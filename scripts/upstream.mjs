@@ -74,15 +74,19 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,11969)
-  assert.equal(UnmappedCalls.length,214)
+  assert.equal(Checks.length,12458)
+  assert.equal(UnmappedCalls.length,91)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
   // Mirror ^compat.CSSFeature(0) from the pinned helpers, including inline-style.
   const lowerAll=Object.fromEntries(('color-functions gradient-double-position gradient-interpolation gradient-midpoints ' +
     'hwb hex-rgba inline-style inset-property is-pseudo-class media-range modern-rgb-hsl nesting rebecca-purple')
     .split(' ').map(name=>[name,false]))
-  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target,CSS} of Checks) {
+  // The prefix helper targets all seven browsers at version zero
+  // independently of grammar lowering. It leaves the latter disabled.
+  const prefixes={target:['chrome0','edge0','firefox0','ie0','ios0','opera0','safari0'],
+    supported:Object.fromEntries(Object.keys(lowerAll).map(name=>[name,true]))}
+  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target,CSS,Unsupported} of Checks) {
     const first = ID.startsWith('internal/js_lexer/')
     const diagnostic = Helper === 'expectLexerError' || Helper === 'expectLexerErrorString' || Helper.startsWith('expectParseError')
     const jsx = Helper.startsWith('expectPrintedJSX')
@@ -95,18 +99,20 @@ async function runGo() {
     const cssQuote = Helper === 'expectPrintedString'
     const ascii = Helper.endsWith('ASCII')
     const parser = ID.startsWith('internal/css_parser/')
-    const assign = Helper.startsWith('expectPrintedAssignSemantics')
+    const assign = Helper.endsWith('AssignSemanticsTS') || Helper === 'expectPrintedAssignSemanticsTargetTS'
     const decorators = Helper.endsWith('ExperimentalDecoratorTS')
     const json = Helper.endsWith('JSON') || Helper === 'expectPrintedJSONWithWarning'
-    const group = json ? 'json-parser' : CSS ? 'css-lower' : decorators ? 'ts-decorators' : assign ? 'ts-assign' : Target ? loader + '-target' : mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
+    const group = json ? 'json-parser' : Helper === 'expectPrintedLocal' ? 'css-local' : CSS ? 'css-lower' : Unsupported ? loader+'-features' : decorators ? 'ts-decorators' : assign ? 'ts-assign' : Target ? loader + '-target' : mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
       : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? loader + '-ascii' : parser ? 'css-parser'
       : loader + (minify ? '-compact' : '-print')
     try {
       const options = ascii ? {loader,charset:'ascii',minifyWhitespace:minify} : {loader,minifyWhitespace:minify}
-      if (CSS) options.supported = CSS === 'all' ? lowerAll : {[CSS]:false}
+      if (CSS === 'prefixes') Object.assign(options,prefixes)
+      else if (CSS) options.supported = CSS === 'all' ? lowerAll : {[CSS]:false}
       if (decorators) options.tsconfigRaw = {compilerOptions:{experimentalDecorators:true}}
       if (assign) options.tsconfigRaw = {compilerOptions:{useDefineForClassFields:false}}
       if (Target) options.target = 'es' + Target
+      if (Unsupported) options.supported = Object.fromEntries(Unsupported.map(name=>[name,false]))
       if (mangle) options.minifySyntax = true
       if (JSX) Object.assign(options,{jsx:'automatic',jsxDev:JSX.Development,jsxSideEffects:JSX.SideEffects,
         jsxImportSource:JSX.ImportSource || undefined,jsxRuntimeImports:!JSX.OmitJSXRuntimeForTests})
@@ -114,7 +120,8 @@ async function runGo() {
       if (effects) options.jsxSideEffects = true
       let result
       try {
-        result = json ? await compiler.printJSON(Input) : first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
+        result = Helper === 'expectPrintedLocal' ? await compiler.printLocalCSS(Input)
+          : json ? await compiler.printJSON(Input) : first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
           : mangle && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
           : await compiler.transform(Input,options)
       } catch (error) {

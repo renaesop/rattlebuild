@@ -126,8 +126,12 @@ console.log(code)
 - 作用域检查区分词法声明、形参和提升的 `var`，类检查会在嵌套作用域中解析私有名称。诊断覆盖重复属性、重复 JSX 属性、写入私有方法，以及未用括号区分的 `??` 与 `&&`、`||` 混用。可以通过 `logOverride` 调整警告级别。
 - `target: 'es5'` 可转换常见箭头函数、模板字符串、对象简写与展开，以及模块包装代码。用户编写的 `let`、`const`、类和生成器等语法仍会报错。动态查找箭头函数捕获的 `arguments` 也可能阻止转换。
 - 目标版本设置仅覆盖部分 JavaScript 语法。私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。静态大整数属性名会转成精确的十进制键，超过 `Number.MAX_SAFE_INTEGER` 也能保持精度。运行时的大整数值仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。例如，箭头函数转成普通 ES5 函数后可以通过 `new` 调用。
+- 可在 `supported` 中设置 `generator`、`const-and-let`、`import-assertions` 和 `import-attributes`。禁用生成器或词法声明时，编译器会对部分源码报错，也可以为自动生成的绑定输出 `var`。部分检查在删除无用代码之后执行。异步生成器和异步迭代共用降级步骤。
+- 独立转换时，动态导入的条件表达式有两条字面量路径就可以拆分。目标环境不支持两种导入选项语法时，若第二个参数可能产生副作用，编译器会报错。打包时尚未完整支持条件路径。
+- 可选链降级会使用宽松的空值判断，并可能读取简单标识符两次。`document.all` 和带访问器的全局变量可能与原生语法表现不同。
 - 设置 `supported: { using: false }` 可降级函数、代码块和部分循环中的 `using` 与 `await using`。正常返回或抛错时，资源都按注册的逆序释放。生成代码需要词法绑定和标准内置对象。暂不支持将资源管理降级到 ES5、部分混有静态导入导出的顶层声明和异步模块打包。
 - JS 和 TS 转换可用 `charset: "ascii"` 转义标识符和字符串。带标签模板的原始文本中可能保留 `</script>`，在 HTML 中请使用独立脚本文件。
+- 浏览器目标可为 33 个 CSS 属性选择厂商前缀。例如 `target: 'safari16'` 会在 `user-select` 前插入 `-webkit-user-select`。`local-css` 加载器会标出不合法的 `composes` 选择器在源码中的位置。跨文件组合仍有限制。
 - 设置 `supported: { "color-functions": false }` 可将静态的 `lab()`、`lch()`、`oklab()`、`oklch()` 和部分 `color()` 转为 sRGB。超出色域时可在原声明前生成回退颜色，变量通道和自定义属性保持原样。
 - 设置 `supported: { "gradient-interpolation": false }` 后，编译器会用多个 sRGB 色标近似支持的静态渐变，处理部分色相路径和过渡提示。动态颜色或依赖实际布局的位置可能保留原始渐变。
 - 在 **CSS nesting** 示例中切换 Chrome 55、100 和 120，可比较嵌套选择器、带透明度的十六进制颜色、媒体查询和 `inset` 的输出。设置 `supported: { nesting: false }` 可以单独降级嵌套规则。部分渐变和广色域转换尚未实现，缺少 `:is()` 的浏览器在展开选择器列表时可能改变优先级。
@@ -157,10 +161,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.13 的 Wasm 为 1,167,601 字节，gzip 后为 446,818 字节。加上单独压缩的 JavaScript 接口共 489,397 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.14 的 Wasm 为 1,229,681 字节，gzip 后为 470,291 字节。加上单独压缩的 JavaScript 接口共 513,826 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev13-linux-test-run)中 13,206 项通过，1,616 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev14-linux-test-run)中 13,875 项通过，1,436 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

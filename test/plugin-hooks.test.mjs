@@ -204,3 +204,12 @@ test('formatting a failure does not inspect plugin-provided detail',async()=>{
     b.onStart(()=>({errors:[{text:'opaque',detail}]}))
   }),error=>error.errors[0].detail===detail && error.errors[0].text==='opaque')
 })
+
+test('plugin API exposes every module export including the local CSS printer',async()=>{
+  let exposed
+  await run(build=>{exposed=build.esbuild})
+  assert.deepEqual(Object.keys(exposed).sort(),Object.keys(api).sort())
+  for (const name of Object.keys(api)) assert.equal(exposed[name],api[name],name)
+  assert.deepEqual(await exposed.printLocalCSS('.a{composes:b;color:red}'),
+    {code:'.a {\n  color: red;\n}\n',warnings:[]})
+})

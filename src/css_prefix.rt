@@ -1,0 +1,264 @@
+use crate::css::{self,Token};
+use crate::css_text::decode;
+
+// Browser versions are independent of syntax feature overrides. A missing
+// target must not request even a prefix required by all versions.
+const ABSENT:u32=10000;
+const WEBKIT:u8=1;
+const KHTML:u8=2;
+const MOZ:u8=4;
+const MS:u8=8;
+const OPERA:u8=16;
+
+fn browsers(header:&str) -> Result<[u32;7],&'static str> {
+    let mut result=[ABSENT;7];
+    let mut i=0;
+    for field in header.split(',') {
+        if i>=7 || field.is_empty() || field.len()>4 {return Err("Invalid CSS targets");}
+        if field!="x" {
+            let mut n=0u32;
+            for b in field.bytes() {
+                if !b.is_ascii_digit() {return Err("Invalid CSS target");}
+                n=n*10+(b-b'0') as u32;
+            }
+            result[i]=n;
+        }
+        i+=1;
+    }
+    if i!=7 {return Err("Missing CSS targets");}
+    Ok(result)
+}
+
+// esbuild v0.28.2 internal/compat/css_table.go. Properties sharing a
+// threshold still need independent authored-fallback state.
+const PROPERTIES:[&str;33]=[
+    "appearance","backdrop-filter","background-clip","box-decoration-break",
+    "clip-path","font-kerning","height","hyphens","initial-letter",
+    "mask","mask-composite","mask-image","mask-origin","mask-position",
+    "mask-repeat","mask-size","max-height","max-width","min-height","min-width",
+    "position","print-color-adjust","tab-size","text-decoration-color",
+    "text-decoration-line","text-decoration-skip","text-emphasis-color",
+    "text-emphasis-position","text-emphasis-style","text-orientation",
+    "text-size-adjust","user-select","width"
+];
+
+fn flags(property:&str,versions:&[u32;7]) -> u8 {
+    let [c,e,f,ie,i,o,s]=*versions;
+    let mut mask=0u8;
+    let webkit=match property {
+        "appearance"=>{
+            if f<800 {mask|=MOZ;}
+            c<840 || e<840 || i<154 || o<730 || s<154
+        },
+        "backdrop-filter"=>i<180 || s<180,
+        "background-clip"=>{
+            if e<150 {mask|=MS;}
+            c<1200 || e<1200 || o<1060 || s<50
+        },
+        "box-decoration-break"=>c<1300 || e<1300 || i<ABSENT || o<1160 || s<ABSENT,
+        "clip-path"=>c<550 || i<130 || o<420 || s<131,
+        "font-kerning"=>c<330 || i<120 || o<200 || s<91,
+        "width"|"height"|"min-width"|"min-height"|"max-width"|"max-height"=>
+            c<1380 || e<1380 || i<ABSENT || o<1220 || s<ABSENT || (f<ABSENT && matches!(property,"width"|"height")),
+        "hyphens"=>{
+            if e<790 || ie<ABSENT {mask|=MS;}
+            if f<430 {mask|=MOZ;}
+            i<170 || s<170
+        },
+        "initial-letter"=>i<ABSENT || s<ABSENT,
+        "mask"|"mask-composite"|"mask-image"|"mask-origin"|"mask-position"|"mask-repeat"|"mask-size"=>
+            c<1200 || e<1200 || i<154 || o<1060 || s<154 || (property=="mask-image" && o<ABSENT),
+        "position"=>i<130 || s<130,
+        "print-color-adjust"=>c<ABSENT || e<ABSENT || o<ABSENT || s<154,
+        "tab-size"=>{
+            if f<910 {mask|=MOZ;}
+            if o<150 {mask|=OPERA;}
+            false
+        },
+        "text-decoration-color"|"text-decoration-line"|"text-decoration-skip"=>{
+            if f<360 && property!="text-decoration-skip" {mask|=MOZ;}
+            i<122 || s<121
+        },
+        "text-emphasis-color"|"text-emphasis-position"|"text-emphasis-style"=>c<990 || e<990 || o<850,
+        "text-orientation"=>s<140,
+        "text-size-adjust"=>{
+            if e<790 {mask|=MS;}
+            i<ABSENT
+        },
+        "user-select"=>{
+            if e<790 || ie<ABSENT {mask|=MS;}
+            if f<690 {mask|=MOZ;}
+            if s<30 {mask|=KHTML;}
+            c<540 || i<ABSENT || o<410 || s<ABSENT
+        },
+        _=>false
+    };
+    if webkit {mask|=WEBKIT;}
+    mask
+}
+
+const PREFIXES:[&str;5]=["-webkit-","-khtml-","-moz-","-ms-","-o-"];
+
+fn property(name:&str) -> Option<(usize,u8)> {
+    let mut key=name;
+    let mut mask=0u8;
+    for i in 0..5 {
+        if let Some(rest)=name.strip_prefix(PREFIXES[i]) {
+            key=rest;
+            mask=1<<i;
+            break;
+        }
+    }
+    for i in 0..PROPERTIES.len() {
+        if key==PROPERTIES[i] {return Some((i,mask));}
+    }
+    None
+}
+
+struct Declaration {
+    at:usize,
+    end:usize,
+    property:usize,
+    single:String,
+}
+
+struct Writer<'a> {
+    src:&'a str,
+    t:&'a [Token<'a>],
+    enabled:[u8;33],
+    compact:bool,
+    out:String,
+    from:usize,
+}
+
+impl<'a> Writer<'a> {
+    fn fallback(&mut self,d:&Declaration,mask:u8,index:usize) {
+        let key=PROPERTIES[d.property];
+        let sticky=key=="position";
+        let stretch=matches!(key,"width"|"height"|"min-width"|"min-height"|"max-width"|"max-height");
+        let value=if sticky {"-webkit-sticky"} else if stretch {"-webkit-fill-available"}
+            else if key=="user-select" && mask==MOZ && d.single=="none" {"-moz-none"} else {""};
+        let start=self.t[d.at].offset;
+        self.out.push_str(&self.src[self.from..start]);
+        self.from=start;
+        if !sticky && !stretch {self.out.push_str(PREFIXES[index]);}
+        let mut prev=start;
+        let mut i=d.at+2;
+        // Change only top-level keyword tokens. URLs, strings, custom
+        // property references and tokens nested in var() stay intact.
+        while i<d.end {
+            let tok=self.t[i];
+            let alt=if !value.is_empty() && i==d.at+2 {value}
+                else if key=="mask-composite" {
+                    match decode(tok.raw).to_ascii_lowercase().as_str() {
+                        "add"=>"source-over","subtract"=>"source-out","intersect"=>"source-in","exclude"=>"xor",_=>""
+                    }
+                } else {""};
+            if !alt.is_empty() {
+                self.out.push_str(&self.src[prev..tok.offset]);
+                self.out.push_str(alt);
+                prev=tok.offset+tok.raw.len();
+            }
+            i=tok.pair+1;
+        }
+        self.out.push_str(&self.src[prev..self.t[d.end].offset]);
+        self.out.push(';');
+        if !self.compact {
+            self.out.push('\n');
+            let mut at=start;
+            while at>0 && self.src.as_bytes()[at-1]==b' ' {at-=1;}
+            self.out.push_str(&self.src[at..start]);
+        }
+    }
+}
+
+enum Item {
+    Child(usize,usize),
+    Property(Declaration),
+}
+
+impl<'a> Writer<'a> {
+    // Scan each block once for existing prefixed properties, including
+    // declarations placed *after* the standard one. Value-only fallbacks
+    // are different: only an earlier declaration can be its fallback.
+    fn block(&mut self,mut begin:usize,end:usize,root:bool) -> Result<(),&'static str> {
+        let t=self.t;
+        let mut present=[0u8;33];
+        let mut items=Vec::new();
+        while begin<end {
+            let raw=t[begin].raw;
+            if raw==";" || raw.starts_with("/*") {begin+=1;continue;}
+            let declaration=!root && begin+1<end && t[begin+1].raw==":" && css::ident_token(raw);
+            let custom=declaration && css::custom_property(raw);
+            let mut stop=begin;
+            while stop<end && t[stop].raw!=";" && (custom || t[stop].raw!="{") {
+                stop=t[stop].pair+1;
+            }
+            if stop<end && t[stop].raw=="{" {
+                if !raw.starts_with('@') || css::known_rule(&decode(raw).to_ascii_lowercase()) {
+                    items.push(Item::Child(stop+1,t[stop].pair));
+                }
+            } else if declaration && !custom && begin+2<stop {
+                if let Some((key,mask))=property(&decode(raw).to_ascii_lowercase()) {
+                    if mask!=0 {present[key]|=mask;}
+                    else if self.enabled[key]!=0 {
+                        let important=stop>=begin+4 && t[stop-2].raw=="!" && t[stop-1].raw.eq_ignore_ascii_case("important");
+                        let last=if important {stop-2} else {stop};
+                        let single=if last==begin+3 {decode(t[begin+2].raw).to_ascii_lowercase()} else {String::new()};
+                        if last>begin+2 {
+                            items.push(Item::Property(Declaration{at:begin,end:stop,property:key,single}));
+                        }
+                    }
+                }
+            }
+            begin=if stop<end {t[stop].pair+1} else {end};
+        }
+        for item in items {
+            match item {
+                Item::Child(first,last)=>self.block(first,last,false)?,
+                Item::Property(d)=>{
+                    let word=d.single.as_str();
+                    match PROPERTIES[d.property] {
+                        "background-clip" if word!="text"=>continue,
+                        "position" if word!="sticky"=>{
+                            if word=="-webkit-sticky" {present[d.property]|=WEBKIT;}
+                            continue;
+                        },
+                        "width"|"height"|"min-width"|"min-height"|"max-width"|"max-height" if word!="stretch"=>{
+                            if word=="-webkit-fill-available" {present[d.property]|=WEBKIT;}
+                            continue;
+                        },
+                        _=>{}
+                    }
+                    let need=self.enabled[d.property] & !present[d.property];
+                    for i in 0..5 {
+                        let bit=1u8<<i;
+                        if need & bit!=0 {
+                            self.fallback(&d,bit,i);
+                            if self.out.len()>4194304 {return Err("CSS prefix output limit exceeded");}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn emit(input:&str,flags_byte:u8,features:u32) -> Result<String,&'static str> {
+    let (header,src)=input.split_once('\n').ok_or("Missing CSS browser versions")?;
+    let targets=browsers(header)?;
+    let code=css::emit_for_target(src,flags_byte,features & !8192)?;
+    let mut enabled=[0u8;33];
+    for i in 0..PROPERTIES.len() {enabled[i]=flags(PROPERTIES[i],&targets);}
+    if flags_byte & 128!=0 || !enabled.iter().any(|v| *v!=0) {return Ok(code);}
+    // Reuse the native scanner after nesting and value lowering. Offsets
+    // here refer only to emitted CSS. Diagnostics retain original positions.
+    let mut log=crate::css_warn::Log::new();
+    let tokens=css::scan(&code,&mut log)?;
+    if log.count>0 {return Ok(code);}
+    let mut writer=Writer {src:&code,t:&tokens,compact:flags_byte & 2!=0,enabled,out:String::new(),from:0};
+    writer.block(0,tokens.len()-1,true)?;
+    writer.out.push_str(&code[writer.from..]);
+    Ok(writer.out)
+}
