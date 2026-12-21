@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.19'
+export const version = '0.3.0-dev.20'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -1547,7 +1547,7 @@ function projectOptions(o) {
     if(pattern.indexOf('*')!==pattern.lastIndexOf('*'))
       fail('Build','External path '+JSON.stringify(pattern)+' cannot have more than one "*" wildcard')
   }
-  if (o.resolveExtensions && (!Array.isArray(o.resolveExtensions) || o.resolveExtensions.some(x=>typeof x!=='string'||!x.startsWith('.')))) fail('Build','Invalid resolve extensions')
+  if (o.resolveExtensions && (!Array.isArray(o.resolveExtensions) || o.resolveExtensions.some(x=>typeof x!=='string'||!x.startsWith('.')||/[\\/\0]/.test(x)))) fail('Build','Invalid resolve extensions')
   if (o.stdin && typeof o.stdin!=='object') fail('Build','"stdin" must be an object')
   if (o.entryPoints!==undefined && (!o.entryPoints || typeof o.entryPoints!=='object')) fail('Build','"entryPoints" must be an array or an object')
   return o
@@ -1623,8 +1623,14 @@ function projectPackages(sys,o) {
     }
     if(!exact) for(const ext of o.resolveExtensions??extensions) if(has(file+ext)) return file+ext
   }
-  function asPath(file,kind) {
-    const direct=asFile(file)
+  function insidePackage(path,root) {
+    const rel=relative(path,root)
+    return rel && rel!=='..' && !rel.startsWith('../') && !isPath(rel)
+  }
+  function asPath(file,kind,boundary) {
+    // A directory mapping may resolve to the package root itself.
+    // In that case adding an extension would probe a sibling package.
+    const direct=file===boundary?undefined:asFile(file)
     if(direct) return direct
     const pkg=manifest(file)
     if(pkg) {
@@ -1633,6 +1639,7 @@ function projectPackages(sys,o) {
         const value=pkg.data[key]
         if(typeof value!=='string'||!value) continue
         const base=absolute(value,file)
+        if(boundary && !insidePackage(base,boundary)) throw new Error('Invalid package target in '+relative(file))
         const resolved=asFile(base) || asFile(absolute('index',base))
         if(resolved) return resolved
       }
@@ -1643,60 +1650,84 @@ function projectPackages(sys,o) {
     const conditions=new Set(['default',kind.startsWith('require')?'require':'import',...o.conditions??[]])
     if(platform!=='neutral') conditions.add(platform)
     if(!o.conditions && platform!=='neutral') conditions.add('module')
-    let pattern
+    let pattern,folder=false
     const subpaths=imports || pluginObject(table) && Object.keys(table).some(x=>x.startsWith('.'))
     if(subpaths) {
       if(!pluginObject(table)) return
       if(!imports && Object.keys(table).some(x=>!x.startsWith('.'))) throw new Error('Invalid mixed package exports')
-      if(Object.hasOwn(table,key)) table=table[key]
+      if(!key.endsWith('/') && !key.includes('*') && Object.hasOwn(table,key)) table=table[key]
       else {
         let best=-1,length=0,match
         for(const name of Object.keys(table)) {
+          // A trailing slash matches a directory prefix. A wildcard with
+          // the same base wins because its key is longer by at least '*'.
           const star=name.indexOf('*')
-          if(star===-1 || star!==name.lastIndexOf('*') || key.length<name.length ||
+          const base=star<0?name.length:star
+          if(star<0 ? !name.endsWith('/') || !key.startsWith(name) :
+            star!==name.lastIndexOf('*') || star+1<name.length && key.length<name.length ||
             !key.startsWith(name.slice(0,star)) || !key.endsWith(name.slice(star+1))) continue
-          if(star<best || star===best && name.length<=length) continue
-          best=star
+          if(base<best || base===best && name.length<=length) continue
+          best=base
           length=name.length
           match=table[name]
-          pattern=key.slice(star,key.length-name.length+star+1)
+          folder=star<0
+          pattern=folder?key.slice(base):key.slice(base,key.length-name.length+base+1)
         }
         table=match
       }
     } else if(key!=='.') return
+    // Validate after substitution but before resolving a file or probing
+    // the nested package.json. Never normalize forbidden segments away.
+    function decodePath(path) {
+      if(/%2f|%5c|\\/i.test(path)) return
+      let decoded
+      try {decoded=decodeURIComponent(path)}catch{return}
+      if(decoded.includes('\0') || decoded.split('/').some(x=>!x || x==='..'||x==='.'||x.toLowerCase()==='node_modules')) return
+      return decoded
+    }
+    // An invalid matching directory target must block later conditions.
+    // Arrays may explicitly recover with another target.
+    const invalid=folder?null:undefined
     function select(value,level) {
       if(level>=32) throw new Error('Package target nesting limit exceeded')
       if(value===null) return null
       if(typeof value==='string') {
-        const target=pattern===undefined?value:value.replaceAll('*',()=>pattern)
+        if(folder && pattern && !value.endsWith('/')) throw new Error('Invalid package target for directory mapping')
+        const target=folder?value+pattern:pattern===undefined?value:value.replaceAll('*',()=>pattern)
         if(!target.startsWith('./')) {
-          if(imports && !isPath(target) && target && !target.startsWith('../')) return {name:target}
-          return
+          if(imports && !isPath(target) && target && (!folder || decodePath(target))) return {name:target}
+          return invalid
         }
-        if(/%2f|%5c|\\/i.test(target)) return
-        let decoded
-        try {decoded=decodeURIComponent(target.slice(2))}catch{return}
-        if(decoded.includes('\0') || decoded.split('/').some(x=>!x || x==='..'||x==='.'||x.toLowerCase()==='node_modules')) return
+        if(folder && target==='./') return {path:pkg.dir}
+        const decoded=decodePath(folder && target.endsWith('/')?target.slice(2,-1):target.slice(2))
+        if(decoded===undefined) return invalid
         const path=absolute(decoded,pkg.dir)
-        const rel=relative(path,pkg.dir)
-        if(!rel || rel==='..'||rel.startsWith('../') || isPath(rel)) return
+        if(!insidePackage(path,pkg.dir)) return invalid
         return {path}
       }
       if(Array.isArray(value)) {
+        let last=folder && !value.length?null:undefined
         for(const item of value) {
           const target=select(item,level+1)
+          if(folder && target===null) {last=null; continue}
           if(target!==undefined) return target
         }
+        return last
       } else if(pluginObject(value)) {
         for(const name of Object.keys(value)) if(conditions.has(name)) {
           const target=select(value[name],level+1)
           if(target!==undefined) return target
         }
-      }
+      } else return invalid
     }
     const target=select(table,0)
     if(target?.name) return resolve(target.name,pkg.dir,kind,depth+1)
-    if(target?.path) return finish(asFile(target.path,true),kind,depth)
+    if(target?.path) {
+      // Only a folder mapping opts into CommonJS extension and index
+      // lookup. Exact and wildcard package targets retain exact lookup.
+      const file=folder?asPath(target.path,kind,pkg.dir):asFile(target.path,true)
+      return finish(file,kind,depth)
+    }
   }
   function browserMap(pkg,key,kind,depth) {
     const table=pkg?.data.browser
@@ -1746,7 +1777,8 @@ function projectPackages(sys,o) {
     if(o.packages==='external' && !entry) return {path:name,external:true}
     const parts=name.split('/')
     const count=name.startsWith('@')?2:1
-    if(parts.length<count || parts.some(x=>!x || x==='.' || x==='..' || x.includes('\\'))) return
+    if(parts.length<count || parts.some((x,i)=>x==='.' || x==='..' || x.includes('\\') ||
+        !x && (i<count || i!==parts.length-1))) return
     const packageName=parts.slice(0,count).join('/')
     const subpath=parts.length===count?'.':'./'+parts.slice(count).join('/')
     if(pkg?.data.name===packageName && Object.hasOwn(pkg.data,'exports')) {
@@ -2047,15 +2079,15 @@ function projectCSS(env,node) {
   return print((encoding[1] ?? '')+imports.map(item=>item.raw ?? item.text).join(''))+node.cssBody
 }
 
-function projectRecords(env,node,roots='') {
+function projectRecords(env,node,roots='',live=true) {
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,env.jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864 | (env.options.splitting?268435456:0),env.definitions,env.frame.extra)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864 | (live?268435456:0),env.definitions,env.frame.extra)
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
     input[input.flagIndex]|=64
   }
-  const result=run(env.module,input,roots?undefined:env.result.warnings,node.label,env.policy)
+  const result=run(env.module,input,roots||!live?undefined:env.result.warnings,node.label,env.policy)
   const split=result.indexOf('\n\n')
   if (split<0) throw new Error('Missing module header')
   const lines=result.slice(0,split).split('\n').filter(Boolean)
@@ -2076,6 +2108,7 @@ function projectBindings(node,lines) {
   for (const line of lines) {
     const [type,key,name]=line.split(' ')
     if (type==='S') node.esm=true
+    else if(type==='V') node.importValues=true
     else if(type==='P') node.scriptSafe=true
     else if(type==='L') node.literal=JSON.parse(line.slice(2))
     else if(type==='N') (node.injected??=[]).push([Number(key),name])
@@ -2505,7 +2538,7 @@ function projectComment(node) {
 // are ordinary reads. The native define pass rewrites bindings (including
 // shorthand properties) without modifying strings or member names.
 function projectFlat(env,root,modules) {
-  if(!root.scriptSafe || !root.imports.size || root.exports.size || root.common || root.globs ||
+  if(!root.scriptSafe || root.importValues || !root.imports.size || root.exports.size || root.common || root.globs ||
       [...root.imports.values()].some(b=>b.injected) ||
       root.requests.some(e=>e.local||e.dep.external||e.dep.common||!e.dep.literal||e.dep.requests.length) ||
       root.code.includes('\\u') || root.code.startsWith('#!')) return
@@ -2529,7 +2562,11 @@ function projectFlat(env,root,modules) {
     if(!symbol || key!=='default' || dep.exports.get(key)?.local!==symbol.name) return
     define[local]=symbol.local
   }
-  const code=transformWith(env.module,root.code,{define,loader:'js',minifyWhitespace:compact,charset:env.options.charset},false,'Build').code
+  // This fast path substitutes constant declarations directly. Reprint
+  // without import getters and without emitting duplicate diagnostics.
+  const flat={...root}
+  projectRecords(env,flat,'',false)
+  const code=transformWith(env.module,flat.code,{define,loader:'js',minifyWhitespace:compact,charset:env.options.charset},false,'Build').code
   lines.push((compact?'':projectComment(root))+code)
   return lines.join(compact?'':'\n\n')
 }
@@ -2629,9 +2666,8 @@ function projectJS(env,root,out,graph) {
   const chunks=[],external=new Map()
   const load=dep=>{
     if (!dep.external) return ids.get(dep)+'()'
-    if (format!=='esm') return 'require('+spec(dep)+')'
     external.set(dep,ids.get(dep))
-    return ids.get(dep)
+    return ids.get(dep)+(format==='esm'?'':'()')
   }
   // CommonJS require returns the original value. Static and dynamic ESM
   // imports share a separate namespace with live reads of the properties.
@@ -2669,6 +2705,7 @@ function projectJS(env,root,out,graph) {
       }
       return callback('Promise.resolve().then('+callback(common(dep)?namespace(dep,node.nodeMode):load(dep))+')')
     }
+    if(dep.external && format!=='esm') return callback('require('+spec(dep)+')')
     if(dep.styleStub) return callback(load(dep))
     if(dep.data || dep.classes) return callback(load(dep)+'.default')
     if(!dep.external && !common(dep)) {
@@ -2687,6 +2724,12 @@ function projectJS(env,root,out,graph) {
     } else if(copyNeeded) chunks.unshift('function '+copy+'(to,from,star){if(from!=null)for(const k of Object.getOwnPropertyNames(from)){'+
       'if(star&&(k==="default"||k==="__esModule")||Object.prototype.hasOwnProperty.call(to,k))continue;'+
       'Object.defineProperty(to,k,{enumerable:Object.prototype.propertyIsEnumerable.call(from,k),get:()=>from[k]})}return to}')
+    // Static imports must not capture a local variable called require.
+    // Keep require() calls in user code separate, including retries.
+    if(format!=='esm') for(const [dep,id] of external) {
+      const cache=id+'c'
+      chunks.push('var '+cache+';function '+id+'(){if(!'+cache+')'+cache+'={value:require('+spec(dep)+')};return '+cache+'.value}')
+    }
     for(const text of namespaces.values()) chunks.push(text)
     for(const dep of requireViews) {
       const id=ids.get(dep)
@@ -2705,7 +2748,7 @@ function projectJS(env,root,out,graph) {
     for (const [name,binding] of node.imports) {
       params.push(name)
       const value=ref(binding,node)
-      args.push(split || binding.injected?callback(value):value)
+      args.push(node.importValues && !binding.injected?value:callback(value))
     }
     for (const edge of node.requests) if (edge.local && !edge.glob) {
       params.push(edge.local)
@@ -2728,22 +2771,30 @@ function projectJS(env,root,out,graph) {
       }
     }
     if(!compact) chunks.push(projectComment(node).trimEnd())
-    const run=imports(node).map(e=>load(e.dep)+';').join(nl)
+    // CommonJS namespace keys are captured at import time. The getters
+    // read values live, but later additions cannot create new keys.
+    const run=imports(node).map(e=>(e.bound && common(e.dep)?
+      namespace(e.dep,node.nodeMode):load(e.dep))+';').join(nl)
     const stars=imports(node).filter(e=>e.star && (e.dep.common || e.dep.external || e.dep.dynamicStar))
     const dynamic=stars.map(e=>copy+'('+mod+'.exports,'+load(e.dep)+',true);').join(nl)
     if(dynamic) copyNeeded=true
     // Publish the namespace before the first statement. Re-entrant loads
     // then see getters for the partially initialized ES module.
-    const inside=split&&!node.common
+    const inside=!node.common && !node.importValues
     const setup=legacy?mod+'.exports=Object.create(null);'+props.join(''):
       mod+'.exports={__proto__:null,'+props.join(',')+'};'
     const initialize=node.common?'':setup+(inside?run:'')+dynamic
-    const before='var '+cache+';function '+id+'(){if('+cache+')return '+cache+'.exports;'+nl+
-      declare+mod+'='+cache+'={exports:{}};try{'+nl+(inside?'':run+nl)+
+    // Cache a throw completion for ES modules, even if the thrown
+    // value is undefined. CommonJS drops its partial exports on error.
+    const esm=!common(node)
+    const failed=esm?'if('+cache+'.failed)throw '+cache+'.error;':''
+    const onError=esm?cache+'={failed:true,error:error}':cache+'=void 0'
+    const before='var '+cache+';function '+id+'(){if('+cache+'){'+failed+'return '+cache+'.exports}'+nl+
+      declare+mod+'='+cache+'={exports:{}'+(esm?',failed:false':'')+'};try{'+nl+(inside?'':run+nl)+
       '(function('+params.join(',')+'){'+(node.common?'':'"use strict";')+initialize+nl
     const after=nl+'}).call('+
       [node.common?mod+'.exports':'void 0',...args].join(',')+');'+nl+
-      'return '+mod+'.exports}catch(error){'+cache+'=void 0;throw error}}'
+      'return '+mod+'.exports}catch(error){'+onError+';throw error}}'
     chunks.push({node,before,after})
   }
   helpers()

@@ -790,6 +790,63 @@ pub fn hue_rgb(mut hue: f64, low: f64, high: f64) -> [f64;3] {
     }
 }
 
+// CSS Color 4 §§4.2,5. RGB and alpha are clamped at parse time.
+// Scale decimals before checking integrality: neither .5 nor 50% can
+// be represented exactly by an 8-bit alpha channel.
+fn exact_byte(n: &Scalar, alpha: bool) -> Option<usize> {
+    if n.number.starts_with('-') { return Some(0); }
+    let text = if n.unit == "%" { scaled_decimal(&n.number,255,-2) }
+        else if alpha { scaled_decimal(&n.number,255,0) }
+        else { n.number.clone() };
+    let whole = text.split('.').next()?;
+    if whole.len() > 3 || (whole.len() == 3 && whole >= "255") { return Some(255); }
+    if whole != text { return None; }
+    let mut byte = 0;
+    for &b in whole.as_bytes() { byte = byte*10 + (b-b'0') as usize; }
+    Some(byte)
+}
+
+// Use a millionth of a degree or percentage point as the unit. This
+// keeps 255 * (100 * 10^6)^2 within u64. Longer fractions are left in
+// the original notation, never rounded to the nearest supported value.
+fn millionths(raw: &str) -> Option<u64> {
+    let (whole,frac) = raw.split_once('.').unwrap_or((raw,""));
+    if whole.len() > 6 || frac.len() > 6 { return None; }
+    let mut value = 0u64;
+    for &b in raw.as_bytes() {
+        if b != b'.' { value = value*10 + (b-b'0') as u64; }
+    }
+    for _ in frac.len()..6 { value *= 10; }
+    Some(value)
+}
+
+// CSS Color 4 §§7–8. Test both endpoints and the intermediate channel
+// of the hue sector before replacing a color with a hexadecimal token.
+fn exact_hue(hwb: bool, hue: Option<u64>, a: u64, b: u64) -> Option<[usize;3]> {
+    let scale = 100000000u64;
+    let (lo,hi,den) = if hwb {
+        if a+b >= scale { (a,a,a+b) } else { (a,scale-b,scale) }
+    } else {
+        let half = a * b.min(scale-b);
+        (b*scale-half,b*scale+half,scale*scale)
+    };
+    if lo*255 % den != 0 || hi*255 % den != 0 { return None; }
+    let low = lo*255 / den;
+    let high = hi*255 / den;
+    if low == high { return Some([low as usize;3]); }
+    let hue = hue?;
+    let size = 60000000u64;
+    let sector = hue / size;
+    let fraction = (high-low)*(hue % size);
+    if fraction % size != 0 { return None; }
+    let mid = if sector % 2 == 0 { low + fraction/size } else { high - fraction/size };
+    let (low,mid,high) = (low as usize,mid as usize,high as usize);
+    Some(match sector {
+        0 => [high,mid,low], 1 => [mid,high,low], 2 => [low,high,mid],
+        3 => [low,mid,high], 4 => [mid,low,high], _ => [high,low,mid],
+    })
+}
+
 pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Option<String> {
     let name = t[open-1].raw.to_ascii_lowercase();
     let f = name.as_str();
@@ -807,7 +864,9 @@ pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Opt
     }
     let mut legacy = false;
     let mut percent = false;
-    let mut v = [0.0f64,0.0,0.0,1.0];
+    let mut rgba = [0usize,0,0,255];
+    let mut hue = None;
+    let mut levels = [0u64;2];
     let rgb = matches!(f,"rgb" | "rgba");
     for j in 0..4 {
         if i == end && j == 3 { break; }
@@ -834,57 +893,44 @@ pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Opt
             continue;
         }
         if !rgb && j == 0 {
-            v[j] = degree(&n)?;
+            let angle = degree(&n)?;
+            // Non-zero radians don't convert to rational degrees.
+            // A powerless hue can still yield an exact gray.
+            if !unit.eq_ignore_ascii_case("rad") || n.number == "0" {
+                let text = degrees_text(&n,angle);
+                if let Some(value) = millionths(text.trim_start_matches('-')) {
+                    let pos = value % 360000000;
+                    hue = Some(if text.starts_with('-') && pos != 0 { 360000000-pos } else { pos });
+                }
+            }
         } else {
-            let value = n.number.parse::<f64>().ok()?;
-            if !value.is_finite() || !pct && !unit.is_empty() { return None; }
+            if !pct && !unit.is_empty() { return None; }
             if j == 0 { percent = pct; }
-            // CSS Color 4 §§4.2,5: RGB and alpha are clamped at parse
-            // time. Legacy RGB requires consistent channel units.
             if rgb || j == 3 {
                 if legacy && j != 3 && percent != pct { return None; }
-                // Only conversion noise is eligible for a tolerance below.
-                // Reject non-integral source bytes even near 0 and 255.
-                if !n.number.starts_with('-') {
-                    let scaled = if pct { scaled_decimal(&n.number,255,-2) }
-                        else if j == 3 { scaled_decimal(&n.number,255,0) }
-                        else { n.number.clone() };
-                    if let Some((whole,_)) = scaled.split_once('.') {
-                        if whole.len() < 3 || (whole.len() == 3 && whole < "255") { return None; }
-                    }
-                }
-                let scale = if pct {100.0} else if j == 3 {1.0} else {255.0};
-                v[j] = (value/scale).clamp(0.0,1.0);
+                rgba[j] = exact_byte(&n,j == 3)?;
             } else {
-                // §§7–8: modern HSL and HWB use 100 as the numeric
-                // equivalent of 100%. Only legacy HSL requires '%'.
                 if legacy && !pct { return None; }
-                v[j] = value/100.0;
-                if j == 1 && f != "hwb" && v[j] < 0.0 { v[j] = 0.0; }
-                if v[j] < 0.0 || v[j] > 1.0 { return None; }
+                if n.number.starts_with('-') {
+                    // Only HSL's negative saturation is clamped to zero.
+                    if j != 1 || f == "hwb" { return None; }
+                } else {
+                    let value = millionths(&n.number)?;
+                    if value > 100000000 { return None; }
+                    levels[j-1] = value;
+                }
             }
         }
     }
     if i != end { return None; }
     if f == "color" { out.push(')'); return Some(out); }
-    let channels = if rgb { [v[0],v[1],v[2]] }
-        else if f == "hwb" {
-            if v[1]+v[2] >= 1.0 {
-                let gray = v[1]/(v[1]+v[2]);
-                [gray,gray,gray]
-            } else { hue_rgb(v[0],v[1],1.0-v[2]) }
-        } else {
-            let half = v[1] * (if v[2] < 0.5 { v[2] } else { 1.0-v[2] });
-            hue_rgb(v[0],v[2]-half,v[2]+half)
-        };
+    if !rgb {
+        let channels = exact_hue(f == "hwb",hue,levels[0],levels[1])?;
+        for j in 0..3 { rgba[j] = channels[j]; }
+    }
     out.push('#');
     let digits = b"0123456789abcdef";
-    for j in 0..4 {
-        let scaled = (if j == 3 { v[3] } else { channels[j] }) * 255.0;
-        let byte = (scaled+0.5) as usize;
-        // Only allow floating-point noise from the conversion itself.
-        // For example, neither #7f nor #80 represents exactly 50% alpha.
-        if byte > 255 || (scaled-byte as f64).abs() > 0.00000000001 { return None; }
+    for byte in rgba {
         out.push(digits[byte/16] as char);
         out.push(digits[byte%16] as char);
     }

@@ -9,6 +9,7 @@ pub struct State {
     pub pool: Vec<String>,
     // (generated start, original start, length) for verbatim JS spans.
     pub spans: Vec<(usize,usize,usize)>,
+    pub automatic_at: Option<usize>,
     pub last_html: Option<(usize,usize)>,
     pub trailing_newline: bool,
     pub start: usize,
@@ -33,7 +34,7 @@ fn member(value: &str) -> bool {
 
 impl State {
     pub fn new() -> Self {
-        Self { pool: Vec::new(), spans:Vec::new(), last_html:None, trailing_newline:false,
+        Self { pool: Vec::new(), spans:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
             start: 0, newline: false, preserve: false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
@@ -134,8 +135,7 @@ impl State {
         else {
             if src[i..].starts_with("=>") {end=i+2;}
             else if i == end { end += src[i..].chars().next().unwrap().len_utf8(); }
-            if src.as_bytes()[i] == 8 { msg.push_str("\"\\b\""); }
-            else { crate::data::quote(&src[i..end],&mut msg); }
+            quote_token(&src[i..end],&mut msg);
         }
         self.log.add(true,i,end-i,&msg,None,"","");
         ""
@@ -202,6 +202,19 @@ pub fn spaces(src: &str, state: &mut State, mut i: usize) -> Position {
     }
 }
 
+// Go's diagnostic quoting escapes control characters, including C1.
+pub fn quote_token(raw:&str,msg:&mut String) {
+    let code=raw.chars().next().unwrap() as usize;
+    if code==8 {msg.push_str("\"\\b\"");}
+    else if code<32 || (127..=159).contains(&code) {
+        let hex=b"0123456789abcdef";
+        msg.push_str("\"\\u00");
+        msg.push(hex[code/16] as char);
+        msg.push(hex[code%16] as char);
+        msg.push('"');
+    } else {crate::data::quote(raw,msg);}
+}
+
 // JSXIdentifier, JSXNamespacedName and JSXMemberExpression have different
 // separators. Dots are only valid on component names, never attributes.
 fn name(src: &str, state: &mut State, start: usize, tag: bool, out: &mut String) -> Position {
@@ -225,7 +238,15 @@ fn name(src: &str, state: &mut State, start: usize, tag: bool, out: &mut String)
         if sep == 46 && tag && !part.contains("-") && !out.contains(":") { dotted = true; }
         else if sep != 58 || dotted || out.contains(":") { return Ok(i); }
         out.push(sep as char);
-        i = spaces(src,state,i+1)?;
+        let after=i+1;
+        i = spaces(src,state,after)?;
+        if sep==58 && crate::unicode::identifier(src,i,true)==0 {
+            let mut msg=String::from("Expected identifier after ");
+            crate::data::quote(out,&mut msg);
+            msg.push_str(" in namespaced JSX name");
+            state.log.add(true,after,0,&msg,None,"","");
+            return Err("");
+        }
     }
 }
 
@@ -453,6 +474,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     let preserve = state.preserve;
     let automatic = state.runtime.automatic && !state.collecting;
     let first_span=state.spans.len();
+    if automatic && state.automatic_at.is_none() {state.automatic_at=Some(start);}
     if automatic { state.runtime.prepare(); }
     let location = state.runtime.position(src,start);
     let compact = mode & 2 != 0;

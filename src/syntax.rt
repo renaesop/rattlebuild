@@ -309,6 +309,103 @@ fn empty_call(src:&str,t:&mut [Token],fold:&mut Fold,i:usize,minify:bool) {
     }
 }
 
+// A lexical declaration at function entry followed by one statement
+// gives us a small region with no incoming jumps. Keep the binding if
+// another scope, a write or an unrecognized expression might observe it.
+fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u32) {
+    let end=t[open].function_end;
+    let decl=open+1;
+    let init=decl+3;
+    if open==0 || end<=init+2 || end-open>128 || end>=t.len() || !t[end-1].function_close ||
+        !t[decl].in_list || !matches!(raw(src,t[decl],&fold.pool),"let"|"const") {return;}
+    let next=t[decl].statement_end;
+    if next<=init || next>=end-1 || !t[next].in_list || t[next].statement_end!=end-1 {return;}
+    let text=|i:usize|&src[t[i].start..t[i].end];
+    if text(open)!="{" || text(open-1)!=")" || text(decl+2)!="=" || !t[init].atom {return;}
+    let Some(params)=(open.saturating_sub(66)..open).find(|&j|t[j].param_end==open) else {return;};
+    if text(params)!="(" || t[params..end].iter().any(|x|x.hidden || x.escaped || x.jsx ||
+        x.replacement!=0 || x.module_marker || x.pure || x.resource) {return;}
+    for j in params+1..open-1 {
+        if (j-params)%2==0 {
+            if text(j)!="," {return;}
+        } else if !crate::parser::binding_name(text(j)) {return;}
+    }
+    let parameter=|s:&str|(params+1..open-1).any(|j|text(j)==s && s!=",");
+    let alias=text(decl+1);
+    if !crate::parser::binding_name(alias) || parameter(alias) {return;}
+    let value=text(init);
+    let stop=if text(next-1)==";" {next-1} else {next};
+    let literal=primitive(value) || (value=="undefined" && fold.unbound(value));
+    let call=stop==init+3 && text(init+1)=="(" && t[init+1].right==stop &&
+        crate::parser::binding_name(value) && !matches!(value,"eval"|"require"|"async");
+    if !call && (stop!=init+1 || (!literal && !parameter(value))) {return;}
+    let mut read=0;
+    for j in init..end-1 {
+        if t[j].block || t[j].function_end!=0 || matches!(text(j),"class"|"=>"|"function") {return;}
+        if text(j)==alias {
+            if read!=0 || j<next || !t[j].atom || t[j].key {return;}
+            read=j;
+        }
+    }
+    if read==0 {return;}
+    let ret=matches!(text(next),"return"|"throw");
+    let a=if ret {next+1} else {next};
+    let b=if text(end-2)==";" {end-2} else {end-1};
+    if a>=b || read>=b {return;}
+    let first=text(a);
+    let op=text(a+1);
+    let op_end=t[a+1].right;
+    let param=t[a].atom && parameter(first);
+    let inert=param || (t[a].atom && primitive(first));
+    let binary=|s:&str|matches!(s,"+"|"-"|"*"|"/"|"%"|"**"|"<<"|">>"|">>>"|"^"|"&"|"|"|
+        "=="|"!="|"==="|"!=="|"<"|">"|"<="|">="|"instanceof"|"in");
+    // Binary operands are evaluated left to right. A call cannot move
+    // past a parameter read, and must not move into a conditional arm.
+    let mut ok=false;
+    if ret && read==a {
+        ok=b==a+1 || (t[a+1].left==a && op_end==b &&
+            (binary(op) || matches!(op,"?"|"||"|"&&") || (op=="??" && unsupported&16==0)));
+        if !call && !literal && op.starts_with('\x60') && t[a+1].tight {ok=true;}
+    } else if ret && read==a+1 && read+1==b && t[a].unary && matches!(first,"+"|"-"|"!"|"~"|"typeof") {
+        ok=true;
+    } else if ret && read+1==b && read>a+1 && t[read-1].left==a && t[read-1].right==b {
+        let operator=text(read-1);
+        let safe_left=read==a+2 && (primitive(first) || (!call && param));
+        ok=(binary(operator) && (safe_left || (literal && !call))) ||
+            (!call && safe_left && (matches!(operator,"&&"|"||") || (operator=="??" && unsupported&16==0)));
+    } else if ret && !call && inert && op=="?" && b==a+5 && text(a+3)==":" {
+        ok=read==a+2 || read==a+4;
+    } else if ret && t[a].template_end==b && read==a+1 && text(read+1).starts_with('}') {
+        ok=true;
+    } else if ret && first=="[" && (read==a+1 || (read==a+2 && op=="...")) {
+        // [x] = rhs and [...x] = rhs write through the local. Only
+        // substitute a read inside a complete array literal.
+        ok=text(b-1)=="]" && (b==read+2 ||
+            (b==read+5 && text(read+1)=="," && text(read+2)=="..." && t[read+3].atom));
+    } else if ret && first=="{" && t[a].object_end==b && read==a+2 {
+        ok=(op=="..." && matches!(text(read+1),","|"}")) || (op=="[" && text(read+1)=="]");
+    } else if !call && param && op=="?." && unsupported&64==0 && op_end==b &&
+        matches!(text(a+2),"("|"[") && read==a+3 && read+2==b {
+        ok=true;
+    } else if !call && (param || first=="import") && op=="(" && op_end==b &&
+        (read==a+2 || (read==a+3 && text(a+2)=="...")) && matches!(text(read+1),","|")") {
+        ok=true;
+    } else if !ret && param && read==a+2 && read+1==b {
+        ok=op=="=" || (!call && matches!(op,"+="|"-="|"*="|"/="|"||="|"&&="|"??="));
+    } else if !ret && read==a && !call && !literal && op=="(" && op_end==b {
+        ok=true;
+    } else if !ret && first=="if" && t[a].if_body==a+4 && read==a+2 {
+        ok=true;
+    }
+    if !ok {return;}
+    let mut replacement=String::from(value);
+    if call {replacement.push_str("()");}
+    fold.pool.push(replacement);
+    t[read].replacement=fold.pool.len();
+    t[read].atom=!call;
+    clean(&mut t[decl..next]);
+}
+
 // Match the two operations in a forwarding arrow body: initialize a
 // fresh lexical binding, then call it once. Inlining identifier calls
 // only avoids moving a receiver or creating a direct eval. Do not let
@@ -982,7 +1079,10 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
         if tokens[i].block && &src[tokens[i].start..tokens[i].end] == "{" { mark_directives(src,tokens,i+1); }
         if !tokens[i].hidden && !tokens[i].jsx {
             if tokens[i].group_end>i {empty_call(src,tokens,fold,i,true);}
-            if forward && tokens[i].block && tokens[i].function_end>i {forward_call(src,tokens,fold,i);}
+            if forward && tokens[i].block && tokens[i].function_end>i {
+                inline_local(src,tokens,fold,i,unsupported);
+                forward_call(src,tokens,fold,i);
+            }
             if tokens[i].hidden {continue;}
             if tokens[i].key && i>0 && raw(src,tokens[i],&fold.pool)=="[" && matches!(raw(src,tokens[i-1],&fold.pool),"get"|"set"|"async") {tokens[i].pad=true;}
             if tokens[i].template_end > i+1 && !tokens[i].expr_stmt { fold.template_literals(src,tokens,i); }

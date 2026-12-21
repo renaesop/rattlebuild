@@ -455,6 +455,18 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             i += 1;
             continue;
         }
+        // Control characters left after WhiteSpace and LineTerminator
+        // are invalid at the start of a lexical binding, including NEL.
+        if (c<32 || c==127 || (c==194 && (128..=159).contains(&next))) &&
+            matches!(prev,"var"|"const"|"let") && !matches!(earlier,"."|"?.") {
+            let len=if c==194 {2}else{1};
+            let mut msg=String::from("Expected identifier but found ");
+            crate::jsx::quote_token(&source[i..i+len],&mut msg);
+            let mut log=crate::diagnostics::Log::new();
+            log.add(true,i,len,&msg,None,"","");
+            crate::write_all(2,log.records.as_bytes());
+            return Err("");
+        }
         if c == b'/' && next == b'/' {
             i=line_end(bytes,i+2);
             if jsx { state.comment(&source[start+2..i],start+2); }

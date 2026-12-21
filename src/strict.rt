@@ -8,6 +8,8 @@ use crate::data::quote;
 pub enum Issue { Binding, Reserved, Delete, Assignment, Initializer, Duplicate(usize), Function(usize,bool) }
 
 pub struct Rules<'a> {
+    pub origins: crate::parser::Origins<'a>,
+    pub source_marker:Option<usize>,
     pub ranges: Vec<(usize,usize,usize)>,
     pub issues: Vec<(usize,Issue)>,
     pub scope: usize,
@@ -45,7 +47,7 @@ fn duplicate(tokens:&[Token], name:&str, i:usize, first:usize) -> Result<(),&'st
 
 impl<'a> Rules<'a> {
     pub fn new() -> Self {
-        Self { ranges:Vec::new(),issues:Vec::new(),scope:0,await_name:None,functions:Vec::new() }
+        Self { origins:crate::parser::Origins::empty(),source_marker:None,ranges:Vec::new(),issues:Vec::new(),scope:0,await_name:None,functions:Vec::new() }
     }
 
     pub fn name(&mut self, i:usize, s:&str, binding:bool) {
@@ -72,7 +74,8 @@ impl<'a> Rules<'a> {
 
     pub fn validate(&mut self,src:&str,tokens:&[Token],module:bool,directive:Option<usize>,force:bool) -> Result<(),&'static str> {
         let word=|i:usize| &src[tokens[i].start..tokens[i].end];
-        if module || directive.is_some() || force {
+        let automatic=self.origins.automatic;
+        if module || directive.is_some() || force || automatic.is_some() {
             let mut marker=directive.unwrap_or(tokens.len());
             if module {
                 if let Some(i)=self.await_name {self.issues.push((i,Issue::Reserved));}
@@ -83,6 +86,7 @@ impl<'a> Rules<'a> {
                     }
                 }
             }
+            if let Some(position)=self.source_marker {marker=position;}
             self.ranges.clear();
             self.ranges.push((0,tokens.len(),marker));
         }
@@ -91,7 +95,7 @@ impl<'a> Rules<'a> {
         for pair in self.functions.windows(2) {
             let (scope,name,i)=pair[1];
             if pair[0].0==scope && pair[0].1==name &&
-                (scope!=0 || module) {
+                (scope!=0 || module || automatic.is_some()) {
                 self.issues.push((i,Issue::Function(pair[0].2,scope==0)));
             }
         }
@@ -152,7 +156,10 @@ impl<'a> Rules<'a> {
                     let esm=module && msg!="Legacy octal literals";
                     if extra.is_none() {msg.push_str(" cannot be used");}
                     msg.push_str(if esm {" in an ECMAScript module"} else {" in strict mode"});
-                    if marker<tokens.len() {
+                    if let Some(element)=automatic {
+                        note="This file is implicitly in strict mode due to the JSX element here:";
+                        point=Some((element,1));
+                    } else if marker<tokens.len() {
                         note=match word(marker) {
                             "class"=>"All code inside a class is implicitly in strict mode",
                             "export"=>"This file is considered to be an ECMAScript module because of the \"export\" keyword here:",
@@ -161,9 +168,10 @@ impl<'a> Rules<'a> {
                             "await"=>"This file is considered to be an ECMAScript module because of the top-level \"await\" keyword here:",
                             _=>"Strict mode is triggered by the \"use strict\" directive here:",
                         };
-                        point=Some(location(tokens,marker));
+                        point=Some((self.origins.offset(tokens[marker]),location(tokens,marker).1));
                     }
                 }
+                at=self.origins.offset(t)+(at-t.original);
                 let mut log=crate::diagnostics::Log::new();
                 if let Some(first)=extra {
                     let mut title=String::from("The symbol ");
@@ -171,7 +179,7 @@ impl<'a> Rules<'a> {
                     let mut original=title.clone();
                     title.push_str(" has already been declared");
                     original.push_str(" was originally declared here:");
-                    log.add(true,at,len,&title,Some(location(tokens,first)),&original,"");
+                    log.add(true,at,len,&title,Some((self.origins.offset(tokens[first]),location(tokens,first).1)),&original,"");
                     if let Some((pos,size))=point {
                         msg.push_str(". ");
                         msg.push_str(note);
@@ -186,6 +194,14 @@ impl<'a> Rules<'a> {
                         r.push_str("]]]\n");
                     }
                 } else { log.add(true,at,len,&msg,point,note,""); }
+                if automatic.is_some() && point.is_some() {
+                    let r=&mut log.records;
+                    if extra.is_some() {r.truncate(r.len()-3);r.push(',');}
+                    else {r.truncate(r.len()-2);r.push_str(",\"file\",[");}
+                    r.push_str("[-1,0,");
+                    quote("When React's \"automatic\" JSX transform is enabled, using a JSX element automatically inserts an \"import\" statement at the top of the file for the corresponding the JSX helper function. This means the file is considered an ECMAScript module, and all ECMAScript modules use strict mode.",r);
+                    r.push_str("]]]\n");
+                }
                 crate::write_all(2,log.records.as_bytes());
                 return Err("");
             }

@@ -10,12 +10,13 @@ type Check = Result<(), &'static str>;
 pub struct Origins<'a> {
     pub spans:&'a [(usize,usize,usize)],
     pub imports:(usize,usize),
+    pub automatic:Option<usize>,
     pub html:Option<(usize,usize)>,
 }
 
 impl<'a> Origins<'a> {
-    fn empty()->Self {Self {spans:&[],imports:(0,0),html:None}}
-    fn offset(&self,t:Token)->usize {
+    pub fn empty()->Self {Self {automatic:None,spans:&[],imports:(0,0),html:None}}
+    pub fn offset(&self,t:Token)->usize {
         let mut point=[t];
         if !self.spans.is_empty() {crate::jsx::positions(self.spans,self.imports,&mut point);}
         point[0].original
@@ -25,7 +26,7 @@ impl<'a> Origins<'a> {
 // Script permits HTML comments, Module does not. Decide after parsing,
 // using grammar roles, not identifier spellings in arbitrary expressions.
 // The automatic JSX runtime import was not present in the source file.
-fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins)->Check {
+fn source_module(src:&str,t:&[Token],ts:bool,origins:Origins)->(usize,usize) {
     let imports=origins.imports;
     let mut rank=0;
     let mut marker=0;
@@ -44,6 +45,11 @@ fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins
             } else {continue;};
         if kind>=rank {rank=kind;marker=i;}
     }
+    (rank,marker)
+}
+
+fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins)->Check {
+    let (rank,marker)=source_module(src,t,ts,origins);
     if rank==0 {return Ok(());}
     let note=match rank {
         4=>"This file is considered to be an ECMAScript module because of the \"export\" keyword here:",
@@ -293,7 +299,17 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
         if let Some(comment)=p.origins.html {html_module(p.src,p.tokens,p.ts,comment,p.origins)?;}
     }
     let force_strict = p.ts_options & 33554432 != 0;
-    p.strict.validate(p.src,p.tokens,p.module,directive,force_strict)?;
+    // An automatic JSX helper requires module semantics, even when
+    // printing the helper import is disabled by the caller.
+    let mut explicit_module=p.module;
+    if p.origins.automatic.is_some() {
+        p.strict.origins=p.origins;
+        let (rank,marker)=source_module(p.src,p.tokens,p.ts,p.origins);
+        explicit_module=rank!=0;
+        if explicit_module {p.strict.source_marker=Some(marker);}
+        if rank!=0 || directive.is_some() || force_strict {p.strict.origins.automatic=None;}
+    }
+    p.strict.validate(p.src,p.tokens,explicit_module,directive,force_strict)?;
     p.declarations.validate(p.tokens,p.module)?;
     p.properties.validate(p.tokens,p.ts_options & 134217728 != 0)?;
     p.classes.validate(p.src,p.tokens,p.ts_options & 134217728 != 0)?;

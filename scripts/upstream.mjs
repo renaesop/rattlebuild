@@ -74,8 +74,8 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,12458)
-  assert.equal(UnmappedCalls.length,91)
+  assert.equal(Checks.length,12739)
+  assert.equal(UnmappedCalls.length,67)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
   // Mirror ^compat.CSSFeature(0) from the pinned helpers, including inline-style.

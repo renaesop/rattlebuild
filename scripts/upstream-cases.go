@@ -186,11 +186,11 @@ func cssLogCall(call *ast.CallExpr) bool {
 	return false
 }
 
-// Only count direct, unconditional statements. For a named configuration,
+// Only count direct statements or a fully expanded fixture. For a named configuration,
 // resolve its actual local declaration and require every other use of the
 // binding to pass its value to one of the same helpers. This rules out
 // reassignment, field mutation, address-taking, and aliases even in branches.
-func fixedArgument(body *ast.BlockStmt, call *ast.CallExpr, slot int, accepts func(*ast.CallExpr) bool) ast.Expr {
+func fixedArgument(body *ast.BlockStmt, call *ast.CallExpr, slot int, accepts func(*ast.CallExpr) bool, expanded bool) ast.Expr {
 	var declaration *ast.AssignStmt
 	arg, named := call.Args[slot].(*ast.Ident)
 	if named {
@@ -213,7 +213,7 @@ func fixedArgument(body *ast.BlockStmt, call *ast.CallExpr, slot int, accepts fu
 			break
 		}
 	}
-	if !direct || !declared {
+	if !direct && !expanded || !declared || named && declaration.End() > call.Pos() {
 		return nil
 	}
 	initial := call.Args[slot]
@@ -255,6 +255,7 @@ func fixedArgument(body *ast.BlockStmt, call *ast.CallExpr, slot int, accepts fu
 type fixtureValue struct {
 	text    string
 	isIndex bool
+	isRune  bool
 	index   int
 }
 
@@ -268,12 +269,31 @@ func (env bindings) text(expr ast.Expr) (string, bool) {
 	case *ast.ParenExpr:
 		return env.text(x.X)
 	case *ast.CallExpr:
-		if qualified(x, "fmt", "Sprintf") && len(x.Args) == 2 {
+		// Bound allocation before expanding repeated substitutions. Only
+		// literal search and replacement strings are supported.
+		if qualified(x, "strings", "ReplaceAll") && len(x.Args) == 3 && !x.Ellipsis.IsValid() {
+			input, a := env.text(x.Args[0])
+			old, b := literal(x.Args[1])
+			next, c := literal(x.Args[2])
+			if !a || !b || !c || old == "" || len(input) > 262144 || len(next) > 262144 {
+				return "", false
+			}
+			count := strings.Count(input, old)
+			if len(next) > len(old) && count > (262144-len(input))/(len(next)-len(old)) {
+				return "", false
+			}
+			return strings.ReplaceAll(input, old, next), true
+		}
+		if qualified(x, "fmt", "Sprintf") && len(x.Args) == 2 && !x.Ellipsis.IsValid() {
 			format, a := env.text(x.Args[0])
 			if id, ok := x.Args[1].(*ast.Ident); ok && env[id.Obj].isIndex {
 				// Width and conversion are fixed. Never evaluate an arbitrary
 				// Go formatting program or a dynamic allocation size.
-				if a && strings.Count(format, "%") == 1 && strings.Contains(format, "%08X") && len(format) <= 262136 {
+				verb := "%08X"
+				if env[id.Obj].isRune {
+					verb = "%04x"
+				}
+				if a && strings.Count(format, "%") == 1 && strings.Contains(format, verb) && len(format) <= 262136 {
 					return fmt.Sprintf(format, env[id.Obj].index), true
 				}
 				return "", false
@@ -469,21 +489,196 @@ func integerTable(loop *ast.ForStmt) (*ast.CallExpr, []*ast.CallExpr) {
 	return call, out
 }
 
+// Accept only local, unconditionally invoked assertion wrappers. Every
+// use of the function variable must be the callee of a direct statement
+// in the same block. A captured, reassigned or conditional wrapper cannot
+// contribute even the calls that precede its first unsupported use.
+type wrapper struct {
+	params    []*ast.Object
+	assertion *ast.CallExpr
+	expanded  []*ast.CallExpr
+	bytes     int
+}
+
+func directWrapper(body *ast.BlockStmt, name *ast.Ident, fn *ast.FuncLit) *wrapper {
+	if fn.Type.Results != nil || fn.Type.TypeParams != nil || len(fn.Body.List) < 1 || len(fn.Body.List) > 2 {
+		return nil
+	}
+	var params []*ast.Object
+	for _, field := range fn.Type.Params.List {
+		typ, ok := field.Type.(*ast.Ident)
+		if !ok || typ.Name != "string" || typ.Obj != nil || len(field.Names) == 0 {
+			return nil
+		}
+		for _, param := range field.Names {
+			if param.Obj == nil || param.Name == "_" || len(params) > 0 && params[0].Name == param.Name {
+				return nil
+			}
+			params = append(params, param.Obj)
+		}
+	}
+	if len(params) != 2 {
+		return nil
+	}
+	stmt, ok := fn.Body.List[len(fn.Body.List)-1].(*ast.ExprStmt)
+	if !ok {
+		return nil
+	}
+	call, ok := stmt.X.(*ast.CallExpr)
+	if !ok || call.Ellipsis.IsValid() || len(call.Args) < 3 {
+		return nil
+	}
+	expect, ok := call.Fun.(*ast.Ident)
+	if !ok || expect.Obj != nil && expect.Obj.Kind != ast.Fun || !strings.HasPrefix(expect.Name, "expect") {
+		return nil
+	}
+	test, ok := call.Args[0].(*ast.Ident)
+	if !ok || test.Obj == nil {
+		return nil
+	}
+	field, ok := test.Obj.Decl.(*ast.Field)
+	if !ok {
+		return nil
+	}
+	ptr, ok := field.Type.(*ast.StarExpr)
+	if !ok {
+		return nil
+	}
+	sel, ok := ptr.X.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "T" {
+		return nil
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Name != "testing" || pkg.Obj != nil {
+		return nil
+	}
+	if len(fn.Body.List) == 2 {
+		stmt, ok := fn.Body.List[0].(*ast.ExprStmt)
+		if !ok {
+			return nil
+		}
+		mark, ok := stmt.X.(*ast.CallExpr)
+		if !ok || len(mark.Args) != 0 {
+			return nil
+		}
+		method, ok := mark.Fun.(*ast.SelectorExpr)
+		if !ok || method.Sel.Name != "Helper" {
+			return nil
+		}
+		recv, ok := method.X.(*ast.Ident)
+		if !ok || recv.Obj != test.Obj {
+			return nil
+		}
+	}
+	uses := map[*ast.Ident]bool{name: true}
+	for _, stmt := range body.List {
+		if expr, ok := stmt.(*ast.ExprStmt); ok {
+			if invoke, ok := expr.X.(*ast.CallExpr); ok {
+				if id, ok := invoke.Fun.(*ast.Ident); ok && id.Obj == name.Obj && id.Pos() > fn.End() {
+					uses[id] = true
+				}
+			}
+		}
+	}
+	valid := len(uses) > 1 && len(uses) <= 257
+	ast.Inspect(body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Obj == name.Obj && !uses[id] {
+			valid = false
+		}
+		return valid
+	})
+	if !valid {
+		return nil
+	}
+	return &wrapper{params: params, assertion: call}
+}
+
+func (w *wrapper) invoke(env bindings, call *ast.CallExpr) bool {
+	if call.Ellipsis.IsValid() || len(call.Args) != len(w.params) {
+		return false
+	}
+	inner := bindings{}
+	for k, v := range env {
+		inner[k] = v
+	}
+	for i, arg := range call.Args {
+		value, ok := env.text(arg)
+		if !ok || len(value) > 262144 {
+			return false
+		}
+		inner[w.params[i]] = fixtureValue{text: value}
+	}
+	copyCall := *w.assertion
+	copyCall.Args = append([]ast.Expr(nil), copyCall.Args...)
+	for i, arg := range copyCall.Args {
+		if i == 0 {
+			continue
+		}
+		if num, ok := arg.(*ast.BasicLit); ok && num.Kind == token.INT {
+			continue
+		}
+		text, ok := inner.text(arg)
+		if !ok || len(text) > 262144 || w.bytes+len(text) > 4194304 {
+			return false
+		}
+		w.bytes += len(text)
+		copyCall.Args[i] = &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(text)}
+	}
+	w.expanded = append(w.expanded, &copyCall)
+	return true
+}
+
+// Go's WTF-8 decoder agrees with UTF-8 for a single well-formed scalar.
+// Don't emulate decoding lone surrogates or selecting from longer inputs.
+func decodedRune(x *ast.AssignStmt, env bindings) bool {
+	if len(x.Lhs) != 2 || len(x.Rhs) != 1 || x.Tok != token.DEFINE {
+		return false
+	}
+	id, a := x.Lhs[0].(*ast.Ident)
+	blank, b := x.Lhs[1].(*ast.Ident)
+	call, c := x.Rhs[0].(*ast.CallExpr)
+	if !a || id.Obj == nil || !b || blank.Name != "_" || !c || !qualified(call, "helpers", "DecodeWTF8Rune") || len(call.Args) != 1 || call.Ellipsis.IsValid() {
+		return false
+	}
+	s, ok := env.text(call.Args[0])
+	if !ok || s == "" || !utf8.ValidString(s) {
+		return false
+	}
+	r, n := utf8.DecodeRuneInString(s)
+	if n != len(s) {
+		return false
+	}
+	env[id.Obj] = fixtureValue{isIndex: true, isRune: true, index: int(r)}
+	return true
+}
+
 // The loop variable and all assignments inside the loop must be local.
 // Commit the expansion only after every iteration is known to be valid.
 func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr][]*ast.CallExpr, bool) {
 	out := make(map[*ast.CallExpr][]*ast.CallExpr)
 	local := make(map[*ast.Object]bool)
 	slices := make(map[*ast.Object][]string)
+	wrappers := make(map[*ast.Object]*wrapper)
 	for _, stmt := range body.List {
 		switch x := stmt.(type) {
 		case *ast.AssignStmt:
+			if decodedRune(x, env) {
+				continue
+			}
 			if len(x.Lhs) != 1 || len(x.Rhs) != 1 {
 				return out, false
 			}
 			id, ok := x.Lhs[0].(*ast.Ident)
 			if !ok || id.Obj == nil || (x.Tok != token.DEFINE && (x.Tok != token.ASSIGN || !local[id.Obj])) {
 				return out, false
+			}
+			if fn, ok := x.Rhs[0].(*ast.FuncLit); ok && x.Tok == token.DEFINE {
+				w := directWrapper(body, id, fn)
+				if w == nil {
+					return out, false
+				}
+				wrappers[id.Obj] = w
+				continue
 			}
 			local[id.Obj] = true
 			delete(slices, id.Obj)
@@ -493,7 +688,7 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 				delete(env, id.Obj)
 				if list, ok := stringSlice(x.Rhs[0]); ok {
 					slices[id.Obj] = list
-				} else if cssUnsupported(x.Rhs[0]) == "" {
+				} else if cssUnsupported(x.Rhs[0]) == "" && jsxLiteral(x.Rhs[0]) == nil {
 					return out, false
 				}
 			}
@@ -533,6 +728,12 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 				return out, false
 			}
 			fn, ok := call.Fun.(*ast.Ident)
+			if ok && wrappers[fn.Obj] != nil {
+				if !wrappers[fn.Obj].invoke(env, call) {
+					return out, false
+				}
+				continue
+			}
 			if !ok || !strings.HasPrefix(fn.Name, "expect") || fn.Obj != nil && fn.Obj.Kind != ast.Fun {
 				return out, false
 			}
@@ -619,6 +820,7 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 				return out, false
 			}
 			expanded := make(map[*ast.CallExpr][]*ast.CallExpr)
+			remaining := 4 << 20
 			for index, value := range list {
 				inner := bindings{id.Obj: {text: value}}
 				if key.Name != "_" {
@@ -632,6 +834,21 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 					return out, false
 				}
 				for call, variants := range calls {
+					// A local helper can contribute several assertions per
+					// iteration. Cap the product, not just each dimension.
+					if len(expanded[call])+len(variants) > 256 {
+						return out, false
+					}
+					for _, variant := range variants {
+						for _, arg := range variant.Args {
+							if text, ok := arg.(*ast.BasicLit); ok {
+								remaining -= len(text.Value)
+								if remaining < 0 {
+									return out, false
+								}
+							}
+						}
+					}
 					expanded[call] = append(expanded[call], variants...)
 				}
 			}
@@ -642,7 +859,31 @@ func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr
 			return out, false
 		}
 	}
+	for _, w := range wrappers {
+		out[w.assertion] = w.expanded
+	}
 	return out, true
+}
+
+// The Go parser leaves package selectors unresolved. Don't interpret
+// calls through a local import alias as standard fixture operations.
+func fixtureImports(file *ast.File) bool {
+	known := map[string]string{"fmt": "fmt", "strings": "strings", "testing": "testing",
+		"helpers": "github.com/evanw/esbuild/internal/helpers"}
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			return false
+		}
+		name := filepath.Base(path)
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		if name == "." || known[name] != "" && known[name] != path {
+			return false
+		}
+	}
+	return true
 }
 
 func main() {
@@ -666,6 +907,7 @@ func main() {
 			return err
 		}
 		result.Files++
+		safeImports := fixtureImports(f)
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") {
@@ -673,7 +915,10 @@ func main() {
 			}
 			test := name + "/" + fn.Name.Name
 			result.Tests = append(result.Tests, test)
-			variants, _ := fixtures(fn.Body, bindings{}, false)
+			var variants map[*ast.CallExpr][]*ast.CallExpr
+			if safeImports {
+				variants, _ = fixtures(fn.Body, bindings{}, false)
+			}
 			direct := make(map[*ast.CallExpr]bool)
 			for _, stmt := range fn.Body.List {
 				if s, ok := stmt.(*ast.ExprStmt); ok {
@@ -753,7 +998,11 @@ func main() {
 								input, a := literal(call.Args[2])
 								expected, b := literal(call.Args[3])
 								if a && b {
-									if options := jsxLiteral(fixedArgument(fn.Body, call, 1, automaticJSX)); options != nil {
+									// Variants copy the call but the immutable option
+									// belongs to the original AST node.
+									source := n.(*ast.CallExpr)
+									config := fixedArgument(fn.Body, source, 1, automaticJSX, len(variants[source]) > 0)
+									if options := jsxLiteral(config); options != nil {
 										result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, JSX: options})
 										return true
 									}
@@ -811,7 +1060,7 @@ func main() {
 							if lowerCall(call) {
 								css = cssUnsupported(call.Args[1])
 								if css == "" {
-									css = cssUnsupported(fixedArgument(fn.Body, n.(*ast.CallExpr), 1, lowerCall))
+									css = cssUnsupported(fixedArgument(fn.Body, n.(*ast.CallExpr), 1, lowerCall, false))
 								}
 								input, a := literal(call.Args[2])
 								expected, b := literal(call.Args[3])
@@ -839,7 +1088,7 @@ func main() {
 						if len(call.Args) == 4 {
 							log, ok3 = literal(call.Args[3])
 							if !ok3 && group == "css_parser" && cssLogCall(call) {
-								log, ok3 = literal(fixedArgument(fn.Body, call, 3, cssLogCall))
+								log, ok3 = literal(fixedArgument(fn.Body, call, 3, cssLogCall, false))
 							}
 						}
 						if ok && ok2 && ok3 {

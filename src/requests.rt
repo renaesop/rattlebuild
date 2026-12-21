@@ -22,6 +22,7 @@ pub struct Graph {
     pub defining: bool,
     pub writes: Vec<usize>,
     pub live_imports: bool,
+    direct_eval: bool,
     locals: Vec<(usize,String)>,
     pub names: Vec<String>,
     scopes: Vec<Scope>,
@@ -30,7 +31,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn new(active: bool) -> Self {
-        let mut g = Self { active, observe_nan:false, defining:false, writes:Vec::new(), live_imports:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
+        let mut g = Self { active, observe_nan:false, defining:false, writes:Vec::new(), live_imports:false, direct_eval:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
         g.enter(0, true);
         g
     }
@@ -52,9 +53,12 @@ impl Graph {
     // Parentheses preserve the reference in a direct eval call. A
     // sequence, member expression or optional call is instead indirect.
     pub fn check_eval(&mut self,src:&str,t:&[Token],mut a:usize,mut b:usize) {
-        if !self.observe_nan || a>0 && t[a-1].unary && raw(src,t,a-1)=="new" {return;}
+        if (!self.observe_nan && !self.live_imports) || a>0 && t[a-1].unary && raw(src,t,a-1)=="new" {return;}
         while a<b && t[a].group_end==b {a+=1;b-=1;}
-        if a+1==b && t[a].atom && raw(src,t,a)=="eval" {self.hide_nan(true);}
+        if a+1==b && t[a].atom && raw(src,t,a)=="eval" {
+            self.hide_nan(true);
+            self.direct_eval=true;
+        }
     }
 
     pub fn global_nan(&self,next:&mut usize,until:&mut usize,i:usize,limit:usize) -> bool {
@@ -153,7 +157,9 @@ impl Graph {
             if i<shadow[slot] { continue; }
             let mut text=String::new();
             if token.key {
-                text.push_str(name);
+                // An ordinary __proto__: value is a prototype setter.
+                if name=="__proto__" {text.push_str("[\"__proto__\"]");}
+                else {text.push_str(name);}
                 text.push(':');
             }
             text.push('(');
@@ -299,7 +305,12 @@ impl Graph {
             t[open].multiline = false;
             t[close].multiline = false;
         }
-        if self.live_imports { self.imports(src,t,plan,pool); }
+        if self.live_imports {
+            // References in direct eval strings cannot be rewritten to
+            // getter calls. Retain the original parameter values there.
+            if self.direct_eval {plan.push_str("V\n");}
+            else {self.imports(src,t,plan,pool);}
+        }
         if common {
             plan.push_str("C\n");
         }

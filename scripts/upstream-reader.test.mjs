@@ -151,3 +151,118 @@ func TestShadow(t *testing.T) {
   ])
   assert.equal(UnmappedCalls.length,3)
 })
+
+function readFixtures(t,source) {
+  const root=mkdtempSync(join(tmpdir(),'fixtures-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const dir=join(root,'internal','js_parser')
+  mkdirSync(dir,{recursive:true})
+  writeFileSync(join(dir,'calls_test.go'),'package js_parser\n'+source)
+  const file=fileURLToPath(new URL('./upstream-cases.go',import.meta.url))
+  return JSON.parse(execFileSync('go',['run',file,root]))
+}
+
+test('local helpers preserve argument order, indentation and captured range values',t=>{
+  const {Checks,UnmappedCalls}=readFixtures(t,String.raw`
+func TestIndent(t *testing.T){
+  wrap:=func(in string,out string){
+    t.Helper()
+    expectPrintedMangle(t,"{"+in+"}","{"+strings.ReplaceAll("\n"+out,"\n","\n  ")+"\n}")
+  }
+  wrap("x","first\nsecond")
+  wrap("x","third")
+  expectPrinted(t,"other","other;")
+}
+func TestFormats(t *testing.T){
+  patterns:=[]string{"a(%s)", "b(%s)"}
+  for _,pattern:=range patterns{
+    apply:=func(a,b string){expectPrintedTarget(t,2015,fmt.Sprintf(pattern,a),fmt.Sprintf(pattern,b))}
+    apply("1","3")
+    apply("2","4")
+  }
+}
+`)
+  assert.deepEqual((Checks??[]).map(c=>[c.Input,c.Expected,c.Target]),[
+    ['{x}','{\n  first\n  second\n}',undefined],['{x}','{\n  third\n}',undefined],
+    ['other','other;',undefined],['a(1)','a(3)',2015],['a(2)','a(4)',2015],
+    ['b(1)','b(3)',2015],['b(2)','b(4)',2015],
+  ])
+  assert.match(Checks[1].ID,/TestIndent:6:5:range-1$/)
+  assert.match(Checks[6].ID,/:range-3$/)
+  assert.equal((UnmappedCalls??[]).length,0)
+})
+
+test('local fixture helpers never publish partial results after escape, shadowing, control flow or overflow',t=>{
+  const {Checks,UnmappedCalls}=readFixtures(t,String.raw`
+func TestEscape(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,b)}; f("a","b");other(f) }
+func TestAlias(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,b)}; g:=f; g("a","b") }
+func TestBranch(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,b)}; f("a","b");if condition {f("c","d")} }
+func TestReassign(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,b)};f("a","b");f=other }
+func TestShadow(t *testing.T){ f:=func(a,b string){strings:=other;expectPrinted(t,a,strings.ReplaceAll(b,"s","x"))};f("a","s") }
+func TestPackage(t *testing.T){ fmt:="shadow"; f:=func(a,b string){expectPrinted(t,a,fmt.Sprintf("<%s>",b))};f("a","s") }
+func TestBadArgument(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,b)};f("a","b");f("a",dynamic()) }
+func TestOverflow(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,strings.ReplaceAll(b,"s","xx"))};f("a","s");f("a",strings.Repeat("s",140000)) }
+func TestCapture(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,b)};f("a","b");go func(){f("c","d")}() }
+func TestSkip(t *testing.T){ f:=func(a,b string){expectPrinted(t,a,b)};if "never"=="yes"{f("a","b")};f("c","d") }
+`)
+  assert.equal((Checks??[]).length,0)
+  assert.equal(UnmappedCalls.length,10)
+})
+
+test('automatic JSX options and valid scalar formatting survive a static table',t=>{
+  const {Checks,UnmappedCalls}=readFixtures(t,String.raw`
+func TestAutomatic(t *testing.T){
+  opt:=JSXAutomaticTestOptions{OmitJSXRuntimeForTests:true,ImportSource:"demo"}
+  for _,x:=range []string{"one","two"}{
+    expectPrintedJSXAutomatic(t,opt,"<"+x+"/>","el("+x+")")
+  }
+  log:="failure\n"+"detail\n"
+  expectParseErrorJSXAutomatic(t,opt,"bad",log)
+}
+func TestRune(t *testing.T){
+  for _,s:=range []string{"\u0085","\u20ac"}{
+    r,_:=helpers.DecodeWTF8Rune(s)
+    expectParseError(t,"_"+s,fmt.Sprintf("code:%04x",r))
+  }
+}
+func TestMutated(t *testing.T){
+  opt:=JSXAutomaticTestOptions{}
+  for _,x:=range []string{"one"}{expectPrintedJSXAutomatic(t,opt,x,x)}
+  opt.SideEffects=true
+}
+func TestMultiple(t *testing.T){
+  for _,s:=range []string{"x","yz"}{r,_:=helpers.DecodeWTF8Rune(s);expectParseError(t,s,fmt.Sprintf("%04x",r))}
+}
+`)
+  assert.deepEqual((Checks??[]).map(c=>[c.Input,c.Expected,c.JSX?.ImportSource]),[
+    ['<one/>','el(one)','demo'],['<two/>','el(two)','demo'],['bad','failure\ndetail\n','demo'],
+    ['_\u0085','code:0085',undefined],['_€','code:20ac',undefined],
+  ])
+  assert.equal(Checks[0].JSX.OmitJSXRuntimeForTests,true)
+  assert.equal(UnmappedCalls.length,2)
+})
+
+test('a conflicting import cannot impersonate a fixture formatter',t=>{
+  const {Checks,UnmappedCalls}=readFixtures(t,String.raw`
+import strings "example.invalid/format"
+func TestAlias(t *testing.T) {
+  pair:=func(a,b string){expectPrinted(t,a,strings.ReplaceAll(b,"x","y"))}
+  pair("input","x")
+}
+`)
+  assert.equal((Checks??[]).length,0)
+  assert.equal(UnmappedCalls.length,1)
+})
+
+test('an oversized range product rejects the whole local assertion',t=>{
+  const {Checks,UnmappedCalls}=readFixtures(t,String.raw`
+func TestProduct(t *testing.T) {
+  for _,item:=range []string{"a","b"}{
+    render:=func(a,b string){expectPrinted(t,item+a,b)}
+    ${'render("x","y");'.repeat(129)}
+  }
+}
+`)
+  assert.equal((Checks??[]).length,0)
+  assert.equal(UnmappedCalls.length,1)
+})

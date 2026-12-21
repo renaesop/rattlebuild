@@ -223,7 +223,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         tokens = lexer::scan(js)?;
         js.as_str()
     } else { source };
-    let origins=parser::Origins {spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html};
+    let origins=parser::Origins {spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
     let replaced;
     let source = if let Some(ref mut config) = definitions {
         if jsx.preserve { return Err("Cannot use define or drop with preserved JSX"); }
