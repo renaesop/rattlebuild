@@ -37,6 +37,13 @@ struct Element {
     accessor: u8,
 }
 
+enum ElementPlan {
+    Keep,
+    Remove,
+    Name(usize,usize,String),
+    Lower,
+}
+
 #[derive(Clone,Copy)]
 struct Slot<'a> {
     name: &'a str,
@@ -396,6 +403,50 @@ impl<'a> Lower<'a> {
         Ok(result)
     }
 
+    fn element_plan(&self,e:&Element,depth:usize) -> ResultOf<ElementPlan> {
+        if depth>96 {return Err("Class lowering nesting limit exceeded");}
+        // Removing an empty block does not require changing a declaration
+        // into a lexical assignment or introducing any runtime storage.
+        if e.block && self.features & 4!=0 && (e.body+1..e.end-1).all(|k|self.raw(k)==";") {
+            return Ok(ElementPlan::Remove);
+        }
+        let raw=self.raw(e.key);
+        let feature=if raw.starts_with('#') {2} else if e.block {4} else if e.body==0 {1} else {0};
+        if self.features & feature!=0 || e.accessor==4 || !self.parameters(e)?.is_empty() {
+            return Ok(ElementPlan::Lower);
+        }
+        // ClassFieldDefinitionEvaluation passes the property key to NamedEvaluation
+        // even when only the anonymous class's static block needs lowering.
+        // Parentheses preserve this behavior, member access and sequences don't.
+        if e.body!=0 || self.raw(e.after)!="=" {return Ok(ElementPlan::Keep);}
+        let mut head=e.after+1;
+        let mut end=if self.raw(e.end-1)==";" {e.end-1} else {e.end};
+        while head+2<end && self.t[head].group_end==end {head+=1;end-=1;}
+        let open=self.t[head].class_body;
+        if open==0 || self.pairs[open]+1!=end || !matches!(self.raw(head+1),"{"|"extends") {
+            return Ok(ElementPlan::Keep);
+        }
+        let key=if raw=="[" {
+            let k=self.raw(e.key+1);
+            if e.after!=e.key+3 || !(k.starts_with('"') || k.starts_with('\'') ||
+                numeric_key(k) || matches!(k,"true"|"false"|"null")) {
+                // Only when the inner class is replaced by a closure do we
+                // need the enclosing class to cache the dynamic ToPropertyKey
+                // result, once per class evaluation instead of per instance.
+                for child in self.elements(open)? {
+                    if let ElementPlan::Lower=self.element_plan(&child,depth+1)? {
+                        return Ok(ElementPlan::Lower);
+                    }
+                }
+                return Ok(ElementPlan::Keep);
+            }
+            String::from(k)
+        } else if raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw) {
+            String::from(raw)
+        } else {quoted(raw)};
+        Ok(ElementPlan::Name(head,end,key))
+    }
+
     // Render a token interval, preserving ordinary JS verbatim. Private
     // references become real assignment targets through an accessor pair.
     // This also handles postfix updates and nested destructuring patterns.
@@ -483,24 +534,19 @@ impl<'a> Lower<'a> {
             } else if self.t[i].class_body != 0 {
                 let open = self.t[i].class_body;
                 let mut elements = Vec::new();
-                let mut empty = Vec::new();
+                let mut native = Vec::new();
                 let mut lower = false;
                 for e in self.elements(open)? {
-                    // Empty statements have no observable evaluation. Removing
-                    // an empty static block never has to run generated code or
-                    // change the class declaration into a lexical assignment.
-                    if e.block && self.features & 4 != 0 &&
-                        (e.body+1..e.end-1).all(|k| self.raw(k) == ";") {
-                        empty.push(e);
-                        continue;
+                    match self.element_plan(&e,depth)? {
+                        ElementPlan::Remove => {native.push((e.start,e.end,String::new()));continue;}
+                        ElementPlan::Name(head,end,key) => native.push((head,end,key)),
+                        ElementPlan::Lower => lower=true,
+                        ElementPlan::Keep => {}
                     }
-                    let feature = if self.raw(e.key).starts_with('#') { 2 }
-                        else if e.block { 4 } else if e.body == 0 { 1 } else { 0 };
-                    if self.features & feature != 0 || e.accessor == 4 || !self.parameters(&e)?.is_empty() { lower = true; }
                     elements.push(e);
                 }
                 if !lower {
-                    if init.is_empty() && empty.is_empty() {i+=1;continue;}
+                    if init.is_empty() && native.is_empty() {i+=1;continue;}
                     // The heritage expression belongs to the outer scope.
                     // The nested constructor has its own super binding.
                     out.push_str(&self.src[copied..self.t[i].end]);
@@ -508,10 +554,13 @@ impl<'a> Lower<'a> {
                     out.push_str(&self.emit(i+1,open,slots,init,depth+1)?);
                     i=self.pairs[open]+1;
                     let mut cursor = open;
-                    for block in empty {
-                        out.push_str(&self.emit(cursor,block.start,slots,"",depth+1)?);
+                    for (first,last,key) in native {
+                        out.push_str(&self.emit(cursor,first,slots,"",depth+1)?);
+                        if !key.is_empty() {
+                            out.push_str(&self.emit_named(first,last,slots,"",depth+1,Some((first,&key)))?);
+                        }
                         out.push(' ');
-                        cursor = block.end;
+                        cursor=last;
                     }
                     out.push_str(&self.emit(cursor,i,slots,"",depth+1)?);
                     copied=self.t[i-1].end;

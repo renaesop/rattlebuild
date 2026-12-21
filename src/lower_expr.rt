@@ -21,6 +21,7 @@ struct Rewrite {
     slot: usize,
     parameter: bool,
     captures: usize,
+    stable: bool,
 }
 
 struct Lower<'a> {
@@ -260,11 +261,38 @@ impl<'a> Lower<'a> {
         a+1==b && self.tokens[a].atom && !matches!(self.text(a),"super"|"import")
     }
 
+    // Logical assignment retains the original receiver through the
+    // getter. Reusing an identifier is safe for a lexical binding with
+    // no other references, but not for a parameter (mapped arguments),
+    // a captured mutable name, or an accessor on the global object.
+    fn stable_receiver(&self,base:usize,op:usize)->bool {
+        if self.direct_eval || base<5 || op!=base+3 || self.text(base+1)!="." ||
+            !self.tokens[base].expr_stmt || !self.tokens[base].in_list || self.text(base-1)!=";" {return false;}
+        let Some(&open)=self.scopes.iter().rev().find(|&&i|self.tokens[i].function_end>op) else {return false;};
+        let end=self.tokens[open].function_end;
+        if self.text(open)!="{" || end-open>256 {return false;}
+        let name=self.text(base);
+        for decl in (open+1..base-1).rev() {
+            if self.tokens[decl].statement_end!=base || !self.tokens[decl].in_list {continue;}
+            return matches!(self.text(decl),"let"|"const") && self.text(decl+1)==name &&
+                self.text(decl+2)=="=" && !(open+1..end).any(|i|
+                    i!=decl+1 && i!=base && self.text(i)==name);
+        }
+        false
+    }
+
     // NamedEvaluation applies even through parentheses. Passing a
     // function/class to a parameter keeps an anonymous value anonymous.
     fn infers_name(&self,a:usize,b:usize)->bool {
         let (start,end)=self.ungroup(a,b);
         self.tokens[start].function_end==end || self.text(start)=="class"
+    }
+
+    // In a full expression statement the syntactic minifier can
+    // discard the result. Never do this in a concise arrow or a return.
+    fn unused(&self,e:Rewrite)->bool {
+        self.features & 8388608!=0 && self.tokens[e.start].expr_stmt &&
+            self.tokens[e.start].statement_end==e.end+1 && self.text(e.end)==";"
     }
 
     // Keep the conditional grouped where the surrounding operator binds
@@ -292,7 +320,7 @@ impl<'a> Lower<'a> {
             if n!=0 {
                 let key=self.member(e.base,e.op);
                 if key==0 || self.text(key)!="." || self.text(e.base)=="super" || self.infers_name(e.base,key) {return None;}
-                if self.text(e.base)=="this" && key==e.base+1 {n=0;}
+                if e.stable || self.text(e.base)=="this" && key==e.base+1 {n=0;}
                 if op=="??=" && self.features&16!=0 {n+=1;}
             }
             return Some(n);
@@ -338,7 +366,11 @@ impl<'a> Lower<'a> {
             }
             // Like esbuild use the short null test (excluding the web
             // legacy document.all exception to ordinary loose equality).
-            out.push_str(if e.deleting && end==e.end {"==null?true:delete "}else{"==null?void 0:"});
+            // Only the final segment may discard its result. For an
+            // intermediate segment the next null check must see undefined.
+            let unused=end==e.end && self.unused(e);
+            out.push_str(if e.deleting && end==e.end {"==null?true:delete "}
+                else if unused {"==null||"} else {"==null?void 0:"});
             let next=self.text(j+1);
             if next=="(" && base=="eval" {out.push_str("(0,eval)");}
             else {out.push_str(base);}
@@ -366,7 +398,7 @@ impl<'a> Lower<'a> {
             let key=self.member(e.base,e.op);
             let access=self.range(key,e.op,depth)?;
             let base=self.range(e.base,key,depth)?;
-            if base=="this" {
+            if base=="this" || e.stable {
                 target=cat(&[&base,&access]);
                 read=target.clone();
             } else {
@@ -380,6 +412,7 @@ impl<'a> Lower<'a> {
             let value=if simple {target.as_str()} else {self.names[slot].as_str()};
             if !simple {read=cat(&["(",value,"=",&read,")"]);}
             let fallback=if op=="??=" {cat(&[&target,"=",rhs])}else{String::from(rhs)};
+            if self.unused(e) && op=="??=" {return Ok(cat(&[&read,"!=null||(",&fallback,")"]));}
             return Ok(self.group(e,cat(&[&read,"!=null?",value,":",&fallback])));
         }
         Ok(self.group(e,cat(&[&read,&op[..2],"(",&target,"=",rhs,")"])))
@@ -758,7 +791,8 @@ impl<'a> Lower<'a> {
         }
         let previous = self.heads[start];
         let mut edit=Rewrite { op, end, previous, deleting, pair, base, call,tag,short,discard,suspended,start,
-            inline:false,slot:self.names.len(),parameter,captures:0 };
+            inline:false,slot:self.names.len(),parameter,captures:0,
+            stable:matches!(operator,"??="|"||="|"&&=") && self.stable_receiver(base,op) };
         if let Some(n)=self.inline_slots(edit) {
             if parameter {
                 self.allocate(n);

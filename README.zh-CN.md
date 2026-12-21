@@ -170,7 +170,7 @@ console.log(code)
 - **TypeScript 模块文件**　对 `.mts` 和 `.cts` 文件，`transform` 传入 `loader: 'default'` 和对应的 `sourcefile` 后，会采用与自动加载文件相同的语法限制。可用 `value as T` 和 `<T,>(v: T) => v` 避免歧义。显式传入 `loader: 'ts'` 则按普通 TypeScript 解析。后续常见的声明、分隔符和表达式错误会保留先前的歧义诊断，其他多错误组合仍可能与上游有差异。
 - **dev.21 加载器变更**　`json` 和 `text` 的 `transform`、`transformSync` 默认输出 CommonJS。原先使用默认导入的代码请显式传入 `format: 'esm'`。JSON 对象的普通标识符键也可以具名导入，和默认导出中对应的属性共享同一个值。无法用作局部变量名的键请通过默认导出读取。
 - `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
-- 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。命名空间支持对象和数组的解构导出。顶层 `export = value` 在模块主体执行完毕后赋给 `module.exports`。完整的枚举内联和这些变换后的源码映射仍待实现。
+- 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。命名空间支持对象和数组的解构导出。顶层 `export = value` 在模块主体执行完毕后赋给 `module.exports`。支持折叠常量成员和字符串值的 UTF-16 长度。动态初始化、成员写入或把枚举对象传给其他代码都可能阻止内联。这些变换后的源码映射仍待实现。
 - `tsconfigRaw` 接收对象或含注释、末尾逗号的 JSON 字符串。支持 `useDefineForClassFields`、`alwaysStrict`、`strict`、`importsNotUsedAsValues`、`preserveValueImports`、`verbatimModuleSyntax` 和 JSX 工厂与运行时设置。TS 配置中早于 ES2022 的目标默认使用字段赋值语义。JS 语法降级由独立的 `target` 控制。内联配置不读取文件，也不加载 `extends`。
 - 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **TSX component**，可切换经典转换、自动运行时和保留 JSX 三种模式。经典模式支持 `jsxFactory` 和 `jsxFragment`。设置 `jsx: "preserve"` 可保留 JSX 并擦除类型。设置 `jsx: "automatic"` 可自动导入运行时，`jsxDev` 附加源码位置，`jsxImportSource` 指定来源。启用 `minifySyntax` 后，未使用的 JSX 可以被移除，组件读取和属性里的调用仍按顺序执行。设置 `jsxSideEffects: true` 可保留工厂调用。Rattlebuild 扩展选项 `jsxRuntimeImports: false` 由调用者提供辅助函数。虚拟打包只解析相对路径，打包自动运行时需提供对应的相对路径和模块。
 - 降级到 ES2015 时，简单公有字段共用一个辅助函数来创建自有数据属性。函数、方法、构造函数和箭头函数支持 `function pick({id, ...rest}) { return rest }` 这类参数。生成器参数、嵌套模式和默认值相互依赖的参数列表仍有降级限制。
@@ -212,16 +212,18 @@ node bin/rattlebuild.mjs app.ts worker.ts --bundle --platform=node --conditions=
 node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"compilerOptions":{"useDefineForClassFields":false}}'
 ```
 
+ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读取依赖的当前值。带引号的名称（如 `"a b"`、`""` 和 `"*"`）也可以跨模块重新导出。
+
 即使不开启代码拆分，常规 ES 模块之间的导入也能读到绑定的最新值。循环依赖可以提前调用已提升的函数。模块求值抛错后，再次导入同一 ES 模块会得到原来的异常。CommonJS 加载失败后允许重试。使用直接 `eval` 的模块仍按快照读取导入值。
 
 每个源文件上限 256 KiB。标识符采用 Unicode 17.0 字符表，部分转义关键字和模块名尚不支持。部分导出是快照，通用循环依赖、实时绑定、语法降级、插件行为及 esbuild 选项尚未完全兼容。部分语法可能报错或产生语义差异，请勿将编译器用于验证不受信任的输入。
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.23 的 Wasm 为 1,471,382 字节，gzip 后为 554,018 字节。加上单独压缩的 JavaScript 接口共 608,825 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.24 的 Wasm 为 1,498,320 字节，gzip 后为 563,763 字节。加上单独压缩的 JavaScript 接口共 618,851 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev23-linux-test-run)中 14,855 项通过，905 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev24-linux-test-run)中 14,895 项通过，865 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

@@ -26,13 +26,20 @@ fn clean(tokens: &mut [Token]) {
 // Short-circuit, conditional and comma expressions yield a value. Removing
 // them can turn that value into a Reference Record. Restrict rewrites to
 // simple chains, and keep a comma when the context can observe the change.
-fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bool) {
+fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bool, lower_optional:bool) {
     let end = tokens[i].paren_end;
     if end <= i+2 || end-i > 256 || tokens[i].hidden || tokens[end-1].hidden ||
         tokens[i].replacement != 0 || tokens[i..end].iter().any(|t| t.module_marker) { return; }
     let prev = if i == 0 { "" } else { raw(src,tokens[i-1],&fold.pool) };
     let next = raw(src,tokens[end],&fold.pool);
-    if (i == 0 || tokens[i].expr_stmt) && !(tokens[end].tight && next.starts_with('\x60')) { return; }
+    let optional_call=next=="?." && end+1<tokens.len() && raw(src,tokens[end+1],&fold.pool)=="(";
+    // Lowering a bare identifier repeats it in the null check and
+    // call. Preserve a value-producing group so an accessor-backed
+    // global is captured once, including a replaced global eval.
+    if optional_call && lower_optional {return;}
+    let statement_call=(i==0 || tokens[i].expr_stmt) &&
+        !(tokens[end].tight && next.starts_with('\x60'));
+    if statement_call && !(optional_call || next=="(" && tokens[end].left==i && tokens[end].right>end) {return;}
     if (i > 0 && tokens[i-1].hidden) || tokens[end].hidden || matches!(prev,"new" | "++" | "--") { return; }
     let mut a = i+1;
     let mut b = end-1;
@@ -98,7 +105,11 @@ fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bo
         }
     }
     let call = matches!(next,"(" | "?.") || next.starts_with('\x60');
-    let receiver = !single || name == "eval" || dynamic;
+    // Optional-call ChainEvaluation calls EvaluateCall directly, even
+    // for the intrinsic eval. A selected identifier therefore needs no
+    // comma barrier. A property still needs one to discard its receiver.
+    if statement_call && (!single || dynamic) {return;}
+    let receiver = !single || (name == "eval" && !optional_call) || dynamic;
     let barrier = selected && !literal && (prev == "delete" || (prev == "typeof" && single) ||
         (call && receiver) || (next == ")" && prev == "("));
     if optional && !barrier && (call || matches!(next,"." | "[")) { return; }
@@ -142,7 +153,7 @@ pub fn normal(src: &str, tokens: &mut [Token], fold: &mut Fold) {
             let prev = if i>0 { raw(src,tokens[i-1],&fold.pool) } else { "" };
             let op = raw(src,tokens[i+2],&fold.pool);
             if matches!(op,"&&" | "||" | "??") || (prev == "delete" && !matches!(op,"," | "?")) {
-                group(src,tokens,fold,i,dynamic);
+                group(src,tokens,fold,i,dynamic,true);
             }
         }
         if t.in_list && t.expr_stmt && t.unary && raw(src,t,&fold.pool)=="void" &&
@@ -1337,7 +1348,7 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
                 }
             }
         }
-        if tokens[i].paren_end != 0 { group(src,tokens,fold,i,dynamic); }
+        if tokens[i].paren_end != 0 { group(src,tokens,fold,i,dynamic,unsupported&64!=0); }
     }
     for i in 0..tokens.len() {
         let t = tokens[i];

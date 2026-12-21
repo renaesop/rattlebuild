@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.23'
+export const version = '0.3.0-dev.24'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -600,7 +600,7 @@ export async function printParsed(source, options = {}, parser = {}) {
 // An explicit "ts" loader always keeps the regular TS grammar.
 const tsModuleLoader=Symbol('ts-module')
 const noAmbiguousLessThan=1<<22
-function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false) {
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false) {
   if (options.loader==='default' && typeof (options.sourcefile??'')==='string') {
     const loader=projectLoader({},options.sourcefile??'')
     if(!loader) fail(scope,'No loader is configured for this file type')
@@ -621,7 +621,11 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if (format === 'cjs') features |= 1048576
   if (format === 'iife') features |= 2097152
   const dataModule=options.loader==='json' || options.loader==='text'
-  if(dataModule && format==='esm') features|=3145728
+  if(!css && format==='esm') features|=3145728
+  // In a standalone conversion the live import bit selects Node's
+  // interpretation of the default export from a CommonJS dependency.
+  if(!css && !dataModule && (format==='cjs'||format==='iife') &&
+      (nodeMode || typeof options.sourcefile==='string' && /\.m[jt]s$/.test(options.sourcefile))) features|=268435456
   if(dataModule && format===undefined && scope==='Transform') features|=1048576
   let { loader = 'js', treeShaking = format === 'iife', preserveFormatting = false,
     sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
@@ -766,25 +770,37 @@ function resolve(files, path) {
   throw new Error('Missing module ' + path)
 }
 
+// Namespace references use null in the graph. A quoted "*" or an
+// empty string is an ordinary export name. Keep undefined for bare edges.
+function moduleBinding(line) {
+  const [kind,key,alias]=line.split(' ')
+  return [kind,key==='*'?null:key?.startsWith('"')?JSON.parse(key):key,
+    alias?.startsWith('"')?JSON.parse(alias):alias]
+}
+
+function exportName(name) {
+  return /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(name)?name:JSON.stringify(name)
+}
+
 function requireExport(dep, key) {
   if (dep.css && !dep.classes) throw new Error('CSS supports side-effect imports only')
-  if (key === '*') return
+  if (key === null) return
   if (!dep.exports.has(key)) throw new Error('Missing export ' + key + ' in ' + dep.path)
   if (dep.exports.get(key) === null) throw new Error('Ambiguous export ' + key + ' in ' + dep.path)
 }
 
 function reference({dep, key}) {
-  return key === '*' ? dep.id : dep.id + '.' + key
+  return key === null ? dep.id : dep.id + '[' + JSON.stringify(key) + ']'
 }
 
 function retain({dep, key}) {
-  if (key === '*') {
+  if (key === null) {
     for (const [name, binding] of dep.exports) if (binding) dep.needed.add(name)
   } else dep.needed.add(key)
 }
 
 function origin(binding) {
-  while (binding?.dep && binding.key !== '*') binding = binding.dep.exports.get(binding.key)
+  while (binding?.dep && binding.key !== null) binding = binding.dep.exports.get(binding.key)
   return binding
 }
 
@@ -823,7 +839,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     let dep
     for (const line of result.slice(0, boundary).split('\n')) {
       if (!line) continue
-      const [kind, key, alias] = line.split(' ')
+      const [kind, key, alias] = moduleBinding(line)
       if (kind === 'I') {
         if (!key.startsWith('./') && !key.startsWith('../')) throw new Error('Expected relative import ' + key)
         dep = visit(resolve(sources, normalize(path.slice(0, path.lastIndexOf('/') + 1) + key)))
@@ -832,7 +848,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
         if (imports.has(alias)) throw new Error('Duplicate binding ' + alias)
         imports.set(alias, {dep, key})
       } else if (kind === 'A') {
-        requireExport(dep, '*')
+        requireExport(dep, null)
         stars.push(dep)
       } else if (kind === 'E' || kind === 'X') {
         if (exports.has(alias)) throw new Error('Duplicate export ' + alias)
@@ -881,7 +897,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
   // Walk backwards so shared modules see the union of all their users.
   for (let i = graph.length - 1; i >= 0; i--) {
     const node = graph[i]
-    if (node === root || !treeShaking) retain({dep:node, key:'*'})
+    if (node === root || !treeShaking) retain({dep:node, key:null})
     const keep = new Set()
     for (const name of node.needed) {
       const binding = node.exports.get(name)
@@ -934,8 +950,8 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
   if (format === 'esm') {
     const exports = [...root.needed].map((name, i) => {
       const local = prefix + 'e' + i
-      chunks.push(declare + local + '=' + root.id + '.' + name + ';')
-      return local + ' as ' + name
+      chunks.push(declare + local + '=' + root.id + '[' + JSON.stringify(name) + '];')
+      return local + ' as ' + exportName(name)
     })
     chunks.push('export{' + exports.join(',') + '};')
   } else if (format === 'cjs') {
@@ -2242,18 +2258,12 @@ function projectBindings(node,lines) {
   let edge
   const explicit=new Set()
   for (const line of lines) {
-    const [type,key,name]=line.split(' ')
+    const [type,key,name]=/^[BEX] /.test(line)?moduleBinding(line):line.split(' ')
     if (type==='S') node.esm=true
     else if(type==='V') node.importValues=true
     else if(type==='P') node.scriptSafe=true
     else if(type==='L') node.literal=JSON.parse(line.slice(2))
     else if(type==='N') (node.injected??=[]).push([Number(key),name])
-    else if(type==='J') {
-      const [local,alias]=JSON.parse(line.slice(2))
-      if(explicit.has(alias)) throw new Error('Duplicate export '+alias)
-      explicit.add(alias)
-      node.exports.set(alias,{local})
-    }
     else if (type==='C') node.common=true
     else if (type==='I') {
       edge=JSON.parse(line.slice(2))
@@ -2487,7 +2497,7 @@ function* projectVisit(env,ref,depth=0) {
   if (node.css && o.sourcemap) throw new Error('CSS source maps are unsupported')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
-    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label),false,'Build',env.definitions,node.tsModule)
+    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label),false,'Build',env.definitions,node.tsModule,node.nodeMode)
     node.code=transformed.code
     node.map=transformed.map
     result.warnings.push(...transformed.warnings)
@@ -2565,7 +2575,7 @@ function projectLinkModules(nodes) {
         continue
       }
       const {edge:{dep},key}=binding
-      if(key==='*' || !dep.origins || dep.common || dep.dynamicStar && !dep.exports.has(key) ||
+      if(key===null || !dep.origins || dep.common || dep.dynamicStar && !dep.exports.has(key) ||
           !dep.esm && !dep.exports.size) offer(name,binding,{node:dep,name:key})
       else offer(name,binding,dep.origins.get(key))
     }
@@ -2583,7 +2593,7 @@ function projectLinkModules(nodes) {
   for(const node of nodes) {
     for(const binding of [...node.imports.values(),...node.explicit.values()]) {
       const dep=binding?.edge?.dep
-      if(!dep || dep.common || dep.external || dep.styleStub && binding.key==='*') continue
+      if(!dep || dep.common || dep.external || dep.styleStub && binding.key===null) continue
       if(dep.dynamicStar && !dep.exports.has(binding.key)) continue
       if(dep.esm || dep.exports.size || dep.css) requireExport(dep,binding.key)
     }
@@ -2688,9 +2698,9 @@ function projectReachable(root,shake) {
       needed.set(node,keys=new Set())
       queue.push(node)
     }
-    if (key==='*') {
+    if (key===null) {
       for (const [name,binding] of node.exports) if (binding) visit(node,name)
-    } else if (key && !keys.has(key)) {
+    } else if (key!==undefined && !keys.has(key)) {
       keys.add(key)
       const binding=node.exports.get(key)
       if(binding?.edge) follow(binding.edge,binding.key)
@@ -2700,11 +2710,11 @@ function projectReachable(root,shake) {
     edges.add(edge)
     visit(edge.dep,key)
   }
-  for(const item of Array.isArray(root)?root:[root]) visit(item,'*')
+  for(const item of Array.isArray(root)?root:[root]) visit(item,null)
   for (const node of queue) {
     for (const {edge,key} of node.imports.values()) follow(edge,key)
     for (const edge of node.requests) {
-      if (edge.local || !shake) follow(edge,'*')
+      if (edge.local || !shake) follow(edge,null)
       else if (edge.dep.sideEffects!==false) follow(edge)
     }
   }
@@ -2779,7 +2789,7 @@ function projectJS(env,root,out,graph) {
   // An isolated ESM needs no loader. Its exported local declarations
   // are already native live bindings, including aliases and default.
   if(graph.direct || !split && format==='esm' && projectDirectESM(root,needed)) {
-    const names=[...needed.get(root)].map(key=>root.exports.get(key).local+' as '+key)
+    const names=[...needed.get(root)].map(key=>root.exports.get(key).local+' as '+exportName(key))
     return projectJoin(env,split?graph:root,out,[{node:root,before:compact?'':projectComment(root),
       after:nl+'export{'+names.join(',')+'};'}],nl)+nl
   }
@@ -2879,7 +2889,7 @@ function projectJS(env,root,out,graph) {
   const common=dep=>dep.external?format!=='esm':dep.common || !dep.esm && !dep.data && !dep.css && !dep.exports.size
   const ref=({edge:{dep},key},node)=>{
     const value=common(dep)?namespace(dep,node.nodeMode):load(dep)
-    return key==='*'?value:value+'['+JSON.stringify(key)+']'
+    return key===null?value:value+'['+JSON.stringify(key)+']'
   }
   function thunk({kind,dep},node) {
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
@@ -3015,7 +3025,7 @@ function projectJS(env,root,out,graph) {
       let i=0
       for (const name of needed.get(root)) {
         const local=p+'e'+i++
-        const alias=name.includes('.')?JSON.stringify(name):name
+        const alias=exportName(name)
         chunks.push(declare+local+'='+p+'result['+JSON.stringify(name)+'];export{'+local+' as '+alias+'};')
       }
     }

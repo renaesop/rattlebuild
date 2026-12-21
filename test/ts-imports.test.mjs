@@ -86,9 +86,23 @@ test('reject malformed import and export clauses before resolving paths', async 
     ["import type", 'Expected "from" but found end of file'],
   ]) await assert.rejects(transform(src,ts), {name:'SyntaxError', message})
   const seen = []
-  await assert.rejects(build({entryPoints:['main.ts'],files:{'main.ts':"import { 'x y' as a } from './dep';a()"},
-    readFile(path){ seen.push(path) }}), /Unsupported/)
-  assert.deepEqual(seen,[])
+  for (const [src,message] of [
+    ["import { 'x y' as 'a' } from './dep';a()", 'Expected identifier but found "\'a\'"'],
+    [String.raw`import {"\uD800" as a} from './dep';a()`, 'This import alias is invalid because it contains the unpaired Unicode surrogate U+D800'],
+  ]) {
+    await assert.rejects(build({entryPoints:['main.ts'],files:{'main.ts':src},
+      readFile(path){ seen.push(path) }}), {name:'SyntaxError', message})
+    assert.deepEqual(seen,[])
+  }
+})
+
+test('a quoted import name with a space resolves to a local identifier', async () => {
+  const mod={exports:{}}
+  const result=await build({entryPoints:['main.ts'],format:'cjs',bundle:true,write:false,
+    files:{'main.ts':"import { 'x y' as a } from './dep';export const value=a()",
+      'dep.ts':"function f(){return 42} export {f as 'x y'}"}})
+  Function('module',result.outputFiles[0].text)(mod)
+  assert.equal(mod.exports.value,42)
 })
 
 test('source and deferred imports erase type references but keep runtime syntax', async () => {

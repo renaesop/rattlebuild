@@ -89,7 +89,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         source = tail;
         Some(options)
     } else { None };
-    let format = features & 3145728;
+    let output_format = features & 3145728;
+    // Preserve native ESM syntax. Only CommonJS inputs need a wrapper
+    // for explicit ESM output. Data loaders handle their own format.
+    let to_esm=output_format==3145728 && flags & 32==0;
+    let format=if to_esm {0} else {output_format};
+    let node_mode=format!=0 && features & 268435456!=0;
     let records = bundle || format != 0;
     let keep_names = features & 524288 != 0 || format != 0;
     // alwaysStrict applies to JS as well. TS field and import policies
@@ -98,9 +103,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options = features & (2147483648u32 | 67108864 | if flags & 1 != 0 {
         62914560 | 536870912
     } else { 33554432 });
-    // Reuse a parser-only bit for split import getters. The original
-    // input bit is also used internally to distinguish TSX from TS.
-    let live_imports = if features & 268435456 != 0 { 2 } else { 0 };
+    // Both the linker and format conversion need scope-aware import reads.
+    // The input bit is also used internally to distinguish TSX from TS.
+    let live_imports = if output_format != 0 || features & 268435456 != 0 { 2 } else { 0 };
     let es5 = features & es5::TARGET != 0;
     let print_syntax = print_syntax && !es5;
     let features = (features & (524287 | es5::TARGET)) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
@@ -215,9 +220,10 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let runtime = if flags & 1 != 0 && !jsx.preserve &&
         (source.contains("enum") || source.contains("namespace") || source.contains("module") ||
             source.contains("export") && source.contains('=')) {
-        ts_runtime::lower(source,&tokens,extra & 8 != 0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
+        ts_runtime::lower(source,&tokens,syntax,es5,extra & 8 != 0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
     } else { None };
-    let source = if let Some(ref js) = runtime {
+    let source = if let Some(ref result) = runtime {
+        let js=&result.js;
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering TypeScript runtime declarations"); }
         tokens = lexer::scan(js)?;
         js.as_str()
@@ -259,6 +265,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records,original,origins);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
+    if let Some(ref result)=runtime {
+        // An intermediate reparse can change byte positions.
+        if decorated.is_none() && definitions.is_none() {
+            result.inline(&mut tokens,&mut pool,syntax);
+        }
+    }
     let jsx_positions=!jsx.spans.is_empty() && runtime.is_none() && decorated.is_none() &&
         (es5 || targets & es5::CHECKS!=0 || extra & 15!=0 || features & 4096!=0);
     if jsx_positions {jsx::positions(&jsx.spans,jsx_imports,&mut tokens);}
@@ -319,8 +331,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };
     let code = if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) { es5::ascii(code)? } else { code };
     if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
-    if format != 0 {
-        let converted=module_format::convert(&plan,&code,format == 2097152,flags & 2 != 0,jsx.ascii || ascii,print_syntax,es5 || extra & 8 != 0)?;
+    if format != 0 || to_esm && plan=="C\n" {
+        if to_esm && flags & 192 != 0 {return Err("Cannot preserve source positions across module format conversion");}
+        let converted=module_format::convert(&plan,&code,output_format,node_mode,flags & 2 != 0,jsx.ascii || ascii,print_syntax,es5 || extra & 8 != 0)?;
         if !es5 {return Ok(converted);}
         // Format conversion can introduce getter and wrapper arrows.
         let result=if converted.contains("=>") {

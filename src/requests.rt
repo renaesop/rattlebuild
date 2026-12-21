@@ -40,7 +40,14 @@ impl Graph {
     // is disabled. Leave the module graph's active flag untouched.
     pub fn watch_nan(&mut self) {
         self.observe_nan=true;
-        if !self.active { self.enter(0,true); }
+        if self.scopes.is_empty() { self.enter(0,true); }
+    }
+
+    // Record scopes for format conversion too, without collecting a
+    // dependency graph or replacing require and dynamic import calls.
+    pub fn track_imports(&mut self) {
+        self.live_imports=true;
+        if self.scopes.is_empty() { self.enter(0,true); }
     }
 
     pub fn hide_nan(&mut self, hoist: bool) {
@@ -74,7 +81,7 @@ impl Graph {
     }
 
     pub fn enter(&mut self, start: usize, function: bool) {
-        if !self.active && !self.observe_nan {
+        if !self.active && !self.observe_nan && !self.live_imports {
             return;
         }
         let index = self.scopes.len();
@@ -84,7 +91,7 @@ impl Graph {
     }
 
     pub fn leave(&mut self, end: usize) {
-        if !self.active && !self.observe_nan {
+        if !self.active && !self.observe_nan && !self.live_imports {
             return;
         }
         self.scopes[self.current].end = end;
@@ -93,7 +100,7 @@ impl Graph {
 
     pub fn bind(&mut self, name: &str, hoist: bool) {
         if name=="NaN" { self.hide_nan(hoist); }
-        if !self.active {
+        if !self.active && !self.live_imports {
             return;
         }
         if self.defining {
@@ -170,10 +177,8 @@ impl Graph {
         }
     }
 
-    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool) -> Check {
-        if !self.active {
-            return Ok(());
-        }
+    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool) -> Check {
+        if !self.active && !self.live_imports {return Ok(());}
         self.leave(t.len());
         let mut occupied = Vec::new();
         for token in t.iter() {
@@ -203,6 +208,9 @@ impl Graph {
             let name = raw(src, t, i);
             let module = name == "module" && i >= shadow[1];
             if module || (name == "exports" && i >= shadow[2]) { common = true; }
+            // Format conversion needs the CommonJS classification and
+            // lexical references but keeps the original host calls.
+            if !self.active {continue;}
             let dynamic = name == "import";
             if !module && !dynamic && (name != "require" || i < shadow[0]) {
                 continue;
@@ -305,13 +313,13 @@ impl Graph {
             t[open].multiline = false;
             t[close].multiline = false;
         }
-        if self.live_imports {
+        if self.live_imports && (self.active || plan.lines().any(|line|line.starts_with("B "))) {
             // References in direct eval strings cannot be rewritten to
             // getter calls. Retain the original parameter values there.
             if self.direct_eval {plan.push_str("V\n");}
             else {self.imports(src,t,plan,pool);}
         }
-        if common {
+        if common && (self.active || !esm) {
             plan.push_str("C\n");
         }
         Ok(())

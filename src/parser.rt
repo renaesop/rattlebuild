@@ -386,10 +386,10 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,requests);
     p.original=original;
     p.origins=origins;
+    if ts_options & 2 != 0 { p.requests.track_imports(); }
     if ts_options & 134217728!=0 && src.contains("NaN") { p.requests.watch_nan(); }
     p.bundle=bundle;
     p.default_name=default_name;
-    p.requests.live_imports=p.requests.active && ts_options & 2 != 0;
     let ranges = program(&mut p,shake)?;
     if ts_options & 134217728!=0 {
         p.declarations.warn(p.tokens,warnings);
@@ -399,7 +399,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     warnings.push_str(&p.properties.log.records);
     let strict = p.directive(0).is_some();
     let force_strict = ts_options & 33554432 != 0;
-    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0)?;
+    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
     // ImportMeta is supplied by the host of the output module. Mark it
     // once so the linker can require an ESM output without scanning text.
@@ -1821,6 +1821,18 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
+    // Fields are separated by ASCII spaces and records by LF. Quote
+    // opaque names as JSON and keep an unquoted * for the namespace.
+    fn module_field(&self,i:usize,import:bool) -> Result<String,&'static str> {
+        let name=self.alias_value(i,import)?;
+        if module_name(&name) && crate::unicode::name_end(&name,0)==name.len() {
+            return Ok(name);
+        }
+        let mut field=String::new();
+        crate::data::quote(&name,&mut field);
+        Ok(field.replace(" ","\\u0020"))
+    }
+
     fn export_alias(&mut self,import:bool) -> Check {
         let name = self.text(0);
         if module_string(name) {
@@ -2218,24 +2230,20 @@ impl<'a> Parser<'a> {
                     let mut name = token_text(self.src, self.tokens, b.start);
                     let alias = token_text(self.src, self.tokens, b.end-1);
                     if m.kind == "B" && name != "*" && !named { name = "default"; }
-                    if self.requests.active && m.kind=="E" && module_name(name) && module_string(alias) {
-                        let decoded=self.alias_value(b.end-1,false)?;
-                        if decoded.split('.').all(|s| !s.is_empty() && crate::unicode::name_end(s,0)==s.len()) {
-                            plan.push_str("J [");
-                            crate::data::quote(name,&mut plan);
-                            plan.push(',');
-                            crate::data::quote(&decoded,&mut plan);
-                            plan.push_str("]\n");
-                            continue;
-                        }
+                    // Imported names and public names are data. The binding
+                    // created in the local scope must still be an identifier.
+                    if m.kind=="B" {
+                        if !module_name(alias) {return Err("Unsupported module binding");}
+                        self.requests.bind(alias,false);
                     }
-                    // Never allow string aliases or separators to become a
-                    // binding, property access or new record in the host.
-                    if !(module_name(name) || name == "*") || !module_name(alias) {
-                        return Err("Unsupported module binding");
-                    }
-                    if m.kind == "B" { self.requests.bind(alias,false); }
-                    Self::record(&mut plan, m.kind, name, alias);
+                    if m.kind=="E" && !module_name(name) {return Err("Unsupported module binding");}
+                    let key=if module_string(name) {self.module_field(b.start,m.kind=="B")?}
+                        else if module_name(name) || name=="*" {String::from(name)}
+                        else {return Err("Unsupported module binding");};
+                    let target=if module_string(alias) {self.module_field(b.end-1,false)?}
+                        else if module_name(alias) {String::from(alias)}
+                        else {return Err("Unsupported module binding");};
+                    Self::record(&mut plan, m.kind, &key, &target);
                 }
             }
             if comma != 0 { self.tokens[comma].hidden = true; }
@@ -2979,7 +2987,7 @@ impl<'a> Parser<'a> {
                 self.declarations.write(name,a);
             }
         }
-        if !self.requests.defining { return; }
+        if !self.requests.defining && !self.ts { return; }
         while i < end {
             let t = self.tokens[i];
             let name = token_text(self.src,self.tokens,i);
@@ -2987,8 +2995,13 @@ impl<'a> Parser<'a> {
                 i = t.right;
                 continue;
             }
-            if t.atom {self.requests.writes.push(i);}
-            self.tokens[i].atom = false;
+            if self.requests.defining {
+                if t.atom {self.requests.writes.push(i);}
+                self.tokens[i].atom = false;
+            } else if t.atom {
+                // Keep write targets distinct from TS enum value reads.
+                self.tokens[i].enum_write=true;
+            }
             i += 1;
         }
     }

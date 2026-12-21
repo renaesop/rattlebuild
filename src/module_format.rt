@@ -15,12 +15,16 @@ fn quoted(name: &str) -> String {
     out
 }
 
+// Only parser-generated module fields may contain a JSON-quoted string.
+// Keeping it quoted distinguishes the name "*" from a namespace record.
+fn property(key:&str)->String {
+    if key.starts_with('"') {String::from(key)} else {quoted(key)}
+}
+
 fn read(dep: &str,key: &str) -> String {
-    if key == "*" { return String::from(dep); }
-    if key == "default" {
-        return join(&["(",dep,"&&",dep,".__esModule?",dep,".default:",dep,")"]);
-    }
-    join(&[dep,"[",&quoted(key),"]"])
+    if key == "*" { return join(&[dep,"ns"]); }
+    if key == "default" {return join(&[dep,"ns.default"]);}
+    join(&[dep,"[",&property(key),"]"])
 }
 
 fn print_js(src: &str,compact: bool,ascii: bool,syntax: bool) -> Result<String,&'static str> {
@@ -30,7 +34,9 @@ fn print_js(src: &str,compact: bool,ascii: bool,syntax: bool) -> Result<String,&
     Ok(print::emit(src,&tokens,if compact { 2 } else { 0 },"",&pool,src,ascii,syntax))
 }
 
-pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax: bool,es5:bool) -> Result<String,&'static str> {
+pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,ascii: bool,syntax: bool,es5:bool) -> Result<String,&'static str> {
+    let iife=format==2097152;
+    if plan=="C\n" && !iife && format!=3145728 {return Ok(String::from(code));}
     if plan.trim().is_empty() && !iife { return Ok(String::from(code)); }
     let binding=if es5 {"var "}else{"const "};
     let mut prefix = String::from("__rbm");
@@ -46,7 +52,24 @@ pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax
     let object = join(&[&prefix,"object"]);
     let module = join(&[&prefix,"module"]);
     let require = join(&[&prefix,"require"]);
+    if plan=="C\n" {
+        // Retain the original module even if user code reassigns either
+        // binding. The inner scope allows lexical shadowing and returns.
+        let hash=lexer::hashbang(code);
+        let mut result=String::from(&code[..hash]);
+        if hash>0 && !result.ends_with('\n') {result.push('\n');}
+        if !iife {result.push_str("export default ");}
+        result.push_str(&join(&["(function(",&module,"){var module=",&module,
+            ",exports=module.exports;(function(){\n",&code[hash..],"\n}).call(exports);return ",
+            &module,".exports;})({exports:{}});"]));
+        return print_js(&result,compact,ascii,syntax);
+    }
+    // A direct eval can access imports by name. Keep those variables
+    // visible as values. Other reads call the getter inserted by Graph.
+    let eval_values=plan.lines().any(|line|line=="V");
     let mut paths = Vec::new();
+    let mut spaces = Vec::new();
+    let namespace=join(&[&prefix,"namespace"]);
     let mut dep = String::new();
     let mut dependencies = String::new();
     let mut declarations = String::new();
@@ -57,24 +80,30 @@ pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax
     let mut references = Vec::new();
     let mut exposed = Vec::new();
     for line in plan.lines() {
-        let mut fields = line.split_whitespace();
+        let mut fields = line.split(' ');
         let kind = fields.next().unwrap_or("");
         let key = fields.next().unwrap_or("");
         let alias = fields.next().unwrap_or("");
+        if matches!(kind,"B"|"X") && matches!(key,"*"|"default") && !spaces.contains(&dep) {
+            spaces.push(dep.clone());
+        }
         if kind == "I" {
             let mut index = 0;
             while index < paths.len() && paths[index] != key { index += 1; }
             dep = join(&[&prefix,"dep",&index.to_string()]);
             if index == paths.len() {
                 paths.push(key);
-                dependencies.push_str(&join(&[binding,&dep,"=",&require,"(",&quoted(key),");"]));
             }
         } else if kind == "B" {
             if imported.contains(&alias) { return Err("Duplicate import binding"); }
             imported.push(alias);
             let value = read(&dep,key);
             if !alias.is_ascii() || code.contains("eval") || code.contains(alias) {
-                declarations.push_str(&join(&[binding,alias,"=",&value,";"]));
+                if eval_values {
+                    declarations.push_str(&join(&[binding,alias,"=",&value,";"]));
+                } else {
+                    declarations.push_str(&join(&["function ",alias,"(){return ",&value,";}"]));
+                }
             }
             references.push(value);
         } else if kind == "A" {
@@ -87,7 +116,29 @@ pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax
             names.push(alias);
             let direct = if kind == "X" { read(&dep,key) } else { String::new() };
             exposed.push((key,alias,direct));
-        } else if !matches!(kind,"" | "U") { return Err("Invalid module record"); }
+        } else if !matches!(kind,"" | "U" | "V") { return Err("Invalid module record"); }
+    }
+    // Build one namespace per dependency. Capture its own keys once and
+    // forward subsequent reads to the original object, including getters.
+    if !spaces.is_empty() {
+        dependencies.push_str(&join(&["function ",&namespace,"(v){
+            var O=({}).constructor, obj=v!==null&&(typeof v==='object'||typeof v==='function'),
+                ns=obj?O.create(O.getPrototypeOf(v)):{};
+            ",if node_mode {""} else {"if(!v||!v.__esModule)"},
+            "O.defineProperty(ns,'default',{value:v,enumerable:true});
+            if(obj)O.getOwnPropertyNames(v).forEach(function(k){
+                if(!O.prototype.hasOwnProperty.call(ns,k))
+                    O.defineProperty(ns,k,{enumerable:O.prototype.propertyIsEnumerable.call(v,k),get:function(){return v[k]}});
+            });
+            return ns;
+        }"]));
+    }
+    for (index,path) in paths.iter().enumerate() {
+        let name=join(&[&prefix,"dep",&index.to_string()]);
+        dependencies.push_str(&join(&[binding,&name,"=",&require,"(",&quoted(path),");"]));
+        if spaces.contains(&name) {
+            dependencies.push_str(&join(&[binding,&name,"ns=",&namespace,"(",&name,");"]));
+        }
     }
     // Resolve local re-exports after collecting every import. The getter
     // must read through to the dependency even if the export came first.
@@ -98,7 +149,7 @@ pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax
                 if imported[i] == key { value = references[i].as_str(); break; }
             }
         }
-        getters.push_str(&join(&[&object,".defineProperty(",&exports,",",&quoted(alias),
+        getters.push_str(&join(&[&object,".defineProperty(",&exports,",",&property(alias),
             ",{enumerable:true,get:()=>",value,"});"]));
     }
     let exposes = !getters.is_empty() || !stars.is_empty();

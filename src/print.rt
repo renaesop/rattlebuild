@@ -560,7 +560,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             } else if pretty && newline {
                 if !out.ends_with('\n') { out.push('\n'); }
                 for _ in 0..indent { out.push_str("  "); }
-            } else if !previous.is_empty() && !t.tight && (if compact { space(previous, text) } else { t.pad ||
+            } else if !previous.is_empty() && !t.tight &&
+                !(index>0 && previous=="}" && tokens[index-1].function_close && text=="(" && t.right>index) &&
+                (if compact { space(previous, text) } else { t.pad ||
                 (previous=="instanceof" && index>0 && tokens[index-1].right>index && matches!(text,"("|"[")) ||
                 pretty_space(previous, text, unary) }) {
                 out.push(' ');
@@ -606,6 +608,14 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 ascii_text(text,&mut out);
             } else if pretty && text == ";)" { out.push_str("; )"); }
             else { out.push_str(text); }
+            if pretty && t.enum_comment!=0 {
+                let name=&pool[t.enum_comment-1];
+                if !ascii || name.is_ascii() {
+                    out.push_str(" /* ");
+                    out.push_str(name);
+                    out.push_str(" */");
+                }
+            }
             if pretty && t.single_param { out.push(')'); }
             if number.is_some() {
                 last_number.clear();
