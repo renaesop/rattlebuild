@@ -30,10 +30,26 @@ pub fn needs_inline(src:&str,t:&[Token])->bool {
 pub fn select(src:&str,t:&mut [Token],features:u32,targets:u32)->bool {
     let all=targets & es5::TEMPLATE!=0;
     let inline=targets & NO_INLINE==0 && (src.contains("</") || src.contains("<!--"));
+    // The result of a parenthesized optional chain may still be a
+    // property reference. Lower the tag to an ordinary call first so
+    // reference lowering can pass the receiver and evaluate substitutions
+    // before checking whether the tag is callable.
+    let mut calls=Vec::new();
+    if !all && features & 64!=0 && src.contains("?.") {
+        calls=vec![false;t.len()];
+        for item in t.iter() {
+            let mut a=item.left;
+            let mut b=item.chain_end;
+            if b==0 {continue;}
+            while a>0 && t[a-1].group_end==b+1 {a-=1;b+=1;}
+            if b>item.chain_end && b<t.len() && t[b].left==a {calls[b]=true;}
+        }
+    }
     let mut any=false;
     for i in 0..t.len()-1 {
         if !t[i].tight || !raw(src,t[i]).starts_with('\x60') {continue;}
-        let lower=all || features & 262144!=0 && t[i].invalid_tag || inline && site_inline(src,t,i);
+        let lower=all || features & 262144!=0 && t[i].invalid_tag || inline && site_inline(src,t,i) ||
+            !calls.is_empty() && calls[i];
         any|=lower;
         let mut j=i;
         loop {

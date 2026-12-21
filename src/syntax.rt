@@ -40,6 +40,10 @@ fn declared_in_list(src:&str,t:&[Token],pool:&[String],at:usize,name:&str)->bool
     false
 }
 
+// The parser prints references assuming ordinary bindings. The linker
+// also handles globals backed by accessors, which require one GetValue.
+pub const UNLINKED_REFERENCES:u32=128;
+
 // Short-circuit, conditional and comma expressions yield a value. Removing
 // them can turn that value into a Reference Record. Restrict rewrites to
 // simple chains, and keep a comma when the context can observe the change.
@@ -53,7 +57,7 @@ fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bo
     // Lowering a bare identifier repeats it in the null check and
     // call. Preserve a value-producing group so an accessor-backed
     // global is captured once, including a replaced global eval.
-    if optional_call && lower_optional {return;}
+    let capture=optional_call && lower_optional;
     let statement_call=(i==0 || tokens[i].expr_stmt) &&
         !(tokens[end].tight && next.starts_with('\x60'));
     if statement_call && !(optional_call || next=="(" && tokens[end].left==i && tokens[end].right>end) {return;}
@@ -126,7 +130,7 @@ fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bo
     // for the intrinsic eval. A selected identifier therefore needs no
     // comma barrier. A property still needs one to discard its receiver.
     if statement_call && (!single || dynamic) {return;}
-    let receiver = !single || (name == "eval" && !optional_call) || dynamic;
+    let receiver = !single || (name == "eval" && !optional_call) || dynamic || capture;
     let unresolved = prev=="typeof" && single && (dynamic || !declared_in_list(src,tokens,&fold.pool,i,name));
     let barrier = selected && !literal && (prev == "delete" || unresolved ||
         (call && receiver) || (next == ")" && prev == "("));
@@ -1788,7 +1792,9 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
                 }
             }
         }
-        if tokens[i].paren_end != 0 { group(src,tokens,fold,i,dynamic,unsupported&64!=0); }
+        if tokens[i].paren_end != 0 {
+            group(src,tokens,fold,i,dynamic,unsupported & (64|UNLINKED_REFERENCES)==64);
+        }
     }
     for i in 0..tokens.len() {
         let t = tokens[i];

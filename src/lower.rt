@@ -56,7 +56,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 1 => basic(&code,&tokens,features,targets,&mut bigint)?,
                 2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets)?,
                 4 if features & 384 != 0 => lower_async::lower(&code,&tokens,features,targets)?,
-                5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features)?,
+                5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features,targets)?,
                 // Destructure parameters before async lowering can move
                 // them into a generator. Leave other spreads to pass 6.
                 3 | 6 if features & 512 != 0 => {

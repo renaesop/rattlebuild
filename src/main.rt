@@ -312,7 +312,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     let ts_options=if to_esm && !bundle && original_positions {ts_options | parser::WARN_REQUIRE} else {ts_options};
     if ignored {for t in &mut tokens {t.pure=false;}}
-    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records,original,origins,&pure);
+    let reference_policy=if targets & (1<<23)!=0 {syntax::UNLINKED_REFERENCES} else {0};
+    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     if syntax && flags & 128 == 0 {

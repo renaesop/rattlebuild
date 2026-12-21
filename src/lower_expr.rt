@@ -22,12 +22,22 @@ struct Rewrite {
     parameter: bool,
     captures: usize,
     stable: bool,
+    method: Option<Invocation>,
+}
+
+#[derive(Clone,Copy)]
+struct Invocation {
+    key: usize,
+    call: usize,
+    tail: usize,
+    save: bool,
 }
 
 struct Lower<'a> {
     src: &'a str,
     tokens: &'a [Token],
     features: u32,
+    before: bool,
     heads: Vec<usize>,
     edits: Vec<Rewrite>,
     object: String,
@@ -205,7 +215,16 @@ impl<'a> Lower<'a> {
                 self.optional(edit,depth+1)?
             } else { self.binary(edit,depth+1)? };
             if edit.captures==0 {out.push_str(&rewritten);}
-            else {
+            else if !self.before && edit.captures>1 {
+                // All slots have the same lifetime. The linked code needs
+                // only one fresh activation, even for a method and its base.
+                let mut names=String::new();
+                for name in &self.names[edit.slot..edit.slot+edit.captures] {
+                    if !names.is_empty() {names.push(',');}
+                    names.push_str(name);
+                }
+                out.push_str(&bind(&names,"",&rewritten));
+            } else {
                 // FunctionDeclarationInstantiation creates parameter bindings
                 // before the body's var environment. Give each temporary a
                 // fresh lexical scope without changing the function's arity.
@@ -320,9 +339,138 @@ impl<'a> Lower<'a> {
             text.starts_with('\'') || text.as_bytes()[0].is_ascii_digit()
     }
 
+    fn capture_index(&self,key:usize,end:usize)->bool {
+        !self.static_key(key,end) && !(self.before && self.repeatable(key+1,end-1))
+    }
+
+    // GetValue converts a computed property name once. Keep the resulting
+    // string or symbol for PutValue. The key expression precedes the
+    // nullish receiver error, but its conversion follows that check.
+    fn property_key(&self,base:&str,name:&str)->String {
+        let converted=if !self.reflect || self.features & crate::es5::TARGET!=0 {
+            // A later parameter named Reflect can still be in its TDZ.
+            cat(&["(function(o){var c=({}).constructor;return c.getOwnPropertyNames(o)[0]||",
+                "(c.getOwnPropertySymbols&&c.getOwnPropertySymbols(o)[0])||\"\"})",
+                "(({}).constructor.defineProperty({},",name,",{}))"])
+        } else {cat(&["Reflect.ownKeys({[",name,"]:0})[0]"])};
+        cat(&[base,"===null||",base,"===void 0?",name,":", &converted])
+    }
+
+    // Capture a reference before a getter can replace its base. The
+    // unlinked parser uses esbuild's ordinary-binding assumption. Linked
+    // code also snapshots identifiers, including accessor-backed globals.
+    fn repeatable(&self,a:usize,b:usize)->bool {
+        if a+1!=b {return false;}
+        let s=self.text(a);
+        matches!(s,"this"|"super"|"null"|"true"|"false") ||
+            self.tokens[a].atom && (s.starts_with('"') || s.starts_with('\'') ||
+            s.as_bytes()[0].is_ascii_digit() || self.before && crate::unicode::name_end(s,0)==s.len())
+    }
+
+    // Split the chain at the property supplying the receiver and at its
+    // call. A grouped call is outside the guard. Any suffix after an
+    // optional call stays inside that guard, including further calls.
+    fn invocation(&self,e:Rewrite)->Option<Invocation> {
+        if self.text(e.op)!="?." || e.deleting || e.short!=0 || e.tag || e.suspended ||
+            self.direct_eval || e.pair && e.call==0 {return None;}
+        let end=self.tokens[e.op].chain_end;
+        let mut key=0;
+        let mut call=e.call;
+        let mut tail=e.end;
+        if self.text(e.op+1)=="(" {
+            if call!=0 {return None;}
+            key=self.member(e.base,e.op);
+            call=e.op+1;
+            tail=self.tokens[e.op].right;
+        } else {
+            let mut i=e.op;
+            while i<end {
+                let next=self.tokens[i].right;
+                if next<=i || next>end {return None;}
+                if self.text(i)=="?." && i!=e.op {
+                    if call!=0 || self.text(i+1)!="(" {return None;}
+                    call=i+1;
+                    tail=next;
+                    break;
+                }
+                key=if self.text(i)=="(" {0}else{i};
+                i=next;
+            }
+        }
+        if key==0 || call==0 || tail<=call+1 || tail>e.end {return None;}
+        let mut i=tail;
+        while i<e.end {
+            let next=self.tokens[i].right;
+            if self.text(i)=="?." || next<=i || next>e.end {return None;}
+            i=next;
+        }
+        let base_end=if key<e.op {key}else{e.op};
+        if self.infers_name(e.base,base_end) {return None;}
+        let save=!self.repeatable(e.base,base_end);
+        Some(Invocation{key,call,tail,save})
+    }
+
+    fn null_test(&self,read:&str,value:&str)->String {
+        if self.before {cat(&[read,"==null?void 0:"])}
+        else {cat(&[read,"===null||",value,"===void 0?void 0:"])}
+    }
+
+    fn inline_method(&self,e:Rewrite,m:Invocation,depth:usize)->Result<String,&'static str> {
+        let guarded=m.key>=e.op;
+        let base_end=if guarded {e.op}else{m.key};
+        let mut base=self.range(e.base,base_end,depth)?;
+        let mut slot=e.slot;
+        let mut receiver=base.clone();
+        if m.save {
+            receiver=self.names[slot].clone();
+            slot+=1;
+            base=cat(&["(",&receiver,"=",&base,")"]);
+        } else if base=="super" {receiver=String::from("this");}
+        else if !guarded && self.text(m.key)=="." && base.as_bytes()[0].is_ascii_digit() {base.push(' ');}
+        let mut read=String::new();
+        if guarded {
+            read=self.null_test(&base,&receiver);
+            base=receiver.clone();
+            if self.text(e.op+1)!="[" && base.as_bytes()[0].is_ascii_digit() {base.push(' ');}
+        }
+        if m.key>e.op {
+            let prefix=self.access(e.op,m.key,depth)?;
+            receiver=self.names[slot].clone();
+            slot+=1;
+            base=cat(&["(",&receiver,"=",&base,&prefix,")"]);
+        }
+        let key_end=if e.call==0 {m.call-1}else{self.tokens[e.op].chain_end};
+        read.push_str(&base);
+        if m.key==e.op {read.push_str(&self.access(m.key,key_end,depth)?);}
+        else {read.push_str(&self.range(m.key,key_end,depth)?);}
+        let mut out=String::new();
+        if e.call==0 {
+            let value=&self.names[slot];
+            out=self.null_test(&cat(&["(",value,"=",&read,")"]),value);
+            read=value.clone();
+        } else {read=cat(&["(",&read,")"]);}
+        let args=self.range(m.call+1,m.tail-1,depth)?;
+        // The reference form prints as a .call expression. At link time
+        // use intrinsic application so an own "call" on the function is
+        // never touched. Grouped calls must evaluate their arguments even
+        // if short circuiting produced an undefined function.
+        if self.before {
+            out.push_str(&cat(&[&read,".call(",&receiver]));
+            if !args.is_empty() {out.push(',');out.push_str(&args);}
+            out.push(')');
+        } else {
+            out.push_str(&cat(&[self.apply(e)?,&read,",",&receiver,",[",&args,"])"]));
+        }
+        out.push_str(&self.range(m.tail,e.end,depth)?);
+        Ok(self.group(e,out))
+    }
+
     // At each optional step we have either a plain value or a Reference.
     // Calls on a Reference stay in the receiver-aware lowering below.
     fn inline_slots(&self,e:Rewrite)->Option<usize> {
+        if let Some(m)=e.method {
+            return Some(m.save as usize+(m.key>e.op) as usize+(e.call==0) as usize);
+        }
         if e.short!=0 || e.suspended || e.pair || self.direct_eval {return None;}
         let op=self.text(e.op);
         if e.parameter && self.suspended(e.base,e.end) {return None;}
@@ -330,8 +478,9 @@ impl<'a> Lower<'a> {
         if matches!(op,"??=" | "||=" | "&&=") {
             if n!=0 {
                 let key=self.member(e.base,e.op);
-                if key==0 || !self.static_key(key,e.op) || self.text(e.base)=="super" || self.infers_name(e.base,key) {return None;}
-                if e.stable || self.text(e.base)=="this" && key==e.base+1 {n=0;}
+                if key==0 || self.text(e.base)=="super" || self.infers_name(e.base,key) {return None;}
+                if e.stable || self.repeatable(e.base,key) {n=0;}
+                if self.capture_index(key,e.op) {n+=1;}
                 if op=="??=" && self.features&16!=0 {n+=1;}
             }
             return Some(n);
@@ -407,16 +556,33 @@ impl<'a> Lower<'a> {
             target=read.clone();
         } else {
             let key=self.member(e.base,e.op);
-            let access=self.range(key,e.op,depth)?;
             let base=self.range(e.base,key,depth)?;
-            if base=="this" || e.stable {
-                target=cat(&[&base,&access]);
-                read=target.clone();
-            } else {
+            let mut owner=base.clone();
+            read=base;
+            if !e.stable && !self.repeatable(e.base,key) {
+                owner=self.names[slot].clone();
+                slot+=1;
+                read=cat(&["(",&owner,"=",&read,")"]);
+            }
+            if self.text(key)=="." && read.as_bytes()[0].is_ascii_digit() {
+                read.push(' ');
+                owner.push(' ');
+            }
+            if self.capture_index(key,e.op) {
                 let name=&self.names[slot];
                 slot+=1;
-                read=cat(&["(",name,"=",&base,")",&access]);
-                target=cat(&[name,&access]);
+                let mut index=self.range(key+1,e.op-1,depth)?;
+                if self.tokens[key+1..e.op-1].iter().any(|t|t.sequence) {index=cat(&["(",&index,")"]);}
+                read.push_str(&cat(&["[",name,"=",&index]));
+                if !self.before {
+                    read.push_str(&cat(&[",",name,"=",&self.property_key(&owner,name)]));
+                }
+                read.push(']');
+                target=cat(&[&owner,"[",name,"]"]);
+            } else {
+                let access=self.range(key,e.op,depth)?;
+                read.push_str(&access);
+                target=cat(&[&owner,&access]);
             }
         }
         if op=="??" || op=="??=" && self.features&16!=0 {
@@ -478,15 +644,7 @@ impl<'a> Lower<'a> {
         // before invoking a key object's conversion methods.
         let index = self.range(key+1,right-1,depth)?;
         let name=temporary(&self.key,edit);
-        let converted = if !self.reflect || self.features & crate::es5::TARGET!=0 {
-            // A later parameter named Reflect is still in its TDZ here.
-            // As on ES5, avoid that binding. defineProperty performs
-            // the same one-time conversion, including the __proto__ key.
-            cat(&["(function(o){var c=({}).constructor;return c.getOwnPropertyNames(o)[0]||",
-                "(c.getOwnPropertySymbols&&c.getOwnPropertySymbols(o)[0])||\"\"})",
-                "(({}).constructor.defineProperty({},",&name,",{}))"])
-        } else { cat(&["Reflect.ownKeys({[",&name,"]:0})[0]"]) };
-        let property = cat(&[&base,"===null||",&base,"===void 0?",&name,":",&converted]);
+        let property=self.property_key(&base,&name);
         let lhs = cat(&[&base,"[",&name,"]"]);
         let body = cat(&[&name,"=", &property,",",&self.assign(edit,op,&lhs,&rhs)]);
         if edit.suspended {
@@ -509,7 +667,10 @@ impl<'a> Lower<'a> {
     }
 
     fn optional(&self, edit: Rewrite, depth: usize) -> Result<String,&'static str> {
-        if edit.inline {return self.inline_chain(edit,depth);}
+        if edit.inline {
+            if let Some(m)=edit.method {return self.inline_method(edit,m,depth);}
+            return self.inline_chain(edit,depth);
+        }
         let first = edit.op;
         let end = self.tokens[first].chain_end;
         if edit.short!=0 && !edit.pair {
@@ -563,7 +724,9 @@ impl<'a> Lower<'a> {
 
     fn access(&self, step:usize, end:usize, depth:usize)->Result<String,&'static str> {
         if self.text(step+1)=="[" {self.range(step+1,end,depth)}
-        else {Ok(cat(&[".",self.text(step+1)]))}
+        // A receiver can contain more than the first property. Retain
+        // any intermediate calls, arguments and accessors up to end.
+        else {Ok(cat(&[".",&self.range(step+1,end,depth)?]))}
     }
 
     fn chain(&self, mut reference: Reference, mut step: usize, end: usize,
@@ -823,8 +986,9 @@ impl<'a> Lower<'a> {
         }
         let previous = self.heads[start];
         let mut edit=Rewrite { op, end, previous, deleting, pair, base, call,tag,short,discard,suspended,start,
-            inline:false,slot:self.names.len(),parameter,captures:0,
+            inline:false,slot:self.names.len(),parameter,captures:0,method:None,
             stable:matches!(operator,"??="|"||="|"&&=") && self.stable_receiver(base,op) };
+        edit.method=self.invocation(edit);
         if let Some(n)=self.inline_slots(edit) {
             if parameter {
                 self.allocate(n);
@@ -838,7 +1002,7 @@ impl<'a> Lower<'a> {
     }
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets:u32) -> Result<Option<String>, &'static str> {
     if features & 120 == 0 || !tokens.iter().any(|t| required(&src[t.start..t.end],features) || t.chain_end!=0) {
         return Ok(None);
     }
@@ -858,7 +1022,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String
     }
     occupied.sort_unstable();
     let mut state = Lower {
-        src, tokens, features, heads:Vec::new(), edits:Vec::new(),
+        src, tokens, features, before:targets & (1<<23)!=0, heads:Vec::new(), edits:Vec::new(),
         object:cat(&[&stem,"o"]), key:cat(&[&stem,"k"]), value:cat(&[&stem,"v"]),
         math:true, reflect:true,locals:Vec::new(),declarations:Vec::new(),
         direct_eval, occupied,names:Vec::new(),next:0,scopes:Vec::new(),
