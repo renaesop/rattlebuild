@@ -21,6 +21,7 @@ fn space(left: &str, right: &str) -> bool {
 
 fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
     if space(left, right) { return true; }
+    if right == ";)" { return left == "(;"; }
     if left == ";" && matches!(right, ";" | ")") { return true; }
     if left == "," && right == "," { return true; }
     if right == "[" && matches!(left, "var" | "let" | "const") { return true; }
@@ -203,7 +204,7 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
             // A line terminator after a control head survives removal
             // of a line comment even when the body has no braces.
             if pretty && t.newline && !t.in_list && !t.block && t.statement_end > index &&
-                matches!(previous,")" | "else" | "do") {
+                matches!(previous,")" | ";)" | "else" | "do") {
                 bodies.push(t.statement_end);
                 indent += 1;
                 newline = true;
@@ -253,7 +254,8 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
                 js_string::literal(text,allow_template,syntax,ascii,&mut out);
             } else if ascii && !t.jsx && !text.is_ascii() && !matches!(first,47 | 96 | 125) {
                 ascii_text(text,&mut out);
-            } else { out.push_str(text); }
+            } else if pretty && text == ";)" { out.push_str("; )"); }
+            else { out.push_str(text); }
             if pretty && t.single_param { out.push(')'); }
             if number.is_some() {
                 last_number.clear();

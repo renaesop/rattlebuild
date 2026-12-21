@@ -139,7 +139,10 @@ impl<'a> Runtime<'a> {
         let exported = self.text(i)=="export";
         if exported { i+=1; }
         let ambient = self.text(i)=="declare";
-        if ambient { i+=1; }
+        if ambient {
+            if i+1>=end || self.tokens[i+1].newline {return None;}
+            i+=1;
+        }
         if self.text(i)=="const" && self.text(i+1)=="enum" { i+=1; }
         let enumeration = self.text(i)=="enum";
         if !enumeration && !matches!(self.text(i),"namespace" | "module") { return None; }
@@ -166,14 +169,15 @@ impl<'a> Runtime<'a> {
             let at_start=i==start || self.tokens[i].newline || matches!(self.text(i-1),";" | "}");
             if at_start {
                 if let Some(d)=self.declaration(i,end) {
+                    // Preserve ambient declarations for type parsing and
+                    // validation. Their contents cannot create runtime code.
+                    if d.ambient { i=self.pairs[d.open]+1; continue; }
                     out.push_str(&self.src[cursor..self.tokens[i].start]);
                     self.changed=true;
                     if i>start && self.tokens[i].newline && !matches!(self.text(i-1),";" | "}") {
                         out.push(';');
                     }
-                    if !d.ambient {
-                        out.push_str(&self.object(d,"","",&mut bound,depth)?);
-                    }
+                    out.push_str(&self.object(d,"","",&mut bound,depth)?);
                     i=self.pairs[d.open]+1;
                     if self.text(i)==";" { i+=1; }
                     cursor=self.tokens[i-1].end;
@@ -488,6 +492,7 @@ impl<'a> Runtime<'a> {
         let mut i=d.open+1;
         let mut body=String::new();
         let mut bound=Vec::new();
+        let mut aliases=Vec::new();
         let mut runtime=false;
         // Exported variables are properties, including in a function that
         // precedes their declaration. Local bindings in a reopened namespace
@@ -497,10 +502,11 @@ impl<'a> Runtime<'a> {
         while scan<end {
             let kind=self.text(scan);
             let public=scan>i && self.text(scan-1)=="export";
-            if matches!(kind,"var" | "let" | "const" | "function" | "class") &&
+            let alias=kind=="import" && self.text(scan+2)=="=";
+            if (alias || matches!(kind,"var" | "let" | "const" | "function" | "class")) &&
                 id(self.text(scan+1)) && self.text(scan+1)!="enum" {
                 let key=self.text(scan+1);
-                if public && matches!(kind,"var" | "let" | "const") {
+                if public && (alias || matches!(kind,"var" | "let" | "const")) {
                     self.members.push(Member {owner:String::from(path),name:String::from(key),value:Value::Unknown});
                 } else { self.locals.push((String::from(path),key)); }
             }
@@ -526,13 +532,41 @@ impl<'a> Runtime<'a> {
             if ambient {first+=1;}
             let kind=self.text(first);
             if exported && matches!(kind,"default" | "{" | "*") {return Err("Unsupported namespace export");}
-            if kind=="import" && self.text(first+1)!="type" && self.text(first+2)!="=" {
-                return Err("A namespace cannot contain a module import");
+            let import=kind=="import" && !matches!(self.text(first+1),"(" | ".");
+            if import && self.text(first+1)!="type" && self.text(first+2)!="=" {
+                if !crate::parser::binding_name(self.text(first+1)) {
+                    crate::parser::module_error("Expected identifier but found ",self.text(first+1),"")?;
+                }
+                crate::parser::module_error("Expected \"=\" but found ",self.text(first+2),"")?;
             }
             let last=crate::parser::ts_end(self.src,&mut self.work,i,true)?;
             if last<=i || last>end {return Err("Invalid namespace statement");}
-            if matches!(kind,"type" | "interface") || (kind=="import" && self.text(first+1)=="type") {
+            if matches!(kind,"type" | "interface") || (import && self.text(first+1)=="type" && self.text(first+2)!="=") {
                 i=last;continue;
+            }
+            if import {
+                // Import assignments bind a local alias or a live namespace
+                // member. Only the first name of a qualified path is a read.
+                let key=self.text(first+1);
+                let rhs=first+3;
+                let limit=if self.text(last-1)==";" {last-1} else {last};
+                if rhs>=limit {return Err("Expected namespace import target");}
+                let require=self.text(rhs)=="require" && self.text(rhs+1)=="(";
+                self.work[rhs].atom=true;
+                let expr=self.rewrite(rhs,limit,path,param,false)?;
+                let offset=body.len();
+                if exported {body.push_str(param);body.push('.');}
+                else {body.push_str("const ");}
+                body.push_str(&join(&[key,"=",&expr,";"]));
+                if exported || require {runtime=true;}
+                else {
+                    // An alias RHS only becomes a read if the alias survives
+                    // type erasure. Resolve these dependency chains below.
+                    self.work[rhs].atom=false;
+                    aliases.push((offset,body.len(),key,self.text(rhs)));
+                }
+                i=last;
+                continue;
             }
             runtime=true;
             if exported && matches!(kind,"let" | "const" | "var") {
@@ -570,6 +604,39 @@ impl<'a> Runtime<'a> {
                 }
             }
             i=last;
+        }
+        if runtime && !aliases.is_empty() {
+            let mut used=Vec::new();
+            for k in d.open+1..end {
+                let t=self.work[k];
+                if !t.hidden && (t.atom || t.key) {used.push(self.text(k));}
+            }
+            let mut index=Vec::new();
+            let mut live=Vec::new();
+            for (i,alias) in aliases.iter().enumerate() {
+                index.push((alias.2,i));
+                live.push(false);
+            }
+            index.sort_unstable();
+            while let Some(name)=used.pop() {
+                if let Ok(position)=index.binary_search_by_key(&name,|item|item.0) {
+                    let i=index[position].1;
+                    if !live[i] {
+                        live[i]=true;
+                        used.push(aliases[i].3);
+                    }
+                }
+            }
+            let mut result=String::new();
+            let mut cursor=0;
+            for (i,&(begin,after,_,_)) in aliases.iter().enumerate() {
+                if !live[i] {
+                    result.push_str(&body[cursor..begin]);
+                    cursor=after;
+                }
+            }
+            result.push_str(&body[cursor..]);
+            body=result;
         }
         self.locals.truncate(mark);
         if runtime {Ok(Some(body))}else{Ok(None)}

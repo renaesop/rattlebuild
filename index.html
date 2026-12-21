@@ -55,11 +55,11 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 </header>
 <div class="intro">
   <div><h1>Try the compiler.</h1><p>Edit JS, TS, TSX or CSS and see the output as you type.</p></div>
-  <div class="stamp">WASM + JS · GZIP<b>317 KB</b>v0.3.0-dev.7</div>
+  <div class="stamp">WASM + JS · GZIP<b>337 KB</b>v0.3.0-dev.8</div>
 </div>
 <div class="row">
   <label>Example
-    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option><option>Target ES2015</option><option>Enum and namespace</option><option>Virtual plugin</option></select>
+    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option><option>Target ES2015</option><option>Enum and namespace</option><option>Virtual plugin</option><option>CSS Modules</option></select>
   </label>
   <label id="target-mode">Target
     <select id="target"><option value="esnext">ESNext</option><option value="es2022">ES2022</option><option value="es2020">ES2020</option><option value="es2019">ES2019</option><option value="es2017">ES2017</option><option value="es2015">ES2015</option></select>
@@ -86,6 +86,7 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 <footer><span id="status" role="status">Loading WebAssembly…</span><span>Runs locally. Your code is never executed or uploaded.</span></footer>
 <aside>
   <p id="dependency" hidden>The second file, <code>math.ts</code>, exports <code>twice(n: number) { return n * 2 }</code>.</p>
+  <p id="module-note" hidden>Local selectors get a prefix from <code>card.module.css</code>. The <code>:global(.theme)</code> selector stays unchanged. In a bundle, importing the class map gives <code>styles.title</code> the value <code>card_title</code>.</p>
   <p id="plugin-note" hidden>The <code>settings</code> plugin resolves <code>virtual:settings</code> and loads a TypeScript module that exports <code>factor = 2</code>. No files or network requests are needed.</p>
   <p>Supports a <a href="https://github.com/renaesop/rattlebuild#scope">subset of esbuild features</a>. Choose <b>Target ES2015</b> and switch to <b>ESNext</b> to compare how the compiler handles private fields, async methods and optional chains. The compiler is experimental.</p>
 </aside>
@@ -105,6 +106,7 @@ const samples = [
   ['main.ts', 'export class Score {\n  #base = 6;\n\n  async compute(options?: { boost?: number }) {\n    const boost = (await options)?.boost ?? 1;\n    return this.#base ** 2 + boost;\n  }\n}', 'es2015'],
   ['main.ts', 'export enum Status { Ready = 1, Done }\n\nexport namespace Status {\n  export function label(value: Status) {\n    return Status[value];\n  }\n}\n\nexport const message = Status.label(Status.Done);'],
   ['main.ts', 'import { factor } from "virtual:settings";\n\nexport const answer: number = 21 * factor;'],
+  ['card.module.css', ':global(.theme) .title {\n  color: #ff0000;\n  margin: 8px 8px 8px 8px;\n}\n\n.card:hover .icon {\n  transform: scale(1.1);\n}'],
 ]
 const settingsPlugin = {
   name: 'settings',
@@ -134,6 +136,7 @@ async function update() {
   el('filename').textContent = file
   el('dependency').hidden = menu.selectedIndex !== 2
   el('plugin-note').hidden = !plugin
+  el('module-note').hidden = !file.endsWith('.module.css')
   el('output-name').textContent = bundle ? 'bundle.js' : file.endsWith('.css') ? 'output.css' : jsx === 'preserve' ? 'output.jsx' : 'output.js'
   el('copy').disabled = true
   el('copy').textContent = 'Copy'
@@ -143,7 +146,7 @@ async function update() {
           format: 'esm', write: false, plugins: [settingsPlugin], target, minifyWhitespace, minifySyntax})).outputFiles[0].text
       : bundle
       ? (await build({ files: { 'main.ts': code, 'math.ts': 'export function twice(n: number): number {return n * 2}' }, entryPoints: [file], target, minifyWhitespace, minifySyntax })).outputFiles[0].text
-      : (await transform(code, {loader: file.split('.').pop(), target, minifyWhitespace, minifySyntax, jsx})).code
+      : (await transform(code, {loader: file.endsWith('.module.css') ? 'local-css' : file.split('.').pop(), sourcefile: file, target, minifyWhitespace, minifySyntax, jsx})).code
     if (version !== revision) return
     output.textContent = result
     output.className = el('status').className = ''

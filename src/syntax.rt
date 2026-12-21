@@ -233,6 +233,47 @@ fn spread(src: &str, tokens: &mut [Token], fold: &Fold, i: usize) {
     else if raw(src,tokens[i-1],&fold.pool) == "," { tokens[i-1].hidden = true; }
 }
 
+// ShortCircuitExpression preserves both evaluation order and the value of
+// the selected operand. Coalescing may only mix with itself without a group.
+fn logical_group(src: &str, tokens: &mut [Token], pool: &[String], a: usize, b: usize, parent: usize) {
+    if b < a+5 || b-a > 256 || tokens[a].group_end != b || tokens[a].hidden || tokens[b-1].hidden { return; }
+    let outer = raw(src,tokens[parent],pool);
+    if !matches!(outer,"&&" | "||" | "??") { return; }
+    let first = raw(src,tokens[a+1],pool);
+    if matches!(first,"{" | "let" | "class" | "function" | "async") { return; }
+    if (a+1..b-1).any(|i| raw(src,tokens[i],pool) == "in") { return; }
+    for i in a+2..b-1 {
+        let op = tokens[i];
+        if op.left == a+1 && op.right == b-1 && !op.hidden {
+            let inner = raw(src,op,pool);
+            if inner == outer || (inner == "&&" && outer == "||") {
+                tokens[a].hidden = true;
+                tokens[b-1].hidden = true;
+            }
+            return;
+        }
+    }
+}
+
+// An own, non-configurable string length is measured in UTF-16 code units.
+// Restrict folding to values, avoiding update targets and delete references.
+fn string_length(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize) {
+    if i < 2 || tokens[i].left != i-1 || tokens[i].right != i+2 ||
+        raw(src,tokens[i+1],&fold.pool) != "length" || tokens[i-1].hidden ||
+        tokens[i-1].expr_stmt || tokens[i-2].hidden ||
+        !matches!(raw(src,tokens[i-2],&fold.pool),"=" | "return" | "throw" | "?") ||
+        !matches!(raw(src,tokens[i+2],&fold.pool),"" | ";" | "}" | ")" | "," | "]" | ":") { return; }
+    let text = raw(src,tokens[i-1],&fold.pool);
+    if !quoted(text) && tokens[i-1].template_end != i { return; }
+    let Some(value) = crate::fold::string_value(text) else { return; };
+    let mut length = 0usize;
+    for c in value.chars() { length += if c as u32 > 65535 { 2 } else { 1 }; }
+    fold.pool.push(length.to_string());
+    tokens[i-1].replacement = fold.pool.len();
+    tokens[i].hidden = true;
+    tokens[i+1].hidden = true;
+}
+
 pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold) {
     let dynamic = tokens.iter().any(|t| t.with_stmt);
     mark_directives(src,tokens,0);
@@ -242,6 +283,12 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold) {
             if tokens[i].template_end > i+1 && !tokens[i].expr_stmt { fold.template_literals(src,tokens,i); }
             if tokens[i].right > i {
                 match raw(src,tokens[i],&fold.pool) {
+                    "&&" | "||" | "??" => {
+                        let op = tokens[i];
+                        logical_group(src,tokens,&fold.pool,op.left,i,i);
+                        logical_group(src,tokens,&fold.pool,i+1,op.right,i);
+                    }
+                    "." => string_length(src,tokens,fold,i),
                     "[" => { fold.string_index(src,tokens,i); member(src,tokens,fold,i); }
                     "?." => member(src,tokens,fold,i),
                     "..." => spread(src,tokens,fold,i),

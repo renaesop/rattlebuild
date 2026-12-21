@@ -1,17 +1,64 @@
 #!/usr/bin/env node
-import { build, transform, version } from '../index.mjs'
+import { build, version } from '../index.mjs'
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync,
-  renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+  renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { randomUUID } from 'node:crypto'
 
-function writeAtomic(path, data) {
-  mkdirSync(dirname(path), {recursive:true})
-  const tmp = path + '.' + randomUUID() + '.tmp'
+// Stage all files in their destination directories before replacing any.
+// Resolve symlinks on inputs only. An output must not follow a symlink
+// or overwrite any input, including a loaded package manifest.
+function writeOutputs(outputs,inputs) {
+  const targets=outputs.filter(x=>x.path)
+  const seen=new Set()
+  function check(path) {
+    for(let dir=dirname(path);dir!==dirname(dir);dir=dirname(dir)) {
+      const info=lstatSync(dir,{throwIfNoEntry:false})
+      if(info?.isSymbolicLink()) throw new Error('Output directory is a symlink')
+      if(info && !info.isDirectory()) throw new Error('Invalid output directory')
+    }
+    const info=lstatSync(path,{throwIfNoEntry:false})
+    if(info && !info.isFile()) throw new Error('Invalid output file')
+    if(inputs.has(path) || info && inputs.has(realpathSync(path))) throw new Error('Refusing to overwrite an input file')
+    return info
+  }
+  for(const t of targets) {
+    check(t.path)
+    if(seen.has(t.path)) throw new Error('Conflicting output files')
+    seen.add(t.path)
+  }
+  let committed=false
   try {
-    writeFileSync(tmp, data, {flag:'wx'})
-    renameSync(tmp, path)
-  } finally { rmSync(tmp, {force:true}) }
+    for(const t of targets) {
+      mkdirSync(dirname(t.path),{recursive:true})
+      check(t.path)
+      t.parent=realpathSync(dirname(t.path))
+      t.temp=mkdtempSync(resolve(t.parent,'.rattlebuild-'))
+      writeFileSync(resolve(t.temp,'new'),t.data,{flag:'wx'})
+    }
+    for(const t of targets) {
+      if(realpathSync(dirname(t.path))!==t.parent) throw new Error('Output directory changed')
+      if(check(t.path)) {
+        renameSync(t.path,resolve(t.temp,'old'))
+        t.saved=true
+      }
+      renameSync(resolve(t.temp,'new'),t.path)
+      t.installed=true
+    }
+    committed=true
+  } catch(error) {
+    for(const t of targets.reverse()) {
+      if(!t.saved && !t.installed) continue
+      if(realpathSync(dirname(t.path))!==t.parent) continue
+      if(t.saved) {
+        renameSync(resolve(t.temp,'old'),t.path)
+        t.saved=false
+      } else if(t.installed) unlinkSync(t.path)
+    }
+    throw error
+  } finally {
+    for(const t of targets) if(t.temp && (!t.saved || committed)) rmSync(t.temp,{recursive:true,force:true})
+  }
+  for(const {path,data} of outputs) if(!path) process.stdout.write(data)
 }
 
 function outside(path) {
@@ -19,16 +66,41 @@ function outside(path) {
 }
 
 async function main(args) {
-  let entry, outfile, metafile, loader, bundle = false, format, globalName
+  const entries=[]
+  let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
   const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
       opts[key] = minify[2] !== 'false'
-    } else if (arg === '--bundle') bundle = true
+    } else if (arg==='--bundle'||arg==='--bundle=true') bundle=true
+    else if (arg==='--bundle=false') bundle=false
+    else if (arg.startsWith('--outdir=')) outdir=resolve(arg.slice(9))
+    else if (arg.startsWith('--platform=')) opts.platform=arg.slice(11)
+    else if (arg.startsWith('--external:')) (opts.external??=[]).push(arg.slice(11))
+    else if (arg.startsWith('--packages=')) opts.packages=arg.slice(11)
+    else if (arg.startsWith('--charset=')) opts.charset=arg.slice(10)
+    else if (arg.startsWith('--main-fields=')) opts.mainFields=arg.slice(14).split(',').filter(Boolean)
+    else if (arg.startsWith('--conditions=')) opts.conditions=arg.slice(13).split(',').filter(Boolean)
+    else if (arg.startsWith('--resolve-extensions=')) opts.resolveExtensions=arg.slice(21).split(',')
+    else if (arg.startsWith('--outbase=')) opts.outbase=arg.slice(10)
+    else if (arg.startsWith('--public-path=')) opts.publicPath=arg.slice(14)
+    else if (arg.startsWith('--asset-names=')) opts.assetNames=arg.slice(14)
+    else if (arg.startsWith('--sourcefile=')) sourcefile=arg.slice(13)
+    else if (arg.startsWith('--source-root=')) opts.sourceRoot=arg.slice(14)
+    else if (/^--sources-content=(?:true|false)$/.test(arg)) opts.sourcesContent=arg.endsWith('true')
+    else if (arg==='--sourcemap') opts.sourcemap=true
+    else if (arg.startsWith('--sourcemap=')) opts.sourcemap=arg.slice(12)
+    else if (/^--(?:loader|alias|banner|footer|out-extension):/.test(arg)) {
+      const parts=/^--([\w-]+):([^=]*)=([\s\S]*)$/.exec(arg)
+      if(!parts) throw new Error('Expected --option:key=value')
+      const [,key,name,value]=parts
+      const group=key==='out-extension'?'outExtension':key
+      ;(opts[group]??=Object.create(null))[name]=value
+    }
     else if (arg === '--tree-shaking=true' || arg === '--tree-shaking=false') opts.treeShaking = arg.endsWith('true')
     else if (arg.startsWith('--outfile=')) outfile = resolve(arg.slice(10))
     else if (arg.startsWith('--metafile=')) metafile = resolve(arg.slice(11))
@@ -55,12 +127,10 @@ async function main(args) {
     else if (arg.startsWith('--global-name=')) globalName = arg.slice(14)
     else if (/^--log-level=(warning|silent|error|info)$/.test(arg)) continue
     else if (arg.startsWith('-')) throw new Error('Unsupported option ' + arg)
-    else if (entry) throw new Error('The CLI accepts one entry point')
-    else entry = arg
+    else entries.push(arg)
   }
   const root = realpathSync(process.cwd())
   const inputs = new Set()
-  const metadata = {inputs:Object.create(null),outputs:Object.create(null)}
   function readFile(name) {
     const path = resolve(root,name)
     if (outside(relative(root,path))) throw new Error('Input escapes working directory')
@@ -72,50 +142,54 @@ async function main(args) {
       const opened = fstatSync(fd)
       if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error('Input changed during open')
       if (opened.size > 262144) throw new Error('Input exceeds 256 KiB')
-      const key = relative(root,path)
-      inputs.add(realpathSync(path))
-      metadata.inputs[key] = {bytes:opened.size}
-      return readFileSync(fd,'utf8')
+      const actual=realpathSync(path)
+      if(outside(relative(root,actual))) throw new Error('Invalid input path')
+      const checked=statSync(actual)
+      if(checked.dev!==opened.dev || checked.ino!==opened.ino) throw new Error('Input changed during open')
+      inputs.add(actual)
+      const bytes=readFileSync(fd)
+      if(bytes.length>262144) throw new Error('Input exceeds 256 KiB')
+      return bytes
     } finally { closeSync(fd) }
   }
 
-  const ext = entry && extname(entry).slice(1)
-  loader ??= (ext === 'txt' ? 'text' : ext === 'mts' ? 'ts' : ext === 'mjs' ? 'js' : ext) || 'js'
-  const source = entry ? readFile(entry) : readFileSync(0,'utf8')
-  if (source === undefined) throw new Error('Missing file ' + entry)
-  const name = entry ? relative(root,resolve(entry)).split(sep).join('/') : '<stdin>'
-  if (!entry) metadata.inputs[name] = {bytes:Buffer.byteLength(source)}
-  const outputs = []
-  if (bundle) {
-    const virtual = (entry ? name.slice(0,name.length - extname(name).length) : 'stdin') + '.' + (loader === 'text' ? 'txt' : loader)
-    const result = await build({...opts, entryPoints:[virtual], files:{[virtual]:source},
-      readFile:bundle ? readFile : undefined, format:format ?? 'iife', globalName})
-    for (const file of result.outputFiles) {
-      const path = file.path.endsWith('.css') && result.outputFiles.length > 1 && outfile
-        ? outfile.replace(/(\.[^./]*)?$/,'.css') : outfile
-      outputs.push({path,text:file.text})
-    }
-  } else {
-    const {code} = await transform(source,{...opts,loader,sourcefile:name,format,globalName})
-    outputs.push({path:outfile,text:code})
+  if (entries.length>1 && !outdir) throw new Error('Multiple entry points require --outdir')
+  if (outfile && outdir) throw new Error('Cannot combine --outfile and --outdir')
+  if (loader && entries.length>1) throw new Error('Use extension loaders with multiple entry points')
+  const entryPoints=entries.map(name=>{
+    const equals=name.indexOf('=')
+    return equals>0?{in:name.slice(equals+1),out:name.slice(0,equals)}:name
+  })
+  const files=Object.create(null)
+  if (loader && entries.length) {
+    const input=entryPoints[0].in??entryPoints[0]
+    const ext=extname(input)
+    opts.loader={...opts.loader,[ext]:loader}
   }
-  if (!outfile && outputs.length > 1) throw new Error('Multiple outputs require --outfile')
-  const seen = new Set()
-  for (const {path} of [...outputs,{path:metafile}]) {
-    if (!path) continue
-    if (inputs.has(path) || (statSync(path,{throwIfNoEntry:false}) && inputs.has(realpathSync(path)))) {
-      throw new Error('Refusing to overwrite an input file')
-    }
-    if (seen.has(path)) throw new Error('Conflicting output files')
-    seen.add(path)
+  let stdin
+  if(!entries.length) {
+    const contents=readFileSync(0)
+    if(contents.length>262144) throw new Error('Input exceeds 256 KiB')
+    stdin={contents,loader:loader??'js',sourcefile,resolveDir:root}
   }
-  for (const {path,text} of outputs) {
-    const data = text && !text.endsWith('\n') ? text + '\n' : text
-    metadata.outputs[path ? relative(root,path) : '<stdout>'] = {entryPoint:name,bytes:Buffer.byteLength(data)}
-    if (path) writeAtomic(path,data)
-    else process.stdout.write(data)
-  }
-  if (metafile) writeAtomic(metafile,JSON.stringify(metadata,null,2)+'\n')
+  if(opts.sourcemap===true && !outfile && !outdir) opts.sourcemap='inline'
+  const result=await build({...opts,entryPoints,stdin,files,readFile,absWorkingDir:root,write:false,
+    bundle,format:format??(bundle?(opts.platform==='node'?'cjs':opts.platform==='neutral'?'esm':'iife'):undefined),
+    globalName,outfile,outdir,metafile:true})
+  if(!outfile && !outdir && result.outputFiles.length>1) throw new Error('Multiple outputs require --outfile or --outdir')
+  const outputs=result.outputFiles.map(file=>{
+    const path=file.path==='<stdout>'?undefined:file.path
+    let data=file.contents
+    const key=path?relative(root,path).split(sep).join('/'):'<stdout>'
+    // Only append the final line break for generated code, never for an asset.
+    const generated=Object.hasOwn(result.metafile.outputs,key)
+    if(generated && data.length && data.at(-1)!==10) data=Buffer.concat([data,Buffer.from('\n')])
+    if(metafile && generated) result.metafile.outputs[key].bytes=data.length
+    return {path,data}
+  })
+  if(metafile) outputs.push({path:metafile,data:JSON.stringify(result.metafile,null,2)+'\n'})
+  writeOutputs(outputs,inputs)
+
 }
 
 main(process.argv.slice(2)).catch(error => {

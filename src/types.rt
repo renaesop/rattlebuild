@@ -317,7 +317,10 @@ impl<'a> Reader<'a> {
         while !self.eat("}") {
             if self.eat(";") { continue; }
             if matches!(self.text(0),"+" | "-") && self.text(1) == "readonly" { self.advance(); }
-            if matches!(self.text(0),"readonly" | "get" | "set" | "new") &&
+            if self.text(0)=="static" && self.text(1)=="accessor" && !self.tokens[self.pos+1].newline {
+                self.advance();
+            }
+            if matches!(self.text(0),"readonly" | "get" | "set" | "new" | "accessor") &&
                 (name(self.text(1)) || quoted(self.text(1)) || numeric(self.text(1)) ||
                  matches!(self.text(1),"[" | "<")) { self.advance(); }
             if self.text(0) == "[" {

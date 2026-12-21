@@ -41,7 +41,7 @@ fn url_end(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn scan<'a>(src: &'a str, log: &mut Log) -> ResultOf<Vec<Token<'a>>> {
+pub fn scan<'a>(src: &'a str, log: &mut Log) -> ResultOf<Vec<Token<'a>>> {
     let b = src.as_bytes();
     let mut tokens: Vec<Token> = Vec::new();
     let mut stack: Vec<(u8, usize)> = Vec::new();
@@ -196,7 +196,7 @@ fn url_name(raw: &str) -> bool {
     raw.eq_ignore_ascii_case("url") || (raw.contains('\\') && decode(raw).eq_ignore_ascii_case("url"))
 }
 
-fn url(raw: &str) -> bool {
+pub fn url(raw: &str) -> bool {
     if let Some((name,_)) = raw.split_once('(') { url_name(name) } else { false }
 }
 
@@ -291,7 +291,7 @@ fn value_requests(t: &[Token], mut i: usize, end: usize, out: &mut String) {
     }
 }
 
-fn composition(t: &[Token], begin: usize, mut end: usize) -> Option<String> {
+pub fn composition(t: &[Token], begin: usize, mut end: usize) -> Option<String> {
     if end >= begin+2 && t[end-2].raw == "!" && decode(t[end-1].raw).eq_ignore_ascii_case("important") {
         end -= 2;
     }
@@ -308,11 +308,11 @@ fn composition(t: &[Token], begin: usize, mut end: usize) -> Option<String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ModuleScope { Plain, Rules, Class, Other }
+pub enum ModuleScope { Plain, Rules, Class, Other }
 
 // CSS Modules composition is only meaningful for a list of single-class
 // selectors. An intervening style selector makes nested classes ineligible.
-fn module_scope(t: &[Token], mut i: usize, end: usize, parent: ModuleScope, rule: &str) -> ModuleScope {
+pub fn module_scope(t: &[Token], mut i: usize, end: usize, parent: ModuleScope, rule: &str) -> ModuleScope {
     if parent == ModuleScope::Plain { return parent; }
     if !rule.is_empty() {
         return if parent == ModuleScope::Rules && !keyframes(rule) { parent } else { ModuleScope::Other };

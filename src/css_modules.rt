@@ -1,0 +1,268 @@
+// CSS Modules adds local/global selector scopes to the grammar from
+// Selectors 4. Use the CSS scanner's balanced component values so that
+// strings, attribute values, URLs and custom properties remain opaque.
+use crate::css::{self, Token, ModuleScope};
+use crate::css_text::decode;
+use crate::data::quote;
+
+type Check = Result<(), &'static str>;
+
+struct Name {
+    text: String,
+    local: bool,
+    composed: Vec<usize>,
+}
+
+struct Sheet {
+    names: Vec<Name>,
+    buckets: Vec<Vec<usize>>,
+    references: usize,
+    // Edits always refer to the input. An insertion before the original
+    // spelling leaves CSS escapes and their terminator spaces intact.
+    edits: Vec<(usize,usize,Option<&'static str>)>,
+}
+
+fn finish(t: Token) -> usize { t.offset+t.raw.len() }
+
+fn ident(raw: &str) -> bool { css::ident_token(raw) && !css::url(raw) }
+
+impl Sheet {
+    fn bucket(&self, text: &str) -> usize {
+        let mut slot = 0;
+        for b in text.bytes() { slot = (slot*31 + b as usize) % self.buckets.len(); }
+        slot
+    }
+
+    fn lookup(&self, text: &str, local: bool) -> Option<usize> {
+        for &index in &self.buckets[self.bucket(text)] {
+            let name = &self.names[index];
+            if name.local == local && name.text == text { return Some(index); }
+        }
+        None
+    }
+
+    fn symbol(&mut self, text: String, local: bool) -> usize {
+        if let Some(index) = self.lookup(&text,local) { return index; }
+        let slot = self.bucket(&text);
+        let index = self.names.len();
+        self.names.push(Name {text, local, composed:Vec::new()});
+        self.buckets[slot].push(index);
+        index
+    }
+
+    // Keep explicit global selectors distinct from generated symbols.
+    // On collision choose a prefix longer than the largest global run
+    // of underscores, in one pass even for many similar global names.
+    fn unique_prefix(&self, prefix: &str) -> String {
+        let mut conflict = false;
+        let mut count = 0;
+        for name in &self.names {
+            if name.local { continue; }
+            if let Some(rest) = name.text.strip_prefix(prefix) {
+                if self.lookup(rest,true).is_some() { conflict = true; }
+                let mut n = 0;
+                for b in rest.bytes() { if b != b'_' { break; } n += 1; }
+                if n > count { count = n; }
+            }
+        }
+        let mut result = String::from(prefix);
+        if conflict { for _ in 0..count+1 { result.push('_'); } }
+        result
+    }
+
+    fn selector(&mut self, t: &[Token], mut i: usize, end: usize, initial: bool,
+                owners: &mut Vec<usize>) -> Result<bool,&'static str> {
+        let mut mode = initial;
+        let begin = i;
+        while i < end {
+            let raw = t[i].raw;
+            if raw == "," { mode = initial; }
+            if raw == ":" && i+1 < end && !t[i+1].space && ident(t[i+1].raw) {
+                let name = decode(t[i+1].raw);
+                let scoped = matches!(name.as_str(),"global"|"local");
+                let call = i+2 < end && t[i+2].raw == "(" && !t[i+2].space && !t[i+2].comment;
+                if call {
+                    let close = t[i+2].pair;
+                    if scoped {
+                        if close == i+3 || css::synthetic(t,close) { return Err("Invalid CSS module selector scope"); }
+                        // A selector list cannot just lose its parentheses
+                        // when it is only part of a larger selector.
+                        let mut group = false;
+                        let mut j = i+3;
+                        while j < close {
+                            if t[j].raw == "," { group = true; }
+                            j = t[j].pair+1;
+                        }
+                        if i > begin && !t[i].space && ident(t[i+3].raw) { group = true; }
+                        self.edits.push((t[i].offset,t[i+3].offset,Some(if group { ":is(" } else { "" })));
+                        self.selector(t,i+3,close,name=="local",owners)?;
+                        self.edits.push((finish(t[close-1]),finish(t[close]),Some(if group { ")" } else { "" })));
+                    } else if matches!(name.to_ascii_lowercase().as_str(),"is"|"not"|"has"|"where"|
+                        "host"|"host-context"|"slotted"|"nth-child"|"nth-last-child") {
+                        self.selector(t,i+3,close,mode,owners)?;
+                    }
+                    i = close+1;
+                    continue;
+                }
+                if scoped {
+                    mode = name == "local";
+                    self.edits.push((t[i].offset,finish(t[i+1]),Some("")));
+                    i += 2;
+                    continue;
+                }
+            }
+            let class = raw == "." && i+1 < end && !t[i+1].space && ident(t[i+1].raw);
+            let id = raw.starts_with('#') && ident(&raw[1..]);
+            if class || id {
+                let (at,spelling) = if class { (t[i+1].offset,t[i+1].raw) } else { (t[i].offset+1,&raw[1..]) };
+                let index = self.symbol(decode(spelling),mode);
+                if mode {
+                    owners.push(index);
+                    self.edits.push((at,at,None));
+                }
+                if class { i += 1; }
+            }
+            i = t[i].pair+1;
+        }
+        Ok(mode)
+    }
+
+    // CSS Modules composition only applies to a list of single classes.
+    // External requests remain intact for the dependency graph to resolve.
+    fn compose(&mut self, t: &[Token], start: usize, mut end: usize, next: usize, owners: &[usize]) -> Check {
+        let begin = start+2;
+        if css::composition(t,begin,end).is_some() { return Ok(()); }
+        if end >= begin+2 && t[end-2].raw == "!" && decode(t[end-1].raw).eq_ignore_ascii_case("important") {
+            end -= 2;
+        }
+        let mut local = true;
+        if end >= begin+2 && decode(t[end-2].raw).eq_ignore_ascii_case("from") {
+            if !decode(t[end-1].raw).eq_ignore_ascii_case("global") { return Err("Invalid composes location"); }
+            end -= 2;
+            local = false;
+        }
+        if end == begin { return Err("Expected a class name in composes"); }
+        if end-begin > (131072-self.references)/owners.len() { return Err("Too many CSS module compositions"); }
+        self.references += (end-begin)*owners.len();
+        for item in &t[begin..end] {
+            if !ident(item.raw) { return Err("Expected a class name in composes"); }
+            let name = self.symbol(decode(item.raw),local);
+            for &owner in owners { self.names[owner].composed.push(name); }
+        }
+        self.edits.push((t[start].offset,finish(t[next-1]),Some("")));
+        Ok(())
+    }
+
+    fn rules(&mut self, t: &[Token], mut start: usize, end: usize, mode: bool,
+             scope: ModuleScope, owners: &[usize]) -> Check {
+        while start < end {
+            let first = t[start].raw;
+            if first == ";" || first.starts_with("/*") { start += 1; continue; }
+            let decl = start+1 < end && t[start+1].raw == ":" && ident(first);
+            let custom = decl && css::custom_property(first);
+            let mut i = start;
+            while i < end && t[i].raw != ";" && (custom || t[i].raw != "{") { i = t[i].pair+1; }
+            let next = if i < end { t[i].pair+1 } else { end };
+            if i < end && t[i].raw == "{" {
+                let close = t[i].pair;
+                let name = if first.starts_with('@') { decode(first).to_ascii_lowercase() } else { String::new() };
+                let inner = css::module_scope(t,start,i,scope,&name);
+                if name.is_empty() {
+                    if i == start+2 && first == ":" && !t[start+1].space && matches!(t[start+1].raw,"local"|"global") {
+                        self.edits.push((t[start].offset,finish(t[i]),Some("")));
+                        self.rules(t,i+1,close,t[start+1].raw=="local",scope,owners)?;
+                        if !css::synthetic(t,close) { self.edits.push((t[close].offset,finish(t[close]),Some(""))); }
+                    } else {
+                        let mut names = Vec::new();
+                        let child = self.selector(t,start,i,mode,&mut names)?;
+                        let refs = if inner != ModuleScope::Class { &[][..] }
+                            else if first == "&" { owners } else { &names[..] };
+                        self.rules(t,i+1,close,child,inner,refs)?;
+                    }
+                } else if matches!(name.as_str(),"@media"|"@supports"|"@layer"|"@container"|"@scope"|"@starting-style") {
+                    if name == "@scope" || name == "@supports" {
+                        let mut j = start+1;
+                        while j < i {
+                            if t[j].raw == "(" && (name == "@scope" ||
+                                (t[j-1].raw.eq_ignore_ascii_case("selector") && !t[j].space && !t[j].comment)) {
+                                self.selector(t,j+1,t[j].pair,mode,&mut Vec::new())?;
+                                j = t[j].pair;
+                            }
+                            j += 1;
+                        }
+                    }
+                    self.rules(t,i+1,close,mode,inner,&[])?;
+                }
+            } else if decl && !owners.is_empty() && decode(first).eq_ignore_ascii_case("composes") {
+                self.compose(t,start,i,next,owners)?;
+            }
+            start = next;
+        }
+        Ok(())
+    }
+
+    // Postorder traversal matches esbuild's export order. Mark on entry
+    // so diamonds and cycles contribute each class at most once.
+    fn metadata(&self, prefix: &str, out: &mut String) -> Check {
+        let mut seen = Vec::new();
+        for _ in 0..self.names.len() { seen.push(0usize); }
+        let mut first = true;
+        out.push_str("{\"exports\":{");
+        for root in 0..self.names.len() {
+            if !self.names[root].local { continue; }
+            if !first { out.push(','); }
+            first = false;
+            quote(&self.names[root].text,out);
+            out.push(':');
+            let mut value = String::new();
+            let mut stack = Vec::new();
+            stack.push((root,0usize));
+            seen[root] = root+1;
+            while let Some((id,index)) = stack.pop() {
+                let name = &self.names[id];
+                if index < name.composed.len() {
+                    stack.push((id,index+1));
+                    let child = name.composed[index];
+                    if seen[child] != root+1 {
+                        seen[child] = root+1;
+                        stack.push((child,0));
+                    }
+                } else {
+                    if !value.is_empty() { value.push(' '); }
+                    if name.local { value.push_str(prefix); }
+                    value.push_str(&name.text);
+                }
+                if value.len()+out.len() > 1048576 { return Err("CSS module exports are too large"); }
+            }
+            quote(&value,out);
+        }
+        out.push_str("}}\n");
+        Ok(())
+    }
+}
+
+pub fn emit(input: &str, local: bool) -> Result<String,&'static str> {
+    let (prefix,source) = input.split_once('\n').ok_or("Missing CSS module prefix")?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("Invalid CSS module prefix");
+    }
+    let src = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let t = css::scan(src,&mut crate::css_warn::Log::new())?;
+    let mut sheet = Sheet { names:Vec::new(),buckets:Vec::new(),references:0,edits:Vec::new() };
+    for _ in 0..t.len()/4+1 { sheet.buckets.push(Vec::new()); }
+    sheet.rules(&t,0,t.len()-1,local,ModuleScope::Rules,&[])?;
+    let prefix = sheet.unique_prefix(prefix);
+    let mut out = String::new();
+    sheet.metadata(&prefix,&mut out)?;
+    let mut offset = 0;
+    for (start,end,replace) in sheet.edits {
+        if offset > start || end > src.len() { return Err("Invalid CSS module edit range"); }
+        out.push_str(&src[offset..start]);
+        if let Some(text) = replace { out.push_str(text); }
+        else { out.push_str(&prefix); }
+        if out.len() > 2097152 { return Err("Expanded CSS module is too large"); }
+        offset = end;
+    }
+    out.push_str(&src[offset..]);
+    Ok(out)
+}

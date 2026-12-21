@@ -91,23 +91,22 @@ impl Graph {
                 continue;
             }
             let name = raw(src, t, i);
-            if (name == "exports" && i >= shadow[2])
-                || (name == "module"
-                    && i >= shadow[1]
-                    && ((matches!(raw(src, t, i + 1), "." | "?.") && raw(src, t, i + 2) == "exports")
-                        || (raw(src, t, i + 1) == "[" && matches!(raw(src, t, i + 2), "\"exports\"" | "'exports'"))))
-            {
-                common = true;
-            }
+            let module = name == "module" && i >= shadow[1];
+            if module || (name == "exports" && i >= shadow[2]) { common = true; }
             let dynamic = name == "import";
-            if !dynamic && (name != "require" || i < shadow[0]) {
+            if !module && !dynamic && (name != "require" || i < shadow[0]) {
                 continue;
             }
             if i > 0 && raw(src, t, i - 1) == "new" && t[i - 1].unary {
                 continue;
             }
             let resolve = !dynamic && raw(src, t, i + 1) == "." && raw(src, t, i + 2) == "resolve";
-            let mut open = if resolve { i + 3 } else { i + 1 };
+            let mut open = if module {
+                if raw(src,t,i+1) == "." && raw(src,t,i+2) == "require" { i+3 }
+                else if raw(src,t,i+1) == "[" && matches!(raw(src,t,i+2),"\"require\"" | "'require'")
+                    && raw(src,t,i+3) == "]" { i+4 }
+                else { continue; }
+            } else if resolve { i+3 } else { i+1 };
             while open < t.len() && t[open].hidden {
                 open += 1;
             }
