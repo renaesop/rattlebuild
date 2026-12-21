@@ -1,6 +1,6 @@
 {
   "name": "rattlebuild",
-  "version": "0.3.0-dev.9",
+  "version": "0.3.0-dev.10",
   "description": "Small native Rattle and WebAssembly compiler for JS, TS, JSX and CSS",
   "type": "module",
   "exports": "./index.mjs",
@@ -23,7 +23,7 @@
     "size": "node scripts/size.mjs",
     "size:report": "node scripts/size.mjs --development",
     "demo": "node examples/demo.mjs",
-    "test:upstream": "node scripts/upstream.mjs"
+    "test:upstream": "node --test scripts/upstream-reader.test.mjs && node scripts/upstream.mjs"
   },
   "devDependencies": {
     "binaryen": "132.0.0"

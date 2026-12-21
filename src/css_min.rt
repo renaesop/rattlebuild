@@ -3,6 +3,425 @@
 use crate::css::{plain_ident, string, Token};
 use crate::lexer::at;
 
+// Find the shortest decimal which round-trips to this alpha byte.
+// Three decimal places always suffice for an eight-bit component.
+fn alpha(out: &mut String, a: usize) {
+    if a == 0 { out.push('0'); return; }
+    for scale in [10usize,100,1000] {
+        let n = (a*scale+127)/255;
+        if (n*255+scale/2)/scale == a {
+            out.push('.');
+            let mut place = scale/10;
+            while place > 0 {
+                out.push((b'0'+((n/place)%10) as u8) as char);
+                place /= 10;
+            }
+            return;
+        }
+    }
+}
+
+fn hex_alpha(raw: &str, compact: bool) -> Option<String> {
+    if !raw.starts_with('#') || !matches!(raw.len(),5|9) { return None; }
+    let mut rgba = [0usize;4];
+    for j in 0..8 {
+        let digit = raw.as_bytes()[1+if raw.len()==5 { j/2 } else { j }];
+        rgba[j/2] = rgba[j/2]*16+(digit as char).to_digit(16)? as usize;
+    }
+    let mut out = String::new();
+    if rgba[3] == 255 {
+        out.push('#');
+        let digits = b"0123456789abcdef";
+        for &v in &rgba[..3] {
+            out.push(digits[v/16] as char);
+            out.push(digits[v%16] as char);
+        }
+    } else {
+        out.push_str("rgba(");
+        for &v in &rgba[..3] {
+            out.push_str(&v.to_string());
+            out.push_str(if compact { "," } else { ", " });
+        }
+        alpha(&mut out,rgba[3]);
+        out.push(')');
+    }
+    Some(out)
+}
+
+// CSS Positioned Layout 3 §3. A variable can substitute for any number
+// of components of a shorthand. Never split a pending substitution.
+fn inset<'a>(source: &'a str, t: &[Token], mut i: usize, end: usize) -> Option<[&'a str;4]> {
+    let mut sides = ["";4];
+    let mut count = 0;
+    while i < end {
+        if count == 4 || (count > 0 && !t[i].space) { return None; }
+        let a = i;
+        let key = t[i].raw.to_ascii_lowercase();
+        if matches!(key.as_str(),"inherit"|"initial"|"unset"|"revert"|"revert-layer") {
+            if count != 0 || i+1 != end { return None; }
+            i += 1;
+        } else if key == "auto" { i += 1; }
+        else {
+            let n = scalar(t,i,end)?;
+            if n.unit != "%" && !length(&n.unit.to_ascii_lowercase()) &&
+                !(n.number == "0" && n.unit.is_empty()) { return None; }
+            i = n.end;
+        }
+        sides[count] = &source[t[a].offset..t[i-1].offset+t[i-1].raw.len()];
+        count += 1;
+    }
+    if count == 0 { return None; }
+    if count < 2 { sides[1] = sides[0]; }
+    if count < 3 { sides[2] = sides[0]; }
+    if count < 4 { sides[3] = sides[1]; }
+    Some(sides)
+}
+
+struct Legacy<'a> {
+    source: &'a str,
+    compact: bool,
+    syntax: bool,
+    features: u32,
+    offset: usize,
+    out: String,
+}
+
+fn degree(n: &Scalar) -> Option<f64> {
+    let v = n.number.parse::<f64>().ok()?;
+    let angle = match n.unit.to_ascii_lowercase().as_str() {
+        ""|"deg" => v, "turn" => v*360.0, "grad" => v*0.9,
+        "rad" => v*(180.0/core::f64::consts::PI),
+        _ => return None,
+    };
+    if angle.abs() > 360000.0 { None } else { Some(angle) }
+}
+
+fn degrees_text(angle: f64) -> String {
+    let mut text = String::new();
+    if angle < 0.0 { text.push('-'); }
+    let digits = (angle.abs()*1000.0+0.5) as u64;
+    text.push_str(&shifted(&digits.to_string(),-3));
+    text
+}
+
+impl<'a> Legacy<'a> {
+    // CSS Color 4 §§4.1, 5, 7, 8 and 10. Parse a complete literal
+    // first. Components such as none, relative colors and var() can
+    // carry information which the legacy comma syntax can't represent.
+    fn function(&self, name: &str, t: &[Token], mut i: usize, end: usize) -> Option<String> {
+        let spelling = t[i-2].raw;
+        let srgb = name == "color";
+        let hwb = name == "hwb";
+        let rgb = matches!(name,"rgb"|"rgba");
+        if srgb {
+            if i >= end || !t[i].raw.eq_ignore_ascii_case("srgb") { return None; }
+            i += 1;
+            if i >= end || !t[i].space { return None; }
+        }
+        let mut args = Vec::new();
+        let mut commas = false;
+        let mut values = [0.0f64,0.0,0.0,1.0];
+        for j in 0..4 {
+            if i == end && j == 3 { break; }
+            if i >= end { return None; }
+            if j == 1 { commas = t[i].raw == ","; }
+            if commas {
+                if srgb || hwb || t[i].raw != "," { return None; }
+                i += 1;
+            } else if j == 3 {
+                if t[i].raw != "/" { return None; }
+                i += 1;
+            } else if j > 0 && !t[i].space { return None; }
+            let n = scalar(t,i,end)?;
+            i = n.end;
+            if !rgb && !srgb && j == 0 { values[j] = degree(&n)?; }
+            else {
+                if !n.unit.is_empty() && n.unit != "%" { return None; }
+                let v = n.number.parse::<f64>().ok()?;
+                if !v.is_finite() { return None; }
+                values[j] = if n.unit == "%" { v/100.0 }
+                    else if j == 3 || srgb { v }
+                    else if rgb { v/255.0 }
+                    else if commas { return None; }
+                    else { v/100.0 };
+            }
+            args.push(n);
+        }
+        if i != end { return None; }
+        let mixed = rgb && (args[0].unit != args[1].unit || args[1].unit != args[2].unit);
+        if commas && mixed { return None; }
+        let sep = if self.compact { "," } else { ", " };
+        if hwb || srgb || (self.syntax && !rgb && args.len() == 4) {
+            let mut a = values[1];
+            let mut b = values[2];
+            let channels = if srgb {
+                if values[..3].iter().any(|&v| !(0.0..=1.0).contains(&v)) { return None; }
+                [values[0],a,b]
+            } else if hwb {
+                a = a.clamp(0.0,1.0);
+                b = b.clamp(0.0,1.0);
+                if a+b >= 1.0 {
+                    let grey = a/(a+b);
+                    [grey,grey,grey]
+                } else { hue_rgb(values[0],a,1.0-b) }
+            } else {
+                if a < 0.0 || b < 0.0 || a > 1.0 || b > 1.0 { return None; }
+                let half = a*b.min(1.0-b);
+                hue_rgb(values[0],b-half,b+half)
+            };
+            let opaque = values[3] >= 1.0;
+            let mut out = String::from(if opaque { "#" } else { "rgba(" });
+            let digits = b"0123456789abcdef";
+            for c in channels {
+                let byte = (c*255.0+0.5) as usize;
+                if opaque {
+                    out.push(digits[byte/16] as char);
+                    out.push(digits[byte%16] as char);
+                } else {
+                    out.push_str(&byte.to_string());
+                    out.push_str(sep);
+                }
+            }
+            if opaque {
+                if self.syntax { return color(&out); }
+            } else {
+                let alpha = &args[3];
+                if values[3] < 0.0 { out.push('0'); }
+                else if alpha.unit == "%" { out.push_str(&shifted(&alpha.number,-2)); }
+                else { out.push_str(&alpha.number); }
+                out.push(')');
+            }
+            return Some(out);
+        }
+        let label = if args.len() == 4 {
+            if rgb { "rgba" } else { "hsla" }
+        } else if rgb { "rgb" } else { "hsl" };
+        let mut out = String::from(if label == name { spelling } else { label });
+        out.push('(');
+        for (j,n) in args.iter().enumerate() {
+            if j != 0 { out.push_str(sep); }
+            if !rgb && j == 0 { out.push_str(&degrees_text(values[0])); continue; }
+            let v = if j == 3 && n.unit == "%" { shifted(&n.number,-2) }
+                else if j < 3 && mixed && n.unit == "%" {
+                    let scaled = values[j].clamp(0.0,1.0)*255.0;
+                    shifted(&((scaled*100000.0+0.5) as u64).to_string(),-5)
+                } else { n.number.clone() };
+            if !self.syntax && v.starts_with('.') { out.push('0'); }
+            out.push_str(&v);
+            if j < 3 && (!rgb || (n.unit == "%" && !mixed)) { out.push('%'); }
+        }
+        out.push(')');
+        Some(out)
+    }
+
+    fn expand_inset(&mut self, t: &[Token], start: usize, end: usize) {
+        let important = end >= start+4 && t[end-2].raw == "!" && t[end-1].raw.eq_ignore_ascii_case("important");
+        let stop = if important { end-2 } else { end };
+        if let Some(sides) = inset(self.source,t,start+2,stop) {
+            let before = &self.source[..t[start].offset];
+            self.out.push_str(&before[self.offset..]);
+            let mut pos = before.len();
+            while pos > 0 && before.as_bytes()[pos-1] == b' ' { pos -= 1; }
+            for (j,name) in ["top","right","bottom","left"].iter().enumerate() {
+                if j != 0 {
+                    self.out.push(';');
+                    if !self.compact { self.out.push('\n'); self.out.push_str(&before[pos..]); }
+                }
+                self.out.push_str(name);
+                self.out.push_str(if self.compact { ":" } else { ": " });
+                self.out.push_str(sides[j]);
+                if important { self.out.push_str(if self.compact { "!important" } else { " !important" }); }
+            }
+            self.offset = t[end-1].offset+t[end-1].raw.len();
+        }
+    }
+
+    fn value(&mut self, t: &[Token], mut i: usize, end: usize) {
+        while i < end {
+            let token = t[i];
+            let mut last = i;
+            let mut replacement = None;
+            if i+1 < end && t[i+1].raw == "(" && !t[i+1].space && !t[i+1].comment {
+                let name = crate::css_text::decode(token.raw).to_ascii_lowercase();
+                last = t[i+1].pair;
+                if matches!(name.as_str(),"linear-gradient"|"radial-gradient"|"conic-gradient"|
+                    "repeating-linear-gradient"|"repeating-radial-gradient"|"repeating-conic-gradient"|"drop-shadow") {
+                    self.value(t,i+2,last);
+                } else if (self.features & 128 != 0 && name == "hwb") ||
+                    (self.features & 8 != 0 && name == "color") ||
+                    (self.features & 2048 != 0 && matches!(name.as_str(),"rgb"|"rgba"|"hsl"|"hsla")) {
+                    replacement = self.function(&name,t,i+2,last);
+                }
+            } else if self.features & 4096 != 0 && crate::css_text::decode(token.raw).eq_ignore_ascii_case("rebeccapurple") {
+                replacement = Some(String::from(if self.syntax { "#639" } else { "#663399" }));
+            } else if self.features & 4 != 0 {
+                replacement = hex_alpha(token.raw,self.compact);
+            }
+            if let Some(replacement) = replacement {
+                self.out.push_str(&self.source[self.offset..token.offset]);
+                // A hash can touch an ident or dimension. A function
+                // name in the same place would fuse with that token.
+                if replacement.starts_with('r') && token.raw.starts_with('#') && !token.space && !token.comment && i > 0 &&
+                    !matches!(t[i-1].raw,":"|"("|","|"/"|")") { self.out.push(' '); }
+                self.out.push_str(&replacement);
+                self.offset = t[last].offset+t[last].raw.len();
+                if replacement.starts_with('#') && last+1 < end && !t[last+1].space &&
+                    !t[last+1].comment && crate::css::separator(&replacement,t[last+1].raw) { self.out.push(' '); }
+            }
+            i = t[last].pair.max(last)+1;
+        }
+    }
+
+    fn media(&mut self, t: &[Token], mut i: usize, end: usize) {
+        let mut first = i;
+        while i < end {
+            if t[i].raw == "," { first = i+1; }
+            if t[i].raw == "(" && (i == first || t[i].space || t[i-1].raw == ")") {
+                let last = t[i].pair+1;
+                let alone = last == end || (last < end && t[last].raw == ",");
+                let single = first == i && alone;
+                let negate = self.syntax && alone && i == first+1 && t[first].raw == "not";
+                if let Some((text,invert)) = crate::css_rules::media_range(self.source,t,i,self.compact,single,negate) {
+                    self.out.push_str(&self.source[self.offset..t[if invert {first} else {i}].offset]);
+                    if !t[i].space && text.starts_with("not ") && t[i-1].raw.starts_with('@') {
+                        self.out.push(' ');
+                    }
+                    self.out.push_str(&text);
+                    self.offset = t[last-1].offset+1;
+                }
+            }
+            i = t[i].pair+1;
+        }
+    }
+
+    fn rules(&mut self, t: &[Token], mut start: usize, end: usize) {
+        while start < end {
+            let first = t[start].raw;
+            if first == ";" || first.starts_with("/*") { start += 1; continue; }
+            let decl = start+1 < end && t[start+1].raw == ":" && crate::css::ident_token(first);
+            let custom = decl && crate::css::custom_property(first);
+            let mut i = start;
+            while i < end && t[i].raw != ";" && (custom || t[i].raw != "{") { i = t[i].pair+1; }
+            if self.features & 1024 != 0 {
+                if first.eq_ignore_ascii_case("@media") { self.media(t,start+1,i); }
+                else if first.eq_ignore_ascii_case("@import") { self.media(t,start+2,i); }
+            }
+            if i < end && t[i].raw == "{" {
+                if !first.starts_with('@') || crate::css::known_rule(&first.to_ascii_lowercase()) {
+                    self.rules(t,i+1,t[i].pair);
+                }
+            } else if decl && !custom {
+                let property = crate::css_text::decode(first).to_ascii_lowercase();
+                if property == "inset" && self.features & 512 != 0 {
+                    self.expand_inset(t,start,i);
+                } else if matches!(property.as_str(),"color"|"background"|"background-color"|"background-image"|
+                    "border"|"border-image"|"border-image-source"|"border-top"|"border-bottom"|"border-left"|
+                    "border-right"|"border-block"|"border-inline"|"border-block-start"|"border-block-end"|
+                    "border-inline-start"|"border-inline-end"|"outline"|"fill"|"stroke"|"filter"|"backdrop-filter"|
+                    "text-decoration"|"text-emphasis"|"box-shadow"|"text-shadow"|"column-rule"|"mask-image"|
+                    "border-color"|"border-top-color"|"border-right-color"|"border-left-color"|"border-bottom-color"|
+                    "border-block-color"|"border-block-start-color"|"border-block-end-color"|"border-inline-color"|
+                    "border-inline-start-color"|"border-inline-end-color"|"outline-color"|"column-rule-color"|
+                    "text-decoration-color"|"text-emphasis-color"|"caret-color"|"accent-color"|"scrollbar-color"|
+                    "flood-color"|"lighting-color"|"stop-color"|"-webkit-text-fill-color"|"-webkit-text-stroke-color") {
+                    self.value(t,start+2,i);
+                }
+            }
+            start = if i < end { t[i].pair+1 } else { end };
+        }
+    }
+}
+
+pub fn lower_values(src: &str, flags: u8, features: u32) -> Result<String,&'static str> {
+    let t = crate::css::scan(src,&mut crate::css_warn::Log::new())?;
+    let mut colors = Legacy { source:src,compact:flags&2!=0,syntax:flags&64!=0,features,offset:0,out:String::new() };
+    colors.rules(&t,0,t.len()-1);
+    colors.out.push_str(&src[colors.offset..]);
+    Ok(colors.out)
+}
+
+// CSS Images 4 §3.5.1. A double-position stop denotes two stops with
+// the same color. A hint is an independent list item, never a position
+// of an adjacent stop. Leave unresolved substitutions in their own item.
+pub struct GradientItem {
+    pub start: usize,
+    pub color_end: usize,
+    pub positions: [(usize,usize);2],
+    pub count: usize,
+    pub color: bool,
+}
+
+fn component(t: &[Token], i: usize, end: usize) -> Option<usize> {
+    if i+1 < end && t[i+1].raw == "(" && !t[i+1].space && !t[i+1].comment && t[i+1].pair < end {
+        Some(t[i+1].pair+1)
+    } else { None }
+}
+
+fn stop(t: &[Token], start: usize, end: usize) -> Option<GradientItem> {
+    let name = t[start].raw.to_ascii_lowercase();
+    let color_end = if let Some(after) = component(t,start,end) {
+        if !matches!(name.as_str(),"color"|"color-mix"|"rgb"|"rgba"|"hsl"|"hsla"|"hwb"|
+            "lab"|"lch"|"oklab"|"oklch"|"light-dark") { return None; }
+        after
+    } else if matches!(name.as_str(),"transparent"|"currentcolor") || color(&name).is_some() { start+1 }
+    else { return None; };
+    let mut i = color_end;
+    let mut positions = [(0,0);2];
+    let mut count = 0;
+    while i < end {
+        if count == 2 { return None; }
+        let next = if let Some(after) = component(t,i,end) {
+            if !matches!(t[i].raw,"calc"|"min"|"max"|"clamp") { return None; }
+            after
+        } else {
+            let n = scalar(t,i,end)?;
+            if !length(&n.unit) && !matches!(n.unit.as_str(),"%"|"turn"|"deg"|"rad"|"grad") &&
+                !(n.number == "0" && n.unit.is_empty()) { return None; }
+            n.end
+        };
+        positions[count] = (i,next);
+        count += 1;
+        i = next;
+    }
+    Some(GradientItem {start,color_end,positions,count,color:true})
+}
+
+pub fn gradient(t: &[Token], mut i: usize, end: usize, syntax: bool, double: bool, srgb: bool) -> Option<Vec<GradientItem>> {
+    let mut items: Vec<GradientItem> = Vec::new();
+    while i < end {
+        let mut j = i;
+        while j < end && t[j].raw != "," { j = t[j].pair+1; }
+        if i == j || j+1 == end { return None; }
+        let item = stop(t,i,j);
+        if let Some(mut part) = item {
+            if part.count == 2 && !double {
+                part.count = 1;
+                items.push(GradientItem {start:i,color_end:part.color_end,positions:part.positions,count:1,color:true});
+                part.positions[0] = part.positions[1];
+            } else if syntax && double && part.count == 1 && part.color_end == i+1 &&
+                (items.len() > 1 || j < end) {
+                if let Some(prev) = items.last_mut() {
+                    if prev.count == 1 && prev.color_end == prev.start+1 && t[prev.start].raw == t[i].raw {
+                        prev.positions[1] = part.positions[0];
+                        prev.count = 2;
+                        i = j+1;
+                        continue;
+                    }
+                }
+            }
+            if syntax || srgb || (part.count == 1 && !double) {
+                items.push(part);
+                i = j+1;
+                continue;
+            }
+        }
+        items.push(GradientItem {start:i,color_end:j,positions:[(0,0);2],count:0,color:false});
+        i = j+1;
+    }
+    if items.len() < 2 { return None; }
+    Some(items)
+}
+
 // Move the decimal point as text. Avoid rounding magnitudes such as .0012s
 // through machine floating point. The input has already been validated.
 pub fn shifted(raw: &str, places: i32) -> String {
@@ -188,6 +607,10 @@ fn transform(t: &[Token], start: usize, close: usize, compact: bool) -> Option<S
 // CSS Color 4 named colors, https://www.w3.org/TR/css-color-4/#named-colors
 // Use the shorter spelling only where the grammar expects a color.
 fn color(raw: &str) -> Option<String> {
+    color_text(raw,false)
+}
+
+pub fn color_text(raw: &str, full: bool) -> Option<String> {
     if raw.len() > 21 || !raw.is_ascii() { return None; }
     let names = "aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc
         bisque:ffe4c4 black:000000 blanchedalmond:ffebcd blue:0000ff blueviolet:8a2be2 brown:a52a2a
@@ -241,6 +664,12 @@ fn color(raw: &str) -> Option<String> {
     let short = b.len() > 4 && b[0] == b[1] && b[2] == b[3] && b[4] == b[5] &&
         (b.len() == 6 || b[6] == b[7]);
     let mut out = String::from("#");
+    if full {
+        if b.len() <= 4 {
+            for &c in b { out.push(c as char); out.push(c as char); }
+        } else { out.push_str(hex); }
+        return Some(out);
+    }
     if short {
         out.push(b[0] as char);
         out.push(b[2] as char);
@@ -523,10 +952,49 @@ pub fn font(t: &[Token], start: usize, end: usize) -> Option<(usize,String)> {
     Some((i,out))
 }
 
+// CSS Syntax 3 §4.3.13. A dot is part of the number only if a digit
+// immediately follows it. Preserve the lexical sign (including -0) and
+// avoid turning a <number> into a valid <integer> in integer grammars.
+fn decimal(t: &[Token], start: usize, mut i: usize, end: usize) -> Option<(usize,String)> {
+    if i != start && !t[i].space && !matches!(t[i-1].raw,","|"/") { return None; }
+    let mut out = String::new();
+    if matches!(t[i].raw,"+"|"-") {
+        out.push_str(t[i].raw);
+        i += 1;
+        if i == end || t[i].space || t[i].comment { return None; }
+    }
+    let mut integer = "";
+    if t[i].raw != "." {
+        let mut digits = t[i].raw;
+        if digits.starts_with('-') && out.is_empty() { out.push('-'); digits = &digits[1..]; }
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        integer = digits.trim_start_matches('0');
+        i += 1;
+        if i == end || t[i].raw != "." || t[i].space || t[i].comment { return None; }
+    }
+    i += 1;
+    if i == end || t[i].space || t[i].comment { return None; }
+    let raw = t[i].raw;
+    let mut j = 0;
+    while at(raw.as_bytes(),j).is_ascii_digit() { j += 1; }
+    if j == 0 || !raw[j..].bytes().all(|b| b.is_ascii_alphabetic()) { return None; }
+    out.push_str(integer);
+    let fraction = raw[..j].trim_end_matches('0');
+    if !fraction.is_empty() { out.push('.'); out.push_str(fraction); }
+    else if integer.is_empty() { out.push('0'); }
+    out.push_str(&raw[j..]);
+    Some((i+1,out))
+}
+
 pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, compact: bool) -> Option<(usize,String)> {
     let s = t[i].raw;
     let mut next = i+1;
     let value = match property {
+        "width"|"height"|"min-width"|"min-height"|"max-width"|"max-height"|
+        "block-size"|"inline-size"|"min-block-size"|"min-inline-size"|"max-block-size"|"max-inline-size"|
+        "opacity"|"fill-opacity"|"stroke-opacity"|"stop-opacity"|"flood-opacity"|"stroke-width"|
+        "font-size"|"text-indent"|"letter-spacing"|"word-spacing"|"line-height"|"border-width"|
+        "gap"|"column-gap"|"row-gap"|"flex-basis"|"flex-grow"|"flex-shrink" => return decimal(t,start,i,end),
         "box-shadow" if s.as_bytes()[0].is_ascii_digit() || matches!(s, "." | "+" | "-") || s.starts_with('-') => {
             return shadow(t,start,i,end);
         }
@@ -565,6 +1033,12 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
             let n = scalar(t,i,end)?;
             next = n.end;
             time(n)?
+        }
+        "top" | "right" | "bottom" | "left" if i == start => {
+            let n = scalar(t,i,end)?;
+            if n.end != end || n.unit == "%" { return None; }
+            next = end;
+            dimension(n,false,false)?
         }
         "margin" | "padding" | "inset" | "border-radius" | "border-top-left-radius" |
         "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius" => {

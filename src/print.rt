@@ -9,7 +9,7 @@ fn word_byte(c: u8) -> bool { c >= 128 || word(c) }
 fn space(left: &str, right: &str) -> bool {
     let x = left.as_bytes()[left.len() - 1];
     let y = right.as_bytes()[0];
-    (word_byte(x) && word_byte(y)) ||
+    (word_byte(x) && (word_byte(y) || y == b'@')) ||
         (x == b'/' && left.len() > 1 && word_byte(y)) ||
         (x == y && (x == b'+' || x == b'-')) ||
         (x == b'/' && (y == b'/' || y == b'*')) ||
@@ -20,6 +20,7 @@ fn space(left: &str, right: &str) -> bool {
 }
 
 fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
+    if left == "@" { return false; }
     if space(left, right) { return true; }
     if right == ";)" { return left == "(;"; }
     if left == ";" && matches!(right, ";" | ")") { return true; }
@@ -123,6 +124,9 @@ fn property(out: &mut String, name: &str, ascii: bool) {
 // needs no surrounding group. A whole expression statement has no outer
 // operator, but must not become a directive, block, or declaration.
 fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize) -> bool {
+    // Decorator syntax only permits an unparenthesized reference or
+    // call. Let the decorator parser decide when the group is optional.
+    if i > 0 && spelling(src,&tokens[i-1],pool) == "@" { return false; }
     let open = tokens[i];
     let end = open.paren_end;
     if end < i+3 || end >= tokens.len() || end-i > 256 || open.hidden ||
@@ -222,6 +226,68 @@ fn switch_layout(src: &str, tokens: &[Token], pool: &[String], i: usize, layout:
     if child { layout[end-1] |= SWITCH_POP; }
 }
 
+// MemberExpression and NewExpression have different precedence when the
+// argument list is absent. Plan punctuation before printing so mappings
+// and generated columns include each inserted pair.
+const OMIT_NEW: u8 = 1;
+const ADD_ARGS: u8 = 2;
+const CLOSE_CTOR: u8 = 4;
+
+fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut [u8]) {
+    let text=|i:usize| spelling(src,&t[i],pool);
+    for i in 0..t.len()-1 {
+        if t[i].hidden || !t[i].unary || text(i)!="new" { continue; }
+        let begin=i+1;
+        let mut end=t[i].right;
+        if end<=begin || end>=t.len() || end-begin>512 || t[begin].hidden { continue; }
+        // Type arguments may have been erased after the last member.
+        while end>begin && t[end-1].hidden { end-=1; }
+        if end<=begin {continue;}
+        // Consecutive new operators share a suffix chain. A call on the
+        // outer result must not be mistaken for missing constructor args.
+        if text(begin)=="new" && t[begin].unary {continue;}
+        let grouped=i>0 && text(i-1)=="(" && t[i-1].paren_end==end+1 && text(end)==")" &&
+            end+1<t.len() && matches!(text(end+1),"."|"["|"("|"?.") &&
+            t[end+1].left==i-1 && t[end+1].right>end+1 && !t[i-1].hidden && !t[end].hidden;
+        // Only a direct call on the operand consumes this 'new'. Calls
+        // inside parentheses or a computed property use another left edge.
+        let mut call=end;
+        for j in begin+1..end {
+            if !t[j].hidden && t[j].left==begin && text(j)=="(" && t[j].right>j && t[j].right<=end {
+                call=j;
+                break;
+            }
+        }
+        if grouped {
+            layout[i-1]|=OMIT_NEW;
+            layout[end]|=OMIT_NEW;
+        }
+        if call==end {
+            if !compact || grouped { layout[end-1]|=ADD_ARGS; }
+        } else if compact && !grouped && call+2==end && text(call+1)==")" &&
+            !t[call].multiline && !t[call+1].hidden {
+            layout[call]|=OMIT_NEW;
+            layout[call+1]|=OMIT_NEW;
+        }
+        if text(begin)!="(" || t[begin].paren_end!=call || call<begin+4 || text(call-1)!=")" {continue;}
+        let inner=begin+1;
+        if !compact && text(inner)=="new" && t[inner].unary && t[inner].right==call-1 {
+            layout[begin]|=OMIT_NEW;
+            layout[call-1]|=OMIT_NEW;
+            continue;
+        }
+        // A constructor selected from a call result can keep just the
+        // call in parentheses. Do not cross an optional chain.
+        let open=inner+1;
+        if text(open)!="(" || t[open].left!=inner || t[open].right<=open+1 {continue;}
+        let member=t[open].right;
+        if member>=call-1 || !matches!(text(member),"."|"[") || t[member].left!=inner ||
+            t[member].right!=call-1 || t[inner..call].iter().any(|v|v.hidden || v.replacement!=0) {continue;}
+        layout[member-1]|=CLOSE_CTOR;
+        layout[call-1]|=OMIT_NEW;
+    }
+}
+
 pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool, syntax: bool) -> String {
     let compact = flags & 2 != 0;
     let preserve = flags & 128 != 0 && !compact;
@@ -247,6 +313,12 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
     let mut bodies: Vec<usize> = Vec::new();
     let mut switches = Vec::new();
     let mut omitted = Vec::new();
+    let mut decorators = Vec::new();
+    let mut ctor = vec![0u8;tokens.len()];
+    if !preserve && src.contains("new") { constructors(src,tokens,pool,compact,&mut ctor); }
+    let mut export_at = 0;
+    let mut export_from = 0;
+    let mut export_end = 0;
     let mut previous = "";
     let mut last_number = String::new();
     let mut unary = false;
@@ -266,13 +338,35 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
         // Keep a grouped operand after a TS closing angle. It marks a
         // potential argument list at the boundary of a type argument scan.
         let keep_angle = flags & 1 != 0 && previous == ">";
-        let omit = if !preserve && !keep_angle && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index) {
+        // Both decorator placements are valid. Print the declaration
+        // prefix immediately before class, after the final decorator.
+        if !preserve && flags & 4 == 0 && !t.hidden && raw == "export" && index+2 < tokens.len() {
+            let mut at = index+1;
+            if spelling(src,&tokens[at],pool) == "default" && !tokens[at].hidden { at += 1; }
+            let first = at;
+            while at < tokens.len() && !tokens[at].hidden && spelling(src,&tokens[at],pool) == "@" &&
+                tokens[at].right > at { at = tokens[at].right; }
+            if at > first && at < tokens.len() && !tokens[at].hidden && spelling(src,&tokens[at],pool) == "class" {
+                export_from = index;
+                export_end = first;
+                export_at = at;
+            }
+        }
+        let omit = if index < export_end || ctor[index]&OMIT_NEW!=0 { true }
+        else if !preserve && !keep_angle && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index) {
             omitted.push(t.paren_end-1);
             true
         } else if omitted.last() == Some(&index) {
             omitted.pop();
             true
         } else { false };
+        // A decorator is an expression, not a statement. Retain its
+        // line break without adding a semicolon or breaking after @.
+        if decorators.last() == Some(&index) {
+            decorators.pop();
+            if t.newline { newline = true; }
+        }
+        if pretty && !t.hidden && raw == "@" && t.right > index { decorators.push(t.right); }
         if pretty && !t.hidden && raw == "switch" && t.statement_end > index {
             switch_layout(src,tokens,pool,index,&mut switches);
         }
@@ -343,6 +437,11 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
             } else if !previous.is_empty() && !t.tight && (if compact { space(previous, text) } else { t.pad || pretty_space(previous, text, unary) }) {
                 out.push(' ');
             }
+            if index == export_at && export_at != 0 {
+                if mapped { map.mark(original,tokens[export_from].original,&out); }
+                out.push_str("export ");
+                if export_end == export_from+2 { out.push_str("default "); }
+            }
             if pretty && t.pure { out.push_str("/* @__PURE__ */ "); }
             let first = text.as_bytes()[0];
             if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35)) {
@@ -391,6 +490,8 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
         } else if preserve && text.is_empty() {
             out.push_str(&src[end..]);
         }
+        if ctor[index]&CLOSE_CTOR!=0 { out.push(')'); previous=")"; }
+        if ctor[index]&ADD_ARGS!=0 { out.push_str("()"); previous=")"; }
         if t.default_end { out.push_str("}).default"); }
         if (t.semi && (!preserve || flags & 20 != 0)) || (pretty && t.finish && !t.block && text != ";") {
             out.push(';');

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
+import {failureGroups} from './compat-groups.mjs'
 
 const report = JSON.parse(readFileSync('.tools/upstream.json','utf8'))
 assert.equal(report.selection,'all')
@@ -14,6 +15,15 @@ for (const [group,counts] of Object.entries(groups)) {
   console.log('| ' + group + ' | ' + counts.passed + ' | ' + counts.failed + ' |')
 }
 console.log('| **Executed** | **' + passed.length + '** | **' + failed.length + '** |')
+if (failed.length) {
+  console.log('\n### Failures by area\n')
+  console.log('| Area | Failed checks | Largest Go test groups |')
+  console.log('| --- | ---: | --- |')
+  for(const {area,count,tests} of failureGroups(failed)) {
+    const largest=tests.slice(0,3).map(([name,n])=>name+' ('+n+')').join(', ')
+    console.log('| '+area+' | '+count+' | '+largest+' |')
+  }
+}
 if (pending.length) {
   console.log('\nCoverage is incomplete. Unadapted Go functions, helpers and suite targets overlap and are excluded from both columns.')
 }

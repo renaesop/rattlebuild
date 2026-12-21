@@ -1,0 +1,387 @@
+// CSS Nesting 1 §§2–5. Keep the original component values for declarations
+// and opaque blocks. Only selectors and nested group rules are rewritten.
+use crate::css::{self, Token};
+use crate::css_text::decode;
+use crate::css_warn::Log;
+
+type ResultOf<T> = Result<T,&'static str>;
+const EXPANSION: &str = "CSS nesting is causing too much expansion";
+const LIMIT: usize = 0xff00;
+const INVALID: &str = "Invalid CSS nesting selector";
+
+fn append(out: &mut String, s: &str) -> ResultOf<()> {
+    if out.len()+s.len() > 1048576 { return Err(EXPANSION); }
+    out.push_str(s);
+    Ok(())
+}
+
+fn combinator(s: &str) -> bool { matches!(s, ">"|"+"|"~") }
+
+// The last compound can be joined to a child's simple selectors. Keep
+// offsets for its type and subclass parts to avoid re-tokenizing the
+// whole parent list for every occurrence of '&'.
+struct Selector {
+    text: String,
+    leading: usize,
+    tail: usize,
+    subclasses: usize,
+    pseudo: bool,
+}
+
+fn atom(text: String) -> Selector {
+    Selector { text,leading:0,tail:0,subclasses:0,pseudo:false }
+}
+
+struct Parents {
+    all: String,
+    eligible: Vec<Selector>,
+}
+
+// Each occurrence of '&' selects independently. On a target without
+// :is(), iterate the product in parent-major order without constructing
+// a tree of intermediate selector lists.
+struct Choices<'a> {
+    parents: &'a [Selector],
+    index: usize,
+    stride: usize,
+}
+
+impl<'a> Choices<'a> {
+    fn next(&mut self) -> ResultOf<&'a Selector> {
+        if self.parents.is_empty() || self.stride < self.parents.len() { return Err(INVALID); }
+        self.stride /= self.parents.len();
+        Ok(&self.parents[(self.index/self.stride) % self.parents.len()])
+    }
+}
+
+fn wrap(parents: &[Selector]) -> ResultOf<Selector> {
+    let mut list = String::from(":is(");
+    for (index,sel) in parents.iter().enumerate() {
+        if index != 0 { list.push(','); }
+        append(&mut list,&sel.text[sel.leading..])?;
+    }
+    list.push(')');
+    Ok(atom(list))
+}
+
+struct Context<'a,'b> {
+    src: &'a str,
+    t: &'b [Token<'a>],
+    use_is: bool,
+    warned: Vec<usize>,
+    log: Log,
+}
+
+fn raw<'a>(src: &'a str, t: &[Token], start: usize, end: usize) -> &'a str {
+    if start == end { return ""; }
+    &src[t[start].offset..t[end-1].offset+t[end-1].raw.len()]
+}
+
+pub fn type_end(t: &[Token], i: usize, end: usize) -> usize {
+    let mut j = i;
+    if t[j].raw == "*" || css::ident_token(t[j].raw) { j += 1; }
+    if j+1 < end && t[j].raw == "|" && (j == i || !t[j].space) && !t[j+1].space &&
+        (t[j+1].raw == "*" || css::ident_token(t[j+1].raw)) { j += 2; }
+    j
+}
+
+impl<'a,'b> Context<'a,'b> {
+    fn need_is(&mut self, i: usize) {
+        if !self.use_is && self.warned.len() < 128 && !self.warned.contains(&i) {
+            self.warned.push(i);
+            self.log.nesting(self.t[i]);
+        }
+    }
+
+    fn compound(&mut self, result: &mut Selector, start: usize, end: usize,
+                first: bool, choices: &mut Choices) -> ResultOf<()> {
+        let t = self.t;
+        let split = type_end(t,start,end);
+        let mut ty = raw(self.src,t,start,split);
+        let mut before = String::new();
+        let mut initial = first;
+        let mut i = split;
+        while i < end {
+            if t[i].raw == "&" {
+                // CSS does not concatenate the suffix in "&-name" as
+                // Sass does. Preserve the invalid selector for recovery.
+                if i+1 < end && type_end(t,i+1,end) != i+1 { return Err(INVALID); }
+                let p = choices.next()?;
+                if !initial && p.tail > p.leading {
+                    // ".outer .a { .b & {} }" matches a descendant of
+                    // .b which itself matches the entire ".outer .a".
+                    self.need_is(i);
+                    append(&mut before,":is(")?;
+                    append(&mut before,&p.text[p.leading..])?;
+                    before.push(')');
+                } else {
+                    if initial {
+                        append(&mut result.text,&p.text[..p.tail])?;
+                        result.leading = p.leading;
+                    }
+                    if p.subclasses > p.tail {
+                        if !ty.is_empty() {
+                            self.need_is(i);
+                            append(&mut before,":is(")?;
+                            append(&mut before,ty)?;
+                            before.push(')');
+                        }
+                        ty = &p.text[p.tail..p.subclasses];
+                    }
+                    append(&mut before,&p.text[p.subclasses..])?;
+                }
+                initial = false;
+            }
+            i = t[i].pair+1;
+        }
+        result.tail = result.text.len();
+        append(&mut result.text,ty)?;
+        result.subclasses = result.text.len();
+        append(&mut result.text,&before)?;
+
+        // Inside selector-list pseudo-classes only explicit '&' is
+        // substituted. In particular :has(> &) is relative to its anchor.
+        i = split;
+        while i < end {
+            let token = t[i];
+            let next = token.pair+1;
+            if token.raw == ":" && i+1 < end {
+                let name = t[i+1].raw;
+                if name == ":" || matches!(decode(name).to_ascii_lowercase().as_str(),
+                    "before"|"after"|"first-line"|"first-letter") { result.pseudo = true; }
+            }
+            if token.raw != "&" {
+                if token.comment && i != start { append(&mut result.text,"/**/")?; }
+                if token.raw == "(" && t[i+1..token.pair].iter().any(|x| x.raw == "&") {
+                    result.text.push('(');
+                    let mut a = i+1;
+                    while a < token.pair {
+                        let mut b = a;
+                        while b < token.pair && t[b].raw != "," { b = t[b].pair+1; }
+                        if a != i+1 { result.text.push(','); }
+                        let nested = self.complex(a,b,false,choices)?;
+                        append(&mut result.text,&nested.text)?;
+                        a = b+1;
+                    }
+                    result.text.push(')');
+                } else { append(&mut result.text,raw(self.src,t,i,next))?; }
+            }
+            i = next;
+        }
+        Ok(())
+    }
+
+    fn complex(&mut self, mut i: usize, end: usize, relative: bool, choices: &mut Choices) -> ResultOf<Selector> {
+        let t = self.t;
+        if i == end { return Err(INVALID); }
+        let mut result = atom(String::new());
+        if relative { append(&mut result.text,&choices.next()?.text)?; }
+        while i < end {
+            let mut first = result.text.is_empty();
+            if !first { result.text.push(' '); }
+            if combinator(t[i].raw) {
+                result.text.push_str(t[i].raw);
+                result.text.push(' ');
+                if first { result.leading = result.text.len(); }
+                first = false;
+                i += 1;
+                if i == end || combinator(t[i].raw) { return Err(INVALID); }
+            }
+            let mut stop = i;
+            while stop < end && (stop == i || (!t[stop].space && !combinator(t[stop].raw))) {
+                stop = t[stop].pair+1;
+            }
+            self.compound(&mut result,i,stop,first,choices)?;
+            i = stop;
+        }
+        Ok(result)
+    }
+
+    fn selectors(&mut self, mut start: usize, end: usize, parent: Option<&Parents>) -> ResultOf<Parents> {
+        let t = self.t;
+        let mut root = Vec::new();
+        if parent.is_none() { root.push(atom(String::from(":scope"))); }
+        let bases = if let Some(p) = parent { &p.eligible[..] } else { &root[..] };
+        // Distributing a parent list over a functional pseudo-class
+        // can invert the match. In particular :not(A or B) does not
+        // mean :not(A) or :not(B). Retain :is() and warn in this case.
+        let mut wrapped = Vec::new();
+        if bases.len() > 1 {
+            let mut i = start;
+            while i < end {
+                if t[i].raw == "(" {
+                    for j in i+1..t[i].pair {
+                        if t[j].raw == "&" {
+                            self.need_is(j);
+                            if wrapped.is_empty() { wrapped.push(wrap(bases)?); }
+                        }
+                    }
+                }
+                i = t[i].pair+1;
+            }
+        }
+        let bases = if wrapped.is_empty() { bases } else { &wrapped[..] };
+        let mut parts = Vec::new();
+        let mut total = 0;
+        let mut largest = 1;
+        while start < end {
+            let mut stop = start;
+            while stop < end && t[stop].raw != "," { stop = t[stop].pair+1; }
+            if stop == start || stop+1 == end { return Err(INVALID); }
+            let mut refs = 0;
+            for token in &t[start..stop] { if token.raw == "&" { refs += 1; } }
+            let relative = parent.is_some() && (refs == 0 || combinator(t[start].raw));
+            if relative { refs += 1; }
+            let mut variants = 1;
+            for _ in 0..refs {
+                if variants > LIMIT/bases.len() { return Err(EXPANSION); }
+                variants *= bases.len();
+            }
+            if variants > largest { largest = variants; }
+            total += variants;
+            if total > LIMIT { return Err(EXPANSION); }
+            parts.push((start,stop,relative,variants));
+            start = stop+1;
+        }
+        if parts.is_empty() { return Err(INVALID); }
+        if largest > LIMIT/parts.len() { return Err(EXPANSION); }
+        let mut all = String::new();
+        let mut eligible = Vec::new();
+        for index in 0..largest {
+            for &(a,b,relative,variants) in &parts {
+                if index >= variants { continue; }
+                let mut choices = Choices { parents:bases,index,stride:variants };
+                let sel = self.complex(a,b,relative,&mut choices)?;
+                if !all.is_empty() { all.push(','); }
+                append(&mut all,&sel.text)?;
+                // Selectors 4 §4.2 excludes pseudo-elements from :is().
+                // Inherited declarations still use the unfiltered list.
+                if !sel.pseudo { eligible.push(sel); }
+            }
+        }
+        if eligible.is_empty() { eligible.push(atom(String::from(":is()"))); }
+        else if self.use_is && eligible.len() > 1 {
+            let selector = wrap(&eligible)?;
+            eligible.clear();
+            eligible.push(selector);
+        }
+        Ok(Parents {all,eligible})
+    }
+
+    // Bound the additional output, not the size of the input's declaration
+    // values. A stylesheet can contain large inline images and font data.
+    fn write(&self, out: &mut String, s: &str) -> ResultOf<()> {
+        if out.len()+s.len() > self.src.len()+1048576 { return Err(EXPANSION); }
+        out.push_str(s);
+        Ok(())
+    }
+
+    fn declarations(&self, out: &mut String, a: usize, b: usize, parent: Option<&Parents>) -> ResultOf<()> {
+        if a == b { return Ok(()); }
+        if let Some(p) = parent { self.write(out,&p.all)?; out.push('{'); }
+        self.write(out,&self.src[self.t[a].offset..self.t[b].offset])?;
+        if parent.is_some() { out.push('}'); }
+        Ok(())
+    }
+
+    // CSS Cascade 5 §6.1 compares specificity before order of appearance.
+    // Coalesce declarations across direct leaf rules only when each one
+    // adds a class, ID or type to the same single parent. '&' alone,
+    // :where(), selector lists and nested group rules don't qualify.
+    fn coalesce(&self, out: &mut String, mut start: usize, end: usize, p: &Parents) -> ResultOf<bool> {
+        if p.eligible.len() != 1 || p.eligible[0].text != p.all { return Ok(false); }
+        let t = self.t;
+        let mut pending = start;
+        let mut ranges = Vec::new();
+        let mut moved = false;
+        while start < end {
+            let first = t[start].raw;
+            if first.starts_with('@') || first.starts_with("/*") || css::custom_property(first) { return Ok(false); }
+            let mut i = start;
+            while i < end && !matches!(t[i].raw,"{"|";") { i = t[i].pair+1; }
+            if i == end || t[i].raw != "{" {
+                if !ranges.is_empty() { moved = true; }
+                start = i+1;
+                continue;
+            }
+            let mut j = start;
+            if t[j].raw == "&" { j += 1; }
+            if j < i && combinator(t[j].raw) { j += 1; }
+            if j >= i { return Ok(false); }
+            let class = j+2 == i && t[j].raw == "." && !t[j+1].space && css::ident_token(t[j+1].raw);
+            let other = j+1 == i && (t[j].raw.starts_with('#') || css::ident_token(t[j].raw));
+            if !(class || other) || t[i+1..t[i].pair].iter().any(|x| x.raw == "{" || x.raw.starts_with('@')) {
+                return Ok(false);
+            }
+            ranges.push((pending,start));
+            start = t[i].pair+1;
+            pending = start;
+        }
+        if !moved { return Ok(false); }
+        ranges.push((pending,end));
+        self.write(out,&p.all)?;
+        out.push('{');
+        for (a,b) in ranges { self.write(out,&self.src[t[a].offset..t[b].offset])?; }
+        out.push('}');
+        Ok(true)
+    }
+
+    fn rules(&mut self, out: &mut String, mut start: usize, end: usize, parent: Option<&Parents>) -> ResultOf<()> {
+        let t = self.t;
+        let grouped = if let Some(p) = parent { self.coalesce(out,start,end,p)? } else { false };
+        let mut pending = start;
+        while start < end {
+            let first = t[start].raw;
+            if first == ";" || first.starts_with("/*") { start += 1; continue; }
+            let custom = start+1 < end && t[start+1].raw == ":" && css::custom_property(first);
+            let mut i = start;
+            while i < end && t[i].raw != ";" && (custom || t[i].raw != "{") { i = t[i].pair+1; }
+            if i == end || t[i].raw != "{" { start = i+1; continue; }
+            // Flush each run at its original position. Moving a declaration
+            // across a nested rule can change which declaration wins.
+            if !grouped { self.declarations(out,pending,start,parent)?; }
+            let close = t[i].pair;
+            if first.starts_with('@') {
+                let name = decode(first).to_ascii_lowercase();
+                if matches!(name.as_str(),"@media"|"@supports"|"@layer"|"@container"|"@starting-style"|"@scope") {
+                    let mark = out.len();
+                    self.write(out,raw(self.src,t,start,i))?;
+                    out.push('{');
+                    let inner = out.len();
+                    self.rules(out,i+1,close,parent)?;
+                    if inner == out.len() && parent.is_some() {
+                        if name == "@layer" && i > start+1 { out.pop(); out.push(';'); }
+                        else { out.truncate(mark); }
+                    } else { out.push('}'); }
+                } else {
+                    // Keyframes, descriptors and unknown at-rules have
+                    // their own grammars and are not selector lists.
+                    self.write(out,raw(self.src,t,start,close+1))?;
+                }
+            } else {
+                let names = self.selectors(start,i,parent)?;
+                self.rules(out,i+1,close,Some(&names))?;
+            }
+            start = close+1;
+            pending = start;
+        }
+        if grouped { Ok(()) } else { self.declarations(out,pending,end,parent) }
+    }
+}
+
+pub fn lower(src: &str, use_is: bool) -> ResultOf<String> {
+    let mut log = Log::new();
+    let t = css::scan(src,&mut log)?;
+    if log.count != 0 || (t.len() > 1 && css::synthetic(&t,t.len()-2)) { return Ok(String::from(src)); }
+    let mut ctx = Context { src,t:&t,use_is,warned:Vec::new(),log };
+    let mut out = String::new();
+    match ctx.rules(&mut out,0,t.len()-1,None) {
+        Err(INVALID) => return Ok(String::from(src)),
+        Err(err) => return Err(err),
+        Ok(()) => {}
+    }
+    if !ctx.log.records.is_empty() && !crate::write_all(2,ctx.log.records.as_bytes()) {
+        return Err("Could not write CSS diagnostics");
+    }
+    Ok(out)
+}

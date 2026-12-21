@@ -71,13 +71,17 @@ async function main(args) {
   const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
       opts[key] = minify[2] !== 'false'
     } else if (arg==='--bundle'||arg==='--bundle=true') bundle=true
     else if (arg==='--bundle=false') bundle=false
+    else if (arg==='--splitting'||arg==='--splitting=true') opts.splitting=true
+    else if (arg==='--splitting=false') opts.splitting=false
+    else if (arg.startsWith('--chunk-names=')) opts.chunkNames=arg.slice(14)
+    else if (arg.startsWith('--entry-names=')) opts.entryNames=arg.slice(14)
     else if (arg.startsWith('--outdir=')) outdir=resolve(arg.slice(9))
     else if (arg.startsWith('--platform=')) opts.platform=arg.slice(11)
     else if (arg.startsWith('--external:')) (opts.external??=[]).push(arg.slice(11))
@@ -175,7 +179,7 @@ async function main(args) {
   }
   if(opts.sourcemap===true && !outfile && !outdir) opts.sourcemap='inline'
   const result=await build({...opts,entryPoints,stdin,files,readFile,absWorkingDir:root,write:false,
-    bundle,format:format??(bundle?(opts.platform==='node'?'cjs':opts.platform==='neutral'?'esm':'iife'):undefined),
+    bundle,format:format??(opts.splitting?'esm':bundle?(opts.platform==='node'?'cjs':opts.platform==='neutral'?'esm':'iife'):undefined),
     globalName,outfile,outdir,metafile:true})
   if(!outfile && !outdir && result.outputFiles.length>1) throw new Error('Multiple outputs require --outfile or --outdir')
   const outputs=result.outputFiles.map(file=>{

@@ -74,11 +74,15 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,9615)
-  assert.equal(UnmappedCalls.length,1442)
+  assert.equal(Checks.length,11969)
+  assert.equal(UnmappedCalls.length,214)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
-  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target} of Checks) {
+  // Mirror ^compat.CSSFeature(0) from the pinned helpers, including inline-style.
+  const lowerAll=Object.fromEntries(('color-functions gradient-double-position gradient-interpolation gradient-midpoints ' +
+    'hwb hex-rgba inline-style inset-property is-pseudo-class media-range modern-rgb-hsl nesting rebecca-purple')
+    .split(' ').map(name=>[name,false]))
+  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target,CSS} of Checks) {
     const first = ID.startsWith('internal/js_lexer/')
     const diagnostic = Helper === 'expectLexerError' || Helper === 'expectLexerErrorString' || Helper.startsWith('expectParseError')
     const jsx = Helper.startsWith('expectPrintedJSX')
@@ -92,11 +96,15 @@ async function runGo() {
     const ascii = Helper.endsWith('ASCII')
     const parser = ID.startsWith('internal/css_parser/')
     const assign = Helper.startsWith('expectPrintedAssignSemantics')
-    const group = assign ? 'ts-assign' : Target ? loader + '-target' : mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
+    const decorators = Helper.endsWith('ExperimentalDecoratorTS')
+    const json = Helper.endsWith('JSON') || Helper === 'expectPrintedJSONWithWarning'
+    const group = json ? 'json-parser' : CSS ? 'css-lower' : decorators ? 'ts-decorators' : assign ? 'ts-assign' : Target ? loader + '-target' : mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
       : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? loader + '-ascii' : parser ? 'css-parser'
       : loader + (minify ? '-compact' : '-print')
     try {
       const options = ascii ? {loader,charset:'ascii',minifyWhitespace:minify} : {loader,minifyWhitespace:minify}
+      if (CSS) options.supported = CSS === 'all' ? lowerAll : {[CSS]:false}
+      if (decorators) options.tsconfigRaw = {compilerOptions:{experimentalDecorators:true}}
       if (assign) options.tsconfigRaw = {compilerOptions:{useDefineForClassFields:false}}
       if (Target) options.target = 'es' + Target
       if (mangle) options.minifySyntax = true
@@ -106,7 +114,7 @@ async function runGo() {
       if (effects) options.jsxSideEffects = true
       let result
       try {
-        result = first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
+        result = json ? await compiler.printJSON(Input) : first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
           : mangle && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
           : await compiler.transform(Input,options)
       } catch (error) {
@@ -133,7 +141,7 @@ async function runGo() {
           : result.kind === kind && result.value === Expected
         record(group,ID,matches && !log ? undefined : 'First token or diagnostic differs')
       } else if (diagnostic) record(group,ID,log === Expected ? undefined : 'Diagnostic log differs')
-      else if (parser && log !== Log) record(group,ID,'Diagnostic log differs')
+      else if ((parser || json) && log !== Log) record(group,ID,'Diagnostic log differs')
       else if (result.code !== Expected) record(group,ID,'Output differs')
       else record(group,ID)
     } catch (error) { record(group,ID,String(error)) }

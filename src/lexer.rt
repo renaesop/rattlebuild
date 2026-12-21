@@ -494,7 +494,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
                 return Err(crate::number::invalid(source,i));
             }
             i = end;
-        } else if b"{}[]().,;:?+-*/%~!&|^=<>".contains(&c) {
+        } else if b"{}[]().,;:?+-*/%~!&|^=<>@".contains(&c) {
             i += operator(bytes, i);
         } else {
             return Err("Unsupported character outside a string or comment");

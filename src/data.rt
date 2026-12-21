@@ -22,10 +22,16 @@ pub fn quote(value: &str, out: &mut String) {
     out.push('"');
 }
 
+// ECMA-404 has its own lexical grammar. Only valid, fully consumed JSON
+// literals may reach the JavaScript printer. The define option additionally
+// permits decimal BigInts and probes paths without emitting diagnostics.
 struct Json<'a> {
     src: &'a str,
     pos: usize,
     define: bool,
+    expression: bool,
+    log: crate::diagnostics::Log,
+    keys: Vec<(usize,String,usize,usize)>,
 }
 
 impl<'a> Json<'a> {
@@ -37,127 +43,289 @@ impl<'a> Json<'a> {
         true
     }
 
-    fn space(&mut self) {
-        while matches!(self.byte(), 9 | 10 | 13 | 32) { self.pos += 1; }
+    fn fail(&mut self,start:usize,size:usize,text:&str) -> Check {
+        if self.define {return Err("Invalid define value");}
+        self.log.add(true,start,size,text,None,"","");
+        Err("")
     }
 
-    fn string(&mut self, out: &mut String) -> Check {
-        let start = self.pos;
-        if !self.eat(b'"') { return Err("Expected JSON string"); }
+    // For diagnostics retain the whole unexpected token (e.g. 0x10,
+    // .123, or a bare key), even though it isn't a JSON token.
+    fn token_end(&self,start:usize)->usize {
+        let b=self.src.as_bytes();
+        let first=at(b,start);
+        if start==b.len() {return start;}
+        if first==b'#' && at(b,start+1)==b'!' {
+            let mut i=start+2;
+            while i<b.len() && !matches!(b[i],10|13) {i+=1;}
+            return i;
+        }
+        if matches!(first,34|39|96) {
+            let mut i=start+1;
+            while i<b.len() {
+                let c=b[i];
+                i+=1;
+                if c==first || matches!(c,10|13) {break;}
+                if c==92 && i<b.len() {i+=1;}
+            }
+            return i;
+        }
+        if first.is_ascii_digit() || (first==b'.' && at(b,start+1).is_ascii_digit()) {
+            let mut i=start+1;
+            while i<b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i],b'_'|b'.') ||
+                (matches!(b[i],b'+'|b'-') && matches!(b[i-1],b'e'|b'E'))) {i+=1;}
+            return i;
+        }
+        let end=crate::unicode::name_end(self.src,start);
+        if end!=start {return end;}
+        start+self.src[start..].chars().next().map_or(0,|c| c.len_utf8())
+    }
+
+    fn unexpected(&mut self,start:usize,expected:&str)->Check {
+        if self.define {return Err("Invalid define value");}
+        let end=self.token_end(start);
+        let mut text=String::new();
+        if expected.is_empty() {text.push_str("Unexpected ");}
+        else {
+            text.push_str("Expected ");
+            text.push_str(expected);
+            text.push_str(" in JSON but found ");
+        }
+        if end==start {text.push_str("end of file");}
+        else {quote(&self.src[start..end],&mut text);}
+        if expected.is_empty() {text.push_str(" in JSON");}
+        self.fail(start,end-start,&text)
+    }
+
+    fn syntax(&mut self)->Check {
+        let Some(c)=self.src[self.pos..].chars().next() else {return self.fail(self.pos,0,"Unexpected end of file");};
+        if c=='"' {return self.fail(self.pos,1,"Syntax error '\"'");}
+        let mut text=String::from("Syntax error \"");
+        if c<' ' {crate::js_string::escape(&mut text,c as u32,true);}
+        else if c as u32>=128 {
+            let n=c as u32;
+            let mut shift=0;
+            while n>>(shift+4)!=0 {shift+=4;}
+            text.push_str("\\u{");
+            loop {
+                text.push(b"0123456789abcdef"[((n>>shift)&15) as usize] as char);
+                if shift==0 {break;}
+                shift-=4;
+            }
+            text.push('}');
+        } else {text.push(c);}
+        text.push('"');
+        self.fail(self.pos,c.len_utf8(),&text)
+    }
+
+    fn space(&mut self)->Check {
+        while matches!(self.byte(),9|10|13|32) {self.pos+=1;}
+        if self.byte()==b'/' && matches!(at(self.src.as_bytes(),self.pos+1),b'/'|b'*') {
+            return self.fail(self.pos,2,"JSON does not support comments");
+        }
+        if self.byte()==b'\'' {
+            return self.fail(self.pos,self.token_end(self.pos)-self.pos,"JSON strings must use double quotes");
+        }
+        Ok(())
+    }
+
+    fn string(&mut self) -> Check {
+        if !self.eat(b'"') {return self.unexpected(self.pos,"string");}
         while !self.eat(b'"') {
-            if self.byte() < 32 { return Err("Invalid JSON string"); }
+            if self.pos==self.src.len() || matches!(self.byte(),10|13) {
+                return self.fail(self.pos,0,"Unterminated string literal");
+            }
+            if self.byte()<32 {return self.syntax();}
             if self.eat(b'\\') {
+                if self.pos==self.src.len() {return self.fail(self.pos,0,"Unterminated string literal");}
                 if self.eat(b'u') {
                     for _ in 0..4 {
-                        if !self.byte().is_ascii_hexdigit() { return Err("Invalid JSON Unicode escape"); }
-                        self.pos += 1;
+                        if !self.byte().is_ascii_hexdigit() {return self.syntax();}
+                        self.pos+=1;
                     }
                     continue;
                 }
-                if !b"\"\\/bfnrt".contains(&self.byte()) { return Err("Invalid JSON escape"); }
+                if !b"\"\\/bfnrt".contains(&self.byte()) {return self.syntax();}
             }
-            self.pos += 1;
+            self.pos+=1;
         }
-        out.push_str(&self.src[start..self.pos]);
         Ok(())
     }
 
-    fn digits(&mut self) -> Check {
-        if !self.byte().is_ascii_digit() { return Err("Expected JSON number"); }
-        while self.byte().is_ascii_digit() { self.pos += 1; }
+    fn digits(&mut self)->bool {
+        let start=self.pos;
+        while self.byte().is_ascii_digit() {self.pos+=1;}
+        self.pos!=start
+    }
+
+    fn number(&mut self,out:&mut String)->Check {
+        let neg=self.eat(b'-');
+        let start=self.pos;
+        if !self.byte().is_ascii_digit() {
+            if neg && self.byte()!=b'.' {return self.unexpected(start-1,"");}
+            return self.unexpected(start,"");
+        }
+        if !self.eat(b'0') {self.digits();}
+        if self.eat(b'n') {
+            if !self.define {return self.unexpected(start,if neg {"number"} else {""});}
+        } else {
+            if self.eat(b'.') && !self.digits() {return self.unexpected(start,"");}
+            if self.eat(b'e') || self.eat(b'E') {
+                if !self.eat(b'-') {self.eat(b'+');}
+                if !self.digits() {return self.syntax();}
+            }
+        }
+        if self.byte().is_ascii_alphanumeric() || matches!(self.byte(),b'_'|b'.') {
+            return self.unexpected(start,"");
+        }
+        // Keep the sign separate. In particular, -0 must survive even
+        // when its magnitude underflows or the fraction disappears.
+        if neg {out.push('-');}
+        let raw=&self.src[start..self.pos];
+        if self.expression {
+            if let Some(value)=crate::number::spelling(raw,true) {out.push_str(&value);return Ok(());}
+        }
+        out.push_str(raw);
         Ok(())
     }
 
-    fn value(&mut self, out: &mut String, depth: usize) -> Check {
-        if depth >= 96 { return Err("JSON nesting limit exceeded"); }
-        self.space();
-        let start = self.pos;
-        let byte = self.byte();
-        if byte == b'{' || byte == b'[' {
-            let object = byte == b'{';
-            let close = if object { b'}' } else { b']' };
+    fn property(&mut self,owner:usize,out:&mut String)->Check {
+        let start=self.pos;
+        self.string()?;
+        let raw=&self.src[start..self.pos];
+        if self.define {
+            let body=&raw[1..raw.len()-1];
+            if !body.is_empty() && body!="__proto__" && crate::unicode::name_end(body,0)==body.len() {
+                out.push_str(body);
+            } else {out.push('[');out.push_str(raw);out.push(']');}
+        } else {
+            // Canonical JS spelling compares by UTF-16 code unit, including
+            // unpaired surrogates. Escaped aliases of __proto__ must also
+            // use a computed key to bypass ObjectLiteral's prototype setter.
+            let mut key=String::new();
+            crate::js_string::literal(raw,true,false,false,&mut key);
+            let body=&key[1..key.len()-1];
+            if !self.expression || body=="__proto__" || key.as_bytes()[0]==96 {
+                out.push('[');out.push_str(&key);out.push(']');
+            } else if !body.is_empty() && crate::unicode::name_end(body,0)==body.len() {
+                out.push_str(body);
+            } else {out.push_str(&key);}
+            self.keys.push((owner,key,start,self.pos-start));
+        }
+        self.space()?;
+        if !self.eat(b':') {return self.unexpected(self.pos,"\":\"");}
+        out.push(':');
+        Ok(())
+    }
+
+    fn value(&mut self,out:&mut String,depth:usize)->Check {
+        self.space()?;
+        let start=self.pos;
+        if depth>=96 {return self.fail(start,0,"JSON nesting limit exceeded");}
+        let byte=self.byte();
+        if matches!(byte,b'{'|b'[') {
+            let object=byte==b'{';
+            let close=if object {b'}'} else {b']'};
+            let group=object && depth==0 && self.expression;
+            if group {out.push('(');}
             out.push(byte as char);
-            self.pos += 1;
-            self.space();
+            self.pos+=1;
+            self.space()?;
             if !self.eat(close) {
                 loop {
-                    if object {
-                        // Computed keys also preserve an escaped "__proto__".
-                        let start = self.pos;
-                        if self.define {
-                            self.string(&mut String::new())?;
-                            let raw = &self.src[start..self.pos];
-                            // Never turn a literal "__proto__" into a prototype setter.
-                            let simple = raw.len() > 2 && !raw.contains('\\') && raw != "\"__proto__\"" &&
-                                crate::unicode::name_end(&raw[1..raw.len()-1],0) == raw.len()-2;
-                            if simple { out.push_str(&raw[1..raw.len()-1]); }
-                            else { out.push('['); out.push_str(raw); out.push(']'); }
-                        } else {
-                            out.push('[');
-                            self.string(out)?;
-                            out.push(']');
-                        }
-                        self.space();
-                        if !self.eat(b':') { return Err("Expected colon after JSON key"); }
-                        out.push(':');
-                    }
-                    self.value(out, depth + 1)?;
-                    self.space();
-                    if self.eat(close) { break; }
-                    if !self.eat(b',') { return Err("Expected JSON comma or closing delimiter"); }
+                    if object {self.property(start,out)?;}
+                    self.value(out,depth+1)?;
+                    self.space()?;
+                    if self.eat(close) {break;}
+                    let comma=self.pos;
+                    if !self.eat(b',') {return self.unexpected(comma,"\",\"");}
+                    self.space()?;
+                    if self.byte()==close {return self.fail(comma,1,"JSON does not support trailing commas");}
                     out.push(',');
-                    self.space();
                 }
             }
             out.push(close as char);
-        } else if byte == b'"' {
-            self.string(out)?;
-        } else {
-            if matches!(byte, b't' | b'f' | b'n') {
-                let name = match byte { b't' => "true", b'f' => "false", _ => "null" };
-                if !self.src[start..].starts_with(name) { return Err("Invalid JSON literal"); }
-                self.pos += name.len();
-            } else {
-                self.eat(b'-');
-                if !self.eat(b'0') { self.digits()?; }
-                if self.define && self.eat(b'n') {
-                    out.push_str(&self.src[start..self.pos]);
-                    return Ok(());
-                }
-                if self.eat(b'.') { self.digits()?; }
-                if self.eat(b'e') || self.eat(b'E') {
-                    if !self.eat(b'-') { self.eat(b'+'); }
-                    self.digits()?;
-                }
-            }
-            out.push_str(&self.src[start..self.pos]);
-        }
+            if group {out.push(')');}
+        } else if byte==b'"' {
+            self.string()?;
+            let raw=&self.src[start..self.pos];
+            if self.define {out.push_str(raw);}
+            else {crate::js_string::literal(raw,true,false,false,out);}
+        } else if matches!(byte,b't'|b'f'|b'n') {
+            let end=crate::unicode::name_end(self.src,start);
+            let raw=&self.src[start..end];
+            if !matches!(raw,"true"|"false"|"null") {return self.unexpected(start,"");}
+            self.pos=end;
+            out.push_str(raw);
+        } else {self.number(out)?;}
         Ok(())
+    }
+
+    fn warnings(&mut self)->String {
+        // Sort within each object rather than scanning every previous key.
+        // Report in source order, retaining the first occurrence as the note.
+        self.keys.sort_unstable();
+        let mut duplicates=Vec::new();
+        let mut first=0;
+        for i in 1..self.keys.len() {
+            let a=&self.keys[first];
+            let b=&self.keys[i];
+            if a.0==b.0 && a.1==b.1 {duplicates.push((b.2,i,first));}
+            else {first=i;}
+        }
+        duplicates.sort_unstable();
+        let mut records=String::new();
+        for (_,i,first) in duplicates.iter().take(128) {
+            let a=&self.keys[*first];
+            let b=&self.keys[*i];
+            let mut name=String::new();
+            if let Some(value)=crate::fold::string_value(&a.1) {quote(&value,&mut name);}
+            else {name.push_str(&a.1);}
+            let mut message=String::from("Duplicate key ");
+            message.push_str(&name);
+            message.push_str(" in object literal");
+            let mut note=String::from("The original key ");
+            note.push_str(&name);
+            note.push_str(" is here:");
+            records.push('[');
+            records.push_str(&b.2.to_string());records.push(',');
+            records.push_str(&b.3.to_string());records.push(',');
+            quote(&message,&mut records);records.push(',');
+            records.push_str(&a.2.to_string());records.push(',');
+            records.push_str(&a.3.to_string());records.push(',');
+            quote(&note,&mut records);
+            records.push_str(",\"\",\"warning\",\"duplicate-object-key\"]\n");
+        }
+        records
     }
 }
 
-pub fn constant(src: &str) -> Result<String,&'static str> {
-    let mut parser = Json { src, pos:0, define:true };
-    let mut out = String::new();
-    parser.value(&mut out,0)?;
-    parser.space();
-    if parser.pos != src.len() { return Err("Invalid define value"); }
+fn parse(src:&str,define:bool,expression:bool)->Result<String,&'static str> {
+    let mut parser=Json{src,pos:0,define,expression,log:crate::diagnostics::Log::new(),keys:Vec::new()};
+    let mut out=String::new();
+    let mut result=parser.value(&mut out,0);
+    if result.is_ok() {result=parser.space();}
+    if result.is_ok() && parser.pos!=src.len() {result=parser.unexpected(parser.pos,"end of file");}
+    if !define {
+        let mut records=parser.warnings();
+        records.push_str(&parser.log.records);
+        if !records.is_empty() {crate::write_all(2,records.as_bytes());}
+    }
+    result?;
     Ok(out)
 }
+
+pub fn constant(src:&str)->Result<String,&'static str> {parse(src,true,false)}
+
+pub fn expression(src:&str)->Result<String,&'static str> {parse(src,false,true)}
 
 pub fn emit(src: &str, json: bool, bundle: bool, format: u32) -> Result<String, &'static str> {
     let mut out = String::from(if bundle { "E __rb_data default\n\nconst __rb_data=" }
         else if format == 1048576 { "module.exports=" }
         else if format == 2097152 { "(() => (" }
         else { "export default " });
-    if json {
-        let mut parser = Json { src, pos: 0, define:false };
-        parser.value(&mut out, 0)?;
-        parser.space();
-        if parser.pos != src.len() { return Err("Unexpected data after JSON value"); }
-    } else {
-        quote(src, &mut out);
-    }
+    if json {out.push_str(&parse(src,false,false)?);}
+    else {quote(src,&mut out);}
     if format == 2097152 { out.push_str("))()"); }
     out.push(';');
     Ok(out)

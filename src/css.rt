@@ -421,7 +421,7 @@ pub fn ident_token(s: &str) -> bool {
 // CSS Syntax 3 §9. Removing a comment must not produce a different
 // token, introduce a function, turn a number into a percentage or
 // accidentally start another comment.
-fn separator(left: &str, right: &str) -> bool {
+pub fn separator(left: &str, right: &str) -> bool {
     if left.is_empty() || right.is_empty() { return false; }
     let a = left.as_bytes();
     let b = right.as_bytes();
@@ -470,7 +470,7 @@ pub fn animation_property(lower: &str) -> Option<bool> {
     }
 }
 
-fn known_rule(s: &str) -> bool {
+pub fn known_rule(s: &str) -> bool {
     keyframes(s) || matches!(s, "@media" | "@layer" | "@page" | "@keyframes" | "@-webkit-keyframes" |
         "@supports" | "@scope" | "@font-face" | "@container" | "@starting-style" |
         "@property" | "@counter-style" | "@font-feature-values" | "@font-palette-values" |
@@ -487,6 +487,7 @@ struct Printer {
     compact: bool,
     syntax: bool,
     ascii: bool,
+    features: u32,
 }
 
 impl Printer {
@@ -567,6 +568,8 @@ impl Printer {
         let mut opaque = 0;
         let mut moved = end;
         let mut extra_parens = 0;
+        let mut selector_groups = Vec::new();
+        let mut of_start = end;
         while i < end {
             let t = tokens[i];
             let s = t.raw;
@@ -601,11 +604,13 @@ impl Printer {
             let after_import = rule == "@import" && i == begin + 2 &&
                 (url(tokens[i-1].raw) || string(tokens[i-1].raw));
             let in_selector = selector || (scope && nesting > 0);
-            let combines = (selector && nesting == 0) || (scope && nesting == 1);
+            let combines = (selector && nesting == 0) || (scope && nesting == 1) ||
+                selector_groups.last() == Some(&nesting);
             let mut space = t.space;
             let mut newline = false;
             if !exact {
                 if i == begin { space = false; }
+                else if i == of_start { space = !self.compact || ident_token(s); }
                 else if (prev == "@charset" && string(s)) || (prev == "@layer" && s == ",") { space = true; }
                 else if prev == "," && s != "," {
                     newline = !self.compact && (selector || wrap != 0) && nesting == 0 &&
@@ -631,8 +636,31 @@ impl Printer {
                 self.out.push_str("/**/");
             }
             if s == "(" && prev.eq_ignore_ascii_case("calc") && !t.space { self.log.calc(tokens, i); }
+            if in_selector && s == "(" && !t.space && !t.comment && i >= begin+2 &&
+                tokens[i-2].raw == ":" && !tokens[i-1].space && (i == begin+2 || tokens[i-3].raw != ":") {
+                if let Some((index,next)) = crate::css_rules::nth(tokens,i,self.syntax,&mut self.log) {
+                    self.out.push('(');
+                    self.out.push_str(&index);
+                    if next == t.pair {
+                        self.out.push(')');
+                        i = t.pair+1;
+                        prev = ")";
+                    } else {
+                        nesting += 1;
+                        selector_groups.push(nesting);
+                        i = next;
+                        of_start = i;
+                        prev = "of";
+                    }
+                    hex = false;
+                    continue;
+                }
+            }
             if selector && nesting == 0 {
-                if matches!(s, ")" | "]" | "}") && t.pair == i {
+                if prev == "&" && !t.space && (s == "*" || s == "|" || ident_token(s)) {
+                    let stop = crate::css_nesting::type_end(tokens,i,end);
+                    if stop > i { self.log.nesting_type(tokens,i,stop,i == begin+1); }
+                } else if matches!(s, ")" | "]" | "}") && t.pair == i {
                     self.log.found(t, "Unexpected ");
                 } else if t.comment && !t.space && ident_token(prev) && ident_token(s) {
                     self.log.found(t, "Unexpected ");
@@ -708,12 +736,19 @@ impl Printer {
             if i == opaque { opaque = 0; }
             if matches!(s, "(" | "[" | "{") {
                 nesting += 1;
+                if in_selector && s == "(" && i >= begin+2 && tokens[i-2].raw == ":" &&
+                    !t.space && !t.comment && matches!(prev,"has"|"is"|"where"|"not") {
+                    selector_groups.push(nesting);
+                }
                 if !exact && rule == "@supports" && s == "(" && i + 2 < end &&
                     custom_property(tokens[i+1].raw) && tokens[i+2].raw == ":" {
                     exact = true;
                     exact_end = t.pair;
                 }
-            } else if matches!(s, ")" | "]" | "}") && t.pair < i { nesting -= 1; }
+            } else if matches!(s, ")" | "]" | "}") && t.pair < i {
+                if selector_groups.last() == Some(&nesting) { selector_groups.pop(); }
+                nesting -= 1;
+            }
             if i == exact_end { exact = false; }
             prev = s;
             i += 1;
@@ -760,6 +795,48 @@ impl Printer {
         true
     }
 
+    fn gradient(&mut self, t: &[Token], start: usize, end: usize, depth: usize) -> bool {
+        if start+2 >= end || t[start+1].raw != "(" || t[start+1].space || t[start+1].comment ||
+            t[start+1].pair+1 != end || synthetic(t,end-1) { return false; }
+        let name = t[start].raw.to_ascii_lowercase();
+        if !matches!(name.as_str(),"linear-gradient"|"radial-gradient"|"conic-gradient"|
+            "repeating-linear-gradient"|"repeating-radial-gradient"|"repeating-conic-gradient") { return false; }
+        // A gradient using only legacy colors already interpolates in
+        // sRGB. Keep an explicit method when a stop uses a newer space
+        // or is unresolved, since the implicit color space can differ.
+        let srgb = self.features&32 != 0 && start+4 < end &&
+            t[start+2].raw.eq_ignore_ascii_case("in") && t[start+3].raw.eq_ignore_ascii_case("srgb") &&
+            t[start+4].raw == ",";
+        let first = if srgb { start+5 } else { start+2 };
+        let items = match crate::css_min::gradient(t,first,end-1,self.syntax,self.features&16 == 0,srgb) {
+            Some(items) => items, None => return false,
+        };
+        if srgb && items.iter().any(|v| !v.color || v.color_end != v.start+1 ||
+                crate::css_min::color_text(t[v.start].raw,true).is_none()) { return false; }
+        let wrap = !self.compact && items.len() > 2;
+        if wrap { self.newline(); self.indent(depth+1); }
+        else if !self.compact { self.out.push(' '); }
+        self.out.push_str(t[start].raw);
+        self.out.push('(');
+        for (j,item) in items.iter().enumerate() {
+            if j != 0 { self.out.push(','); }
+            if wrap { self.newline(); self.indent(depth+2); }
+            else if !self.compact && j != 0 { self.out.push(' '); }
+            if srgb {
+                if let Some(color) = crate::css_min::color_text(t[item.start].raw,!self.syntax) {
+                    self.out.push_str(&color);
+                }
+            } else { self.values(t,item.start,item.color_end,false,if item.color { "color" } else { "" },false,0); }
+            for k in 0..item.count {
+                let (a,b) = item.positions[k];
+                self.out.push(' ');
+                self.values(t,a,b,false,"background",false,0);
+            }
+        }
+        self.out.push(')');
+        true
+    }
+
     fn declaration(&mut self, tokens: &[Token], begin: usize, end: usize, depth: usize) {
         let custom = custom_property(tokens[begin].raw);
         if !ident_token(tokens[begin].raw) || begin + 1 >= end || tokens[begin+1].raw != ":" {
@@ -775,6 +852,12 @@ impl Printer {
         let important = end >= start + 2 && tokens[end-2].raw == "!" &&
             tokens[end-1].raw.eq_ignore_ascii_case("important");
         let stop = if important { end - 2 } else { end };
+        if !custom && matches!(tokens[begin].raw.to_ascii_lowercase().as_str(),"background"|"background-image"|
+            "mask"|"mask-image"|"border-image"|"border-image-source"|"list-style-image") &&
+            self.gradient(tokens,start,stop,depth) {
+            if important { self.out.push_str(if self.compact { "!important" } else { " !important" }); }
+            return;
+        }
         if !self.compact && tokens[begin].raw.eq_ignore_ascii_case("transform") && self.matrix(tokens,start,stop,depth) {
             if important { self.out.push_str(" !important"); }
             return;
@@ -943,10 +1026,31 @@ impl Printer {
     }
 }
 
+pub fn lower(src: &str, use_is: bool) -> ResultOf<String> {
+    crate::css_nesting::lower(src,use_is)
+}
+
+pub fn emit_for_target(src: &str, flags: u8, features: u32) -> ResultOf<String> {
+    let code = if features & 1 != 0 {
+        let lowered = lower(src,features & 2 == 0)?;
+        print(&lowered,flags,features)?
+    } else { print(src,flags,features)? };
+    // The syntax minifier can introduce a new #RGBA token, so lower
+    // colors after both selector expansion and value simplification.
+    if features & (4|8|128|512|1024|2048|4096) != 0 {
+        return crate::css_min::lower_values(&code,flags,features);
+    }
+    Ok(code)
+}
+
 pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
+    print(src,flags,0)
+}
+
+fn print(src: &str, flags: u8, features: u32) -> ResultOf<String> {
     let mut log = Log::new();
     let tokens = scan(src, &mut log)?;
-    let mut p = Printer { out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0 };
+    let mut p = Printer { out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0, features };
     p.rules(&tokens, 0, tokens.len()-1, 0, true, false);
     let mut end = tokens.len()-1;
     while end > 0 && synthetic(&tokens,end-1) { end -= 1; }
@@ -964,7 +1068,7 @@ pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
     // be recovered unambiguously. Other warnings disable rule rewriting.
     if p.syntax && p.log.count == p.log.recovered_layers && p.log.count < 128 && end == tokens.len()-1 {
         if let Some(reduced) = crate::css_rules::reduce(&tokens) {
-            let mut next = Printer { out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii };
+            let mut next = Printer { out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii,features };
             next.rules(&reduced,0,reduced.len()-1,0,true,false);
             if next.log.count == 0 { p.out = next.out; }
         }

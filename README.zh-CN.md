@@ -75,6 +75,26 @@ console.log(outputFiles.map(file => file.path))
 
 `local-css` 和 `global-css` 分别指定默认作用域。文件名以 `.module.css` 结尾时自动采用局部作用域。支持在一个文件中组合类名和引用全局类名。局部 `@keyframes` 的名称会与 `animation-name` 和 `animation` 中的引用一起改写。`var()` 和 `env()` 内的名称保持原样。跨文件组合和局部容器名仍待实现。
 
+## 拆分 ES 模块
+
+```js
+import { build } from './index.mjs'
+
+const result = await build({
+  files: {
+    'main.js': 'export const load = () => import("./lazy")',
+    'lazy.ts': 'export const answer: number = 42',
+  },
+  entryPoints: ['main.js'],
+  bundle: true, format: 'esm', splitting: true,
+  outdir: 'dist', chunkNames: 'chunks/[name]-[hash]',
+  write: false, metafile: true,
+})
+console.log(result.outputFiles.map(file => file.path))
+```
+
+调用 `load()` 时才加载独立的 `lazy` 文件。部署时请保持文件间的相对路径。多个入口共享依赖时，Rattle 会根据静态导入关系划分共享文件，同一模块只初始化一次。可用 `entryNames`、`chunkNames` 和 `publicPath` 设置输出名称和访问地址。命令行可用 `--bundle --format=esm --splitting --outdir=dist`。
+
 ## 构建时替换常量
 
 在示例页选择 **Build constants**，切换 **Simplify syntax** 查看调试分支是否被移除。下面的代码导出字符串 `production`，函数的同名参数 `DEBUG` 保持不变。
@@ -102,12 +122,14 @@ console.log(code)
 - `tsconfigRaw` 接收对象或含注释、末尾逗号的 JSON 字符串。支持 `useDefineForClassFields`、`alwaysStrict`、`strict`、`importsNotUsedAsValues`、`preserveValueImports`、`verbatimModuleSyntax` 和 JSX 工厂与运行时设置。TS 配置中早于 ES2022 的目标默认使用字段赋值语义。JS 语法降级由独立的 `target` 控制。内联配置不读取文件，也不加载 `extends`。
 - 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **TSX component**，可切换经典转换、自动运行时和保留 JSX 三种模式。经典模式支持 `jsxFactory` 和 `jsxFragment`。设置 `jsx: "preserve"` 可保留 JSX 并擦除类型。设置 `jsx: "automatic"` 可自动导入运行时，`jsxDev` 附加源码位置，`jsxImportSource` 指定来源。设置 `jsxSideEffects: true` 可关闭纯函数标记。Rattlebuild 扩展选项 `jsxRuntimeImports: false` 由调用者提供辅助函数。虚拟打包只解析相对路径，打包自动运行时需提供对应的相对路径和模块。
 - 在示例页选择 **Target ES2015**，可切换输出版本。`target: 'es2015'` 会降级部分公有和私有类成员、静态块、异步函数与生成器、可选链、空值合并、逻辑赋值、幂运算、对象展开、部分剩余属性和可选的 catch 绑定。`supported: { 'optional-chain': false }` 可单独请求降级可选链。部分类特性共用降级步骤。
-- 目标版本设置仅覆盖部分 JavaScript 语法。ES5、装饰器、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。转换后的大整数仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。
+- 在 **Field decorator** 示例中，切换到 ESNext 会保留装饰器，切换到 ES2022 会生成公开字段的初始化代码。旧版 TypeScript 装饰器可用 `tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }` 启用。
+- 目标版本设置仅覆盖部分 JavaScript 语法。ES5、私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。转换后的大整数仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。
 - 支持在现代运行时保留 `using` 和 `await using` 的资源释放语义。暂不向旧版 JavaScript 降级，打包时仍不支持顶层异步模块。
 - JS 和 TS 转换可用 `charset: "ascii"` 转义标识符和字符串。带标签模板的原始文本中可能保留 `</script>`，在 HTML 中请使用独立脚本文件。
+- 在 **CSS nesting** 示例中切换 Chrome 55、100 和 120，可比较嵌套选择器、带透明度的十六进制颜色、媒体查询和 `inset` 的输出。设置 `supported: { nesting: false }` 可以单独降级嵌套规则。部分渐变和广色域转换尚未实现，缺少 `:is()` 的浏览器在展开选择器列表时可能改变优先级。
 - CSS 支持 `@scope`、嵌套规则、关键帧、自定义属性、媒体查询、数学表达式和 URL。语法压缩会化简部分 `calc()`，保留依赖变量、取值范围或单位换算的表达式。使用 `charset: "ascii"` 转义非 ASCII 字符，使用 `preserveFormatting: true` 保留原文。文件结束时遇到未闭合的块或函数会保留内容并警告，未闭合的注释会抛出语法错误，可从 `partialCode` 查看已恢复的 CSS。部分括号不匹配仍会中断转换。
 - `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，部分导入及 ESM 打包导出仍是初始值快照。
-- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。CSS 和 JSX 打包映射、拆包和开发服务器仍待实现。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
+- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。CSS 和 JSX 打包映射和开发服务器仍待实现。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
 - 文件构建支持常见的 `package.json` 导入映射、条件导出、通配符子路径、浏览器替换和主入口字段。可配置 `alias`、`mainFields`、`conditions`、`platform`、`packages`、`nodePaths` 和 `external`。只传入普通虚拟文件时默认使用原有相对路径解析器，加上 `plugins: []` 可以使用文件构建的解析器。支持字面量 `module.require`、CommonJS 命名空间 getter、再导出和缓存。Node.js 完整解析规则和 ESM 循环初始化仍待补齐。
 - `transform` 的 `banner` 和 `footer` 使用字符串，`build` 使用以 `js` 或 `css` 为键的对象。二进制输入支持 `binary`、`dataurl` 和 `base64`。文件加载器默认按内容生成文件名，可用 `assetNames` 配置 `[name]`、`[hash]`、`[ext]`，用 `publicPath` 设置资源 URL 前缀。
 - 单文件转换支持 `format: 'cjs'` 和 `format: 'iife'`，外部静态依赖使用运行时 `require`。IIFE 的 `globalName` 可使用标识符及字面属性路径。支持 `keepNames` 保留部分函数与类的推断名称。格式转换暂时不保留源码位置。
@@ -131,10 +153,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.9 的 Wasm 为 823,136 字节，gzip 后为 321,677 字节。加上单独压缩的 JavaScript 接口共 360,133 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.10 的 Wasm 为 996,491 字节，gzip 后为 384,267 字节。加上单独压缩的 JavaScript 接口共 425,951 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev9-linux-test-run)中 9,890 项通过，2,578 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对，报告缺失的用例和新增回归。在两者清零前，严格检查保持失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev10-linux-test-run)中 12,016 项通过，2,806 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对，报告缺失的用例和新增回归。在两者清零前，严格检查保持失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

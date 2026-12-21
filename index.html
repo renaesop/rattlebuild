@@ -55,14 +55,17 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 </header>
 <div class="intro">
   <div><h1>Try the compiler.</h1><p>Edit JS, TS, TSX or CSS and see the output as you type.</p></div>
-  <div class="stamp">WASM + JS · GZIP<b>360 KB</b>v0.3.0-dev.9</div>
+  <div class="stamp">WASM + JS · GZIP<b>426 KB</b>v0.3.0-dev.10</div>
 </div>
 <div class="row">
   <label>Example
-    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option><option>Target ES2015</option><option>Enum and namespace</option><option>Virtual plugin</option><option>CSS Modules</option><option>Build constants</option></select>
+    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option><option>Target ES2015</option><option>Enum and namespace</option><option>Virtual plugin</option><option>CSS Modules</option><option>Build constants</option><option>CSS nesting</option><option>Field decorator</option></select>
   </label>
   <label id="target-mode">Target
     <select id="target"><option value="esnext">ESNext</option><option value="es2022">ES2022</option><option value="es2020">ES2020</option><option value="es2019">ES2019</option><option value="es2017">ES2017</option><option value="es2015">ES2015</option></select>
+  </label>
+  <label id="browser-mode" hidden>Browser
+    <select id="browser"><option value="">Latest</option><option value="chrome120">Chrome 120</option><option value="chrome100">Chrome 100</option><option value="chrome55">Chrome 55</option><option value="safari17.2">Safari 17.2</option><option value="safari16">Safari 16</option></select>
   </label>
   <label id="jsx-mode" hidden>JSX
     <select id="jsx"><option value="transform">Classic</option><option value="automatic">Automatic</option><option value="preserve">Preserve</option></select>
@@ -87,6 +90,8 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 <aside>
   <p id="dependency" hidden>The second file, <code>math.ts</code>, exports <code>twice(n: number) { return n * 2 }</code>.</p>
   <p id="define-note" hidden>The build sets <code>DEBUG</code> to <code>false</code> and <code>process.env.NODE_ENV</code> to <code>"production"</code>. Toggle <b>Simplify syntax</b> to see the dead branch disappear. The parameter named <code>DEBUG</code> stays local.</p>
+  <p id="nesting-note" hidden>Compare Chrome 55, 100 and 120 to see how nesting, transparent colors, media queries and <code>inset</code> change.</p>
+  <p id="decorator-note" hidden>The field initializer doubles 21. Compare the generated initialization code at ES2022 with the original decorator at ESNext.</p>
   <p id="module-note" hidden>Local selectors and animation names get a prefix from <code>card.module.css</code>. The <code>:global(.theme)</code> selector stays unchanged. In a bundle, importing the class map gives <code>styles.title</code> the value <code>card_title</code>.</p>
   <p id="plugin-note" hidden>The <code>settings</code> plugin resolves <code>virtual:settings</code> and loads a TypeScript module that exports <code>factor = 2</code>. No files or network requests are needed.</p>
   <p>Supports a <a href="https://github.com/renaesop/rattlebuild#scope">subset of esbuild features</a>. Choose <b>Target ES2015</b> and switch to <b>ESNext</b> to compare how the compiler handles private fields, async methods and optional chains. The compiler is experimental.</p>
@@ -109,6 +114,8 @@ const samples = [
   ['main.ts', 'import { factor } from "virtual:settings";\n\nexport const answer: number = 21 * factor;'],
   ['card.module.css', ':global(.theme) .title {\n  color: #ff0000;\n  margin: 8px 8px 8px 8px;\n  animation: 1s ease fade;\n}\n\n@keyframes fade {\n  from { opacity: 0 }\n  to { opacity: 1 }\n}\n\n.card:hover .icon {\n  transform: scale(1.1);\n}'],
   ['build.ts', 'if (DEBUG) console.log("debug mode");\n\nexport const mode = process.env.NODE_ENV;\n\nexport function local(DEBUG: boolean) {\n  return DEBUG;\n}'],
+  ['nested.css', '.card {\n  color: #1f7c;\n\n  & > .label {\n    color: rebeccapurple;\n  }\n\n  @media (width >= 36rem) {\n    inset: 8px 12px;\n  }\n}'],
+  ['field.ts', 'function twice() {\n  return function (value: number) {\n    return value * 2;\n  };\n}\n\nclass Score {\n  @twice points: number = 21;\n}\n\nexport const answer = new Score().points;', 'es2022'],
 ]
 const settingsPlugin = {
   name: 'settings',
@@ -132,7 +139,11 @@ async function update() {
   const jsx = file.endsWith('tsx') ? el('jsx').value : undefined
   el('jsx-mode').hidden = !jsx
   el('target-mode').hidden = file.endsWith('.json') || file.endsWith('.css') || jsx === 'preserve'
-  const target = el('target-mode').hidden ? undefined : el('target').value
+  el('browser-mode').hidden = !file.endsWith('.css')
+  el('nesting-note').hidden = file !== 'nested.css'
+  el('decorator-note').hidden = file !== 'field.ts'
+  const target = file.endsWith('.css') ? el('browser').value || undefined
+    : el('target-mode').hidden ? undefined : el('target').value
   el('syntax-mode').hidden = file.endsWith('.json')
   el('before').textContent = bytes(code)
   el('filename').textContent = file
@@ -166,13 +177,14 @@ async function update() {
   }
 }
 function reset() {
-  const [,code,target='esnext'] = samples[menu.selectedIndex]
+  const [file,code,target='esnext'] = samples[menu.selectedIndex]
+  el('browser').value = file === 'nested.css' ? 'chrome55' : ''
   source.value = code
   el('target').value = target
   update()
 }
 menu.onchange = el('reset').onclick = reset
-el('target').onchange = el('jsx').onchange = el('syntax').onchange = el('compact').onchange = source.oninput = update
+el('target').onchange = el('browser').onchange = el('jsx').onchange = el('syntax').onchange = el('compact').onchange = source.oninput = update
 el('copy').onclick = async () => {
   const version = revision
   try {

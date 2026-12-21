@@ -2,6 +2,118 @@
 // remain valid in the input until the result is flattened and re-linked.
 use crate::css::{Token, custom_property, keyframes, plain_ident, string};
 
+// CSS Syntax 3 §6.1. The lexer keeps a dimension such as 2n-1 in one
+// token. In "2n - 1" the sign and offset are separate. Keep integers as
+// decimal strings so even a coefficient larger than u64 remains exact.
+fn unsigned(text: &str) -> Option<&str> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let n = text.trim_start_matches('0');
+    Some(if n.is_empty() { "0" } else { n })
+}
+
+fn formula(t: &[Token], mut i: usize, end: usize, syntax: bool, log: &mut crate::css_warn::Log)
+    -> Option<(String,usize)> {
+    let plus = t[i].raw == "+";
+    if plus {
+        i += 1;
+        if t[i].space {
+            let mut space = t[i-1];
+            space.offset += 1;
+            space.raw = " ";
+            log.warn(space,"Unexpected whitespace");
+            return None;
+        }
+    }
+    let token = t[i];
+    let text = crate::css_text::decode(token.raw).to_ascii_lowercase();
+    let negative = text.starts_with('-');
+    let word = if negative { &text[1..] } else { text.as_str() };
+    if !plus && matches!(text.as_str(),"odd"|"even") {
+        return Some((if syntax && text == "even" { String::from("2n") } else { text },i+1));
+    }
+    let mut out = String::new();
+    if negative { out.push('-'); }
+    if !(negative && plus) {
+        if let Some(n) = unsigned(word) {
+            if !token.raw.contains('\\') && !(plus && token.comment) {
+                out.push_str(n);
+                return Some((out,i+1));
+            }
+        }
+    }
+    let (a,tail) = match word.split_once('n') {
+        Some((a,tail)) if !(negative && plus) && (a.is_empty() ||
+            (unsigned(a).is_some() && token.raw.trim_start_matches('-').starts_with(a) && !(plus && token.comment))) &&
+            (tail.is_empty() || tail == "-" || (tail.starts_with('-') && unsigned(&tail[1..]).is_some())) =>
+            (unsigned(a).unwrap_or("1"),tail),
+        _ => { log.found(token,"Unexpected "); return None; }
+    };
+    i += 1;
+    let mut minus = tail.starts_with('-');
+    let mut b = None;
+    if tail.len() > 1 { b = unsigned(&tail[1..]); }
+    else if minus || (i < end && matches!(t[i].raw,"-"|"+")) {
+        if !minus {
+            minus = t[i].raw == "-";
+            i += 1;
+        }
+        b = unsigned(t[i].raw);
+        if b.is_none() { log.found(t[i],"Expected number but found "); return None; }
+        i += 1;
+    } else if i < end && t[i].raw.starts_with('-') {
+        minus = true;
+        b = unsigned(&t[i].raw[1..]);
+        if b.is_none() { log.found(t[i],"Unexpected "); return None; }
+        i += 1;
+    }
+    if syntax && a == "0" {
+        out.clear();
+        if minus { out.push('-'); }
+        out.push_str(b.unwrap_or("0"));
+    } else if syntax && !negative && a == "2" && !minus && b == Some("1") {
+        out.push_str("odd");
+    } else {
+        if a != "1" { out.push_str(a); }
+        out.push('n');
+        if let Some(n) = b {
+            if !syntax || n != "0" {
+                out.push(if minus { '-' } else { '+' });
+                out.push_str(n);
+            }
+        }
+    }
+    Some((out,i))
+}
+
+// Selectors 4 §§14.3–4. Only the child variants accept the optional
+// complex-real-selector-list. Its members cannot begin with combinators.
+pub fn nth(t: &[Token], open: usize, syntax: bool, log: &mut crate::css_warn::Log) -> Option<(String,usize)> {
+    let name = crate::css_text::decode(t[open-1].raw).to_ascii_lowercase();
+    let child = matches!(name.as_str(),"nth-child"|"nth-last-child");
+    if !child && !matches!(name.as_str(),"nth-of-type"|"nth-last-of-type") { return None; }
+    let end = t[open].pair;
+    if crate::css::synthetic(t,end) { return None; }
+    let (mut index,i) = formula(t,open+1,end,syntax,log)?;
+    if i == end { return Some((index,end)); }
+    if !child || !crate::css_text::decode(t[i].raw).eq_ignore_ascii_case("of") {
+        log.unbalanced(t[i],t[open]);
+        return None;
+    }
+    let mut j = i+1;
+    let mut leading = true;
+    while j < end {
+        if leading && matches!(t[j].raw,","|"+"|"~"|">") {
+            log.found(t[j],"Unexpected ");
+            return None;
+        }
+        leading = t[j].raw == ",";
+        j = t[j].pair+1;
+    }
+    if leading { log.found(t[end],"Unexpected "); return None; }
+    index.push_str(" of");
+    Some((index,i+1))
+}
+
 fn part<'a>(s: &[Token<'a>]) -> Vec<Token<'a>> {
     let mut v = Vec::new();
     v.extend_from_slice(s);
@@ -281,6 +393,73 @@ fn layer(head: &[Token]) -> bool {
 struct Condition<'a> {
     op: &'static str,
     text: Vec<Token<'a>>,
+}
+
+// Media Queries 5 §§2.4.3–4. Strict bounds must be negated inclusive
+// bounds. Adding or subtracting a pixel fails at fractional viewport sizes.
+fn bound(source: &str, t: &[Token], name: &str, op: &str, reverse: bool,
+         start: usize, end: usize, compact: bool, group: bool, invert: bool) -> Option<String> {
+    let n = crate::css_min::scalar(t,start,end)?;
+    if n.end != end { return None; }
+    let unit = n.unit.to_ascii_lowercase();
+    let valid = match name {
+        "width"|"height"|"device-width"|"device-height" =>
+            crate::css_min::length(&unit) || (unit.is_empty() && n.number == "0"),
+        "resolution" => matches!(unit.as_str(),"dpi"|"dpcm"|"dppx"),
+        "color"|"color-index"|"monochrome" => unit.is_empty() && !n.number.contains('.'),
+        _ => false,
+    };
+    if !valid { return None; }
+    let strict = !invert && matches!(op,"<"|">");
+    let mut out = String::new();
+    if strict {
+        if group { out.push('('); }
+        out.push_str("not ");
+    }
+    out.push('(');
+    let prefix = match op {
+        "<"|">=" => if reverse { "max-" } else { "min-" },
+        ">"|"<=" => if reverse { "min-" } else { "max-" },
+        "=" => "",
+        _ => return None,
+    };
+    out.push_str(prefix);
+    out.push_str(name);
+    out.push_str(if compact { ":" } else { ": " });
+    out.push_str(&source[t[start].offset..t[end-1].offset+t[end-1].raw.len()]);
+    out.push(')');
+    if strict && group { out.push(')'); }
+    Some(out)
+}
+
+pub fn media_range(source: &str, t: &[Token], open: usize, compact: bool,
+                   single: bool, simplify_not: bool) -> Option<(String,bool)> {
+    let start = open+1;
+    let end = t[open].pair;
+    let mut first = start;
+    while first < end && !matches!(t[first].raw,"<"|"<="|"="|">"|">=") { first = t[first].pair+1; }
+    if first == start || first+1 >= end { return None; }
+    let cmp = t[first].raw;
+    if first == start+1 && crate::css::ident_token(t[start].raw) {
+        let name = t[start].raw.to_ascii_lowercase();
+        return Some((bound(source,t,&name,cmp,false,first+1,end,compact,!single,false)?,false));
+    }
+    let name = t[first+1].raw.to_ascii_lowercase();
+    if first+2 == end {
+        return Some((bound(source,t,&name,cmp,true,start,first,compact,!single,false)?,false));
+    }
+    let other = t[first+2].raw;
+    if cmp == "=" || !matches!(other,"<"|"<="|">"|">=") ||
+        cmp.as_bytes()[0] != other.as_bytes()[0] { return None; }
+    let invert = simplify_not && cmp.len() == 1 && other.len() == 1;
+    let mut text = String::new();
+    if !single && !invert { text.push('('); }
+    text.push_str(&bound(source,t,&name,cmp,true,start,first,compact,true,invert)?);
+    text.push_str(if invert { if compact { "or " } else { " or " } }
+        else if compact { "and " } else { " and " });
+    text.push_str(&bound(source,t,&name,other,false,first+3,end,compact,true,invert)?);
+    if !single && !invert { text.push(')'); }
+    Some((text,invert))
 }
 
 fn inverse<'a>(s: &[Token<'a>]) -> Option<Vec<Token<'a>>> {

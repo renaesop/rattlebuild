@@ -125,6 +125,12 @@ pub fn case_equal(a: &str, b: &str) -> Option<bool> {
     Value::read(a,0)?.equal(&Value::read(b,0)?,true)
 }
 
+// No ambient names are constants here. In particular a local binding
+// named undefined may be uninitialized at this point.
+pub fn literal_truth(raw: &str) -> Option<bool> {
+    Value::read(raw,0)?.truth()
+}
+
 impl Value {
     fn read(raw: &str, mask: u8) -> Option<Value> {
         let value = match raw {
@@ -606,19 +612,23 @@ impl Fold {
         let rhs = if right_template { None } else { self.atom(src, tokens, mid+1, end) };
         let next = if right_template || matches!(rhs,Some(Value::Text(_))) { mid+1 } else { 0 };
         let lhs = if left_template { None } else { self.atom(src,tokens,a,mid) };
-        if self.syntax && a == start {
-            if let (Some(Value::Num(x)),Some(Value::Num(y))) = (&lhs,&rhs) {
-                if let Some(result) = arithmetic("+",*x,*y) { self.number(tokens,start,end,result); }
-                return 0;
+        let empty = matches!(&lhs,Some(Value::Text(s)) if s.is_empty()) ||
+            matches!(&rhs,Some(Value::Text(s)) if s.is_empty());
+        if a == start {
+            if self.syntax {
+                if let (Some(Value::Num(x)),Some(Value::Num(y))) = (&lhs,&rhs) {
+                    if let Some(result) = arithmetic("+",*x,*y) { self.number(tokens,start,end,result); }
+                    return 0;
+                }
             }
             // A typeof expression always produces a string. Do not elide
             // an empty string next to an unknown operand (ToPrimitive).
-            if matches!(&rhs,Some(Value::Text(s)) if s.is_empty()) && tokens[a].fold_end == mid &&
+            if matches!(&rhs,Some(Value::Text(s)) if s.is_empty()) && tokens[a].right == mid &&
                 tokens[a].replacement == 0 && word(src,tokens[a]) == "typeof" {
                 for t in &mut tokens[mid..end] { t.hidden = true; }
                 return 0;
             }
-            if matches!(&lhs,Some(Value::Text(s)) if s.is_empty()) && tokens[mid+1].fold_end == end &&
+            if matches!(&lhs,Some(Value::Text(s)) if s.is_empty()) && tokens[mid+1].right == end &&
                 tokens[mid+1].replacement == 0 && word(src,tokens[mid+1]) == "typeof" {
                 for t in &mut tokens[start..=mid] { t.hidden = true; }
                 return 0;
@@ -633,10 +643,10 @@ impl Fold {
             while edge > a && tokens[edge].hidden { edge -= 1; }
         }
         let left = if left_template { template_value(self.spelling(src,tokens[edge])) }
-            else if let Some(v) = lhs { v.as_text(self.syntax) } else { None };
+            else if let Some(v) = lhs { v.as_text(self.syntax || empty) } else { None };
         let Some(mut text) = left else { return next; };
         let right = if right_template { template_value(self.spelling(src,tokens[mid+1])) }
-            else if let Some(v) = rhs { v.as_text(self.syntax) } else { None };
+            else if let Some(v) = rhs { v.as_text(self.syntax || empty) } else { None };
         let Some(suffix) = right else { return 0; };
         if text.len() + suffix.len() > 8192 { return 0; }
         text.push_str(&suffix);

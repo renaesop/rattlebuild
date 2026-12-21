@@ -10,6 +10,7 @@ mod jsx_runtime;
 mod entities;
 mod parser;
 mod requests;
+mod chunks;
 mod defines;
 mod type_warnings;
 mod lower;
@@ -19,6 +20,7 @@ mod lower_expr;
 mod lower_object;
 mod types;
 mod ts_runtime;
+mod decorators;
 mod print;
 mod number;
 mod fold;
@@ -26,6 +28,7 @@ mod shake;
 mod data;
 mod css;
 mod css_modules;
+mod css_nesting;
 mod css_rules;
 mod css_min;
 mod css_calc;
@@ -42,6 +45,8 @@ mod module_format;
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 126 { return chunks::partition(source); }
+    if flags == 127 { return data::expression(source); }
     if flags == 121 { return global_name::emit(source,features); }
     if flags == 124 || flags == 125 { return css_modules::emit(source,flags == 124); }
     if flags == 122 || flags == 123 { return css::requests(source,flags == 123); }
@@ -56,7 +61,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     // alwaysStrict applies to JS as well. TS field and import policies
     // only affect TS/TSX, including mixed-language module graphs.
     // The high bit selects structured import records for plugin graphs.
-    let ts_options = features & (67108864 | if flags & 1 != 0 { 62914560 } else { 33554432 });
+    let ts_options = features & (2147483648u32 | 67108864 | if flags & 1 != 0 {
+        62914560 | 536870912
+    } else { 33554432 });
+    // Reuse a parser-only bit for split import getters. The original
+    // input bit is also used internally to distinguish TSX from TS.
+    let live_imports = if features & 268435456 != 0 { 2 } else { 0 };
     let features = (features & 524287) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
     if flags == 58 { return lexer::first(source); }
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
@@ -64,7 +74,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         return match flags & 24 {
             0 => data::emit(source, true, bundle, format),
             8 => data::emit(source, false, bundle, format),
-            16 => css::emit(source, flags),
+            16 => css::emit_for_target(source, flags, features),
             24 => {
                 let mut out = String::new();
                 css_text::quote(source, false, flags & 1 != 0, &mut out);
@@ -167,11 +177,19 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         tokens = lexer::scan(js)?;
         js.as_str()
     } else { source };
+    let ts_options = if flags & 9 == 9 { ts_options | 268435456 } else { ts_options };
+    let decorated = if !jsx.preserve && source.contains('@') {
+        decorators::lower(source,&tokens,ts_options,flags & 1 != 0)?
+    } else { None };
+    let source = if let Some(ref js) = decorated {
+        if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering decorators"); }
+        tokens = lexer::scan(js)?;
+        js.as_str()
+    } else { source };
     let replaced;
     let source = if let Some(ref mut config) = definitions {
         if jsx.preserve { return Err("Cannot use define or drop with preserved JSX"); }
-        let options = if flags & 9 == 9 { ts_options | 268435456 } else { ts_options };
-        replaced=parser::substitutions(source,&mut tokens,flags & 1 != 0,options,config)?;
+        replaced=parser::substitutions(source,&mut tokens,flags & 1 != 0,ts_options,config)?;
         let mut after=lexer::scan(&replaced)?;
         config.positions(&tokens,&mut after);
         tokens=after;
@@ -186,10 +204,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             }
         }
     }
-    let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none();
+    let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
-    let ts_options = if flags & 9 == 9 { ts_options | 268435456 } else { ts_options };
-    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options)?;
+    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80))?;
     if original_positions && normalized.is_empty() {
         type_warnings::check(source,&tokens,&mut jsx.log.records);
     }
@@ -208,7 +225,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let lowered = if features == 0 { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
-        lower::apply(js,features,flags,jsx.ascii || ascii,print_syntax)?
+        // Parser-only mangling can run independently of printer shortening.
+        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax)?
     };
     let code = if let Some(result) = lowered { result }
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };

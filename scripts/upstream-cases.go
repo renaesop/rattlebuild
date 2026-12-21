@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/parser"
@@ -27,7 +28,8 @@ type check struct {
 	Helper    string
 	Input     string
 	Expected  string
-	Target    int `json:",omitempty"`
+	Target    int    `json:",omitempty"`
+	CSS       string `json:",omitempty"`
 	Log       string
 	Surrogate *uint16     `json:",omitempty"`
 	JSX       *jsxOptions `json:",omitempty"`
@@ -46,7 +48,7 @@ func qualified(call *ast.CallExpr, pkg, name string) bool {
 		return false
 	}
 	id, ok := sel.X.(*ast.Ident)
-	return ok && id.Name == pkg
+	return ok && id.Name == pkg && id.Obj == nil
 }
 
 // The expectNumber helper takes a float64. Round its original Go literal
@@ -244,6 +246,355 @@ func fixedArgument(body *ast.BlockStmt, call *ast.CallExpr, slot int, accepts fu
 	return initial
 }
 
+// Evaluate only direct fixture statements made from string constants. Use
+// object identity for shadowing, and give up on a block at unknown control
+// flow, writes through aliases, helper variables, or indirect calls.
+type bindings map[*ast.Object]string
+
+func (env bindings) text(expr ast.Expr) (string, bool) {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		v, ok := env[x.Obj]
+		return v, ok
+	case *ast.ParenExpr:
+		return env.text(x.X)
+	case *ast.CallExpr:
+		if qualified(x, "fmt", "Sprintf") && len(x.Args) == 2 {
+			format, a := env.text(x.Args[0])
+			value, b := env.text(x.Args[1])
+			if a && b && strings.Count(format, "%") == 1 && strings.Contains(format, "%s") && len(format)+len(value) <= 262144 {
+				return strings.Replace(format, "%s", value, 1), true
+			}
+			return "", false
+		}
+		return literal(expr)
+	case *ast.BinaryExpr:
+		if x.Op == token.ADD {
+			left, a := env.text(x.X)
+			right, b := env.text(x.Y)
+			if a && b && len(left)+len(right) <= 262144 {
+				return left + right, true
+			}
+		}
+	default:
+		return literal(expr)
+	}
+	return "", false
+}
+
+func cssUnsupported(n ast.Expr) string {
+	if x, ok := n.(*ast.UnaryExpr); ok && x.Op == token.XOR {
+		if cast, ok := x.X.(*ast.CallExpr); ok && qualified(cast, "compat", "CSSFeature") && len(cast.Args) == 1 {
+			if v, ok := cast.Args[0].(*ast.BasicLit); ok && v.Kind == token.INT && v.Value == "0" {
+				return "all"
+			}
+		}
+	}
+	if sel, ok := n.(*ast.SelectorExpr); ok {
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "compat" && pkg.Obj == nil {
+			return map[string]string{"Nesting": "nesting", "HexRGBA": "hex-rgba", "ColorFunctions": "color-functions",
+				"GradientDoublePosition": "gradient-double-position", "GradientInterpolation": "gradient-interpolation",
+				"GradientMidpoints": "gradient-midpoints"}[sel.Sel.Name]
+		}
+	}
+	return ""
+}
+
+func lowerCall(c *ast.CallExpr) bool {
+	id, ok := c.Fun.(*ast.Ident)
+	return ok && id.Name == "expectPrintedLowerUnsupported" && (id.Obj == nil || id.Obj.Kind == ast.Fun) && len(c.Args) == 5
+}
+
+func stringSlice(expr ast.Expr) ([]string, bool) {
+	value, ok := expr.(*ast.CompositeLit)
+	if !ok || len(value.Elts) == 0 || len(value.Elts) > 256 {
+		return nil, false
+	}
+	typ, ok := value.Type.(*ast.ArrayType)
+	if !ok || typ.Len != nil {
+		return nil, false
+	}
+	name, ok := typ.Elt.(*ast.Ident)
+	if !ok || name.Name != "string" || name.Obj != nil {
+		return nil, false
+	}
+	var out []string
+	for _, el := range value.Elts {
+		s, ok := literal(el)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
+}
+
+// Expand bounded integer loops whose entire body is one guarded call
+// with literal format strings. Evaluate the Go fixture, never JS escapes.
+func integerTable(loop *ast.ForStmt) (*ast.CallExpr, []*ast.CallExpr) {
+	init, ok := loop.Init.(*ast.AssignStmt)
+	if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
+		return nil, nil
+	}
+	counter, ok := init.Lhs[0].(*ast.Ident)
+	if !ok || counter.Obj == nil {
+		return nil, nil
+	}
+	isCounter := func(n ast.Expr) bool {
+		id, ok := n.(*ast.Ident)
+		return ok && id.Obj == counter.Obj
+	}
+	number := func(n ast.Expr) int {
+		if v, ok := n.(*ast.BasicLit); ok {
+			if v.Kind == token.INT {
+				if i, err := strconv.ParseUint(v.Value, 0, 16); err == nil {
+					return int(i)
+				}
+			} else if v.Kind == token.CHAR {
+				if s, err := strconv.Unquote(v.Value); err == nil && len(s) == 1 {
+					return int(s[0])
+				}
+			}
+		}
+		return -1
+	}
+	cond, ok := loop.Cond.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.LSS || !isCounter(cond.X) {
+		return nil, nil
+	}
+	start, limit := number(init.Rhs[0]), number(cond.Y)
+	step, ok := loop.Post.(*ast.IncDecStmt)
+	if !ok || step.Tok != token.INC || !isCounter(step.X) || start < 0 || limit > 256 || limit <= start || len(loop.Body.List) != 1 {
+		return nil, nil
+	}
+	guard, ok := loop.Body.List[0].(*ast.IfStmt)
+	if !ok || guard.Init != nil || guard.Else != nil || len(guard.Body.List) != 1 {
+		return nil, nil
+	}
+	excluded := map[int]bool{}
+	var readGuard func(ast.Expr) bool
+	readGuard = func(q ast.Expr) bool {
+		test, ok := q.(*ast.BinaryExpr)
+		if !ok {
+			return false
+		}
+		if test.Op == token.LAND {
+			return readGuard(test.X) && readGuard(test.Y)
+		}
+		v := number(test.Y)
+		if test.Op != token.NEQ || !isCounter(test.X) || v < 0 {
+			return false
+		}
+		excluded[v] = true
+		return true
+	}
+	if !readGuard(guard.Cond) {
+		return nil, nil
+	}
+	stmt, ok := guard.Body.List[0].(*ast.ExprStmt)
+	if !ok {
+		return nil, nil
+	}
+	call, ok := stmt.X.(*ast.CallExpr)
+	if !ok || len(call.Args) < 2 {
+		return nil, nil
+	}
+	var out []*ast.CallExpr
+	for i := start; i < limit; i++ {
+		if excluded[i] {
+			continue
+		}
+		copyCall := *call
+		copyCall.Args = append([]ast.Expr(nil), call.Args...)
+		for j, arg := range call.Args[1:] {
+			format, ok := arg.(*ast.CallExpr)
+			if !ok || !qualified(format, "fmt", "Sprintf") || len(format.Args) != 2 || !isCounter(format.Args[1]) {
+				return nil, nil
+			}
+			pattern, ok := literal(format.Args[0])
+			if !ok || strings.Count(pattern, "%") != 1 || !(strings.Contains(pattern, "%c") || strings.Contains(pattern, "%02X")) {
+				return nil, nil
+			}
+			copyCall.Args[j+1] = &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(fmt.Sprintf(pattern, i))}
+		}
+		out = append(out, &copyCall)
+	}
+	return call, out
+}
+
+// The loop variable and all assignments inside the loop must be local.
+// Commit the expansion only after every iteration is known to be valid.
+func fixtures(body *ast.BlockStmt, env bindings, inLoop bool) (map[*ast.CallExpr][]*ast.CallExpr, bool) {
+	out := make(map[*ast.CallExpr][]*ast.CallExpr)
+	local := make(map[*ast.Object]bool)
+	slices := make(map[*ast.Object][]string)
+	for _, stmt := range body.List {
+		switch x := stmt.(type) {
+		case *ast.AssignStmt:
+			if len(x.Lhs) != 1 || len(x.Rhs) != 1 {
+				return out, false
+			}
+			id, ok := x.Lhs[0].(*ast.Ident)
+			if !ok || id.Obj == nil || (x.Tok != token.DEFINE && (x.Tok != token.ASSIGN || !local[id.Obj])) {
+				return out, false
+			}
+			local[id.Obj] = true
+			delete(slices, id.Obj)
+			if v, ok := env.text(x.Rhs[0]); ok {
+				env[id.Obj] = v
+			} else {
+				delete(env, id.Obj)
+				if list, ok := stringSlice(x.Rhs[0]); ok {
+					slices[id.Obj] = list
+				} else if cssUnsupported(x.Rhs[0]) == "" {
+					return out, false
+				}
+			}
+		case *ast.DeclStmt:
+			d, ok := x.Decl.(*ast.GenDecl)
+			if !ok || d.Tok != token.VAR && d.Tok != token.CONST {
+				return out, false
+			}
+			for _, spec := range d.Specs {
+				v, ok := spec.(*ast.ValueSpec)
+				if !ok || len(v.Names) != 1 || len(v.Values) > 1 {
+					return out, false
+				}
+				if v.Type != nil {
+					t, ok := v.Type.(*ast.Ident)
+					if !ok || t.Name != "string" || t.Obj != nil {
+						return out, false
+					}
+				}
+				key := v.Names[0].Obj
+				local[key] = true
+				if len(v.Values) == 1 {
+					if val, ok := env.text(v.Values[0]); ok {
+						env[key] = val
+					} else {
+						return out, false
+					}
+				} else if d.Tok == token.VAR {
+					env[key] = ""
+				} else {
+					return out, false
+				}
+			}
+		case *ast.ExprStmt:
+			call, ok := x.X.(*ast.CallExpr)
+			if !ok {
+				return out, false
+			}
+			fn, ok := call.Fun.(*ast.Ident)
+			if !ok || !strings.HasPrefix(fn.Name, "expect") || fn.Obj != nil && fn.Obj.Kind != ast.Fun {
+				return out, false
+			}
+			copyCall := *call
+			copyCall.Args = append([]ast.Expr(nil), call.Args...)
+			for i, arg := range call.Args {
+				if _, plain := literal(arg); plain {
+					continue
+				}
+				if s, ok := env.text(arg); ok {
+					copyCall.Args[i] = &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(s)}
+				} else {
+					safe := true
+					ast.Inspect(arg, func(n ast.Node) bool {
+						switch e := n.(type) {
+						case *ast.CallExpr, *ast.UnaryExpr, *ast.FuncLit:
+							safe = false
+						case *ast.Ident:
+							if slices[e.Obj] != nil {
+								safe = false
+							}
+						}
+						return safe
+					})
+					if !safe {
+						return out, false
+					}
+				}
+			}
+			out[call] = []*ast.CallExpr{&copyCall}
+		case *ast.IfStmt:
+			// Conditional substitutions in table fixtures. Only permit
+			// plain assignments to existing, local string bindings.
+			test, ok := x.Cond.(*ast.BinaryExpr)
+			if !ok || test.Op != token.EQL || x.Init != nil || x.Else != nil {
+				return out, false
+			}
+			l, a := env.text(test.X)
+			r, b := env.text(test.Y)
+			if !a || !b {
+				return out, false
+			}
+			if l != r {
+				continue
+			}
+			for _, stmt := range x.Body.List {
+				set, ok := stmt.(*ast.AssignStmt)
+				if !ok || set.Tok != token.ASSIGN || len(set.Lhs) != 1 || len(set.Rhs) != 1 {
+					return out, false
+				}
+				id, ok := set.Lhs[0].(*ast.Ident)
+				if !ok || id.Obj == nil || !local[id.Obj] {
+					return out, false
+				}
+				if _, ok := env[id.Obj]; !ok {
+					return out, false
+				}
+				value, ok := env.text(set.Rhs[0])
+				if !ok {
+					return out, false
+				}
+				env[id.Obj] = value
+			}
+		case *ast.ForStmt:
+			if inLoop {
+				return out, false
+			}
+			call, variants := integerTable(x)
+			if call == nil || len(variants) == 0 {
+				return out, false
+			}
+			out[call] = variants
+		case *ast.RangeStmt:
+			key, blank := x.Key.(*ast.Ident)
+			id, ok := x.Value.(*ast.Ident)
+			if inLoop || x.Tok != token.DEFINE || !blank || key.Name != "_" || !ok || id.Obj == nil {
+				return out, false
+			}
+			list, _ := stringSlice(x.X)
+			if src, ok := x.X.(*ast.Ident); ok {
+				list = slices[src.Obj]
+			}
+			if len(list) == 0 {
+				return out, false
+			}
+			expanded := make(map[*ast.CallExpr][]*ast.CallExpr)
+			for _, value := range list {
+				inner := bindings{id.Obj: value}
+				for k, v := range env {
+					inner[k] = v
+				}
+				calls, ok := fixtures(x.Body, inner, true)
+				if !ok {
+					return out, false
+				}
+				for call, variants := range calls {
+					expanded[call] = append(expanded[call], variants...)
+				}
+			}
+			for call, variants := range expanded {
+				out[call] = variants
+			}
+		default:
+			return out, false
+		}
+	}
+	return out, true
+}
+
 func main() {
 	root := os.Args[1]
 	var result inventory
@@ -272,6 +623,15 @@ func main() {
 			}
 			test := name + "/" + fn.Name.Name
 			result.Tests = append(result.Tests, test)
+			variants, _ := fixtures(fn.Body, bindings{}, false)
+			direct := make(map[*ast.CallExpr]bool)
+			for _, stmt := range fn.Body.List {
+				if s, ok := stmt.(*ast.ExprStmt); ok {
+					if call, ok := s.X.(*ast.CallExpr); ok {
+						direct[call] = true
+					}
+				}
+			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -283,111 +643,171 @@ func main() {
 				}
 				pos := files.Position(call.Pos())
 				id := test + ":" + strconv.Itoa(pos.Line) + ":" + strconv.Itoa(pos.Column)
+				if ident.Obj != nil && ident.Obj.Kind != ast.Fun {
+					result.UnmappedCalls = append(result.UnmappedCalls, id)
+					return true
+				}
 				group := filepath.Base(filepath.Dir(name))
-				// A parser assertion includes the exact diagnostic log in
-				// addition to the emitted CSS. Keep even non-empty logs.
-				take := false
-				switch group {
-				case "js_lexer":
-					switch ident.Name {
-					case "expectString", "expectLexerErrorString", "expectLexerError", "expectNumber", "expectBigInteger", "expectHashbang", "expectIdentifier":
-						take = len(call.Args) == 3
-					}
-				case "js_parser", "js_printer":
-					switch ident.Name {
-					case "expectPrintedTarget", "expectPrintedTargetASCII", "expectPrintedTargetMinify", "expectPrintedTargetMangle",
-						"expectPrintedMangleTarget", "expectPrintedTargetTS", "expectPrintedAssignSemanticsTargetTS", "expectParseErrorTarget", "expectParseErrorTargetASCII", "expectParseErrorTargetTS":
-						// The target is a separate integer argument. Preserve every
-						// expected byte, including helper references and diagnostics.
-						if len(call.Args) == 4 {
-							if v, ok := call.Args[1].(*ast.BasicLit); ok && v.Kind == token.INT {
-								version, err := strconv.Atoi(v.Value)
+				record := func(call *ast.CallExpr, id string) bool {
+					// A parser assertion includes the exact diagnostic log in
+					// addition to the emitted CSS. Keep even non-empty logs.
+					take := false
+					css := ""
+					switch group {
+					case "js_lexer":
+						switch ident.Name {
+						case "expectString", "expectLexerErrorString", "expectLexerError", "expectNumber", "expectBigInteger", "expectHashbang", "expectIdentifier":
+							take = len(call.Args) == 3
+						}
+					case "js_parser", "js_printer":
+						switch ident.Name {
+						case "expectPrintedTarget", "expectPrintedTargetASCII", "expectPrintedTargetMinify", "expectPrintedTargetMangle",
+							"expectPrintedMangleTarget", "expectPrintedTargetTS", "expectPrintedTargetExperimentalDecoratorTS", "expectPrintedAssignSemanticsTargetTS", "expectParseErrorTarget", "expectParseErrorTargetASCII", "expectParseErrorTargetTS":
+							// The target is a separate integer argument. Preserve every
+							// expected byte, including helper references and diagnostics.
+							if len(call.Args) == 4 {
+								if v, ok := call.Args[1].(*ast.BasicLit); ok && v.Kind == token.INT {
+									version, err := strconv.Atoi(v.Value)
+									input, a := literal(call.Args[2])
+									expected, b := literal(call.Args[3])
+									if err == nil && version > 0 && a && b {
+										result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Target: version})
+										return true
+									}
+								}
+							}
+						case "expectPrintedJSONWithWarning":
+							if group == "js_parser" && len(call.Args) == 4 {
+								input, a := literal(call.Args[1])
+								log, b := literal(call.Args[2])
+								expected, c := literal(call.Args[3])
+								if a && b && c {
+									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log})
+									return true
+								}
+							}
+						case "expectPrintedJSON", "expectParseErrorJSON", "expectPrintedExperimentalDecoratorTS", "expectParseErrorExperimentalDecoratorTS", "expectParseError", "expectParseErrorTS", "expectParseErrorJSX", "expectParseErrorTSX":
+							take = group == "js_parser" && len(call.Args) == 3
+						case "expectPrintedJSXAutomatic", "expectParseErrorJSXAutomatic":
+							if group == "js_parser" && automaticJSX(call) {
 								input, a := literal(call.Args[2])
 								expected, b := literal(call.Args[3])
-								if err == nil && version > 0 && a && b {
-									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Target: version})
+								if a && b {
+									if options := jsxLiteral(fixedArgument(fn.Body, call, 1, automaticJSX)); options != nil {
+										result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, JSX: options})
+										return true
+									}
+								}
+							}
+						case "expectPrintedNormalAndMangle":
+							if group == "js_parser" && len(call.Args) == 4 {
+								input, a := literal(call.Args[1])
+								normal, b := literal(call.Args[2])
+								mangle, c := literal(call.Args[3])
+								if a && b && c {
+									result.Checks = append(result.Checks,
+										check{ID: id + ":normal", Helper: "expectPrinted", Input: input, Expected: normal},
+										check{ID: id + ":mangle", Helper: "expectPrintedMangle", Input: input, Expected: mangle})
+									return true
+								}
+							}
+						case "expectPrintedMangle", "expectPrintedMangleMinify", "expectPrintedMangleJSX", "expectPrintedMangleTS":
+							take = len(call.Args) == 3
+						case "expectPrintedJSX":
+							// The parser helper asserts two distinct outputs for the
+							// same input. The printer helper only asserts preservation.
+							if group == "js_parser" && len(call.Args) == 4 {
+								input, a := literal(call.Args[1])
+								preserve, b := literal(call.Args[2])
+								transform, c := literal(call.Args[3])
+								if a && b && c {
+									result.Checks = append(result.Checks,
+										check{ID: id + ":preserve", Helper: ident.Name, Input: input, Expected: preserve},
+										check{ID: id + ":transform", Helper: ident.Name, Input: input, Expected: transform})
+									return true
+								}
+							}
+							take = group == "js_printer" && len(call.Args) == 3
+						case "expectPrintedJSXMinify", "expectPrintedJSXASCII", "expectPrintedJSXSideEffects":
+							take = len(call.Args) == 3
+						case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedAssignSemanticsTS", "expectPrintedTSX", "expectPrintedASCII", "expectPrintedMinifyASCII":
+							take = len(call.Args) == 3
+						}
+					case "css_printer":
+						switch ident.Name {
+						case "expectPrinted", "expectPrintedMinify", "expectPrintedASCII", "expectPrintedString":
+							take = len(call.Args) == 3
+						}
+					case "css_parser":
+						take = cssLogCall(call)
+						switch ident.Name {
+						case "expectPrintedLower", "expectPrintedLowerMangle", "expectPrintedLowerMinify":
+							take = len(call.Args) == 4
+							css = "all"
+						case "expectPrintedLowerUnsupported":
+							if lowerCall(call) {
+								css = cssUnsupported(call.Args[1])
+								if css == "" {
+									css = cssUnsupported(fixedArgument(fn.Body, n.(*ast.CallExpr), 1, lowerCall))
+								}
+								input, a := literal(call.Args[2])
+								expected, b := literal(call.Args[3])
+								log, c := literal(call.Args[4])
+								if a && b && c && css != "" {
+									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log, CSS: css})
 									return true
 								}
 							}
 						}
-					case "expectParseError", "expectParseErrorTS", "expectParseErrorJSX", "expectParseErrorTSX":
-						take = group == "js_parser" && len(call.Args) == 3
-					case "expectPrintedJSXAutomatic", "expectParseErrorJSXAutomatic":
-						if group == "js_parser" && automaticJSX(call) {
-							input, a := literal(call.Args[2])
-							expected, b := literal(call.Args[3])
-							if a && b {
-								if options := jsxLiteral(fixedArgument(fn.Body, call, 1, automaticJSX)); options != nil {
-									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, JSX: options})
-									return true
-								}
-							}
-						}
-					case "expectPrintedNormalAndMangle":
-						if group == "js_parser" && len(call.Args) == 4 {
-							input, a := literal(call.Args[1])
-							normal, b := literal(call.Args[2])
-							mangle, c := literal(call.Args[3])
-							if a && b && c {
-								result.Checks = append(result.Checks,
-									check{ID: id + ":normal", Helper: "expectPrinted", Input: input, Expected: normal},
-									check{ID: id + ":mangle", Helper: "expectPrintedMangle", Input: input, Expected: mangle})
-								return true
-							}
-						}
-					case "expectPrintedMangle", "expectPrintedMangleMinify", "expectPrintedMangleJSX", "expectPrintedMangleTS":
-						take = len(call.Args) == 3
-					case "expectPrintedJSX":
-						// The parser helper asserts two distinct outputs for the
-						// same input. The printer helper only asserts preservation.
-						if group == "js_parser" && len(call.Args) == 4 {
-							input, a := literal(call.Args[1])
-							preserve, b := literal(call.Args[2])
-							transform, c := literal(call.Args[3])
-							if a && b && c {
-								result.Checks = append(result.Checks,
-									check{ID: id + ":preserve", Helper: ident.Name, Input: input, Expected: preserve},
-									check{ID: id + ":transform", Helper: ident.Name, Input: input, Expected: transform})
-								return true
-							}
-						}
-						take = group == "js_printer" && len(call.Args) == 3
-					case "expectPrintedJSXMinify", "expectPrintedJSXASCII", "expectPrintedJSXSideEffects":
-						take = len(call.Args) == 3
-					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedAssignSemanticsTS", "expectPrintedTSX", "expectPrintedASCII", "expectPrintedMinifyASCII":
-						take = len(call.Args) == 3
 					}
-				case "css_printer":
-					switch ident.Name {
-					case "expectPrinted", "expectPrintedMinify", "expectPrintedASCII", "expectPrintedString":
-						take = len(call.Args) == 3
+					if take {
+						input, ok := literal(call.Args[1])
+						expected, ok2 := literal(call.Args[2])
+						var unit *uint16
+						if ident.Name == "expectString" && !ok2 {
+							unit = surrogate(call.Args[2])
+							ok2 = unit != nil
+							expected = ""
+						}
+						if ident.Name == "expectNumber" {
+							expected, ok2 = numberLiteral(call.Args[2])
+						}
+						log, ok3 := "", true
+						if len(call.Args) == 4 {
+							log, ok3 = literal(call.Args[3])
+							if !ok3 && group == "css_parser" && cssLogCall(call) {
+								log, ok3 = literal(fixedArgument(fn.Body, call, 3, cssLogCall))
+							}
+						}
+						if ok && ok2 && ok3 {
+							result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log, Surrogate: unit, CSS: css})
+							return true
+						}
 					}
-				case "css_parser":
-					take = (ident.Name == "expectPrinted" || ident.Name == "expectPrintedMinify" || ident.Name == "expectPrintedMangle" || ident.Name == "expectPrintedMangleMinify") && len(call.Args) == 4
+					return false
 				}
-				if take {
-					input, ok := literal(call.Args[1])
-					expected, ok2 := literal(call.Args[2])
-					var unit *uint16
-					if ident.Name == "expectString" && !ok2 {
-						unit = surrogate(call.Args[2])
-						ok2 = unit != nil
-						expected = ""
-					}
-					if ident.Name == "expectNumber" {
-						expected, ok2 = numberLiteral(call.Args[2])
-					}
-					log, ok3 := "", true
-					if len(call.Args) == 4 {
-						log, ok3 = literal(call.Args[3])
-						if !ok3 && group == "css_parser" && cssLogCall(call) {
-							log, ok3 = literal(fixedArgument(fn.Body, call, 3, cssLogCall))
+				// Keep existing literal IDs stable. Never publish a partial
+				// expansion when one of the values could not be resolved.
+				if calls := variants[call]; len(calls) > 0 {
+					start := len(result.Checks)
+					valid := true
+					for i, variant := range calls {
+						key := id
+						if i > 0 {
+							key += ":range-" + strconv.Itoa(i)
+						}
+						if !record(variant, key) {
+							valid = false
+							break
 						}
 					}
-					if ok && ok2 && ok3 {
-						result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log, Surrogate: unit})
+					if valid {
 						return true
 					}
+					result.Checks = result.Checks[:start]
+				}
+				if direct[call] && record(call, id) {
+					return true
 				}
 				result.UnmappedCalls = append(result.UnmappedCalls, id)
 				return true

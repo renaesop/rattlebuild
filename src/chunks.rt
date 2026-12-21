@@ -1,0 +1,68 @@
+// Group modules by their sets of statically reaching entry points. Dynamic
+// import targets are independent roots. Never follow their lazy edges here.
+// The host supplies a count, a list of roots and one row of static edges
+// for each module. The return value pairs each group with its sole entry
+// index plus one, or zero for a shared chunk.
+fn indices(line: &str, count: usize) -> Result<Vec<usize>, &'static str> {
+    let mut list = Vec::new();
+    for item in line.split_ascii_whitespace() {
+        let index = item.parse::<usize>().map_err(|_| "Invalid module index")?;
+        if index >= count { return Err("Missing split module"); }
+        list.push(index);
+    }
+    Ok(list)
+}
+
+pub fn partition(input: &str) -> Result<String,&'static str> {
+    let mut lines = input.lines();
+    let bad = "Invalid module graph";
+    let count = lines.next().ok_or(bad)?.parse::<usize>().map_err(|_| bad)?;
+    if count == 0 || count > 4096 { return Err(bad); }
+    let roots = indices(lines.next().ok_or(bad)?,count)?;
+    if roots.is_empty() || roots.len() > count { return Err(bad); }
+    let mut edges = Vec::new();
+    for _ in 0..count { edges.push(indices(lines.next().ok_or(bad)?,count)?); }
+    if lines.next().is_some() { return Err(bad); }
+
+    // Refine equivalence classes instead of storing a dense reachability
+    // matrix. Use an explicit worklist for deep graphs and cycles.
+    let mut seen = vec![0usize;count];
+    let mut group = vec![0usize;count];
+    let mut only = vec![0usize;count];
+    let mut work = Vec::new();
+    for k in 0..roots.len() {
+        let root = roots[k];
+        work.push(root);
+        let mut cursor = 0;
+        while cursor < work.len() {
+            let node = work[cursor];
+            cursor += 1;
+            if seen[node] == k+1 { continue; }
+            only[node] = if seen[node] == 0 { root+1 } else { 0 };
+            seen[node] = k+1;
+            for &dep in &edges[node] {
+                if seen[dep] != k+1 { work.push(dep); }
+            }
+        }
+        work.clear();
+        let mut bucket = vec![0usize;count*2];
+        let mut next = 0;
+        for i in 0..count {
+            let index = group[i]*2 + if seen[i]==k+1 { 1 } else { 0 };
+            if bucket[index] == 0 {
+                next += 1;
+                bucket[index] = next;
+            }
+            group[i] = bucket[index]-1;
+        }
+    }
+    let mut out = String::new();
+    for i in 0..count {
+        if seen[i] == 0 { return Err("Unreachable split module"); }
+        out.push_str(&group[i].to_string());
+        out.push(' ');
+        out.push_str(&only[i].to_string());
+        out.push('\n');
+    }
+    Ok(out)
+}

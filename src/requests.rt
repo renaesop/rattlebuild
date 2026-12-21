@@ -19,6 +19,8 @@ struct Scope {
 pub struct Graph {
     pub active: bool,
     pub defining: bool,
+    pub live_imports: bool,
+    locals: Vec<(usize,String)>,
     pub names: Vec<String>,
     scopes: Vec<Scope>,
     current: usize,
@@ -26,7 +28,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn new(active: bool) -> Self {
-        let mut g = Self { active, defining:false, names:Vec::new(), scopes: Vec::new(), current: 0 };
+        let mut g = Self { active, defining:false, live_imports:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
         g.enter(0, true);
         g
     }
@@ -60,6 +62,10 @@ impl Graph {
             }
             return;
         }
+        let owner=if hoist { self.scopes[self.current].var } else { self.current };
+        if self.live_imports && owner!=0 {
+            self.locals.push((owner,String::from(name)));
+        }
         let bit = match name {
             "require" => 1,
             "module" => 2,
@@ -79,6 +85,45 @@ impl Graph {
                 if scope.end > shadow[key] { shadow[key] = scope.end; }
             }
             *next += 1;
+        }
+    }
+
+    // ECMA-262 CreateImportBinding. The loader passes a zero-argument
+    // getter. Read at the reference, including inside closures and before
+    // a cycle has finished evaluation. Parentheses keep new and tag calls
+    // bound to the value, while shorthand properties keep their own key.
+    fn imports(&mut self,src:&str,t:&mut [Token],plan:&str,pool:&mut Vec<String>) {
+        for line in plan.lines() {
+            if let Some(rest)=line.strip_prefix("B ") {
+                if let Some((_,name))=rest.split_once(' ') { self.names.push(String::from(name)); }
+            }
+        }
+        if self.names.is_empty() { return; }
+        self.names.sort_unstable();
+        for (owner,name) in &self.locals {
+            if let Ok(slot)=self.names.binary_search(name) {
+                self.scopes[*owner].declared.push(slot);
+            }
+        }
+        let mut next=0;
+        let mut shadow=vec![0usize;self.names.len()];
+        for i in 0..t.len()-1 {
+            self.advance(&mut next,i,&mut shadow);
+            let token=t[i];
+            if token.hidden || !token.atom || token.single_param || token.replacement!=0 { continue; }
+            let name=raw(src,t,i);
+            let Ok(slot)=self.names.binary_search(&String::from(name)) else { continue; };
+            if i<shadow[slot] { continue; }
+            let mut text=String::new();
+            if token.key {
+                text.push_str(name);
+                text.push(':');
+            }
+            text.push('(');
+            text.push_str(name);
+            text.push_str("())");
+            pool.push(text);
+            t[i].replacement=pool.len();
         }
     }
 
@@ -192,6 +237,7 @@ impl Graph {
             t[open].multiline = false;
             t[close].multiline = false;
         }
+        if self.live_imports { self.imports(src,t,plan,pool); }
         if common {
             plan.push_str("C\n");
         }

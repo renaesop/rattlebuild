@@ -114,6 +114,78 @@ impl<'a> Flow<'a> {
         }
     }
 
+    // ECMA-262 ToBoolean. Only report a known result when the whole
+    // expression can also be discarded. A spread, computed property,
+    // identifier read or call can throw even if its container is truthy.
+    fn pure_truth(&self, mut a: usize, mut b: usize) -> Option<bool> {
+        if b<=a || b-a>128 || self.tokens[a..b].iter().any(|t| t.jsx || t.module_marker) { return None; }
+        while a<b && self.tokens[a].group_end==b {
+            a+=1;
+            b-=1;
+        }
+        if a>=b || self.tokens[a].hidden { return None; }
+        let t=self.tokens[a];
+        let raw=self.text(a);
+        if t.function_end==b { return Some(true); }
+        if a+1==b || (t.fold_end==b && t.replacement!=0 && self.next(a+1,b)==b) {
+            if raw.starts_with('/') && raw.len()>2 { return Some(true); }
+            return crate::fold::literal_truth(raw);
+        }
+        let object=raw=="{";
+        if !((object && self.text(b-1)=="}") || (raw=="[" && self.text(b-1)=="]")) ||
+            self.tokens[a..b].iter().any(|t| t.hidden || t.block) { return None; }
+        let mut i=a+1;
+        while i<b-1 {
+            if !object && self.text(i)=="," { i+=1; continue; }
+            if object {
+                if i+2>=b-1 || !self.tokens[i].key || self.text(i+1)!=":" { return None; }
+                i+=2;
+            }
+            crate::fold::literal_truth(self.text(i))?;
+            i+=1;
+            if i==b-1 { break; }
+            if self.text(i)!="," { return None; }
+            i+=1;
+        }
+        Some(true)
+    }
+
+    // The value of a short-circuit expression need not be Boolean.
+    // In a test only, x && truthy and x || falsy have x's truth value.
+    // In the two opposite cases evaluate x once and select a fixed arm.
+    fn logical_test(&self, a: usize, b: usize) -> Option<(usize,bool,bool)> {
+        if b<a+3 || b-a>128 || self.tokens[a].hidden { return None; }
+        for op in a+1..b {
+            let t=self.tokens[op];
+            if t.hidden || t.left!=a || t.right!=b { continue; }
+            if !matches!(self.text(op),"&&"|"||") { continue; }
+            let truth=self.pure_truth(op+1,b)?;
+            return Some((op,truth,truth==(self.text(op)=="&&")));
+        }
+        None
+    }
+
+    fn negated_test(&mut self, at: usize, end: usize) {
+        if end<at+6 || self.tokens[at+1].group_end!=end || self.tokens[at+1].hidden ||
+            self.tokens[end-1].hidden { return; }
+        let a=at+2;
+        let b=end-1;
+        let Some((op,truth,identity))=self.logical_test(a,b) else { return; };
+        if identity {
+            hide(&mut self.tokens[op..b]);
+            if op==a+1 && self.tokens[a].atom {
+                self.tokens[at+1].hidden=true;
+                self.tokens[a].semi=self.tokens[b].semi;
+                self.tokens[a].finish=self.tokens[b].finish;
+                hide(&mut self.tokens[b..end]);
+            }
+        } else {
+            self.out.clear();
+            self.put(op+1,if truth { "true" } else { "false" });
+            self.replace(op+1,b);
+        }
+    }
+
     fn put(&mut self, at: usize, spelling: &str) {
         let old = self.tokens[at];
         let mut t = token(old.start,old.end,false);
@@ -122,6 +194,7 @@ impl<'a> Flow<'a> {
         t.replacement = self.pool.len();
         t.pad = spelling == ":" || spelling == ";";
         t.unary = spelling == "!";
+        t.atom = matches!(spelling,"true" | "false");
         self.out.push(t);
     }
 
@@ -286,11 +359,161 @@ impl<'a> Flow<'a> {
         self.tokens[a].paren_end = b;
     }
 
+    // A common callee can move ahead of the test only when both
+    // reads are initialized lexical bindings, never global lookups.
+    fn common_call(&mut self, a: usize, b: usize, yes: usize, colon: usize, no: usize) -> bool {
+        if yes != a+2 || !self.tokens[a].atom || !self.discarded(a,b) ||
+            !crate::syntax::recent_binding(self.src,self.tokens,self.pool,a,self.text(a),false) { return false; }
+        if colon == yes+1 && b == no+1 && self.tokens[yes].atom && self.text(yes) == self.text(no) &&
+            !self.text(yes).starts_with("'") && !self.text(yes).starts_with('"') {
+            if !self.value(yes,colon,0) { return false; }
+            self.replace(a,b);
+            return true;
+        }
+        if colon < yes+4 || colon-yes != b-no || !self.tokens[yes].atom || self.text(yes) != self.text(no) ||
+            !crate::syntax::recent_binding(self.src,self.tokens,self.pool,a,self.text(yes),false) ||
+            self.text(yes+1) != "(" || self.tokens[yes+1].right != colon ||
+            self.text(no+1) != "(" || self.tokens[no+1].right != b ||
+            self.tokens[a..b].iter().any(|t| t.pure) { return false; }
+        let spread = self.text(yes+2) == "...";
+        if spread != (self.text(no+2) == "...") { return false; }
+        let x = if spread { yes+3 } else { yes+2 };
+        let y = if spread { no+3 } else { no+2 };
+        if !self.tokens[x].atom || !self.tokens[y].atom { return false; }
+        let mut j = x+1;
+        while j < colon-1 {
+            if self.text(j) != "," || j+1 >= colon-1 || !self.tokens[j+1].atom ||
+                self.text(j+1) != self.text(y+j+1-x) || self.text(y+j-x) != "," { return false; }
+            j += 2;
+        }
+        if !self.value(yes,yes+1,0) { return false; }
+        self.put(yes+1,"(");
+        if spread { self.put(yes+2,"..."); }
+        if !self.value(a,a+1,0) { return false; }
+        if self.text(x) == self.text(a) {
+            self.put(a+1,"||");
+            if !self.value(y,y+1,0) { return false; }
+        } else if self.text(y) == self.text(a) {
+            self.put(a+1,"&&");
+            if !self.value(x,x+1,0) { return false; }
+        } else {
+            self.put(a+1,"?");
+            if !self.value(x,x+1,0) { return false; }
+            self.put(colon,":");
+            if !self.value(y,y+1,0) { return false; }
+        }
+        for k in x+1..colon { self.out.push(self.tokens[k]); }
+        self.replace(a,b);
+        true
+    }
+
+    // Coalesce mutually exclusive branches. Every operand is an atom
+    // and each name is still read exactly once on its original path.
+    fn shared_choice(&mut self, a: usize, b: usize) -> bool {
+        if self.text(a+1) != "?" || !self.tokens[a].atom { return false; }
+        if b == a+9 && (1..5).all(|i| self.tokens[a+2*i].atom) {
+            let left = self.text(a+3) == "?" && self.text(a+5) == ":" && self.text(a+6) == self.text(a+8);
+            let right = self.text(a+3) == ":" && self.text(a+5) == "?" && self.text(a+2) == self.text(a+6);
+            if (!left && !right) || self.text(a+7) != ":" { return false; }
+            if !self.value(a,a+1,0) { return false; }
+            self.put(a+1,if left { "&&" } else { "||" });
+            let test = if left { a+2 } else { a+4 };
+            let yes = if left { a+4 } else { a+2 };
+            if !self.value(test,test+1,0) { return false; }
+            self.put(a+3,"?");
+            if !self.value(yes,yes+1,0) { return false; }
+            self.put(a+7,":");
+            if !self.value(a+8,b,0) { return false; }
+        } else if b == a+7 && (1..4).all(|i| self.tokens[a+2*i].atom) {
+            let left = self.text(a+3) == "||" && self.text(a+5) == ":" && self.text(a+4) == self.text(a+6);
+            let right = self.text(a+3) == ":" && self.text(a+5) == "&&" && self.text(a+2) == self.text(a+6);
+            if !left && !right { return false; }
+            if right { self.put(a,"("); }
+            if !self.value(a,a+1,0) { return false; }
+            self.put(a+1,if left { "&&" } else { "||" });
+            let test = if left { a+2 } else { a+4 };
+            if !self.value(test,test+1,0) { return false; }
+            if right { self.put(a+4,")"); }
+            self.put(a+5,if left { "||" } else { "&&" });
+            if !self.value(a+6,b,0) { return false; }
+        } else if b == a+9 && self.discarded(a,b) {
+            let left = self.tokens[a+2].paren_end == a+7 && self.text(a+7) == ":";
+            let right = self.tokens[a+4].paren_end == b && self.text(a+3) == ":";
+            let x = if left { a+3 } else { a+5 };
+            let y = if left { a+8 } else { a+2 };
+            if (!left && !right) || !self.tokens[x].atom || !self.tokens[y].atom || !self.tokens[x+2].atom ||
+                self.text(x+1) != "," || self.text(x+2) != self.text(y) || !self.value(a,a+1,0) { return false; }
+            self.put(a+1,if left { "&&" } else { "||" });
+            if !self.value(x,x+1,0) { return false; }
+            self.put(x+1,",");
+            if !self.value(y,y+1,0) { return false; }
+        } else { return false; }
+        self.replace(a,b);
+        true
+    }
+
+    // Only traverse positions that undergo ToBoolean. A logical operand
+    // used for its value, or the LHS of ??, must retain its Boolean type.
+    fn truth_context(&mut self, a: usize, b: usize, depth: usize) {
+        if b < a+3 || b-a > 128 || depth > 24 || self.tokens[a].hidden { return; }
+        if self.text(a) == "!" && self.text(a+1) == "!" &&
+            self.tokens[a].right == b && self.tokens[a+1].right == b {
+            hide(&mut self.tokens[a..a+2]);
+            return;
+        }
+        for op in a+1..b {
+            if self.tokens[op].left != a || self.tokens[op].right != b || self.tokens[op].hidden { continue; }
+            if matches!(self.text(op),"&&" | "||") {
+                self.truth_context(a,op,depth+1);
+                self.truth_context(op+1,b,depth+1);
+            } else if self.text(op) == "?" {
+                let mut colon = 0;
+                for i in op+1..b {
+                    if self.text(i) == ":" && self.tokens[i].pad {
+                        if colon != 0 { return; }
+                        colon = i;
+                    }
+                }
+                if colon == 0 { return; }
+                self.truth_context(a,op,depth+1);
+                self.truth_context(op+1,colon,depth+1);
+                self.truth_context(colon+1,b,depth+1);
+            }
+            return;
+        }
+    }
+
     fn ternary(&mut self, q: usize) {
         let a = self.tokens[q].left;
         let b = self.tokens[q].right;
-        if a >= q || b <= q+3 || b-a > 256 ||
-            self.tokens[a..b].iter().any(|t| t.hidden || t.module_marker || t.block || t.jsx || t.properties != 0) { return; }
+        if a >= q || b <= q+3 || b-a > 256 { return; }
+        if let Some((op,truth,identity))=self.logical_test(a,q) {
+            if identity { hide(&mut self.tokens[op..q]); return; }
+            // A comma preserves GetValue even in delete, typeof, a call
+            // or a tag. Never discard a module marker from the other arm.
+            if self.tokens[q+1..b].iter().any(|t| t.module_marker || t.jsx || t.hidden || t.block) { return; }
+            let mut colon=0;
+            for i in q+1..b {
+                if self.text(i)==":" {
+                    if colon!=0 || !self.tokens[i].pad { return; }
+                    colon=i;
+                }
+            }
+            if colon<=q+1 || colon+1>=b { return; }
+            self.out.clear();
+            self.put(a,"(");
+            if !self.value(a,op,0) { return; }
+            self.put(op,",");
+            if !self.value(if truth { q+1 } else { colon+1 },if truth { colon } else { b },0) { return; }
+            self.put(b-1,")");
+            self.replace(a,b);
+            return;
+        }
+        let first = self.next(a,q);
+        if first >= q || (first > a && (self.text(first) != "!" || (a..first).any(|i| self.text(i) != "!"))) ||
+            self.tokens[first..b].iter().any(|t| t.hidden || t.module_marker || t.block || t.jsx || t.properties != 0) { return; }
+        self.out.clear();
+        if first == a && q == a+1 && self.shared_choice(a,b) { return; }
         self.out.clear();
         let mut colon = 0;
         for i in q+1..b {
@@ -303,6 +526,8 @@ impl<'a> Flow<'a> {
         if colon <= q+1 || colon+1 >= b { return; }
         let yes = q+1;
         let no = colon+1;
+        if self.common_call(a,b,yes,colon,no) { return; }
+        self.out.clear();
         if colon == yes+1 && b == no+1 {
             let t = self.text(yes);
             let f = self.text(no);
@@ -319,6 +544,15 @@ impl<'a> Flow<'a> {
                 return;
             }
             if name && self.tokens[yes].atom && self.tokens[no].atom {
+                if t == f && self.constant(yes,colon).is_some() && !self.discarded(a,b) {
+                    self.put(a,"(");
+                    if !self.value(a,q,0) { return; }
+                    self.put(q,",");
+                    if !self.value(yes,colon,0) { return; }
+                    self.put(colon,")");
+                    self.replace(a,b);
+                    return;
+                }
                 if let Some(truth) = self.constant(yes,colon) {
                     self.truth_test(a,b,true,truth);
                 } else if let Some(truth) = self.constant(no,b) {
@@ -353,10 +587,10 @@ impl<'a> Flow<'a> {
             self.put(q,",");
             if !self.value(yes,colon,0) { return; }
         } else {
-            let mut x = a;
+            let mut x = first;
             while x < q && self.text(x) == "!" && self.tokens[x].right == q { x += 1; }
             if x == a || !self.value(x,q,2) { return; }
-            let swap = (x-a)%2 != 0;
+            let swap = (x-first)%2 != 0;
             self.put(q,"?");
             if !self.value(if swap { no } else { yes },if swap { b } else { colon },1) { return; }
             self.put(colon,":");
@@ -487,6 +721,22 @@ impl<'a> Flow<'a> {
             }
         }
         let close = body-1;
+        if let Some((op,truth,identity))=self.logical_test(start+2,close) {
+            if identity { hide(&mut self.tokens[op..close]); }
+            else {
+                if !matches!(yes.kind,Kind::Expr | Kind::Empty) || !matches!(no.kind,Kind::Expr | Kind::Empty) ||
+                    self.tokens[body..end].iter().any(|t| t.module_marker || t.jsx) { return; }
+                let chosen=if truth { yes } else { no };
+                let left=self.text(start+2);
+                if left.starts_with('"') || left.starts_with("'") || !self.value(start+2,op,0) { return; }
+                if chosen.kind==Kind::Expr {
+                    self.put(op,",");
+                    if !self.value(chosen.value,chosen.stop,0) { return; }
+                }
+                self.commit(start,end,true);
+                return;
+            }
+        }
         let mut test = self.next(start+2,close);
         let mut negated = false;
         let prec = self.precedence(test,close);
@@ -511,6 +761,20 @@ impl<'a> Flow<'a> {
         if yes.kind == Kind::Empty || no.kind == Kind::Empty {
             let invert = yes.kind == Kind::Empty;
             let branch = if invert { no } else { yes };
+            if split < end && self.tokens[start].in_list && matches!(branch.kind,Kind::Return | Kind::Throw) {
+                self.put(start,"if");
+                self.put(start+1,"(");
+                if invert { self.put(test,"!"); }
+                if !self.value(test,close,if invert { 6 } else { 0 }) { return; }
+                self.put(close,")");
+                let body_slot = self.out.len();
+                self.put(branch.start,if branch.kind == Kind::Return { "return" } else { "throw" });
+                self.out[body_slot].newline = true;
+                self.out[body_slot].statement_end = end;
+                if branch.value < branch.stop && !self.value(branch.value,branch.stop,0) { return; }
+                self.commit(start,end,false);
+                return;
+            }
             if branch.kind != Kind::Expr { return; }
             let level = if invert { 3 } else { 4 };
             if !self.value(test,close,level) { return; }
@@ -635,7 +899,7 @@ impl<'a> Flow<'a> {
         self.put(start+1,"(");
         self.put(start+2,";");
         self.out[2].pad = false;
-        let existing = start+3 < close-1;
+        let existing = self.next(start+3,close-1) < close-1;
         if existing {
             if !self.value(start+3,close-1,4) { return; }
             self.put(close,"&&");
@@ -672,8 +936,19 @@ impl<'a> Flow<'a> {
         let mut body = start+3;
         while body < end && (self.tokens[body].statement_end != end || self.text(body-1) != ")") { body += 1; }
         if body >= end || self.tokens[body].hidden { return; }
-        if self.text(start) == "for" { self.break_test(start,body,end); return; }
-        if self.constant(start+2,body-1) == Some(true) { hide(&mut self.tokens[start+2..body-1]); }
+        let counted=self.text(start)=="for";
+        let (a,b)=if counted { (start+3,body-2) } else { (start+2,body-1) };
+        if !counted || (self.text(start+2)==";" && self.text(body-2)==";") {
+            if let Some(truth)=self.pure_truth(a,b) {
+                if truth { hide(&mut self.tokens[a..b]); }
+                else {
+                    self.put(a,"false");
+                    self.replace(a,b);
+                    self.out.clear();
+                }
+            }
+        }
+        if counted { self.break_test(start,body,end); return; }
         self.put(start,"for");
         self.put(start+1,"(;");
         self.put(body-1,";)");
@@ -878,6 +1153,66 @@ impl<'a> Flow<'a> {
         else { self.commit(start,end,true); }
     }
 
+    // An explicit @__PURE__ annotation covers the call, not evaluation
+    // of its arguments. Only simple callee paths are eligible. Leave
+    // spread calls intact since iteration itself is observable.
+    fn pure_call(&mut self, start: usize) {
+        let statement = self.tokens[start].expr_stmt;
+        let limit = if statement { self.tokens[start].statement_end }
+            else if start > 0 { self.tokens[start-1].paren_end } else { 0 };
+        if limit < start+3 || limit-start > 256 || limit >= self.tokens.len() { return; }
+        let mut open = start;
+        if self.text(open) == "new" { open += 1; }
+        if self.tokens[open].atom {
+            open += 1;
+            while open+2 < limit && self.text(open) == "." { open += 2; }
+        } else if self.tokens[open].group_end > open+2 &&
+            self.tokens[open+1].function_end+1 == self.tokens[open].group_end {
+            open = self.tokens[open].group_end;
+        } else { return; }
+        if open >= limit || self.text(open) != "(" { return; }
+        let end = self.tokens[open].right;
+        if end < open+2 || end > limit || self.text(end-1) != ")" ||
+            self.tokens[start..end].iter().any(|t| t.hidden || t.jsx || t.module_marker || t.properties != 0) { return; }
+        if statement {
+            if end != limit && (end+1 != limit || self.text(end) != ";") { return; }
+        } else if end == limit || self.text(end) != "," { return; }
+        self.out.clear();
+        let mut depth = 0;
+        let mut a = open+1;
+        for i in open+1..end {
+            let s = self.text(i);
+            if i+1 < end {
+                if matches!(s,"(" | "[" | "{") { depth += 1; continue; }
+                if matches!(s,")" | "]" | "}") {
+                    if depth == 0 { return; }
+                    depth -= 1;
+                    continue;
+                }
+                if s.ends_with("\x24{") { return; }
+                if depth != 0 || s != "," { continue; }
+            }
+            if depth != 0 { return; }
+            if a == i { break; }
+            if self.text(a) == "..." { return; }
+            if self.constant(a,i).is_none() && !(a+1 == i &&
+                (self.text(a).starts_with("'") || self.text(a).starts_with('"'))) {
+                if !self.out.is_empty() { self.put(a-1,","); }
+                if !self.value(a,i,0) { return; }
+            }
+            a = i+1;
+        }
+        if statement {
+            if self.out.is_empty() { self.remove(start,limit); }
+            else { self.commit(start,limit,true); }
+        } else {
+            // Retain the comma, since removing it could turn a value
+            // into a Reference and give a following method call a receiver.
+            if self.out.is_empty() { self.put(start,"0"); }
+            self.replace(start,end);
+        }
+    }
+
     fn statement(&mut self, start: usize) {
         let head = self.tokens[start];
         let end = head.statement_end;
@@ -902,6 +1237,21 @@ impl<'a> Flow<'a> {
         if !head.expr_stmt || next.hidden || !next.in_list || next.statement_end <= end ||
             next.statement_end-start > 2048 || self.text(start).starts_with("'") ||
             self.text(start).starts_with('"') { return; }
+        if next.if_body > end+3 && self.tokens[next.if_body].statement_end == next.statement_end {
+            let arm = self.arm(next.if_body,next.statement_end);
+            if matches!(arm.kind,Kind::Throw | Kind::Return) {
+                self.put(end,"if");
+                self.put(end+1,"(");
+                if !self.value(first.value,first.stop,0) { return; }
+                self.put(end,",");
+                if !self.value(end+2,next.if_body-1,0) { return; }
+                self.put(next.if_body-1,")");
+                self.put(arm.start,if arm.kind == Kind::Return { "return" } else { "throw" });
+                if arm.value < arm.stop && !self.value(arm.value,arm.stop,0) { return; }
+                self.commit(start,next.statement_end,false);
+                return;
+            }
+        }
         // Keep directives, declarations, module boundaries and control-flow
         // targets intact. Combining with a bare return would change its value.
         // An explicit semicolon already occupies the slot needed for a
@@ -936,14 +1286,19 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
     let mut flow = Flow { src, tokens, pool, out: Vec::new() };
     for i in 0..flow.tokens.len() {
         if flow.tokens[i].right > i && !flow.tokens[i].hidden {
-            if flow.text(i) == "?" { flow.ternary(i); }
+            if flow.text(i)=="!" && flow.tokens[i].unary { flow.negated_test(i,flow.tokens[i].right); }
+            else if flow.text(i) == "?" { flow.ternary(i); }
             else if flow.text(i) == "??" { flow.coalesce(i); }
             else if matches!(flow.text(i),"==" | "!=" | "===" | "!==") { flow.null_test(i); }
         }
     }
     for i in 0..flow.tokens.len() {
+        if flow.tokens[i].pure && !flow.tokens[i].hidden { flow.pure_call(i); }
         let body = flow.tokens[i].if_body;
-        if body > i+3 { flow.zero_test(i+2,body-1); }
+        if body > i+3 {
+            flow.truth_context(i+2,body-1,0);
+            flow.zero_test(i+2,body-1);
+        }
     }
     let mut i = flow.tokens.len();
     while i > 0 {

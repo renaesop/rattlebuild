@@ -28,6 +28,37 @@ impl Log {
         self.record(token,message,None,"","",false,id);
     }
 
+    pub fn nesting(&mut self, token: Token) {
+        self.record(token,"Transforming this CSS nesting syntax is not supported in the configured target environment",
+            None,"The nesting transform for this case must generate an \":is(...)\" but the configured target environment does not support the \":is\" pseudo-class.",
+            "",false,"unsupported-css-nesting");
+    }
+
+    pub fn nesting_type(&mut self, t: &[Token], start: usize, end: usize, first: bool) {
+        let mut spelling = String::new();
+        for item in &t[start..end] { spelling.push_str(item.raw); }
+        let mut text = String::from("Cannot use type selector ");
+        quote(&spelling,&mut text);
+        text.push_str(" directly after nesting selector \"&\"");
+        let mut note = String::from("CSS nesting syntax does not allow the \"&\" selector to come before a type selector. ");
+        let mut suggestion = String::new();
+        if first {
+            note.push_str("You can wrap this selector in \":is(...)\" as a workaround. ");
+            suggestion.push_str(":is(");
+            suggestion.push_str(&spelling);
+            suggestion.push(')');
+        } else {
+            note.push_str("You can move the \"&\" to the end of this selector as a workaround. ");
+            suggestion.push_str(&spelling);
+            suggestion.push('&');
+        }
+        note.push_str("This restriction exists to avoid problems with SASS nesting, where the same syntax means something very different that has no equivalent in real CSS (appending a suffix to the parent selector).");
+        let mut token = t[if first { start } else { start-1 }];
+        if !first { spelling.insert(0,'&'); }
+        token.raw = &spelling;
+        self.record(token,&text,None,&note,&suggestion,false,"css-syntax-error");
+    }
+
     pub fn unfinished_comment(&mut self, eof: Token, opener: Token) {
         self.record(eof, "Expected \"*/\" to terminate multi-line comment", Some(opener),
             "The multi-line comment starts here:", "", true, "");

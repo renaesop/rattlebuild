@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {compare} from '../scripts/compat-coverage.mjs'
+import {failureGroups} from '../scripts/compat-groups.mjs'
 
 const commit = '609683d892977362a0f99026cb74b96263d728a9'
 const snapshot = {commit, passed:['one','two'], failed:['three']}
@@ -27,4 +28,20 @@ test('invalid or partial reports are rejected',()=>{
   assert.throws(()=>compare(snapshot,{...run,commit:'other'}),/commit/)
   assert.throws(()=>compare(snapshot,{...run,failed:['one']}),/duplicate/)
   assert.throws(()=>compare({...snapshot,failed:['two']},run),/duplicate/)
+})
+
+test('failure summaries count variants separately without publishing arbitrary text',()=>{
+  assert.deepEqual(failureGroups([
+    'internal/js_parser/js_parser_test.go/TestLoop:3:5',
+    'internal/js_parser/js_parser_test.go/TestLoop:3:5:range-1:mangle',
+    'internal/css_parser/css_parser_test.go/TestLoop:1:2',
+    'js-api-tests/buildTests/case',
+    'internal/js_parser/js_parser_test.go/TestUnexpected|text:4:1',
+    '__proto__/untrusted',
+  ]),[
+    {area:'JavaScript parser',count:2,tests:[['TestLoop',2]]},
+    {area:'Other',count:2,tests:[]},
+    {area:'CSS parser',count:1,tests:[['TestLoop',1]]},
+    {area:'JavaScript API',count:1,tests:[]},
+  ])
 })
