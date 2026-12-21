@@ -153,6 +153,8 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
             matches!(spelling(src,&rhs,pool),"("|"class"|"async"|"function") {return false;}
     }
     if end == i+3 && tokens[i+1].atom { return true; }
+    if i>0 && tokens[i-1].unary && spelling(src,&tokens[i-1],pool)=="await" &&
+        tokens[i+1].atom && complete_tag(src,tokens,pool,i+2,end-1) {return true;}
     // Reordered statements may carry old parser indices. Check that
     // the closing delimiter still belongs to this group.
     let mut depth = 1;
@@ -282,6 +284,13 @@ const CLOSE_CTOR: u8 = 4;
 const OPEN_POWER: u8 = 8;
 const CLOSE_POWER: u8 = 16;
 
+fn complete_tag(src:&str,t:&[Token],pool:&[String],head:usize,end:usize)->bool {
+    if head>=end || !t[head].tight || !spelling(src,&t[head],pool).starts_with('\x60') {return false;}
+    let mut i=head;
+    while t[i].tag_next>i && t[i].tag_next<end {i=t[i].tag_next;}
+    i+1==end && t[i].tag_next==0
+}
+
 fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut [u8]) {
     let text=|i:usize| spelling(src,&t[i],pool);
     for i in 0..t.len()-1 {
@@ -296,8 +305,9 @@ fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut 
         // outer result must not be mistaken for missing constructor args.
         if text(begin)=="new" && t[begin].unary {continue;}
         let grouped=i>0 && text(i-1)=="(" && t[i-1].paren_end==end+1 && text(end)==")" &&
-            end+1<t.len() && matches!(text(end+1),"."|"["|"("|"?.") &&
-            t[end+1].left==i-1 && t[end+1].right>end+1 && !t[i-1].hidden && !t[end].hidden;
+            end+1<t.len() && t[end+1].left==i-1 && !t[i-1].hidden && !t[end].hidden &&
+            ((matches!(text(end+1),"."|"["|"("|"?.") && t[end+1].right>end+1) ||
+             (text(end+1).starts_with('\x60') && t[end+1].tight));
         // Only a direct call on the operand consumes this 'new'. Calls
         // inside parentheses or a computed property use another left edge.
         let mut call=end;
@@ -320,6 +330,11 @@ fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut 
         }
         if text(begin)!="(" || t[begin].paren_end!=call || call<begin+4 || text(call-1)!=")" {continue;}
         let inner=begin+1;
+        if t[inner].atom && complete_tag(src,t,pool,inner+1,call-1) {
+            layout[begin]|=OMIT_NEW;
+            layout[call-1]|=OMIT_NEW;
+            continue;
+        }
         if !compact && text(inner)=="new" && t[inner].unary && t[inner].right==call-1 {
             layout[begin]|=OMIT_NEW;
             layout[call-1]|=OMIT_NEW;
@@ -330,8 +345,9 @@ fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut 
         let open=inner+1;
         if text(open)!="(" || t[open].left!=inner || t[open].right<=open+1 {continue;}
         let member=t[open].right;
-        if member>=call-1 || !matches!(text(member),"."|"[") || t[member].left!=inner ||
-            t[member].right!=call-1 || t[inner..call].iter().any(|v|v.hidden || v.replacement!=0) {continue;}
+        if member>=call-1 || t[member].left!=inner ||
+            !(matches!(text(member),"."|"[") && t[member].right==call-1 || complete_tag(src,t,pool,member,call-1)) ||
+            t[inner..call].iter().any(|v|v.hidden || v.replacement!=0) {continue;}
         layout[member-1]|=CLOSE_CTOR;
         layout[call-1]|=OMIT_NEW;
     }

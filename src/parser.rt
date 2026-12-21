@@ -1130,7 +1130,15 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(());
             }
+            // TemplateSpans contains Expression, including top-level
+            // commas. Mark both edges so lowering to a call keeps that
+            // sequence in one argument without grouping nested commas.
             self.expr(1)?;
+            if self.text(0)=="," {
+                while self.eat(",") {self.expr(1)?;}
+                self.tokens[part].right=self.pos;
+                self.tokens[self.pos].left=part+1;
+            }
             if tagged || self.requests.active { self.tokens[part].tag_next = self.pos; }
             if !self.text(0).starts_with("}") || self.text(0).len() < 2 {
                 return Err("Invalid template substitution");
@@ -3287,6 +3295,7 @@ impl<'a> Parser<'a> {
                 if chain { return Err("Template literals cannot have an optional chain as a tag"); }
                 target = Target::Invalid;
                 self.tokens[self.pos].tight = true;
+                self.tokens[self.pos].left=start;
                 self.template()?;
             } else if self.ts && matches!(self.text(0), "<" | "<<") && self.instantiation() {
                 continue;

@@ -14,7 +14,7 @@ test('decimal gzip budget rejects equality, oversize and missing measurements', 
 })
 
 test('JSON loader accepts valid JSON with escapes and handles __proto__ as data', async () => {
-  const {code} = await transform('{"__proto__":{"x":true}, "items":[1.5e1,-0,null,false,"\\u0034\\n"],"items2":42}', {loader:'json',minify:true})
+  const {code} = await transform('{"__proto__":{"x":true}, "items":[1.5e1,-0,null,false,"\\u0034\\n"],"items2":42}', {loader:'json',format:'esm',minify:true})
   const obj = (await load(code)).default
   assert.equal(Object.getPrototypeOf(obj), Object.prototype)
   assert.equal(Object.hasOwn(obj, '__proto__'),true)
@@ -32,7 +32,7 @@ test('JSON loader rejects JavaScript syntax, trailing tokens and malformed data'
 
 test('text loader quotes literal content, JSON and text can be bundled',async () => {
   const message = '你好 👋\r\n"\\\t\u0000\u2028\u2029'
-  const result = await transform(message,{loader:'text'})
+  const result = await transform(message,{loader:'text',format:'esm'})
   assert.equal((await load(result.code)).default,message)
   const {outputFiles} = await build({files:{
     'main.ts': 'import msg from "./hello.txt"; import data from "./data.json"; export default [msg, data.n];',

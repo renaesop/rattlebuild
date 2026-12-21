@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.20'
+export const version = '0.3.0-dev.21'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -610,6 +610,9 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   const prefix = globalPrefix(module,globalName,format,features,compact,options.charset)
   if (format === 'cjs') features |= 1048576
   if (format === 'iife') features |= 2097152
+  const dataModule=options.loader==='json' || options.loader==='text'
+  if(dataModule && format==='esm') features|=3145728
+  if(dataModule && format===undefined && scope==='Transform') features|=1048576
   let { loader = 'js', treeShaking = format === 'iife', preserveFormatting = false,
     sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
   if (typeof source !== 'string' && !(source instanceof Uint8Array)) fail('Transform','The input to "transform" must be a string or a Uint8Array')
@@ -645,7 +648,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   // Bit 23 of the extended header is independent of target features.
   if(parserOnly && !css) frame.extra |= 1<<23
   const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features,definitions,frame.extra)
-  if (!ascii && options.charset !== undefined && options.charset !== 'utf8') {
+  if(dataModule && options.charset==='utf8') input[input.flagIndex]|=1
+  if (!ascii && options.charset !== undefined && options.charset !== 'utf8' && !(dataModule && options.charset==='ascii')) {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
   }
@@ -1627,11 +1631,21 @@ function projectPackages(sys,o) {
     const rel=relative(path,root)
     return rel && rel!=='..' && !rel.startsWith('../') && !isPath(rel)
   }
-  function asPath(file,kind,boundary) {
+  function asPath(file,kind,depth,boundary,skip,packageRoot) {
+    // "exports" and "imports" targets have already been selected. Keep
+    // their exact lookup and package boundary independent of "browser".
+    function map(path,dir) {
+      if(!browser || boundary) return
+      const owner=browserScope(dir)
+      if(!owner || owner===skip || !insidePackage(path,owner.dir)) return
+      return browserMap(owner,relative(path,owner.dir),kind,depth)
+    }
+    const mapped=map(file,packageRoot??dirname(file))
+    if(mapped) return mapped
     // A directory mapping may resolve to the package root itself.
     // In that case adding an extension would probe a sibling package.
     const direct=file===boundary?undefined:asFile(file)
-    if(direct) return direct
+    if(direct) return finish(direct)
     const pkg=manifest(file)
     if(pkg) {
       const order=!o.mainFields && browser && kind.startsWith('require')?['browser','main','module']:fields
@@ -1640,11 +1654,14 @@ function projectPackages(sys,o) {
         if(typeof value!=='string'||!value) continue
         const base=absolute(value,file)
         if(boundary && !insidePackage(base,boundary)) throw new Error('Invalid package target in '+relative(file))
+        const target=map(base,file)
+        if(target) return target
         const resolved=asFile(base) || asFile(absolute('index',base))
-        if(resolved) return resolved
+        if(resolved) return finish(resolved)
       }
     }
-    return asFile(absolute('index',file))
+    const index=absolute('index',file)
+    return map(index,file) || finish(asFile(index))
   }
   function packageTarget(pkg,table,key,kind,imports,depth) {
     const conditions=new Set(['default',kind.startsWith('require')?'require':'import',...o.conditions??[]])
@@ -1725,32 +1742,64 @@ function projectPackages(sys,o) {
     if(target?.path) {
       // Only a folder mapping opts into CommonJS extension and index
       // lookup. Exact and wildcard package targets retain exact lookup.
-      const file=folder?asPath(target.path,kind,pkg.dir):asFile(target.path,true)
-      return finish(file,kind,depth)
+      return folder?asPath(target.path,kind,depth,pkg.dir):finish(asFile(target.path,true))
     }
   }
-  function browserMap(pkg,key,kind,depth) {
-    const table=pkg?.data.browser
-    if(!browser || !pluginObject(table) || !Object.hasOwn(table,key)) return
+  // Browser maps use the nearest enclosing object-valued map. Unlike
+  // package type and sideEffects, a bare alias can cross node_modules.
+  const browserScopes=new Map(),browserStack=new Set()
+  function browserScope(dir) {
+    if(browserScopes.has(dir)) return browserScopes.get(dir)
+    let owner
+    for(let base=dir;base;base=parent(base)) {
+      const pkg=manifest(base)
+      if(pluginObject(pkg?.data.browser)) {owner=pkg;break}
+      if(base===cwd) break
+    }
+    browserScopes.set(dir,owner)
+    return owner
+  }
+  function browserMap(pkg,name,kind,depth,from) {
+    const table=pkg.data.browser
+    function match(path,extensionsAllowed) {
+      for(const base of [path,path.replace(/\/$/,'')+'/index']) {
+        if(Object.hasOwn(table,base)) return base
+        if(extensionsAllowed) for(const ext of o.resolveExtensions??extensions) {
+          if(Object.hasOwn(table,base+ext)) return base+ext
+        }
+      }
+    }
+    let key=match(name,true)
+    if(!key) {
+      const dir=from===undefined?'':relative(from,pkg.dir)
+      // Browserify also matches require("pkg") to "./pkg", but only
+      // within this package and without adding implicit extensions.
+      if(dir.split('/').includes('node_modules')) return
+      key=match('./'+(dir?dir+'/':'')+name,from===undefined)
+    }
+    if(!key) return
     const value=table[key]
     if(value===false) return {path:absolute(key,pkg.dir),disabled:true,sideEffects:false}
-    if(typeof value==='string' && value!==key) {
-      const resolved=resolve(value,pkg.dir,kind,depth+1)
-      if(!resolved) throw new Error('Could not resolve browser mapping '+JSON.stringify(value))
-      return resolved
+    if(typeof value==='string') {
+      // Resolve the target once without feeding it through this map a
+      // second time. A different package can still supply its own map.
+      const id=pkg.dir+'\0'+key
+      if(browserStack.has(id)) throw new Error('Browser mapping cycle for '+JSON.stringify(key))
+      browserStack.add(id)
+      try {
+        const resolved=resolve(value,pkg.dir,kind,depth+1,pkg)
+        if(!resolved) throw new Error('Could not resolve browser mapping '+JSON.stringify(value))
+        return resolved
+      } finally {browserStack.delete(id)}
     }
   }
-  function finish(file,kind,depth) {
+  function finish(file) {
     if(!file) return
     const pkg=scope(dirname(file))
-    if(pkg) {
-      const mapped=browserMap(pkg,'./'+relative(file,pkg.dir),kind,depth)
-      if(mapped) return mapped
-    }
     return {path:file,sideEffects:pkg?.data.sideEffects!==false,
       nodeMode:/\.[cm]?[jt]s$/.test(file) && (/\.(?:mts|mjs)$/.test(file) || pkg?.data.type==='module' && !/\.(?:cts|cjs)$/.test(file))}
   }
-  function resolve(name,dir,kind,depth=0) {
+  function resolve(name,dir,kind,depth=0,skip) {
     if(depth>24) throw new Error('Package resolution cycle for '+JSON.stringify(name))
     if(!name || name.includes('\0')) return
     const entry=kind==='entry-point',css=['import-rule','url-token','composes-from'].includes(kind)
@@ -1764,12 +1813,17 @@ function projectPackages(sys,o) {
     if(!entry && (projectExternal(o,name) || css && /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(name))) return {path:name,external:true}
     if(!dir && !/^(?:[\\/]|[a-z]:[\\/])/i.test(name)) return
     if(entry || css || isPath(name)) {
-      const file=asPath(absolute(name,dir||cwd),kind)
-      if(file || isPath(name)) return finish(file,kind,depth)
+      const file=asPath(absolute(name,dir||cwd),kind,depth,undefined,skip)
+      if(file || isPath(name)) return file
     }
     const pkg=scope(dir)
-    const mapped=browserMap(pkg,name,kind,depth)
-    if(mapped) return mapped
+    if(browser) {
+      const owner=browserScope(dir)
+      if(owner && owner!==skip) {
+        const mapped=browserMap(owner,name,kind,depth,dir)
+        if(mapped) return mapped
+      }
+    }
     if(name.startsWith('#')) {
       if(pkg && name!=='#' && !name.startsWith('#/')) return packageTarget(pkg,pkg.data.imports,name,kind,true,depth)
       return
@@ -1790,12 +1844,13 @@ function projectPackages(sys,o) {
     }
     for(const path of o.nodePaths??[]) folders.push(absolute(path))
     for(const folder of folders) {
-      const installed=manifest(absolute(packageName,folder))
+      const root=absolute(packageName,folder)
+      const installed=manifest(root)
       if(installed && Object.hasOwn(installed.data,'exports')) {
         return packageTarget(installed,installed.data.exports,subpath,kind,false,depth)
       }
-      const file=asPath(absolute(name,folder),kind)
-      if(file) return finish(file,kind,depth)
+      const file=asPath(absolute(name,folder),kind,depth,undefined,skip,root)
+      if(file) return file
     }
   }
   return resolve

@@ -622,6 +622,7 @@ pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<
             out.push_str(&src[offset..tok.start]);
             offset=tok.end;
             let head=word.starts_with('\x60');
+            if !head && tok.left!=0 {out.push(')');}
             if head && tok.tight || marks[i]&16!=0 {
                 if head {
                     if variables.is_empty() && t.iter().any(|v| text_at(src,*v)=="Object" && !v.atom && !v.key) {
@@ -652,6 +653,7 @@ pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<
                 // before evaluating the following expression.
                 if word.ends_with("\x24{") {out.push_str(".concat(");}
             }
+            if tok.right!=0 {out.push('(');}
         }
     }
     if offset==0 {return Ok(None);}

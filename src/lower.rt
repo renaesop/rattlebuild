@@ -26,6 +26,13 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 continue;
             }
         }
+        if pass==0 && (targets & crate::es5::TEMPLATE!=0 || features & 262144!=0) {
+            if let Some(grouped)=template_constructors(&code,&tokens,targets & crate::es5::TEMPLATE!=0) {
+                code=grouped;
+                changed=true;
+                continue;
+            }
+        }
         if pass==0 && features & 32768 != 0 && tokens.iter().any(|token| token.resource) {
             if lowered_resources {return Err("Incomplete resource lowering");}
             lowered_resources=true;
@@ -237,6 +244,46 @@ fn bigint_decimal(digits: &str, budget: &mut usize) -> Result<String, &'static s
     Ok(name)
 }
 
+// A tag is a MemberExpression. Lowering it to a call must not let
+// 'new' consume the template object as the constructor argument list.
+// Group the operand up to its first direct call, skipping nested tags,
+// substitutions and computed keys via the parser's left edges.
+fn template_constructors(src:&str,t:&[lexer::Token],all:bool)->Option<String> {
+    if !src.contains("new") || !src.contains('\x60') {return None;}
+    let mut ends=vec![0usize;t.len()];
+    let mut wrap=vec![false;t.len()];
+    let mut changed=false;
+    for j in 1..t.len()-1 {
+        if t[j-1].unary && raw(src,t[j-1])=="new" {ends[j]=t[j-1].right;}
+        let head=t[j].left;
+        if ends[head]>j && t[j].right>j && raw(src,t[j])=="(" {ends[head]=j;}
+        if (all || t[j].invalid_tag) && raw(src,t[j]).starts_with('\x60') {
+            let base=if t[j].tight {head}else{j};
+            if ends[base]>j {wrap[base]=true;changed=true;}
+        }
+    }
+    if !changed {return None;}
+    let mut out=String::new();
+    let mut closes=Vec::new();
+    let mut from=0;
+    for i in 0..t.len() {
+        while closes.last()==Some(&i) {
+            closes.pop();
+            out.push_str(&src[from..t[i-1].end]);
+            from=t[i-1].end;
+            out.push(')');
+        }
+        if wrap[i] {
+            out.push_str(&src[from..t[i].start]);
+            from=t[i].start;
+            out.push('(');
+            closes.push(ends[i]);
+        }
+    }
+    out.push_str(&src[from..]);
+    Some(out)
+}
+
 fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint: &mut bool) -> Result<Option<String>, &'static str> {
     let mut out = String::new();
     let mut from = 0;
@@ -276,7 +323,9 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint:
                 cache.push(';');
                 template(src,tokens,i,&name,&mut out,false)?;
             }
+            if word.starts_with('}') && token.left!=0 {out.push(')');}
             out.push(if token.tag_next == 0 { ')' } else { ',' });
+            if token.right!=0 {out.push('(');}
         } else if targets & crate::es5::OBJECT!=0 && token.key && word=="__proto__" && matches!(next,","|"}") {
             // An explicit __proto__: value would set the prototype. Feed
             // an own property descriptor into the existing spread pass.
