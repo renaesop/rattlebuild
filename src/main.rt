@@ -96,6 +96,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     // The graph linker owns bundled imports. Only transform and
     // standalone format conversion lower them to host require calls.
     let sync_bundle=bundle && targets & (1<<29)!=0;
+    let common_bindings=bundle && targets & lower_import::NODE_MODE==0;
     let targets=targets & !(1<<22 | 1<<24 | 1<<25 | 1<<29);
     let targets=if bundle {targets & !(lower_import::TARGET | lower_import::NODE_MODE)} else {targets};
     // Optional configuration is length-bounded by the input frame.
@@ -282,7 +283,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let replaced;
     let source = if let Some(ref mut config) = definitions {
         if jsx.preserve { return Err("Cannot use define or drop with preserved JSX"); }
-        let result=parser::substitutions(source,&mut tokens,flags & 1 != 0,ts_options,config,origins);
+        let result=parser::substitutions(source,&mut tokens,flags & 1 != 0,ts_options,config,origins,common_bindings);
         if let Err("")=result {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
         replaced=result?;
         let mut after=lexer::scan(&replaced)?;

@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.33'
+export const version = '0.3.0-dev.34'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -773,7 +773,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   // interpretation of the default export from a CommonJS dependency.
   if(!css && !dataModule && (format==='cjs'||format==='iife') &&
       (nodeMode || typeof options.sourcefile==='string' && /\.m[jt]s$/.test(options.sourcefile))) features|=268435456
-  if(dataModule && format===undefined && scope==='Transform') features|=1048576
+  if(dataModule && format===undefined) features|=1048576
   let { loader = 'js', treeShaking = format === 'iife', preserveFormatting = false,
     sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
   if (typeof source !== 'string' && !(source instanceof Uint8Array)) fail('Transform','The input to "transform" must be a string or a Uint8Array')
@@ -975,8 +975,12 @@ function moduleBinding(line) {
     alias?.startsWith('"')?JSON.parse(alias):alias]
 }
 
+function jsQuoted(value) {
+  return JSON.stringify(value).replaceAll('<','\\u003c').replaceAll('\u2028','\\u2028').replaceAll('\u2029','\\u2029')
+}
+
 function exportName(name) {
-  return /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(name)?name:JSON.stringify(name)
+  return /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(name)?name:jsQuoted(name)
 }
 
 function requireExport(dep, key) {
@@ -1639,8 +1643,12 @@ function projectMessage(text,pluginName='',detail) {
 
 function projectOutput(path,content) {
   const contents=typeof content==='string'?encoder.encode(content):new Uint8Array(content)
-  return {path,contents,hash:projectHash(contents),
+  const output={path,contents,hash:projectHash(contents),
     get text(){return new TextDecoder().decode(this.contents)}}
+  // File and copy loaders pass bytes even when the asset has a JS suffix.
+  // Preserve this distinction for the CLI without changing enumerable keys.
+  if(typeof content!=='string') Object.defineProperty(output,'isAsset',{value:true})
+  return output
 }
 
 function projectSystem(o) {
@@ -1892,7 +1900,6 @@ function projectExternal(o,name) {
 function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
   const {absolute,relative,dirname,has,read,cwd}=sys
   const configs=new Map(),directories=new Map()
-  const dependency=dir=>/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(dir)
   const forced=o.tsconfig && absolute(o.tsconfig)
   const inline=o.tsconfigRaw!==undefined
   // A plain files map declares the files available for auto-discovery.
@@ -1981,7 +1988,7 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
           else if(!full.endsWith('.json') && has(full+'.json')) base=full+'.json'
         } else base=packageConfig(name,dir)
         if(!base) {
-          if(!dependency(dir)) warn('Cannot find base config file '+JSON.stringify(name))
+          if(!projectDependency(dir)) warn('Cannot find base config file '+JSON.stringify(name))
           continue
         }
         base=sys.identity(base)
@@ -2008,7 +2015,7 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
     return config
   }
   function configFor(dir) {
-    if(dir && dependency(dir)) return
+    if(dir && projectDependency(dir)) return
     if(inline) return load('')
     if(forced) {
       if(!configs.has(forced) && !has(forced)) throw new Error('Cannot find tsconfig file '+JSON.stringify(relative(forced)))
@@ -2030,6 +2037,8 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
   }
   return configFor
 }
+
+const projectDependency=dir=>/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(dir)
 
 // Each build owns a manifest cache so a rebuild sees new package fields.
 // All package candidates go through the same disk or virtual input hooks.
@@ -2072,6 +2081,14 @@ function projectPackages(sys,o,result,raw) {
     nearest.set(dir,info)
     return info
   }
+  // Published packages often ship JS alongside the TS sources. Move
+  // TS immediately after the last JS extension, ahead of later assets.
+  const order=o.resolveExtensions??extensions
+  const loaders=order.map(ext=>projectLoader(o,ext))
+  const split=loaders.findLastIndex(loader=>loader==='js'||loader==='jsx')+1
+  const ts=i=>['ts','tsx',tsModuleLoader].includes(loaders[i])
+  const dependencyOrder=split?[...order.filter((_,i)=>i<split && !ts(i)),
+    ...order.filter((_,i)=>ts(i)),...order.filter((_,i)=>i>=split && !ts(i))]:order
   function asFile(file,exact=false,kind) {
     if(has(file)) return file
     const ext=/\.(?:[cm]?js|jsx)$/.exec(file)
@@ -2080,10 +2097,10 @@ function projectPackages(sys,o,result,raw) {
       const replacements=ext[0]==='.mjs'?['.mts']:ext[0]==='.cjs'?['.cts']:['.ts','.tsx']
       for(const suffix of replacements) if(has(before+suffix)) return before+suffix
     }
-    if(!exact) for(const ext of o.resolveExtensions??extensions) {
+    const css=kind==='import-rule' || kind==='composes-from'
+    if(!exact) for(const ext of !css && projectDependency(file)?dependencyOrder:order) {
       // CSS imports probe only extensions that actually load stylesheets.
-      if ((kind==='import-rule' || kind==='composes-from') &&
-          !['css','local-css','global-css'].includes(projectLoader(o,file+ext))) continue
+      if(css && !['css','local-css','global-css'].includes(projectLoader(o,file+ext))) continue
       if(has(file+ext)) return file+ext
     }
   }
@@ -2091,7 +2108,7 @@ function projectPackages(sys,o,result,raw) {
     const rel=relative(path,root)
     return rel && rel!=='..' && !rel.startsWith('../') && !isPath(rel)
   }
-  function asPath(file,kind,depth,boundary,skip,packageRoot) {
+  function asPath(file,kind,depth,boundary,skip,packageRoot,directory=false) {
     // "exports" and "imports" targets have already been selected. Keep
     // their exact lookup and package boundary independent of "browser".
     function map(path,dir) {
@@ -2104,7 +2121,7 @@ function projectPackages(sys,o,result,raw) {
     if(mapped) return mapped
     // A directory mapping may resolve to the package root itself.
     // In that case adding an extension would probe a sibling package.
-    const direct=file===boundary?undefined:asFile(file,false,kind)
+    const direct=directory || file===boundary?undefined:asFile(file,false,kind)
     if(direct) return finish(direct)
     const pkg=manifest(file)
     if(pkg) {
@@ -2340,7 +2357,10 @@ function projectPackages(sys,o,result,raw) {
       }
     }
     if(entry || css || isPath(name)) {
-      const file=asPath(absolute(name,dir||cwd),kind,depth,undefined,skip)
+      // Normalization erases the final dot component or separator. Keep
+      // its directory intent so "../" can't accidentally load a sibling.
+      const directory=/(?:^|[\\/])\.{0,2}$/.test(name)
+      const file=asPath(absolute(name,dir||cwd),kind,depth,undefined,skip,undefined,directory)
       if(file || isPath(name)) return file
     }
     const pkg=scope(dir)
@@ -2608,8 +2628,7 @@ function projectData(env,item,contents) {
     item.value=loader==='dataurl'?'data:'+projectMime(item.path)+';base64,'+base64:base64
     if(loader==='dataurl') {
       item.dataURL=projectDataURL(item.path,bytes,base64)
-      item.expression=JSON.stringify(item.dataURL)
-        .replaceAll('<','\\u003c').replaceAll('\u2028','\\u2028').replaceAll('\u2029','\\u2029')
+      item.expression=jsQuoted(item.dataURL)
     }
   }
   if(loader==='binary') {
@@ -2808,9 +2827,10 @@ function projectRecords(env,node,roots='',live=true) {
   const config=node.config
   const features=config?(config.features??=compilerFeatures(env.options,'Build',config.compilerOptions,env.frame)):env.features
   const jsx=config?(config.jsx??=jsxHeader(jsxConfig(env.options,config.compilerOptions),'Build')):env.jsx
-  const extra=env.frame.extra | (node.tsModule?noAmbiguousLessThan:0) | (env.format==='esm'?0:1<<29)
+  const extra=env.frame.extra | (node.tsModule?noAmbiguousLessThan:0) | (env.format==='esm'?0:1<<29) | (node.nodeMode?1<<27:0)
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
     env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,env.annotations)
+  if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
@@ -2838,7 +2858,16 @@ function projectBindings(node,lines) {
   for (const line of lines) {
     const [type,key,name]=/^[BEX] /.test(line)?moduleBinding(line):line.split(' ')
     if (type==='S') node.esm=true
-    else if(type==='T') node.topLevelAwait=true
+    else if(type==='D') {
+      const [key,value]=JSON.parse(line.slice(2))
+      if(key==='default' || /[\uD800-\uDFFF]/u.test(key)) continue
+      // Escaped aliases denote the same property. Retain its original
+      // order, but use the last value even when only this key is live.
+      const members=node.jsonMembers??=new Map()
+      const local=members.get(key)?.local??'__rb_member'+members.size
+      members.set(key,{local,value})
+      node.exports.set(key,{local})
+    } else if(type==='T') node.topLevelAwait=true
     else if(type==='V') node.importValues=true
     else if(type==='J') node.imports.get(key).unread=true
     else if(type==='P') node.scriptSafe=true
@@ -2851,7 +2880,7 @@ function projectBindings(node,lines) {
     } else if (type==='B') {
       if(node.imports.has(name)) throw new Error('Duplicate binding '+name)
       edge.bound=true
-      node.imports.set(name,{edge,key})
+      node.imports.set(name,{edge,key,importedAs:name})
     } else if (type==='E'||type==='X') {
       if(explicit.has(name)) throw new Error('Duplicate export '+name)
       explicit.add(name)
@@ -3065,6 +3094,15 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (typeof contents!=='string' && !(contents instanceof Uint8Array)) throw new Error('Expected text or bytes for '+node.label)
   node.loader=custom?.loader ?? (fromFile ? projectLoader(o,ref.path) : 'js')
   if(node.loader==='default') node.loader=projectLoader(o,ref.path)
+  // Attributes apply only to the built-in file loader. Plugins interpret
+  // their own attributes and copy imports keep them for the runtime.
+  if(fromFile && node.loader!=='copy') for(const [key,value] of Object.entries(ref.with??{})) {
+    if(key!=='type') throw new Error('Importing with the '+JSON.stringify(key)+' attribute is not supported')
+    if(value==='json') {node.loader='json';node.standardJSON=true}
+    else if(value==='text') node.loader='text'
+    else if(value==='bytes') node.loader='binary'
+    else throw new Error('Importing with a type attribute of '+JSON.stringify(value)+' is not supported')
+  }
   if(node.loader===tsModuleLoader) {node.tsModule=true;node.loader='ts'}
   if(!node.loader) throw new Error('Do not know how to load path: '+node.label)
   node.resolveDir=custom?.resolveDir ? sys.absolute(custom.resolveDir) :
@@ -3182,6 +3220,26 @@ function projectLinkModules(nodes) {
       }
     }
     if(changed) for(const parent of parents.get(node)??[]) pending.add(parent)
+  }
+  // A TS barrel can re-export an erased type without a "type" modifier.
+  // Wait until star resolution settles, then propagate only known absences
+  // up the graph. A cycle, an ambiguous name or a runtime read still fails.
+  for(const node of nodes) if(node.loader==='ts' || node.loader==='tsx') pending.add(node)
+  for(const node of pending) {
+    pending.delete(node)
+    let changed=false
+    for(const [name,binding] of node.explicit) {
+      const dep=binding.edge?.dep
+      if(!dep?.esm || dep.common || dep.dynamicStar || binding.key===null ||
+          dep.exports.has(binding.key) || binding.importedAs && !binding.unread) continue
+      if(binding.importedAs) node.imports.delete(binding.importedAs)
+      node.explicit.delete(name)
+      node.exports.delete(name)
+      changed=true
+    }
+    if(changed) for(const parent of parents.get(node)??[]) {
+      if(parent.loader==='ts' || parent.loader==='tsx') pending.add(parent)
+    }
   }
   for(const node of nodes) {
     for(const binding of [...node.imports.values(),...node.explicit.values()]) {
@@ -3342,9 +3400,10 @@ function projectDefaultName(env,node) {
 // Only immutable, declarative leaves can be lifted this way. JS import
 // reads and captures still go through the native scope linker. Keep the
 // namespace, file suffix and import attribute identity on the graph node.
-function projectStaticValue(env,node,out) {
+function projectStaticValue(env,node,out,needed) {
   if(node.requests.length || node.common || node.injected || node.globs ||
-      node.exports.size!==1 || !node.exports.has('default')) return
+      !node.exports.has('default') || node.exports.size!==1 &&
+      !(node.jsonMembers && needed.size===1 && needed.has('default'))) return
   if(node.literal && node.exports.get('default').local===node.literal.name) return node.literal.value
   if(!node.data) return
   switch(node.loader) {
@@ -3422,7 +3481,7 @@ function projectScopeBundle(env,root,modules,graph,out) {
   }
   for(const node of modules) {
     if(node!==root) {
-      const value=projectStaticValue(env,node,out)
+      const value=projectStaticValue(env,node,out,graph.needed.get(node))
       if(value!==undefined) {
         const local=allocate(node)
         schedule.set(node,{local,value,keep:new Set(),references:new Map(),names:[]})
@@ -3564,7 +3623,7 @@ function projectScopeBundle(env,root,modules,graph,out) {
     if(!root.exports.has('__esModule')) prelude+=define+'"__esModule",{value:true});'+nl
     for(const {local:binding,key} of exports) {
       const read=legacy?'function(){return '+binding+'}':'()=>'+binding
-      const prop=JSON.stringify(key).replaceAll('<','\\u003c').replaceAll('\u2028','\\u2028').replaceAll('\u2029','\\u2029')
+      const prop=jsQuoted(key)
       prelude+=define+prop+',{enumerable:true,get:'+read+'});'+nl
     }
   }
@@ -3780,7 +3839,7 @@ function projectJS(env,root,out,graph) {
   const common=dep=>externalModule(dep)?format!=='esm':dep.common || !dep.esm && !dep.data && !dep.css && !dep.exports.size
   const ref=({edge:{dep},key},node)=>{
     const value=common(dep)?namespace(dep,node.nodeMode):load(dep)
-    return key===null?value:value+'['+JSON.stringify(key)+']'
+    return key===null?value:value+'['+jsQuoted(key)+']'
   }
   function thunk({kind,dep,optional},node) {
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
@@ -3860,9 +3919,9 @@ function projectJS(env,root,out,graph) {
       const binding=node.exports.get(key)
       if (binding) {
         const value=binding.local??ref(binding,node)
-        props.push(legacy?'Object.defineProperty('+mod+'.exports,'+JSON.stringify(key)+
+        props.push(legacy?'Object.defineProperty('+mod+'.exports,'+jsQuoted(key)+
           ',{enumerable:true,configurable:true,get:function(){return '+value+'}});':
-          'get ['+JSON.stringify(key)+'](){return '+value+'}')
+          'get ['+jsQuoted(key)+'](){return '+value+'}')
       }
     }
     if(!compact) chunks.push(projectComment(node).trimEnd())
@@ -3893,7 +3952,18 @@ function projectJS(env,root,out,graph) {
     const after=nl+'}).call('+
       [esm?'void 0':mod+'.exports',...args].join(',')+');'+nl+
       'return '+mod+'.exports}catch(error){'+onError+';throw error}}'
-    if(node.loader==='file') {
+    if(node.jsonMembers) {
+      const live=needed.get(node)
+      // Capture the member once before importers can replace a property.
+      // A named-only import needs no default object or unused properties.
+      const full=live.has('default')
+      let code=full?node.code.replace(/^const /,declare):''
+      for(const [key,{local,value}] of node.jsonMembers) if(live.has(key)) {
+        const property=jsQuoted(key)
+        code+=declare+local+'='+(full?'__rb_data['+property+']':value)+';'
+      }
+      chunks.push({node:{...node,code},before,after})
+    } else if(node.loader==='file') {
       const code=declare+'__rb_data='+JSON.stringify(projectAssetURL(env,node,out))+';'
       chunks.push({node:{...node,code},before,after})
     } else chunks.push({node,before,after})
@@ -3923,7 +3993,7 @@ function projectJS(env,root,out,graph) {
       for (const name of needed.get(root)) {
         const local=p+'e'+i++
         const alias=exportName(name)
-        chunks.push(declare+local+'='+p+'result['+JSON.stringify(name)+'];export{'+local+' as '+alias+'};')
+        chunks.push(declare+local+'='+p+'result['+jsQuoted(name)+'];export{'+local+' as '+alias+'};')
       }
     }
     if(split) {
@@ -4258,11 +4328,16 @@ function* projectBuild(env) {
     yield* projectInject(env)
     if(result.errors.length) return
   }
-  const paths=new Set(),assets=new Map()
+  const paths=new Map()
   function add(path,contents) {
-    if(paths.has(path)) throw new Error('Two output files share the same path: '+path)
-    paths.add(path)
     const output=projectOutput(path,contents)
+    const prior=paths.get(path)
+    if(prior) {
+      if(output.contents.length===prior.contents.length &&
+          output.contents.every((b,i)=>b===prior.contents[i])) return prior
+      throw new Error('Two output files share the same path: '+path)
+    }
+    paths.set(path,output)
     files.push(output)
     return output
   }
@@ -4303,18 +4378,11 @@ function* projectBuild(env) {
       if(dep.asset && !dep.assetOutput) {
         const base=o.outdir?sys.absolute(o.outdir):path==='<stdout>'?sys.cwd:sys.dirname(path)
         dep.assetOutput=sys.absolute(dep.asset.name,base)
-        // Different query/fragment suffixes can refer to the same asset.
-        // Keep the collision error for different sources or plugin bytes.
-        const prior=assets.get(dep.assetOutput)
-        if(!prior || dep.path!==prior.path || dep.namespace!==prior.namespace ||
-            dep.asset.contents.length!==prior.asset.contents.length ||
-            !dep.asset.contents.every((b,i)=>b===prior.asset.contents[i])) {
-          const file=add(dep.assetOutput,dep.asset.contents)
-          if(result.metafile) {
-            const info={imports:[],exports:[],inputs:{[dep.label]:{bytesInOutput:dep.bytes}},bytes:file.contents.length}
-            Object.defineProperty(result.metafile.outputs,sys.relative(file.path),{value:info,configurable:true,enumerable:true})
-          }
-          assets.set(dep.assetOutput,dep)
+        const prior=paths.has(dep.assetOutput)
+        const file=add(dep.assetOutput,dep.asset.contents)
+        if(result.metafile && !prior) {
+          const info={imports:[],exports:[],inputs:{[dep.label]:{bytesInOutput:dep.bytes}},bytes:file.contents.length}
+          Object.defineProperty(result.metafile.outputs,sys.relative(file.path),{value:info,configurable:true,enumerable:true})
         }
       }
     }

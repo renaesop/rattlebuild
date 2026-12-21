@@ -399,7 +399,7 @@ pub(crate) fn link_scope(src:&str,t:&mut [Token],mut graph:crate::requests::Grap
 // Parse the unmodified program first. The caller reparses substitutions
 // before folding, lowering and collecting dependencies.
 pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
-                     config: &mut crate::defines::Config,origins:Origins) -> Result<String,&'static str> {
+                     config: &mut crate::defines::Config,origins:Origins,common_bindings:bool) -> Result<String,&'static str> {
     let fold = crate::fold::Fold::new(src,tokens,false,false);
     let mut requests = crate::requests::Graph::new(true);
     requests.defining = true;
@@ -407,6 +407,13 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,requests);
     p.origins=origins;
     program(&mut p,false)?;
+    // The CommonJS wrapper binds module and exports even when an import
+    // statement is present. An export, import.meta or top-level await
+    // selects ES module exports instead.
+    if common_bindings && source_module(src,p.tokens,ts,origins).0<2 {
+        p.requests.bind("module",false);
+        p.requests.bind("exports",false);
+    }
     p.requests.leave(p.tokens.len());
     p.requests.writes.sort_unstable();
     config.apply(src,p.tokens,&p.requests,p.module)
@@ -2294,6 +2301,22 @@ impl<'a> Parser<'a> {
     }
 
     fn elide_imports(&mut self) -> Check {
+        let preserve_values = self.ts_options & 8388608 != 0;
+        let preserve_effects = self.ts_options & 4194304 != 0;
+        if self.ts {
+            if !preserve_values { self.mark_imports(); }
+            // A TS import sharing a name with a local value can only
+            // supply a type. Check module declarations before adding the
+            // imported bindings themselves to the export lookup below.
+            self.module_bindings.sort_unstable();
+            for m in &mut self.imports {
+                if m.kind!="B" {continue;}
+                for b in &mut m.items {
+                    let name=token_text(self.src,self.tokens,b.end-1);
+                    if self.module_bindings.binary_search(&name).is_ok() {b.keep=false;}
+                }
+            }
+        }
         // Static semantics of ExportedBindings use the entire module scope,
         // including later declarations and nested var declarations. A
         // reference in an expression alone never declares a local name.
@@ -2318,9 +2341,6 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let preserve_values = self.ts_options & 8388608 != 0;
-        let preserve_effects = self.ts_options & 4194304 != 0;
-        if self.ts && !preserve_values { self.mark_imports(); }
         let mut plan = String::new();
         let mut cursor = 0;
         for m in &self.imports {
@@ -2330,7 +2350,7 @@ impl<'a> Parser<'a> {
             let empty = !m.items.iter().any(|b| b.keep);
             // A value-less import may still evaluate its module. Explicit
             // "import type" was erased earlier and never reaches this pass.
-            if empty && self.ts && preserve_effects && !preserve_values && m.kind == "B" {
+            if empty && self.ts && preserve_effects && (!preserve_values || m.named==0) && m.kind == "B" {
                 for t in &mut self.tokens[m.start+1..m.path] { t.hidden = true; }
             }
             if empty && self.ts && !preserve_effects && matches!(m.kind, "B" | "X") {
@@ -2873,6 +2893,9 @@ impl<'a> Parser<'a> {
         } else if self.eat("break") || self.eat("continue") {
             self.jump(start)?;
         } else if self.eat("return") {
+            // A script can return from its implicit CommonJS function.
+            // A nested block inherits its variable scope, an arrow does not.
+            if self.bundle && self.requests.at_file_scope() {self.plan.push_str("C\n");}
             if self.classes.static_head==Some(self.fn_head) {
                 return self.error_at(start,"A return statement cannot be used here:");
             }

@@ -91,6 +91,10 @@ impl Graph {
         self.current = index;
     }
 
+    pub fn at_file_scope(&self)->bool {
+        self.active && self.scopes[self.current].var==0
+    }
+
     pub fn enter_parameters(&mut self,start:usize) {
         self.enter(start,false);
         // Default values run at invocation. The surrounding try protects

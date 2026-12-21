@@ -44,6 +44,46 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.34 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 16,335 checks. Of these, 15,494 passed and 841 failed. The same inventory ran on the previous version. A total of 18 checks changed from failing to passing with no missing IDs or regressions.
+
+Five additional Unix snapshots pass for duplicate entry points, default JSON output, JSON and text file attributes and package extension order. Ten of the 19 previous build failures now produce output. Of the 343 remaining differences, 332 have different output, two have different diagnostics and nine fail to build. These include CSS composition, asynchronous module graphs and decorator lowering.
+
+The CLI now keeps raw asset bytes unchanged. The end-to-end comparisons cover CommonJS parameters during define substitution, top-level returns in ESM output and the default text loader output. These checks run against the original fixtures and expected results.
+
+There are 42 CSS differences in the raw Go comparisons. The 15 number, time and shorthand cases concern invalid decimals, negative padding and older browser fallbacks. The 13 selector cases include root matching, specificity, cascade order and token boundaries. The other 14 involve channel precision or color conversion. See the [spec references](../../docs/parser-specs.md#css-token-boundaries-selector-matching-and-colors). They all count as failures. Additional browser checks cannot substitute for these comparisons.
+
+An independent Linux build with Node.js 22.22.2 produced identical Wasm and passed all 1,386 project tests. All 12,907 Go literal and 575 Unix snapshot comparison outcomes matched by ID on both Linux systems and in local testing.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 52 | 24 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 107 | 3 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 3,972 | 69 |
+| Go JS, TS and JSX syntax minification | 1,714 | 98 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,905 | 6 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 468 | 100 |
+| Go TS assignment semantics | 56 | 10 |
+| Unix bundler snapshots | 232 | 343 |
+| JS API test tables | 1,224 | 49 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 7 | 6 |
+| End-to-end CLI tests | 1,379 | 91 |
+| **Executed** | **15,494** | **841** |
+
+The strict runner exited with status 1. The inventory still tracks 1,400 parent Go functions and 33 Make targets separately. These overlap and may contain assertions outside the scope of the reader. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive remains unchanged. The CI summary groups failures by area and lists the largest remaining Go test groups.
+
 ## v0.3.0-dev.33 Linux test run
 
 Linux x64 with Node.js 22.22.0 executed 16,335 checks. Of these, 15,476 passed and 859 failed. The same inventory ran on the previous version. A total of 6 checks changed from failing to passing with no missing IDs or regressions.

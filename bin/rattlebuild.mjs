@@ -224,7 +224,7 @@ async function main(args, opts) {
     let data=file.contents
     const key=path?relative(root,path).split(sep).join('/'):'<stdout>'
     // Only append the final line break for generated code, never for an asset.
-    const generated=Object.hasOwn(result.metafile.outputs,key)
+    const generated=!file.isAsset && Object.hasOwn(result.metafile.outputs,key)
     if(generated && data.length && data.at(-1)!==10) data=Buffer.concat([data,Buffer.from('\n')])
     if(metafile && generated) result.metafile.outputs[key].bytes=data.length
     return {path,data}

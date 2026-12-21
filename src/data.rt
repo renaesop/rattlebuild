@@ -318,7 +318,8 @@ fn parse(src:&str,define:bool,expression:bool)->Result<String,&'static str> {
 }
 
 fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8)->Result<String,&'static str> {
-    let module=format!=0;
+    let linked=flags&4!=0;
+    let module=linked || format!=0;
     let pretty=module && flags&2==0;
     let mut parser=Json{src,pos:0,define,expression,module,pretty,ascii:module && flags&1==0,
         members:Vec::new(),log:crate::diagnostics::Log::new(),keys:Vec::new()};
@@ -326,6 +327,30 @@ fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8)->Result<
     let mut result=parser.value(&mut out,0);
     if result.is_ok() {result=parser.space();}
     if result.is_ok() && parser.pos!=src.len() {result=parser.unexpected(parser.pos,"end of file");}
+    if linked && result.is_ok() {
+        // Preserve source order before warning collection sorts keys. Each
+        // record pairs a validated JSON key with its printed JS value. Only
+        // members of the outer object can supply named exports.
+        let mut plan=String::new();
+        if !parser.members.is_empty() {
+            let owner=parser.keys[0].0;
+            let mut members=parser.members.iter();
+            for &(parent,_,start,len) in &parser.keys {
+                if parent!=owner {continue;}
+                if let Some(&(_,expr,end))=members.next() {
+                    plan.push_str("D [");
+                    plan.push_str(&src[start..start+len]);
+                    plan.push(',');
+                    quote(&out[expr..end],&mut plan);
+                    plan.push_str("]\n");
+                }
+            }
+        }
+        plan.push_str("E __rb_data default\n\nconst __rb_data=");
+        plan.push_str(&out);
+        plan.push(';');
+        out=plan;
+    }
     if !define {
         let mut records=parser.warnings();
         records.push_str(&parser.log.records);
@@ -341,6 +366,9 @@ pub fn constant(src:&str)->Result<String,&'static str> {parse(src,true,false)}
 pub fn expression(src:&str)->Result<String,&'static str> {parse(src,false,true)}
 
 pub fn emit(src: &str, json: bool, bundle: bool, format: u32, flags: u8) -> Result<String, &'static str> {
+    // The project linker asks for individual members. Legacy bundles and
+    // standard JSON modules only consume the default object.
+    if bundle && json && flags&1!=0 {return parse_mode(src,false,false,0,flags|2);}
     if !bundle && (format==1048576 || format==3145728) {
         let pretty=flags&2==0;
         let mut value=String::new();
