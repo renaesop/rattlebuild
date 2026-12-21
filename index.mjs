@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.47'
+export const version = '0.3.0-dev.48'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3157,15 +3157,20 @@ function projectRecords(env,node,roots='',live=true) {
   const features=config?(config.features??=compilerFeatures(env.options,'Build',config.compilerOptions,env.frame)):env.features
   const jsx=config?(config.jsx??=jsxHeader(jsxConfig(env.options,config.compilerOptions),'Build')):env.jsx
   const extra=env.frame.extra | (node.tsModule?noAmbiguousLessThan:0) | (env.format==='esm'?0:1<<29) | (node.nodeMode?1<<27:0)
+  let annotations=env.annotations
+  if(node.hostRequire && env.hostRequire) {
+    const paths=annotations||'0\0'
+    annotations=(paths[0]==='1'?'3':'2')+env.hostRequire+'\0'+paths.slice(1)
+  }
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,env.annotations)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,annotations)
   if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
     input[input.flagIndex]|=64
   }
-  const result=run(env.module,input,roots||!live?undefined:env.result.warnings,displayPath(node,'log'),env.policy)
+  const result=run(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,displayPath(node,'log'),env.policy)
   const split=result.indexOf('\n\n')
   if (split<0) throw new Error('Missing module header')
   const lines=result.slice(0,split).split('\n').filter(Boolean)
@@ -3199,6 +3204,9 @@ function projectBindings(node,lines) {
     } else if(type==='W') (node.indirect??=[]).push({request:{local:key}})
     else if(type==='T') node.topLevelAwait=true
     else if(type==='G') node.generatedDefault=key
+    else if(type==='H') node.hostRequire=true
+    else if(type==='Y') node.wrapperConflict=true
+    else if(type==='U') (node.hostBindings??=new Set()).add(key)
     else if(type==='V') node.importValues=true
     else if(type==='J') node.imports.get(key).unread=true
     else if(type==='P') node.scriptSafe=true
@@ -4639,6 +4647,23 @@ function projectDirectESM(node,needed) {
     !node.requests.length && !node.indirect && [...needed.get(node)].every(key=>node.exports.get(key)?.local)
 }
 
+function projectHostRequire(env) {
+  if(env.format==='cjs') return
+  const pending=[...env.graph.values()].filter(node=>node.hostRequire)
+  if(!pending.length) return
+  const names=new Set()
+  for(const node of env.graph.values()) if(!node.data && !node.css) {
+    for(const text of [node.source,node.code]) if(text)
+      for(const m of text.matchAll(/__require\d*/g)) names.add(m[0])
+  }
+  let name='__require',i=1
+  while(names.has(name)) name='__require'+(++i)
+  env.hostRequire=name
+  // Print again with the selected alias so the token map includes
+  // expanded shorthand properties. Hook resolution happens only once.
+  for(const node of pending) projectRecords(env,node)
+}
+
 function projectJS(env,root,out,graph) {
   const {format,options:o,compact}=env
   const legacy=!!(env.features & 134217728)
@@ -4646,12 +4671,13 @@ function projectJS(env,root,out,graph) {
   const callback=value=>legacy?'function(){return '+value+'}':'()=>'+value
   const wrapper=legacy?'(function(){':'(()=>{'
   const {edges,needed,queue}=graph
+  const needsHost=env.hostRequire && !env.omitRuntime && queue.some(node=>node.hostRequire)
   const nl=compact?'':'\n'
   const prefix=globalPrefix(env.module,o.globalName,format,env.features,compact,o.charset)
   const split=!!graph.owner
   // When every require can stay in its original form, print the script
   // without a loader so calls keep the host's CommonJS scope.
-  if(!split && format==='cjs' && !root.esm && !root.indirect && !root.exports.size && !env.renamer?.pairs &&
+  if(!split && format==='cjs' && !root.esm && !root.wrapperConflict && !root.indirect && !root.exports.size && !env.renamer?.pairs &&
       !o.sourcemap && root.requests.length && root.source && !root.source.startsWith('#!') &&
       root.requests.every(e=>(e.kind==='require-call' || e.kind==='require-resolve') &&
         e.dep.external && spec(e.dep)===JSON.stringify(e.path))) {
@@ -4714,21 +4740,36 @@ function projectJS(env,root,out,graph) {
   // self import instead shares an ES namespace with dynamic imports.
   const publicSelf=format==='cjs' && root.origins &&
     [...root.origins.values()].some(origin=>origin?.node===root && origin.name===null)
-  if(!split && !publicSelf && !o.sourcemap && !o.preserveFormatting) {
+  // A top-level await must stay in a native module, with the loader
+  // initialized before the first executable statement.
+  let host=''
+  if(needsHost) {
+    let mode=''
+    if(asynchronous) {
+      const bound=name=>modules.some(node=>node.hostBindings?.has(name) || node.imports?.has(name))
+      if(bound('Error') || bound('Proxy') || bound('require')) {
+        if(bound('globalThis')) throw new Error('Cannot isolate dynamic require from shadowed globals with top-level await')
+        mode=bound('require')?'global ':'intrinsics '
+      }
+    }
+    host=projectExternalEdit(env,'host '+mode+env.hostRequire).trimEnd()
+  }
+  const flatHost=asynchronous && host?host+'\n':''
+  if((!host || asynchronous) && !split && !publicSelf && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
       format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
     const flat=native??projectCommonJS(env,root,modules,graph,out)??projectScopeBundle(env,root,modules,graph,out,spec)
-    if(flat!==undefined) return flat
+    if(flat!==undefined) return flatHost+flat
   }
   // An isolated ESM needs no loader. Its exported local declarations
   // are already native live bindings, including aliases and default.
-  if(graph.direct || !split && format==='esm' && projectDirectESM(root,needed)) {
+  if((!host || asynchronous) && (graph.direct || !split && format==='esm' && projectDirectESM(root,needed))) {
     const names=[...needed.get(root)].map(key=>root.exports.get(key).local+' as '+exportName(key))
-    return projectJoin(env,split?graph:root,out,[{node:root,before:compact?'':projectComment(root),
+    return projectJoin(env,split?graph:root,out,[{node:root,before:flatHost+(compact?'':projectComment(root)),
       after:nl+'export{'+names.join(',')+'};'}],nl)+nl
   }
   const single=modules.filter(n=>n.code)
-  if (!split && format==='esm' && single.length===1 && !root.code &&
+  if (!host && !split && format==='esm' && single.length===1 && !root.code &&
       modules.every(n=>!n.common && !n.indirect && !n.imports.size && !n.exports.size &&
         n.requests.every(e=>!e.local && !e.dep.external))) {
     const node=single[0]
@@ -4736,7 +4777,8 @@ function projectJS(env,root,out,graph) {
   }
   const onlyStyles=!split && root.scriptSafe && format==='iife' && !root.common && root.requests.length &&
     root.requests.every(e=>e.dep.css && !e.dep.classes && !e.dep.styleStub && !e.local && !e.bound)
-  if (!split && modules.length===1 && (!root.esm || format==='esm' || onlyStyles) && !root.indirect && !root.exports.size && !root.imports.size &&
+  if ((!host || asynchronous) && !split && modules.length===1 && (!root.esm || format==='esm' || onlyStyles) &&
+      !(format==='cjs' && root.wrapperConflict) && !root.indirect && !root.exports.size && !root.imports.size &&
       root.requests.every(e=>!e.local && (e.dep.css || e.dep.external))) {
     // The discovery pass had no roots. A standalone script with no
     // imports/exports has an empty root set and can be pruned directly.
@@ -4753,7 +4795,7 @@ function projectJS(env,root,out,graph) {
     const before=head.join(nl)+(head.length?nl:'')
     if (format!=='iife' && !(format==='esm' && root.common)) {
       const comment=!compact && (before || root.code)?projectComment(root):''
-      return projectJoin(env,root,out,[{node:root,before:comment+before,after:''}],'')
+      return projectJoin(env,root,out,[{node:root,before:flatHost+comment+before,after:''}],'')
     }
     if (!root.common) return projectJoin(env,root,out,[{node:root,before:prefix+wrapper+nl+before,after:nl+'})();'+nl}],'')
   }
@@ -4882,7 +4924,7 @@ function projectJS(env,root,out,graph) {
     const params=[],args=[],props=[]
     // Put eval-visible bindings one scope outside the body. A local
     // lexical declaration can shadow either name without redeclaration.
-    const evalScope=node.common && node.importValues
+    const evalScope=node.common && (node.importValues || node.wrapperConflict)
     if (node.common && !evalScope) {
       params.push('module','exports')
       args.push(mod,mod+'.exports')
@@ -4974,6 +5016,7 @@ function projectJS(env,root,out,graph) {
     } else chunks.push({node,before,after})
   }
   helpers()
+  if(host) chunks.unshift(host)
   const main=root?load(root):''
   if (format==='cjs') {
     if (!root.common && !root.exports.size && !root.dynamicStar) chunks.push(main+';')
@@ -5219,7 +5262,7 @@ function projectChunkURL(env,from,to) {
 // facade. Validate the entire graph before replacing any wrapper edges.
 function projectBindingChunks(env,parts,owner,roots) {
   const {options:o,compact}=env
-  if(o.sourcemap || o.preserveFormatting || o.keepNames || o.treeShaking===false ||
+  if(env.hostRequire || o.sourcemap || o.preserveFormatting || o.keepNames || o.treeShaking===false ||
       env.renamer.identifiers || env.renamer.filter || env.syntax) return
   const plans=new Map(),names=new Map(),ext=o.outExtension?.['.js']??'.js'
   for(const part of parts) {
@@ -5613,6 +5656,7 @@ function* projectBuild(env) {
   if(env.bundle) {
     projectLinkModules(env)
     projectLinkCSS(env)
+    projectHostRequire(env)
   }
   if(result.errors.length) return
   const renamer=env.renamer

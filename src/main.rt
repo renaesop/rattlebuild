@@ -13,6 +13,7 @@ mod async_rules;
 mod strict;
 mod class_rules;
 mod bindings;
+mod block_functions;
 mod properties;
 mod requests;
 mod chunks;
@@ -107,18 +108,27 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let lower_calls=targets & lower_import::TARGET!=0;
     let sync_bundle=bundle && targets & (1<<29)!=0;
     let common_bindings=bundle && targets & lower_import::NODE_MODE==0;
+    let explicit_module=bundle && targets & lower_import::NODE_MODE!=0;
     // Bit 29 selects the standalone printer outside bundled inputs.
     let targets=targets & !(1<<22 | 1<<24 | 1<<25);
     let targets=if bundle {targets & !(lower_import::TARGET | lower_import::NODE_MODE | 1<<29)} else {targets};
     // Optional configuration is length-bounded by the input frame.
     // Member paths are parsed as syntax, never emitted as source.
     let mut ignored=false;
+    let mut host="";
     let mut pure=Vec::new();
     if targets & (1<<28)!=0 {
         let error="Invalid pure path";
-        if !source.starts_with('0') && !source.starts_with('1') {return Err(error);}
-        ignored=source.starts_with('1');
+        let linked=bundle && (source.starts_with('2') || source.starts_with('3'));
+        if !linked && !source.starts_with('0') && !source.starts_with('1') {return Err(error);}
+        ignored=source.starts_with('1') || source.starts_with('3');
         source=&source[1..];
+        if linked {
+            let (alias,tail)=source.split_once('\0').ok_or(error)?;
+            if !alias.starts_with("__require") || unicode::name_end(alias,0)!=alias.len() {return Err(error);}
+            host=alias;
+            source=tail;
+        }
         loop {
             let (path,tail)=source.split_once('\0').ok_or(error)?;
             source=tail;
@@ -277,7 +287,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options = ts_options |
         (if format!=0 {parser::FORMAT_IMPORT} else {0}) |
         (if lower_calls {parser::CHECK_IMPORT} else {0});
-    let ts_options = ts_options | phases | (if extra & 8 != 0 { 1048576 } else { 0 });
+    let ts_options = ts_options | phases | (if extra & 8 != 0 { 1048576 } else { 0 }) |
+        (if explicit_module {parser::FILE_MODULE} else {0});
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
     let decorated = if !jsx.preserve && source.contains('@') {
@@ -291,6 +302,17 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let origins=parser::Origins {spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
+    let blocks=if flags & 128==0 && !jsx.preserve {
+        // Only the standalone parser dump shows distinct symbols with
+        // identical spellings. Never send that output to another parse.
+        let dump=targets & (1<<23)!=0 && !bundle && !to_esm && format==0 &&
+            flags & 64==0 && definitions.is_none() && original_positions && features==0;
+        parser::block_functions(source,&tokens,flags & 1 != 0,ts_options,origins,records || to_esm,!es5 && extra & 8==0,dump,&mut jsx.pool)?
+    } else {None};
+    let source=if let Some((ref text,after))=blocks {
+        tokens=after;
+        text.as_str()
+    } else {source};
     let replaced;
     let source = if let Some(ref mut config) = definitions {
         if jsx.preserve { return Err("Cannot use define or drop with preserved JSX"); }
@@ -314,7 +336,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options=if to_esm && !bundle && original_positions {ts_options | parser::WARN_REQUIRE} else {ts_options};
     if ignored {for t in &mut tokens {t.pure=false;}}
     let reference_policy=if targets & (1<<23)!=0 {syntax::UNLINKED_REFERENCES} else {0};
-    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure);
+    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure,host);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     if syntax && flags & 128 == 0 {

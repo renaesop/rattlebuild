@@ -5,6 +5,29 @@ use crate::{lexer,parser,requests,lower_import,unicode};
 
 pub fn emit(input:&str)->Result<String,&'static str> {
     let bad="Invalid external module binding";
+    if let Some(record)=input.strip_prefix("host ") {
+        let global=record.starts_with("global ");
+        let name=if global {&record[7..]}else{record.strip_prefix("intrinsics ").unwrap_or(record)};
+        if !name.starts_with("__require") || unicode::name_end(name,0)!=name.len() {return Err(bad);}
+        // A loader installed after initialization is observable through
+        // both calls and property reads. Do not probe the filesystem here.
+        let mut out=String::from("var ");
+        out.push_str(name);
+        if global {
+            out.push_str(" = typeof globalThis.require !== \"undefined\" ? globalThis.require : (function() {\n");
+        } else {
+            out.push_str(" = typeof require !== \"undefined\" ? require : (function() {\n");
+        }
+        if name!=record {out.push_str("  var Proxy = globalThis.Proxy, Error = globalThis.Error;\n");}
+        out.push_str("  function load(id) {\n");
+        if global {out.push_str("    var require = globalThis.require;\n");}
+        out.push_str("    if (typeof require !== \"undefined\") return require.apply(this, arguments);\n");
+        out.push_str("    throw new Error('Dynamic require of \"' + id + '\" is not supported');\n  }\n");
+        out.push_str("  return typeof Proxy === \"function\" ? new Proxy(load, { get: function(fn, key) {\n");
+        if global {out.push_str("    var require = globalThis.require;\n");}
+        out.push_str("    return (typeof require !== \"undefined\" ? require : fn)[key];\n  } }) : load;\n})();\n");
+        return Ok(out);
+    }
     if let Some(record)=input.strip_prefix("bridge ") {
         let (mode,name)=record.split_once(' ').ok_or(bad)?;
         if !parser::binding_name(name) || unicode::name_end(name,0)!=name.len() {return Err(bad);}

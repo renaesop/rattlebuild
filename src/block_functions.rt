@@ -1,0 +1,210 @@
+// ECMA-262 Annex B.3.1-B.3.3. A block function is initialized on
+// entry, but the legacy outer binding receives the current value only
+// when execution reaches the declaration. Moving just one of those two
+// steps changes early reads, closures, and paths that leave the block.
+use crate::{bindings::Table,lexer::{self,Token}};
+
+pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],convert:bool,lexical:bool,dump:bool,pool:&mut Vec<String>)
+    ->Result<Option<(String,Vec<Token>)>,&'static str> {
+    if table.blocks.is_empty() {return Ok(None);}
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut edits=Vec::new();
+    let mut siblings=Vec::new();
+    let mut names=Vec::new();
+    let mut symbols=Vec::new();
+    let mut hoisted:Vec<(usize,usize,usize)>=Vec::new();
+    let mut eval_at=0;
+    let mut stack=Vec::new();
+    let mut eval_blocks=Vec::new();
+    for i in 0..t.len()-1 {
+        let s=word(i);
+        if s.starts_with("__rb_set") {names.push(s);}
+        if s=="eval" && t[i].atom {eval_at=i+1;}
+        if dump && t[i].block {
+            if s=="{" {stack.push(i+1);}
+            if s=="}" {
+                if let Some(start)=stack.pop() {
+                    if eval_at>start {eval_blocks.push(start);}
+                }
+            }
+        }
+    }
+    names.sort_unstable();
+    eval_blocks.sort_unstable();
+    let mut serial=0;
+    for &(i,id,arm,_) in &table.blocks {
+        if !arm {siblings.push((id,word(i+1),i));}
+    }
+    siblings.sort_unstable();
+    let mut next=0;
+    let mut strict_end=0;
+    for &(i,id,arm,label) in &table.blocks {
+        if t[i].hidden || t[i].statement_end<=i+2 || t[i+1].escaped {continue;}
+        let end=t[t[i].statement_end-1].end;
+        let name=word(i+1);
+        let (key,parent,isolated)=table.scope(id);
+        let mut first=i;
+        let eval=if dump && !arm && !label {eval_blocks.binary_search(&key).is_ok()}else{eval_at!=0};
+        let labeled_block=dump && label && isolated && lexical && !eval;
+        if label && !labeled_block {
+            while first>=2 && t[first-2].label_slot!=0 {first-=2;}
+            // A labeled declaration at the top of the statement list is
+            // a normal hoisted declaration. No break can target the label
+            // from inside its function body.
+            if isolated {
+                if convert {edits.push((t[first].start,t[i].start,String::new()));}
+                continue;
+            }
+        }
+        // A use-strict directive in the function's own body affects
+        // its body and parameters, not its surrounding declaration.
+        while next<ranges.len() && ranges[next].0<i {
+            if ranges[next].1>strict_end {strict_end=ranges[next].1;}
+            next+=1;
+        }
+        let wrap=arm || labeled_block;
+        let owner=if i<strict_end {None}else{table.copy_scope(if wrap {id}else{parent},name)};
+        // The parser prints hoisted function statements first in a
+        // scope where direct eval must see their original declarations.
+        // Collect by source position so multiple declarations stay ordered.
+        if dump && eval && !arm && !label && key>0 && key<=i && t[key-1].block &&
+            word(key-1)=="{" && !matches!(word(key),"case"|"default") {
+            hoisted.push((t[key].start,t[i].start,end));
+            edits.push((t[i].start,end,String::new()));
+            continue;
+        }
+        let binding=lexical && !eval && (wrap || key==first);
+        let raw_copy=dump && binding;
+        if !convert && !raw_copy && owner.is_some() {continue;}
+        let mut update=String::new();
+        if let Some((scope,needs_var))=owner {
+            // Bind the setter in the variable environment so it can
+            // reach the outer name even while the block shadows it.
+            let mut setter=String::from("__rb_set");
+            setter.push_str(&serial.to_string());
+            while names.binary_search(&setter.as_str()).is_ok() {
+                serial+=1;
+                setter=String::from("__rb_set");
+                setter.push_str(&serial.to_string());
+            }
+            serial+=1;
+            if raw_copy {
+                // During parsing the lexical and var symbols need
+                // separate identifiers. Only the printer shares a name.
+                update.push_str("var ");
+                update.push_str(&setter);
+                update.push('=');
+                update.push_str(name);
+                update.push(';');
+                pool.push(String::from(name));
+                symbols.push((setter,pool.len()));
+            } else {
+                let mut at=scope;
+                while at<t.len()-1 && t[at].expr_stmt && t[at].statement_end>at &&
+                    (word(at).starts_with('"') || word(at).starts_with('\'')) {
+                    at=t[at].statement_end;
+                }
+                let mut decl=String::new();
+                if needs_var {
+                    decl.push_str("var ");
+                    decl.push_str(name);
+                    decl.push(';');
+                }
+                decl.push_str("function ");
+                decl.push_str(&setter);
+                decl.push('(');
+                decl.push_str(&setter);
+                decl.push_str("){");
+                decl.push_str(name);
+                decl.push('=');
+                decl.push_str(&setter);
+                decl.push_str(";}");
+                edits.push((t[at].start,t[at].start,decl));
+                update.push_str(&setter);
+                update.push('(');
+                update.push_str(name);
+                update.push_str(");");
+            }
+        }
+        // Multiple declarations in a sloppy block instantiate only the
+        // last body. Keep each assignment at its original execution point.
+        if !arm {
+            if let Ok(n)=siblings.binary_search(&(id,name,i)) {
+                if n+1<siblings.len() && siblings[n+1].0==id && siblings[n+1].1==name {
+                    edits.push((t[first].start,end,update));
+                    continue;
+                }
+            }
+        }
+        let mut prefix=String::new();
+        if wrap {prefix.push('{');}
+        // The first declaration may be printed as an inferred-name
+        // function expression. Otherwise keep native block hoisting,
+        // including across earlier statements and switch clauses.
+        if binding {
+            prefix.push_str("let ");
+            prefix.push_str(name);
+            prefix.push_str("=function");
+            edits.push((t[first].start,t[i+1].end,prefix));
+            update.insert(0,';');
+        } else if arm || label {
+            edits.push((t[first].start,t[i].start,prefix));
+        }
+        if wrap {update.push('}');}
+        if !update.is_empty() {edits.push((end,end,update));}
+    }
+    hoisted.sort_unstable();
+    let mut n=0;
+    while n<hoisted.len() {
+        let at=hoisted[n].0;
+        let mut text=String::new();
+        while n<hoisted.len() && hoisted[n].0==at {
+            let (_,start,end)=hoisted[n];
+            text.push_str(&src[start..end]);
+            text.push('\n');
+            n+=1;
+        }
+        edits.push((at,at,text));
+    }
+    if edits.is_empty() {return Ok(None);}
+    edits.sort_unstable();
+    let mut out=String::new();
+    let mut spans=Vec::new();
+    let mut offset=0;
+    for (a,b,text) in edits {
+        // Nested edits within a discarded duplicate are dead too.
+        if a<offset {continue;}
+        if offset<a {
+            spans.push((out.len(),offset,true));
+            out.push_str(&src[offset..a]);
+        }
+        if !text.is_empty() {
+            spans.push((out.len(),a,false));
+            out.push_str(&text);
+        }
+        offset=b;
+        if out.len()>4194304 {return Err("Block function output limit exceeded");}
+    }
+    spans.push((out.len(),offset,true));
+    out.push_str(&src[offset..]);
+    let mut tokens=lexer::scan(&out)?;
+    symbols.sort_unstable();
+    // Map retained code to the original tokens. Generated declarations
+    // use the location at the insertion point.
+    let mut j=0;
+    let mut k=0;
+    for tok in &mut tokens {
+        while j+1<spans.len() && spans[j+1].0<=tok.start {j+=1;}
+        let (start,old,copy)=spans[j];
+        let pos=if copy {old+(tok.start-start)}else{old};
+        while k+1<t.len() && t[k+1].start<=pos {k+=1;}
+        tok.original=t[k].original;
+        if !copy && !symbols.is_empty() {
+            let raw=&out[tok.start..tok.end];
+            if let Ok(slot)=symbols.binary_search_by_key(&raw,|s| s.0.as_str()) {
+                tok.replacement=symbols[slot].1;
+            }
+        }
+    }
+    Ok(Some((out,tokens)))
+}

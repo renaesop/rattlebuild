@@ -287,12 +287,29 @@ pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool) ->
     Ok(p.decorated)
 }
 
+// Analyze the original statement grammar before substituting globals
+// or shaking the outer var binding. Strictness and lexical exclusions
+// may only become known after parsing a later declaration.
+pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Origins,convert:bool,lexical:bool,dump:bool,pool:&mut Vec<String>)
+    ->Result<Option<(String,Vec<Token>)>,&'static str> {
+    if !src.contains("function") || !(1..tokens.len()-1).any(|i| token_text(src,tokens,i)=="function" &&
+        binding_name(token_text(src,tokens,i+1))) {return Ok(None);}
+    let mut copy=Vec::new();
+    copy.extend_from_slice(tokens);
+    let fold=crate::fold::Fold::new(src,&copy,false,false);
+    let mut p=Parser::new(src,&mut copy,fold,ts,options,crate::requests::Graph::new(false));
+    p.origins=origins;
+    program(&mut p,false)?;
+    crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,pool)
+}
+
 pub const NO_AMBIGUOUS:u32=4;
 pub const WARN_REQUIRE:u32=1024;
 pub const NO_DEFER:u32=2048;
 pub const NO_SOURCE:u32=4096;
 pub const FORMAT_IMPORT:u32=8192;
 pub const CHECK_IMPORT:u32=16384;
+pub const FILE_MODULE:u32=32768;
 const INCOMPLETE_REGEX:u32=8;
 
 // An eager scanner may hit a malformed regexp after a TS syntax
@@ -421,11 +438,11 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[])
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"")
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>]) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
     let requests=crate::requests::Graph::new(bundle && ts_options & 67108864 != 0);
@@ -472,8 +489,24 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     let strict = p.directive(0).is_some();
     let force_strict = ts_options & 33554432 != 0;
     if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
-    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings)?;
+    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
+    // A lexical declaration with the same name as a Node wrapper
+    // parameter must be inside a separate scope in CommonJS output.
+    if p.requests.active {
+        let mut wrapper=false;
+        for (name,i,var) in p.declarations.module_declarations() {
+            if !var && matches!(name,"require"|"module"|"exports"|"__filename"|"__dirname") {wrapper=true;}
+            // A top-level await keeps these declarations in the same
+            // environment as the loader. Nested bindings cannot capture it.
+            if !p.tokens[i].hidden && matches!(name,"require"|"Error"|"Proxy"|"globalThis") {
+                p.plan.push_str("U ");
+                p.plan.push_str(name);
+                p.plan.push('\n');
+            }
+        }
+        if wrapper {p.plan.push_str("Y\n");}
+    }
     // ImportMeta is supplied by the host of the output module. Mark it
     // once so the linker can require an ESM output without scanning text.
     if p.requests.active && p.module && p.tokens.iter().any(|t|
@@ -580,7 +613,7 @@ impl<'a> Parser<'a> {
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
             angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
-            properties:crate::properties::Keys::new(),bundle:false,module:false,default_name:"",
+            properties:crate::properties::Keys::new(),bundle:false,module:ts_options & FILE_MODULE!=0,default_name:"",
             plan:String::new(),imports:Vec::new(),exported:Vec::new(),module_bindings:Vec::new(),
         }
     }
@@ -2727,6 +2760,9 @@ impl<'a> Parser<'a> {
                 if site==StatementSite::List && module_name(name) &&
                     (scope==0 || self.jumps.last()!=Some(&(scope-1))) {
                     self.strict.functions.push((scope,name,id));
+                }
+                if !async_fn && !generator && module_name(name) {
+                    self.declarations.block_function(function,site==StatementSite::IfArm,site==StatementSite::Label);
                 }
                 if site==StatementSite::List && module_name(name) {
                     self.declarations.function(name,id,!async_fn && !generator);

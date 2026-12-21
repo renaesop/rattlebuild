@@ -11,6 +11,8 @@ pub struct Table<'a> {
     current: usize,
     writes: Vec<(usize,&'a str,usize)>,
     pub dynamic: bool,
+    // Declaration site, scope, implicit if block, labeled statement.
+    pub blocks: Vec<(usize,usize,bool,bool)>,
 }
 
 const LEXICAL:u8 = 0;
@@ -23,7 +25,7 @@ impl<'a> Table<'a> {
     pub fn new() -> Self {
         let mut scopes=Vec::new();
         scopes.push((0,0,true));
-        Self { lexical:Vec::new(),variables:Vec::new(),scopes,current:0,writes:Vec::new(),dynamic:false }
+        Self { lexical:Vec::new(),variables:Vec::new(),scopes,current:0,writes:Vec::new(),dynamic:false,blocks:Vec::new() }
     }
 
     pub fn enter(&mut self, key:usize, isolated:bool) {
@@ -81,6 +83,35 @@ impl<'a> Table<'a> {
     // A destructuring catch parameter excludes both lexical and var names.
     pub fn parameter(&mut self,open:usize,name:&'a str,i:usize,pattern_catch:bool) {
         self.lexical.push((open+1,name,i,if pattern_catch { LEXICAL } else { PARAMETER }));
+    }
+
+    pub fn block_function(&mut self,start:usize,arm:bool,label:bool) {
+        if arm || label || !self.scopes[self.current].2 {
+            self.blocks.push((start,self.current,arm,label));
+        }
+    }
+
+    pub fn scope(&self,id:usize)->(usize,usize,bool) {self.scopes[id]}
+
+    // Annex B.3.2 asks whether replacing the declaration by a var of
+    // the same name would be valid. A simple catch parameter permits it,
+    // but a function parameter must never be overwritten by this copy.
+    pub fn copy_scope(&self,mut id:usize,name:&str)->Option<(usize,bool)> {
+        loop {
+            let (key,parent,isolated)=self.scopes[id];
+            if let Ok(i)=self.lexical.binary_search_by_key(&(key,name),|d| (d.0,d.1)) {
+                let kind=self.lexical[i].3;
+                // Redeclaring an existing script function with var is a
+                // syntax error if the result is parsed as a module.
+                if kind==TOP_FUNCTION {return Some((key,false));}
+                if kind!=PARAMETER || isolated {return None;}
+            }
+            if isolated {
+                if key!=0 && name=="arguments" {return None;}
+                return Some((key,true));
+            }
+            id=parent;
+        }
     }
 
     pub fn function(&mut self,name:&'a str,i:usize,ordinary:bool) {
