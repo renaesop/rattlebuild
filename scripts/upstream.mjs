@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import assert from 'node:assert/strict'
+import {compareBundle} from './bundle-snapshots.mjs'
 import * as compiler from '../index.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -23,7 +24,7 @@ const pending = []
 const groups = {}
 const details = {}
 const only = process.argv[2]
-if (only && !['--go-literals','--js','--cli'].includes(only)) throw new Error('Unknown compatibility test selection')
+if (only && !['--go-literals','--bundle-snapshots','--js','--cli'].includes(only)) throw new Error('Unknown compatibility test selection')
 
 function record(group, id, reason) {
   const stats = groups[group] ??= {passed:0,failed:0}
@@ -176,6 +177,26 @@ async function runGo() {
   console.log('Upstream Go literal comparisons', groups)
 }
 
+function runBundles() {
+  const stdout=execFileSync('go',['run',join(root,'scripts/upstream-bundles.go'),dir],
+    {encoding:'utf8',maxBuffer:64*1024*1024,cwd:root})
+  const {Snapshots,Checks,Pending}=JSON.parse(stdout)
+  const ids=[...Checks,...Pending].map(x=>x.ID)
+  assert.equal(Snapshots,955)
+  assert.equal(Checks.length,575)
+  assert.equal(Pending.length,495)
+  assert.equal(new Set(ids).size,ids.length,'Duplicate bundler fixture')
+  // The literal reader already inventories the parent Go functions. An
+  // individual Unix result cannot stand in for other OSes or subtests.
+  if(!only) assert.deepEqual(ids.map(id=>'go-function/'+id).sort(),
+    pending.filter(id=>id.startsWith('go-function/internal/bundler_tests/') &&
+      id!=='go-function/internal/bundler_tests/bundler_test.go/TestMain').sort())
+  for(const row of Checks) {
+    record('bundle-unix','bundle-unix/'+row.ID,compareBundle(row,compiler.buildSync))
+  }
+  console.log('Unix bundle snapshots',groups['bundle-unix'],'unmapped parents',Pending.length)
+}
+
 async function runCLI(e2e,wasm) {
   const cli = join(root,'bin/rattlebuild.mjs')
   const native = process.env.ESBUILD_NATIVE_REFERENCE
@@ -221,6 +242,7 @@ try {
   assert.equal(readFileSync(join(dir,'version.txt'),'utf8').trim(),'0.28.2')
   process.chdir(dir)
   if (!only || only === '--go-literals') await runGo()
+  if (!only || only === '--bundle-snapshots') runBundles()
   if (!only || only === '--js') await runJS()
   // Index other runners without executing the official compiler or counting
   // unadapted cases as successful.

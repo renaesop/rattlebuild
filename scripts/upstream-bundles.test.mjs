@@ -1,0 +1,164 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {execFileSync, spawnSync} from 'node:child_process'
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {fileURLToPath} from 'node:url'
+
+const script=fileURLToPath(new URL('./upstream-bundles.go',import.meta.url))
+const separator='\n================================================================================\n'
+const header=`package bundler_tests
+import ("testing"; "github.com/evanw/esbuild/internal/config")
+`
+const fixture=`files:map[string]string{"/app/a.js":"print(123)"},entryPaths:[]string{"./a.js"},absWorkingDir:"/app",
+options:config.Options{Mode:config.ModeBundle,AbsOutputFile:"/out.js"}`
+const call=(args=fixture)=>'sample.expectBundled(t,bundled{'+args+'})'
+const declaration='var sample=suite{name:"css"}\n'
+const fn=(name,stmt)=>'func Test'+name+'(t *testing.T){'+stmt+'}\n'
+
+function suite(t) {
+  const root=mkdtempSync(join(tmpdir(),'bundles-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const dir=join(root,'internal','bundler_tests')
+  const snaps=join(dir,'snapshots')
+  mkdirSync(snaps,{recursive:true})
+  const snapshot=join(snaps,'snapshots_css.txt')
+  const file=join(dir,'bundler_default_test.go')
+  const write=(go,text)=>{writeFileSync(file,header+go);writeFileSync(snapshot,text)}
+  const read=()=>JSON.parse(execFileSync('go',['run',script,root]))
+  const fail=pattern=>{
+    const result=spawnSync('go',['run',script,root],{encoding:'utf8'})
+    assert.notEqual(result.status,0)
+    assert.equal(result.stdout,'')
+    assert.match(result.stderr,pattern)
+  }
+  return {root,dir,file,snapshot,write,read,fail}
+}
+
+test('use the declared suite, preserve the Go values and compare complete snapshots verbatim', t=>{
+  const {dir,write,read,snapshot}=suite(t)
+  writeFileSync(join(dir,'bundler_css_test.go'),header+declaration)
+  const args=String.raw`files:map[string]string{"/app/a.css":"body { color: red }\n","/app/note.txt":"a\x00b"},
+    entryPaths:[]string{"./a.css","/app/note.txt"},absWorkingDir:"/app",
+    options:config.Options{Mode:config.ModeBundle,OutputFormat:config.FormatESModule,
+    AbsOutputDir:"/out/",MinifySyntax:false,TreeShaking:true,
+    ExtensionOrder:[]string{".css",".txt"},
+    ExtensionToLoader:map[string]config.Loader{".css":config.LoaderCSS,".txt":config.LoaderText}}`
+  const original='TestExample\r\n---------- /out/a.css ----------\r\na{} \r\n\r\n---------- /out/note.txt ----------\r\nabc\r\n'+
+    separator.replaceAll('\n','\r\n')+'TestUnix\r\n---------- /out.js ----------\r\n'
+  write(fn('Example',call(args))+fn('Unix',call().replace('expectBundled','expectBundledUnix')),original)
+  const result=read()
+  assert.equal(result.Snapshots,2)
+  assert.deepEqual(result.Pending,[])
+  assert.equal(result.Checks.length,2)
+  assert.deepEqual(result.Checks[0],{
+    ID:'internal/bundler_tests/bundler_default_test.go/TestExample',Name:'TestExample',Suite:'css',
+    Helper:'expectBundled',Files:{'/app/a.css':'body { color: red }\n','/app/note.txt':'a\x00b'},
+    EntryPaths:['./a.css','/app/note.txt'],AbsWorkingDir:'/app',
+    Options:{Mode:'config.ModeBundle',OutputFormat:'config.FormatESModule',AbsOutputDir:'/out/',
+      MinifySyntax:false,TreeShaking:true,ExtensionOrder:['.css','.txt'],
+      ExtensionToLoader:{'.css':'config.LoaderCSS','.txt':'config.LoaderText'}},
+    Expected:'---------- /out/a.css ----------\na{} \n\n---------- /out/note.txt ----------\nabc\n',
+    ExpectedScanLog:'',ExpectedCompileLog:'',
+  })
+  assert.equal(result.Checks[1].Helper,'expectBundledUnix')
+  assert.equal(result.Checks[1].Expected,'---------- /out.js ----------\n')
+  assert.equal(readFileSync(snapshot,'utf8'),original)
+})
+
+test('do not execute code, infer missing snapshots or discard unsupported options and assertions',t=>{
+  const {write,read}=suite(t)
+  const variants={
+    Unknown:call(fixture.replace('Mode:','UnknownOption:true,Mode:')),
+    Enum:call(fixture.replace('config.ModeBundle','other.ModeBundle')),
+    Mode:call(fixture.replace('config.ModeBundle','config.FormatESModule')),
+    Mutate:'args:=bundled{'+fixture+'};args.files["/app/a.js"]="changed";sample.expectBundled(t,args)',
+    Multiple:call()+';'+call(),
+    Branch:'if false {'+call()+'}',
+    Dynamic:call(fixture.replace('"print(123)"','dangerous()')),
+    Partial:call(fixture.replace('"print(123)"','"text"+dangerous()')),
+    WrongSuite:call().replace('sample.','other.'),
+    Shadow:'sample:=another;'+call(),
+    Windows:call().replace('expectBundled','expectBundledWindows'),
+    Assert:call()+';panic("not a snapshot-only test")',
+    Missing:call(),
+    Scan:call(fixture+',expectedScanLog:"error"'),
+    Compile:call(fixture+',expectedCompileLog:"warning"'),
+    Duplicate:call(fixture.replace('"/app/a.js":','"/app/a.js":"two","/app/a.js":')),
+    WrongDir:call(fixture.replace('absWorkingDir:"/app"','absWorkingDir:findDir()')),
+    Unexpected:call(fixture+',extra:true'),
+  }
+  const names=Object.keys(variants)
+  write(declaration+Object.entries(variants).map(([k,v])=>fn(k,v)).join(''),
+    names.filter(k=>k!=='Missing').map(k=>'Test'+k+'\nexpected').join(separator))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks,[])
+  assert.deepEqual(Pending.map(x=>x.ID),names.map(k=>'internal/bundler_tests/bundler_default_test.go/Test'+k))
+  for(const row of Pending) assert.ok(row.Reason)
+})
+
+test('reject duplicate snapshots, repeated names and invalid snapshot names before writing JSON', t=>{
+  const {write,fail}=suite(t)
+  const source=declaration+fn('One',call())
+  write(source,'TestOne\nfirst'+separator+'TestOne\nsecond')
+  fail(/duplicate snapshot/i)
+  write(source+fn('One',call()),'TestOne\ncontent')
+  fail(/duplicate test/i)
+  write(source,Buffer.from([84,101,115,116,79,110,101,255,10]))
+  fail(/UTF-8/i)
+})
+
+test('a snapshot symlink cannot redirect reads beyond the fixture directory',{skip:process.platform==='win32'},t=>{
+  const {write,root,snapshot,fail}=suite(t)
+  write(declaration+fn('One',call()),'')
+  rmSync(snapshot)
+  const other=join(root,'other.txt')
+  writeFileSync(other,'TestOne\nunrelated')
+  symlinkSync(other,snapshot)
+  fail(/regular file|symlink/i)
+})
+
+test('Go string concatenation preserves template delimiters, binary bytes, empty values and maps', t=>{
+  const {write,read}=suite(t)
+  const args=String.raw`files:map[string]string{
+    "/app/logo.png":"\x89PNG\r\n\x1a\n",
+    "/app/a.js":"const x=" + ("\x60" + "template\x60"),
+    "/app/text":"\xc3"+"\xa9",
+    "/app/empty":"",
+  },entryPaths:[]string{"/app/a.js"},options:config.Options{
+    ExtensionToLoader:map[string]config.Loader{}, ExtensionOrder:[]string{},
+  }`
+  write(declaration+fn('Bytes',call(args))+fn('Empty',call()),
+    Buffer.concat([Buffer.from('TestBytes\n'),Buffer.from([255,0]),Buffer.from(separator+'TestEmpty')]))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Pending,[])
+  assert.equal(Checks.length,2)
+  assert.deepEqual(Checks[0].Files,{
+    '/app/logo.png':{Base64:'iVBORw0KGgo='},
+    '/app/a.js':'const x=`template`',
+    '/app/text':'é',
+    '/app/empty':'',
+  })
+  assert.deepEqual(Checks[0].Options,{ExtensionToLoader:{},ExtensionOrder:[]})
+  assert.deepEqual(Checks[0].Expected,{Base64:'/wA='})
+  assert.equal(Checks[1].Expected,'')
+  assert.equal(Checks[1].AbsWorkingDir,'/app')
+})
+
+test('unknown import bindings, package-level mutation and shadowed booleans stay pending', t=>{
+  const {file,write,read}=suite(t)
+  const text=declaration+fn('One',call(fixture.replace('Mode:','MinifySyntax:true,Mode:')))
+  write(text,'TestOne\nexpected')
+  for(const source of [
+    header+text+'func init(){sample.name="another"}\n',
+    header+text+'var true=false\n',
+    header.replace('github.com/evanw/esbuild/internal/config','example.invalid/config')+text,
+    header.replace('import (','import (. "example.invalid/shadow";')+text,
+  ]) {
+    writeFileSync(file,source)
+    const {Checks,Pending}=read()
+    assert.deepEqual(Checks,[])
+    assert.equal(Pending.length,1)
+  }
+})

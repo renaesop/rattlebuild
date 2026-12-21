@@ -65,12 +65,14 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if flags == 122 || flags == 123 { return css::requests(source,flags == 123); }
     let targets=if flags & 32 == 0 && features & 65536 != 0 {
         let tag=crate::lexer::at(source.as_bytes(),0);
-        if tag==64 && source.len()>=7 {
+        if tag==64 || tag==65 {
+            let end=if tag==64 {7}else{9};
+            if source.len()<end {return Err("Invalid JS feature header");}
             let mut mask=0u32;
-            for b in &source.as_bytes()[1..7] {
+            for b in &source.as_bytes()[1..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            source=&source[7..];
+            source=&source[end..];
             mask
         } else {
             if tag<48 || tag>63 {return Err("Invalid JS feature header");}
@@ -81,7 +83,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     // Header bit 22 is a per-file TS loader option. Release it before
     // target checks reuse the bit internally for unknown regexp flags.
     let restricted=flags & 9==1 && targets & (1<<22)!=0;
-    let targets=targets & !(1<<22);
+    let phases=if targets & (1<<24)!=0 {parser::NO_DEFER}else{0} |
+        if targets & (1<<25)!=0 {parser::NO_SOURCE}else{0};
+    let targets=targets & !(1<<22 | 1<<24 | 1<<25);
     let extra=targets as u8;
     let features=features & !65536;
     let mut definitions = if features & 1073741824 != 0 {
@@ -228,7 +232,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         tokens = lexer::scan(js)?;
         js.as_str()
     } else { source };
-    let ts_options = ts_options | (if extra & 8 != 0 { 1048576 } else { 0 });
+    let ts_options = ts_options | phases | (if extra & 8 != 0 { 1048576 } else { 0 });
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
     let decorated = if !jsx.preserve && source.contains('@') {

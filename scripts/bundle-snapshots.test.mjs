@@ -1,0 +1,93 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {snapshotOptions, compareBundle} from './bundle-snapshots.mjs'
+import {buildSync} from '../index.mjs'
+
+const fixture={
+  ID:'internal/bundler_tests/bundler_default_test.go/TestDemo',
+  Suite:'default', Name:'TestDemo', Helper:'expectBundled',
+  Files:{'/src/demo.js':'console.log(42)'}, EntryPaths:['/src/demo.js'],
+  Options:{Mode:'config.ModeBundle',AbsOutputFile:'/out.js'},
+  Expected:'---------- /out.js ----------\n// src/demo.js\nconsole.log(42);\n',
+  ExpectedScanLog:'',ExpectedCompileLog:'', AbsWorkingDir:'',
+}
+
+test('Unix snapshots use the pinned internal defaults and stay entirely virtual',()=>{
+  const o=snapshotOptions(fixture)
+  assert.deepEqual(o.entryPoints,['/src/demo.js'])
+  assert.deepEqual(o.files,{'/src/demo.js':'console.log(42)'})
+  assert.equal(o.absWorkingDir,'/')
+  assert.equal(o.bundle,true)
+  assert.equal(o.format,'esm')
+  assert.equal(o.treeShaking,true)
+  assert.equal(o.write,false)
+  assert.equal(o.platform,'browser')
+  assert.deepEqual(o.resolveExtensions,['.tsx','.ts','.jsx','.js','.css','.json'])
+  assert.equal(o.outfile,'/out.js')
+  assert.equal(o.outdir,undefined)
+  assert.equal(compareBundle(fixture,buildSync),undefined)
+  assert.equal(compareBundle({...fixture,Expected:'---------- /out.js ----------\nconsole.log(42);\n'},buildSync),'Output differs')
+})
+
+test('Unix snapshots preserve conversions, base paths, explicit loader maps and minification flags',()=>{
+  const o=snapshotOptions({...fixture,AbsWorkingDir:'/src',Files:{'/src/a.txt':'a'},EntryPaths:['/src/a.txt'],Options:{
+    Mode:'config.ModeConvertFormat', OutputFormat:'config.FormatIIFE',Platform:'config.PlatformNeutral',
+    ExtensionToLoader:{'.txt':'config.LoaderText','.gif':'config.LoaderDataURL'},
+    ExtensionOrder:['.txt','.js'],AbsOutputBase:'/src',PublicPath:'/static/',
+    MinifySyntax:true,MinifyWhitespace:false,TreeShaking:false,
+  }})
+  assert.equal(o.bundle,false)
+  assert.equal(o.format,'iife')
+  assert.equal(o.treeShaking,true)
+  assert.equal(o.absWorkingDir,'/src')
+  assert.equal(o.outdir,'/src')
+  assert.equal(o.outbase,'/src')
+  assert.equal(o.publicPath,'/static/')
+  assert.equal(o.platform,'neutral')
+  assert.deepEqual(o.loader,{'.txt':'text','.gif':'dataurl'})
+  assert.deepEqual(o.resolveExtensions,['.txt','.js'])
+  assert.equal(o.minifySyntax,true)
+  assert.equal(o.minifyWhitespace,false)
+  const pass=snapshotOptions({...fixture,Options:{}})
+  assert.equal(pass.bundle,false)
+  assert.equal(pass.format,undefined)
+  assert.equal(pass.treeShaking,false)
+})
+
+test('exact order, paths, bytes, whitespace and both diagnostic streams are mandatory',()=>{
+  const input={...fixture,Expected:'---------- /a.js ----------\nA\n\n---------- /b.css ----------\nB\n'}
+  const a={path:'/a.js',contents:Buffer.from('A\n')},b={path:'/b.css',contents:Buffer.from('B\n')}
+  const run=changes=>compareBundle(input,()=>({errors:[],warnings:[],outputFiles:[a,b],...changes}))
+  assert.equal(run({}),undefined)
+  for(const outputFiles of [[b,a],[a],[a,b,b],[a,{...b,path:'/c.css'}],[a,{...b,contents:Buffer.from('B')}],
+    [a,{...b,contents:Buffer.from('B\r\n')}],[a,{...b,contents:Buffer.from('\uFEFFB\n')}]]){
+    assert.equal(run({outputFiles}),'Output differs')
+  }
+  assert.equal(run({warnings:[{text:'warning'}]}),'Diagnostic log differs')
+  assert.equal(run({errors:[{text:'error'}]}),'Diagnostic log differs')
+  assert.equal(compareBundle(input,()=>{throw new Error('private detail')}),'Build failed')
+})
+
+test('non-UTF8 file bytes stay intact and are compared without text conversion',()=>{
+  const input={...fixture,Files:{'/p.bin':{Base64:'/wCA'}},EntryPaths:['/p.bin'],Options:{
+    Mode:'config.ModeBundle',ExtensionToLoader:{'.bin':'config.LoaderCopy'},AbsOutputFile:'/p.bin'},
+    Expected:{Base64:'LS0tLS0tLS0tLSAvcC5iaW4gLS0tLS0tLS0tLQr/AIA='}}
+  assert.deepEqual([...snapshotOptions(input).files['/p.bin']],[255,0,128])
+  assert.equal(compareBundle(input,()=>({errors:[],warnings:[],outputFiles:[
+    {path:'/p.bin',contents:new Uint8Array([255,0,128])}]})),undefined)
+  assert.equal(compareBundle(input,()=>({errors:[],warnings:[],outputFiles:[
+    {path:'/p.bin',contents:new Uint8Array([254,0,128])}]})),'Output differs')
+  assert.throws(()=>snapshotOptions({...input,Expected:{Base64:'%bad'}}))
+  assert.throws(()=>snapshotOptions({...input,Files:{'/p.bin':{Base64:'/wC!A'}}}))
+})
+
+test('unmapped settings or a missing fixture cannot silently use compiler defaults',()=>{
+  for(const changes of [
+    {Helper:'expectBundledWindows'}, {Files:undefined}, {Expected:null}, {EntryPaths:[]},
+    {ExpectedScanLog:'bad\n'},{ExpectedCompileLog:'bad\n'},
+    {Options:{Mode:'config.NotKnown'}},{Options:{MinifySyntax:'true'}},
+    {Options:{ExtensionToLoader:{'.js':'config.LoaderUnknown'}}},
+    {Options:{ExtensionToLoader:{'.txt':'config.LoaderText'}}},
+    {Options:{Write:true}},{Options:{OutputFormat:'config.Custom'}},
+  ]) assert.throws(()=>snapshotOptions({...fixture,...changes}))
+})

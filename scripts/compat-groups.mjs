@@ -14,7 +14,7 @@ export function failureGroups(ids) {
     'internal/css_printer/css_printer_test.go':'CSS printer',
   }
   const suites = {'js-api-tests':'JavaScript API','plugin-tests':'Plugins',
-    'end-to-end-tests':'CLI','wasm-tests':'Wasm CLI'}
+    'end-to-end-tests':'CLI','wasm-tests':'Wasm CLI','bundle-unix':'Unix bundle snapshots'}
   const areas=new Map()
   for(const id of ids) {
     const match=/^((?:internal|pkg)\/\w+\/\w+_test\.go)\/(Test\w+):\d+:\d+(?::[\w-]+)*$/.exec(id)

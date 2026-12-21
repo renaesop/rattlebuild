@@ -327,7 +327,7 @@ pub struct Fold {
     pub syntax: bool,
     pub in_delete: bool,
     mask: u8,
-    intrinsics: bool,
+    pub intrinsics: bool,
     pub global_undefined: bool,
     lone_undefined: bool,
     lone_string: bool,

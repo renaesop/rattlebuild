@@ -17,7 +17,7 @@ npm run test:upstream
 node scripts/compat-summary.mjs
 ```
 
-The strict command returns a nonzero status while any check fails or coverage is incomplete. Local failure details and pending items are written to `.tools/upstream.json`. Use `--go-literals`, `--js` or `--cli` after `npm run test:upstream --` to diagnose one group. A partial run cannot establish parity.
+The strict command returns a nonzero status while any check fails or coverage is incomplete. Local failure details and pending items are written to `.tools/upstream.json`. Use `--go-literals`, `--bundle-snapshots`, `--js` or `--cli` after `npm run test:upstream --` to diagnose one group. A partial run cannot establish parity.
 
 - The JS API and plugin test tables are loaded in memory. The final call to the upstream installer is replaced with a return of the tables. Original test functions receive the local Rattlebuild module. Assertions and expected values stay intact. Cases using contexts, explicit promise waits or child processes run in isolated children. The runner requires a success message and clean exit before the deadline. Premature exits and timeouts count as failures.
 - The CLI adapter uses the original end-to-end test functions with the local executable. Each runs in a separate child process and temporary directory. A passing result requires both the upstream success value and a clean exit. An unhandled rejection, timeout or early exit fails that test without terminating the other cases. Two Wasm CLI tests additionally need an independent native esbuild 0.28.2 executable at `ESBUILD_NATIVE_REFERENCE` to generate comparison output. CI verifies the Linux binary digest. Without it those two checks remain pending. There is no official Wasm dependency.
@@ -32,7 +32,9 @@ The strict command returns a nonzero status while any check fails or coverage is
 - For the 290 lexer assertions, `scanFirst` stops after the first token. The runner checks complete diagnostic text, or the token kind and original value with an empty diagnostic stream. The reader converts expected Go numeric constants to float64 independently and keeps BigInt and identifier spellings as strings. The string tests include 60 values and 21 exact diagnostic checks. Two lone UTF-16 surrogates are stored as numeric code units to avoid lossy JSON conversion of the original WTF-8 bytes.
 - The reader expands 107 binary expression assertions using the pinned Go `OpTable` and the operations in the original test. Nine `NoAmbiguousLessThan` checks use the parser option in `printParsed` to check three outputs and six diagnostic logs. The 52 path assertions call `relativePath` and `stripDirPrefix` with the original inputs and compare both success and output against the fixtures. Windows paths use virtual filesystem rules.
 - The 2,194 parser diagnostic checks compare the complete log expected by `expectParseError`, `expectParseErrorJSX`, `expectParseErrorTS`, `expectParseErrorTSX`, `expectParseErrorJSXAutomatic` and variants for targets, unsupported features, JSON and decorators. The upstream helper checks log text, including 279 cases with an empty expected log. The adapter formats a compiler syntax error with the default input label and error severity. A different error message or an unrelated runtime exception fails the check. These assertions do not validate printed output.
-- The reader now maps every helper call site in its inventory. Its scope excludes some internal assertions. Parent Go functions and remaining Make targets are recorded separately. They overlap. Never add these counts together as a total, count pending items as passes, or use the number of executed cases as the size of the complete upstream suite. Platform-specific guards and generated tests can change the executed set.
+- The [bundler reader](../../scripts/upstream-bundles.go) uses Go syntax trees and the original [snapshot format](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/bundler_tests/bundler_test.go#L131-L263). It counts 955 stored snapshots and maps 575 literal Unix builds. Each [comparison](../../scripts/bundle-snapshots.mjs) requires no errors or warnings and identical file paths, ordering and bytes. It passes virtual files to Rattlebuild with writes disabled. It preserves non-UTF-8 inputs and compares the entire output including helper text. The upstream helper can omit runtime definitions during printing. Differences in emitted helpers still count as failures.
+- Of 1,070 bundler test functions excluding `TestMain`, the other 495 use additional options, computed fixtures, platform-specific checks, nonempty diagnostic expectations or other unsupported constructs. All parent Go functions remain in the inventory. A Unix snapshot result alone does not cover its Windows counterpart.
+- The literal reader maps every helper call site in its inventory. Its scope excludes some internal assertions. Parent Go functions and remaining Make targets are recorded separately. They overlap. Never add these counts together as a total, count pending items as passes, or use the number of executed cases as the size of the complete upstream suite. Platform-specific guards and generated tests can change the executed set.
 
 ## Checking for regressions
 
@@ -41,6 +43,42 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 ## Remaining work
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
+
+## v0.3.0-dev.26 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 16,335 checks. Of the 15,760 previously tracked checks, 15,062 passed and 698 failed. A total of 86 changed from failing to passing. No previously tracked check disappeared or regressed. The remaining 575 checks are new Unix bundle comparisons. Of these, 66 passed and 509 failed. Running these same comparisons on the previous Wasm produced identical results.
+
+The recovered Go checks include 46 grammar, TypeScript and printer comparisons and 40 expression optimizations. Phased imports now receive target diagnostics. In the new Unix comparisons, 415 builds emitted different output and 94 could not be built. The original snapshots are unchanged. The adapter compares the complete output of each supported virtual build, including helper definitions, file names and ordering.
+
+An independent Linux build with Node.js 22.22.2 produced identical Wasm and passed all 1,168 project tests. All 12,907 Go literal and 575 Unix snapshot comparison outcomes matched by ID on both Linux systems and in local testing.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 52 | 24 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 107 | 3 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 3,936 | 105 |
+| Go JS, TS and JSX syntax minification | 1,709 | 103 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,905 | 6 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 419 | 149 |
+| Go TS assignment semantics | 56 | 10 |
+| Unix bundler snapshots | 66 | 509 |
+| JS API test tables | 1,174 | 99 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 7 | 6 |
+| End-to-end CLI tests | 1,319 | 151 |
+| **Executed** | **15,128** | **1,207** |
+
+The strict runner exited with status 1. The inventory still tracks 1,400 parent Go functions and 33 Make targets separately. These overlap and may contain assertions outside the scope of the reader. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive remains unchanged. The CI summary groups failures by area and lists the largest remaining Go test groups.
 
 ## v0.3.0-dev.25 Linux test run
 

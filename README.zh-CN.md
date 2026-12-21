@@ -196,7 +196,7 @@ console.log(code)
 - 文件构建支持常见的 `package.json` 导入映射、条件导出、通配符子路径、以斜杠结尾的目录映射、浏览器替换和主入口字段。浏览器映射可重定向或禁用包和文件导入，跨包循环映射会报错。可配置 `alias`、`mainFields`、`conditions`、`platform`、`packages`、`nodePaths` 和 `external`。只传入普通虚拟文件时默认使用原有相对路径解析器，加上 `plugins: []` 可以使用文件构建的解析器。支持字面量 `module.require`、CommonJS 命名空间 getter、再导出和缓存。Node.js 完整解析规则和 ESM 循环初始化仍待补齐。
 - `transform` 的 `banner` 和 `footer` 使用字符串，`build` 使用以 `js` 或 `css` 为键的对象。二进制输入支持 `binary`、`dataurl` 和 `base64`。`binary` 返回缓冲区长度与输入一致的 `Uint8Array`。运行时支持 `Uint8Array.fromBase64` 时，可通过 `supported: { 'from-base64': true }` 启用。文件加载器默认按内容生成文件名，可用 `assetNames` 配置 `[name]`、`[hash]`、`[ext]`，用 `publicPath` 设置资源 URL 前缀。
 - 单文件转换支持 `format: 'cjs'` 和 `format: 'iife'`，外部静态依赖使用运行时 `require`。IIFE 的 `globalName` 可使用标识符及字面属性路径。支持 `keepNames` 保留部分函数与类的推断名称。格式转换暂时不保留源码位置。
-- `transform` 和 `build` 的 `logOverride` 可关闭指定警告或把它提升为错误。支持 `semicolon-after-return` 和 `unsupported-require-call` 等警告。例如 `logOverride: { 'css-syntax-error': 'error' }` 会保留 CSS 的位置和备注。命令行支持 `--log-override:duplicate-object-key=error` 和 `--log-level=silent`。静默模式的编译错误仍会返回非零退出码。
+- `transform` 和 `build` 的 `logOverride` 可关闭指定警告或把它提升为错误。支持 `confusing-typescript-cast`、`semicolon-after-return` 和 `unsupported-require-call` 等警告。例如 `logOverride: { 'css-syntax-error': 'error' }` 会保留 CSS 的位置和备注。命令行支持 `--log-override:duplicate-object-key=error` 和 `--log-level=silent`。静默模式的编译错误仍会返回非零退出码。
 - `minifySyntax: true` 可简化部分常量表达式、条件分支、返回语句和 CSS 属性值。例如 `if (ready) run(6 * 7);` 会生成 `ready && run(42);`。在示例页选择 **Conditional calls** 或 **Style sheet** 可以单独切换语法简化和紧凑排版。
 - `minifyWhitespace: true` 控制紧凑排版。`minify: true` 同时启用两项，单项显式设置为 `false` 可关闭对应功能。CLI 支持 `--minify-syntax`、`--minify-whitespace` 和 `--minify --minify-syntax=false`。尚未实现标识符重命名。
 - 打包和 IIFE 转换默认开启保守的 Tree Shaking。转换单个文件时可设置 `treeShaking: true`。压缩会移除空白和注释，包括许可证注释。保留必要的许可声明。
@@ -212,6 +212,8 @@ node bin/rattlebuild.mjs app.ts worker.ts --bundle --platform=node --conditions=
 node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"compilerOptions":{"useDefineForClassFields":false}}'
 ```
 
+解析器可以保留延迟导入和源码阶段导入语法。`supported` 中的 `import-defer` 和 `import-source` 控制目标环境诊断，打包器暂不支持这两种导入。
+
 ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读取依赖的当前值。带引号的名称（如 `"a b"`、`""` 和 `"*"`）也可以跨模块重新导出。
 
 即使不开启代码拆分，常规 ES 模块之间的导入也能读到绑定的最新值。循环依赖可以提前调用已提升的函数。模块求值抛错后，再次导入同一 ES 模块会得到原来的异常。CommonJS 加载失败后允许重试。使用直接 `eval` 的模块仍按快照读取导入值。
@@ -220,10 +222,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.25 的 Wasm 为 1,524,155 字节，gzip 后为 573,121 字节。加上单独压缩的 JavaScript 接口共 628,258 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.26 的 Wasm 为 1,549,621 字节，gzip 后为 580,539 字节。加上单独压缩的 JavaScript 接口共 635,807 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev25-linux-test-run)中 14,976 项通过，784 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev26-linux-test-run)中 15,128 项通过，1,207 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

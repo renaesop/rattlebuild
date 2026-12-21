@@ -184,6 +184,7 @@ struct Parser<'a> {
     ts: bool,
     ts_options: u32,
     angles: crate::diagnostics::Log,
+    casts: crate::diagnostics::Log,
     decorated: Vec<crate::decorators::Class>,
     position: Position,
     generator: bool,
@@ -288,6 +289,8 @@ pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool) ->
 
 pub const NO_AMBIGUOUS:u32=4;
 pub const WARN_REQUIRE:u32=1024;
+pub const NO_DEFER:u32=2048;
+pub const NO_SOURCE:u32=4096;
 const INCOMPLETE_REGEX:u32=8;
 
 // An eager scanner may hit a malformed regexp after a TS syntax
@@ -413,6 +416,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         warnings.push_str(&log.records);
         crate::comparison_warnings::check(src,p.tokens,&mut p.cases,&p.requests,warnings);
     }
+    warnings.push_str(&p.casts.records);
     warnings.push_str(&p.classes.warnings);
     warnings.push_str(&p.properties.log.records);
     let strict = p.directive(0).is_some();
@@ -519,7 +523,7 @@ impl<'a> Parser<'a> {
         Self {
             src,original:src,origins:Origins::empty(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
-            angles:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
+            angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
             properties:crate::properties::Keys::new(),bundle:false,module:false,default_name:"",
             plan:String::new(),imports:Vec::new(),exported:Vec::new(),module_bindings:Vec::new(),
@@ -956,7 +960,11 @@ impl<'a> Parser<'a> {
         self.classes.enter();
         self.tokens[self.pos - 1].block = true;
         while !self.eat("}") {
-            if self.eat(";") { continue; }
+            if self.eat(";") {
+                // Empty ClassElements are not field terminators.
+                if self.fold.enabled {self.tokens[self.pos-1].hidden=true;}
+                continue;
+            }
             let start = self.pos;
             let mut erased = false;
             let mut annotations=Vec::new();
@@ -1922,11 +1930,11 @@ impl<'a> Parser<'a> {
     // A second 'as' can itself be an alias or introduce a type-only alias.
     fn type_specifier(&self, import: bool) -> bool {
         if !self.ts || self.text(0) != "type" || matches!(self.text(1), "," | "}") { return false; }
-        if self.text(1) != "as" { return true; }
+        if self.text(1) != "as" || self.tokens[self.pos+1].escaped { return true; }
         let name = self.text(2);
         if import && !binding_name(name) { return true; }
         if !import && !module_name(name) && !module_string(name) { return true; }
-        name == "as" && if import { binding_name(self.text(3)) }
+        name == "as" && !self.tokens[self.pos+2].escaped && if import { binding_name(self.text(3)) }
                         else { module_name(self.text(3)) || module_string(self.text(3)) }
     }
 
@@ -1940,7 +1948,7 @@ impl<'a> Parser<'a> {
             let name = self.text(0);
             self.export_alias(import)?;
             if !import && !binding_name(name) && invalid_local.is_empty() { invalid_local = name; }
-            if self.eat("as") {
+            if !self.tokens[self.pos].escaped && self.eat("as") {
                 let alias = self.text(0);
                 if import { self.local_name()?; } else { self.export_alias(false)?; }
                 if alias == name { self.hide(self.pos-2); }
@@ -1954,7 +1962,15 @@ impl<'a> Parser<'a> {
             let comma = self.eat(",");
             if erased { self.hide(start); }
             else { items.push(Binding { start, end, keep: true }); }
-            if !comma { self.module_need("}")?; break; }
+            if !comma {
+                if self.tokens[self.pos].escaped {
+                    let (at,len)=crate::strict::location(self.tokens,self.pos);
+                    let raw=self.original.get(at..at+len).unwrap_or(self.text(0));
+                    return self.fail_at(self.pos,"Expected \"}\" but found ",raw,"");
+                }
+                self.module_need("}")?;
+                break;
+            }
         }
         if self.text(0) != "from" && !invalid_local.is_empty() {
             return module_error("Expected identifier but found ", invalid_local, "");
@@ -2051,6 +2067,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn import_phase(&self,i:usize) -> Check {
+        match token_text(self.src,self.tokens,i) {
+            "defer" if self.ts_options & NO_DEFER!=0=>
+                self.error_at(i,"Deferred imports are not available in the configured target environment"),
+            "source" if self.ts_options & NO_SOURCE!=0=>
+                self.error_at(i,"Source phase imports are not available in the configured target environment"),
+            _=>Ok(()),
+        }
+    }
+
     fn imports(&mut self, start: usize, export: bool) -> Check {
         if export && !self.ts { return Err("Unexpected \"import\""); }
         if self.ts && (export || (binding_name(self.text(0)) && self.text(1) == "=")) {
@@ -2060,8 +2086,10 @@ impl<'a> Parser<'a> {
             (module_name(self.text(1)) && (self.text(1) != "from" || !module_string(self.text(2))));
         let erased = self.ts && modifier && self.eat("type");
         if erased && self.text(1) == "=" { return self.import_assignment(start, false, true); }
-        let deferred = !erased && self.text(1) == "*" && self.eat("defer");
-        let source = !erased && modifier && module_name(self.text(1)) && self.eat("source");
+        let phase=!erased && !self.tokens[self.pos].escaped;
+        let deferred = phase && self.text(1) == "*" && self.eat("defer");
+        let source = phase && modifier && module_name(self.text(1)) && self.eat("source");
+        if deferred || source {self.import_phase(self.pos-1)?;}
         if self.bundle && (deferred || source) { return Err("Bundling phased imports is unsupported"); }
         let mut items = Vec::new();
         let mut named = 0;
@@ -2826,19 +2854,36 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // Inspect only the gap immediately before a parsed argument or
+    // closing delimiter. A slash inside a regexp or string is not trivia.
+    fn argument_comment(&mut self,at:usize)->bool {
+        let start=self.tokens[at-1].end;
+        let end=self.tokens[at].start;
+        if start>=end || self.tokens[at].pure {return false;}
+        let gap=&self.src[start..end];
+        if !gap.contains("/*") && !gap.contains("//") {return false;}
+        self.tokens[at].argument_comment=true;
+        true
+    }
+
     fn list(&mut self, close: &str, object: bool) -> Check {
         let open = self.pos-1;
-        let lines = self.tokens[self.pos].newline && self.text(0) != close;
-        let import_call = close==")" && open>0 && self.tokens[open-1].atom &&
-            token_text(self.src,self.tokens,open-1)=="import";
-        if import_call && open>=2 && self.tokens[open-2].unary && token_text(self.src,self.tokens,open-2)=="new" {
-            return self.error_at(open-1,"Cannot use an \"import\" expression here without parentheses:");
+        let mut lines = self.tokens[self.pos].newline && self.text(0) != close;
+        let mut commas=Vec::new();
+        let phase=open>=3 && token_text(self.src,self.tokens,open-2)=="." &&
+            matches!(token_text(self.src,self.tokens,open-1),"defer"|"source");
+        let keyword=if phase {open-3}else{open.saturating_sub(1)};
+        let import_call = close==")" && open>0 && self.tokens[keyword].atom &&
+            token_text(self.src,self.tokens,keyword)=="import";
+        if import_call && keyword>0 && self.tokens[keyword-1].unary && token_text(self.src,self.tokens,keyword-1)=="new" {
+            return self.error_at(keyword,"Cannot use an \"import\" expression here without parentheses:");
         }
         if import_call && self.text(0)==")" {return self.error_at(self.pos,"Unexpected \")\"");}
         let mut arguments=0;
         let mut separator=0;
         let mut pattern=Target::Pattern;
         while !self.eat(close) {
+            if close==")" && self.argument_comment(self.pos) {lines=true;}
             if import_call {
                 arguments+=1;
                 if self.text(0)=="..." {return self.error_at(self.pos,"Unexpected \"...\"");}
@@ -2851,7 +2896,7 @@ impl<'a> Parser<'a> {
                 element=Some(self.pos);
                 let spread = self.pos-1;
                 self.expr(1)?;
-                if object {
+                if object || self.fold.syntax {
                     self.tokens[spread].left = open;
                     self.tokens[spread].right = self.pos;
                 }
@@ -2949,11 +2994,16 @@ impl<'a> Parser<'a> {
             if self.ts && close==")" && self.text(0)==":" { return self.error_at(self.pos,"Unexpected \":\""); }
             if !self.eat(",") { self.need(close)?; break; }
             if import_call && arguments==1 && self.text(0)!=")" {separator=self.pos-1;}
-            self.tokens[self.pos-1].multiline = lines;
+            if close==")" {commas.push(self.pos-1);}
+            else {self.tokens[self.pos-1].multiline = lines;}
+        }
+        if close==")" && self.argument_comment(self.pos-1) {lines=true;}
+        if lines {
+            for comma in commas {self.tokens[comma].multiline=true;}
         }
         // Keep the argument separator on the import keyword. The opening
         // parenthesis separately carries the CallExpression bounds.
-        if import_call {
+        if import_call && !phase {
             self.tokens[open-1].left=separator;
             self.tokens[open-1].right=self.pos;
         }
@@ -3132,7 +3182,9 @@ impl<'a> Parser<'a> {
                 matches!(token_text(self.src,self.tokens,i+1),"]"|"}"|","|"=") {
                 self.strict.issues.push((i,Issue::Assignment));
             }
-            if token.object_end != 0 { self.tokens[i].rest_assignment = true; }
+            if token.object_end != 0 || token_text(self.src,self.tokens,i)=="..." {
+                self.tokens[i].rest_assignment = true;
+            }
             i += 1;
         }
     }
@@ -3145,6 +3197,37 @@ impl<'a> Parser<'a> {
         self.expr_context(min,allow_in,false)
     }
 
+    // Erasing a cast must not change which operands are grouped. Only
+    // operators in this invocation of the precedence parser count. A
+    // parenthesized operand was parsed in a separate invocation.
+    fn cast_binary(&mut self,start:usize,left:usize,op:usize) {
+        let before=token_text(self.src,self.tokens,left);
+        let after=token_text(self.src,self.tokens,op);
+        let rank=precedence(after);
+        if rank<precedence(before) || rank==precedence(before) && after!="**" {return;}
+        self.tokens[op].cast_base=self.tokens[start].start+1;
+        if self.ts_options & 134217728==0 {return;}
+        let begin=self.tokens[start].original;
+        let (end,size)=crate::strict::location(self.tokens,op-1);
+        let Some(text)=self.original.get(begin..end+size) else {return;};
+        let mut message=String::from("Operator ");
+        crate::data::quote(after,&mut message);
+        message.push_str(" should not directly follow a TypeScript type cast after the ");
+        crate::data::quote(before,&mut message);
+        message.push_str(" operator");
+        let mut note=String::from("This is a syntax error in newer versions of TypeScript because the type cast has unintuitive precedence in this case.");
+        let mut fix=String::new();
+        let mut point=None;
+        if !text.contains('\n') {
+            note.push_str(" Surround the inner expression in parentheses to silence this warning:");
+            point=Some((begin,text.len()));
+            fix.push('(');
+            fix.push_str(text);
+            fix.push(')');
+        }
+        self.casts.record(false,self.tokens[op].original,after.len(),&message,point,&note,"","confusing-typescript-cast",&fix);
+    }
+
     fn expr_context(&mut self, min: u8, allow_in: bool, before_colon: bool) -> Check {
         self.enter()?;
         let start = self.pos;
@@ -3155,9 +3238,21 @@ impl<'a> Parser<'a> {
         let mut updated = false;
         if first.is_empty() && self.ts_options & INCOMPLETE_REGEX!=0 {return Err("Unterminated regular expression");}
         if first=="in" {return self.error_at(start,"Unexpected \"in\"");}
-        if first == "import" && self.text(1) == "." && self.text(2) == "meta" {
-            self.module = true;
-            self.tokens[start].module_marker = true;
+        if first=="import" && self.text(1)=="." {
+            let phase=start+2;
+            let kind=self.text(2);
+            if self.tokens[phase].escaped || !matches!(kind,"meta"|"defer"|"source") {
+                let (at,len)=crate::strict::location(self.tokens,phase);
+                let name=self.original.get(at..at+len).unwrap_or(kind);
+                return self.fail_at(phase,"Unexpected ",name,"");
+            }
+            if kind=="meta" {
+                self.module=true;
+                self.tokens[start].module_marker=true;
+            } else {
+                self.import_phase(phase)?;
+                if self.text(3)!="(" {return self.fail_at(start+3,"Expected \"(\" but found ",self.text(3),"");}
+            }
         }
         if first=="arguments" && matches!(self.context,Context::Initializer) {
             return self.error_at(start,"Cannot access \"arguments\" here:");
@@ -3424,6 +3519,7 @@ impl<'a> Parser<'a> {
             return self.token_error("Unexpected ",if first.starts_with("}") { "}" } else { first },"");
         }
         let mut string_tail = 0;
+        let mut previous_binary=0;
         let mut short_circuit = "";
         let mut mixed = crate::diagnostics::Log::new();
         let mut first_chain = 0;
@@ -3533,6 +3629,8 @@ impl<'a> Parser<'a> {
                 target = if op=="=" {Target::Default} else {Target::Invalid};
                 unary_left = false;
                 let mid = self.pos;
+                if mid==self.assertion_end && previous_binary!=0 {self.cast_binary(start,previous_binary,mid);}
+                previous_binary=mid;
                 self.pos += 1;
                 if op == "?" {
                     // The true arm requires a colon. In a nested test

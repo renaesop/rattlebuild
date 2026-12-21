@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.25'
+export const version = '0.3.0-dev.26'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
@@ -227,9 +227,11 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     // Extended JS options precede the define and JSX headers. Include
     // them in sourceOffset so diagnostics still index only the input.
     features|=65536
-    // Retain the short form for the initial four switches. Additional
-    // feature bits use six ASCII hex digits after the extension tag.
-    header=(extra<16?String.fromCharCode(48+extra):'@'+extra.toString(16).padStart(6,'0'))+header
+    // Legacy prefixes are one byte or '@' plus six digits. Use a
+    // distinct tag for the wider bit set so the source cannot shift.
+    const extended = extra > 0xffffff
+    header=(extra<16 ? String.fromCharCode(48+extra) :
+      (extended?'A':'@')+extra.toString(16).padStart(extended?8:6,'0'))+header
   }
   const flags = mode + 64 * Number(jsxSettings) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
@@ -294,6 +296,8 @@ const featureTargets = [
   ['regexp-named-capture-groups',0,2018,64,79,78,11.3,10,11.1,1,51],
   ['regexp-unicode-property-escapes',0,2018,Infinity,Infinity,147],
   ['import-assertions',0,Infinity,91,91,Infinity,Infinity,16.14,Infinity,1.17,Infinity],
+  ['import-defer',0,Infinity],
+  ['import-source',0,Infinity],
   ['import-attributes',0,Infinity,123,123,138,17.2,'18.20',17.2,1.37,109],
   ['generator',0,2015,50,13,53,10,6,10,1,37],
   ['const-and-let',0,2015,49,14,51,11,6,11,1,36],
@@ -455,6 +459,9 @@ const extraFeatures=new Map([
   'regexp-dot-all-flag','regexp-match-indices','regexp-set-notation',
   'regexp-lookbehind-assertions','regexp-named-capture-groups','regexp-unicode-property-escapes',
 ].map((name,i)=>[name,1<<i]))
+// Bits 22 and 23 select .mts/.cts grammar and parser-only output.
+extraFeatures.set('import-defer',1<<24)
+extraFeatures.set('import-source',1<<25)
 function targetFeatures({target, supported},css=false,frame={}) {
   const rows=css?cssTargets:featureTargets
   if (target === undefined && supported === undefined) return 0
@@ -3592,7 +3599,7 @@ export function buildSync(options = {}) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'delete-super-property':11,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
   'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {

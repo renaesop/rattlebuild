@@ -167,6 +167,10 @@ pub fn normal(src: &str, tokens: &mut [Token], fold: &mut Fold) {
         if t.expr_stmt && !t.in_list && raw(src,t,&fold.pool)=="[" {tokens[i].pad=true;}
         if t.key && i>0 && raw(src,t,&fold.pool)=="[" && matches!(raw(src,tokens[i-1],&fold.pool),"get"|"set"|"async") {tokens[i].pad=true;}
         if t.group_end>i { empty_call(src,tokens,fold,i,false); }
+        if t.right>i && raw(src,t,&fold.pool)=="||" {
+            logical_group(src,tokens,&fold.pool,t.left,i,i,false);
+            logical_group(src,tokens,&fold.pool,i+1,t.right,i,false);
+        }
         if t.paren_end > i+2 {
             let prev = if i>0 { raw(src,tokens[i-1],&fold.pool) } else { "" };
             let op = raw(src,tokens[i+2],&fold.pool);
@@ -542,6 +546,33 @@ fn local_chain(src:&str,t:&mut [Token],decl:usize,end:usize) {
     clean(&mut t[stop..b]);
 }
 
+// The tag looked up through an alias has no base object. Retain the
+// comma that discards the receiver, and leave every substitution after
+// the getter. Do not substitute references in the substitutions.
+fn local_tag(src:&str,t:&mut [Token],fold:&mut Fold,decl:usize,next:usize,stop:usize,b:usize)->bool {
+    let text=|i:usize|&src[t[i].start..t[i].end];
+    let a=decl+3;
+    let tag=next+2;
+    if stop!=a+3 || text(a+1)!="." || t[a+1].right!=stop || tag>=b ||
+        !matches!(text(next),"return"|"throw") || text(next+1)!=text(decl+1) ||
+        !t[next+1].atom || !t[tag].tight || !text(tag).starts_with('`') ||
+        (tag..b).any(|j| text(j)==text(decl+1)) {return false;}
+    t[decl]=t[next];
+    for j in (a..stop).rev() {t[j+1]=t[j];}
+    t[a+2].left=a+1;
+    t[a+2].right=stop+1;
+    t[stop].semi=false;
+    t[stop].finish=false;
+    for (at,s) in [(decl+1,"("),(decl+2,"0"),(a,","),(stop+1,")")] {
+        t[at]=crate::lexer::token(t[at].start,t[at].end,false);
+        fold.pool.push(String::from(s));
+        t[at].replacement=fold.pool.len();
+    }
+    clean(&mut t[stop+2..tag]);
+    t[tag].left=decl+1;
+    true
+}
+
 // A lexical declaration at function entry followed by one statement
 // gives us a small region with no incoming jumps. Keep the binding if
 // another scope, a write or an unrecognized expression might observe it.
@@ -590,6 +621,10 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
         return;
     }
     if t[next].statement_end!=end-1 {return;}
+    if parameter(value) && stop==init+3 && text(init+1)=="." && matches!(text(next),"return"|"throw") {
+        local_tag(src,t,fold,decl,next,stop,b);
+        return;
+    }
     let object=stop==init+1 && matches!(text(next),"return"|"throw") && next+1<b &&
         t[next+1].object_end==b;
     if t[next].expr_stmt && local_call(src,t,decl,next,stop,b,parameter(value)) {return;}
@@ -622,6 +657,34 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
     // Binary operands are evaluated left to right. A call cannot move
     // past a parameter read, and must not move into a conditional arm.
     let mut ok=false;
+    // A completed lexical declaration guarantees an initialized local.
+    // Keep its initializer and discard a final void read of that local.
+    if text(next)=="return" && first=="void" && t[a].unary && read==a+1 && b==read+1 {
+        clean(&mut t[next..end-1]);
+        return;
+    }
+    // The inner condition reads an initialized parameter. Both constant
+    // arms have the same truth value, so neither the parameter read nor
+    // the unselected outer branch has an observable effect.
+    if ret && !call && b==a+11 && t[a].group_end==a+7 && t[a+1].atom && parameter(text(a+1)) &&
+        op!=alias && text(a+2)=="?" && text(a+4)==":" && text(a+7)=="?" && text(a+9)==":" &&
+        t[a+8].atom && t[a+10].atom && (read==a+8 || read==a+10) {
+        if let Some(truth)=crate::fold::literal_truth(text(a+3)) {
+            if crate::fold::literal_truth(text(a+5))==Some(truth) {
+                let chosen=if truth {a+8} else {a+10};
+                if chosen==read {
+                    fold.pool.push(String::from(value));
+                    t[read].replacement=fold.pool.len();
+                    clean(&mut t[decl..next]);
+                }
+                t[chosen].finish=t[b-1].finish;
+                t[chosen].semi=t[b-1].semi;
+                clean(&mut t[a..chosen]);
+                clean(&mut t[chosen+1..b]);
+                return;
+            }
+        }
+    }
     if ret && read==a {
         ok=b==a+1 || (t[a+1].left==a && op_end==b &&
             (binary(op) || matches!(op,"?"|"||"|"&&") || (op=="??" && unsupported&16==0)));
@@ -636,6 +699,12 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
     } else if ret && !call && inert && op=="?" && b==a+5 && text(a+3)==":" {
         ok=read==a+2 || read==a+4;
     } else if ret && t[a].template_end==b && read==a+1 && text(read+1).starts_with('}') {
+        ok=true;
+    } else if ret && !call && !literal && t[a].template_end==b && b==a+5 && read==a+3 &&
+        t[a+1].atom && parameter(op) && text(a+2).starts_with('}') && text(a+4).starts_with('}') {
+        ok=true;
+    } else if ret && !call && !literal && param && op.starts_with('`') && t[a+1].tight &&
+        read==a+2 && b==a+4 && text(a+3).starts_with('}') {
         ok=true;
     } else if ret && first=="[" && (read==a+1 || (read==a+2 && op=="...")) {
         // [x] = rhs and [...x] = rhs write through the local. Only
@@ -757,6 +826,54 @@ fn prefix(src:&str,t:&[Token],pool:&[String],items:&[(usize,usize)],cut:usize)->
         names.push(name);
     }
     true
+}
+
+// ArrayAccumulation and ArgumentListEvaluation iterate an array in
+// index order. Under the same standard-prototype assumption as literal
+// coercions, a hole yields an actual undefined value. A destructuring
+// rest target, in contrast, creates an array and must not be flattened.
+fn spread_array(src:&str,t:&mut [Token],fold:&mut Fold,i:usize) {
+    let open=t[i].left;
+    let a=i+1;
+    let b=t[i].right;
+    if !fold.intrinsics || open>=i || b<a+2 || b-i>128 || t[i].rest_assignment ||
+        t[i..b].iter().any(|x|x.hidden || x.jsx || x.module_marker || x.replacement!=0 || x.multiline || x.pure) {return;}
+    let text=|j:usize|&src[t[j].start..t[j].end];
+    if !matches!(text(open),"["|"(") || text(a)!="[" || text(b-1)!="]" {return;}
+    if b==a+2 {
+        if text(b)=="," {t[b].hidden=true;}
+        else if text(i-1)=="," && i>1 && !matches!(text(i-2),","|"[") {t[i-1].hidden=true;}
+        clean(&mut t[i..b]);
+        return;
+    }
+    // Check the entire element list before making changes. This also
+    // rejects a following computed access, e.g. ...[item][index].
+    let mut j=a+1;
+    let mut holes=Vec::new();
+    let mut trailing=false;
+    while j<b-1 {
+        if text(j)=="," {holes.push(j);j+=1;continue;}
+        if text(j)=="..." {
+            if t[j].right!=j+2 || t[j].left!=a {return;}
+            j+=1;
+        }
+        if j>=b-1 || !t[j].atom {return;}
+        j+=1;
+        if j==b-1 {break;}
+        if text(j)!="," {return;}
+        j+=1;
+        trailing=j==b-1;
+    }
+    if trailing {t[b-2].hidden=true;}
+    for hole in holes {
+        let last=hole+1==b-1;
+        fold.pool.push(String::from(if last {"void 0"} else {"void 0,"}));
+        t[hole].replacement=fold.pool.len();
+        if !last {t[hole+1].pad=true;}
+    }
+    t[i].hidden=true;
+    t[a].hidden=true;
+    t[b-1].hidden=true;
 }
 
 // ECMA-262 7.3.25 CopyDataProperties. Ordinary data properties preserve
@@ -949,7 +1066,7 @@ fn object_read(src:&str,t:&mut [Token],fold:&mut Fold,i:usize,dynamic:bool) {
 
 // ShortCircuitExpression preserves both evaluation order and the value of
 // the selected operand. Coalescing may only mix with itself without a group.
-fn logical_group(src: &str, tokens: &mut [Token], pool: &[String], a: usize, b: usize, parent: usize) {
+fn logical_group(src: &str, tokens: &mut [Token], pool: &[String], a: usize, b: usize, parent: usize, syntax: bool) {
     if b < a+5 || b-a > 256 || tokens[a].group_end != b || tokens[a].hidden || tokens[b-1].hidden { return; }
     let outer = raw(src,tokens[parent],pool);
     if !matches!(outer,"&&" | "||" | "??") { return; }
@@ -960,7 +1077,7 @@ fn logical_group(src: &str, tokens: &mut [Token], pool: &[String], a: usize, b: 
         let op = tokens[i];
         if op.left == a+1 && op.right == b-1 && !op.hidden {
             let inner = raw(src,op,pool);
-            if inner == outer || (inner == "&&" && outer == "||") {
+            if syntax && inner == outer || (inner == "&&" && outer == "||") {
                 tokens[a].hidden = true;
                 tokens[b-1].hidden = true;
             }
@@ -1131,6 +1248,35 @@ fn strict_pair(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize,unsupported:u
     tokens[a+1].replacement=fold.pool.len();
     tokens[a+2]=rhs;
     clean(&mut tokens[a+3..end]);
+}
+
+// In a ToBoolean position one inert conditional arm can turn into
+// short-circuiting. The other arm is still evaluated on precisely its
+// original path. In particular its identifier may be in a TDZ.
+fn choice_test(src:&str,t:&mut [Token],fold:&mut Fold,q:usize) {
+    let a=t[q].left;
+    if a==0 || q!=a+7 || t[a].group_end!=q || t[a+2].left!=a+1 || t[a+2].right!=q-1 ||
+        t[a..q].iter().any(|x|x.hidden || x.jsx || x.module_marker || x.replacement!=0 || x.pure) {return;}
+    let text=|j:usize|&src[t[j].start..t[j].end];
+    if !matches!(text(a-1),"return"|"throw"|"=") || !t[a+1].atom || text(a+2)!="?" ||
+        !t[a+3].atom || text(a+4)!=":" || !t[a+5].atom {return;}
+    let yes=crate::fold::literal_truth(text(a+3));
+    let no=crate::fold::literal_truth(text(a+5));
+    let (truth,invert,keep)=match (yes,no) {
+        (Some(v),None)=>(v,!v,a+5),
+        (None,Some(v))=>(v,v,a+3),
+        _=>return,
+    };
+    if invert {
+        fold.pool.push(String::from("!"));
+        t[a].replacement=fold.pool.len();
+        t[a].unary=true;
+        t[a].right=a+2;
+    } else {t[a].hidden=true;}
+    fold.pool.push(String::from(if truth {"||"} else {"&&"}));
+    t[a+2].replacement=fold.pool.len();
+    clean(&mut t[a+3..keep]);
+    clean(&mut t[keep+1..q]);
 }
 
 // A loose null check is only equivalent to a nullish check if the
@@ -1314,21 +1460,97 @@ fn negate_sequence(src:&str,t:&mut [Token],i:usize) {
     if outer {t[i].hidden=true; t[end-1].hidden=true;}
 }
 
+// Calls through a local, a member, a constructor or a dynamic binding
+// are not intrinsic calls. Require every occurrence of this name to be
+// a direct call. Even a later declaration could be in the current scope.
+fn intrinsic_calls(src:&str,t:&[Token],name:&str)->bool {
+    src.contains(name) && (0..t.len()-1).all(|i| &src[t[i].start..t[i].end]!=name ||
+        (t[i].atom && !t[i].key && !t[i].hidden && t[i].replacement==0 &&
+         t[i+1].left==i && t[i+1].right>i+2 && &src[t[i+1].start..t[i+1].end]=="("))
+}
+
+// Number accepts a BigInt where unary + throws. BigInt() itself throws,
+// and String(symbol) has a special conversion. Only fold known literals
+// and same-typed conditional arms. Keep the original test and both arms.
+fn conversion(src:&str,t:&mut [Token],fold:&mut Fold,i:usize) {
+    let end=t[i+1].right;
+    if i==0 || end<i+3 || end>=t.len() || end-i>128 || t[i-1].hidden || t[i].expr_stmt ||
+        t[i..end].iter().any(|x|x.jsx || x.module_marker || x.pure || x.escaped || x.multiline) {return;}
+    let text=|j:usize|raw(src,t[j],&fold.pool);
+    if !matches!(text(i-1),"="|"return"|"throw"|"["|","|"?"|":"|"=>") ||
+        !matches!(text(end),";"|""|","|")"|"]"|"}"|":") {return;}
+    let a=i+2;
+    let b=end-1;
+    let name=text(i);
+    let value=text(a);
+    let numeric=name=="Number";
+    let same=|j:usize| {
+        let s=text(j);
+        t[j].atom && ((name=="String" && quoted(s)) ||
+            (name=="BigInt" && s.ends_with('n') && s.as_bytes()[0].is_ascii_digit()))
+    };
+    let replacement=if a==b {
+        match name {"Number"=>"0","String"=>"\"\"",_=>return}
+    } else if a+1==b && same(a) {
+        value
+    } else if numeric && (a+1==b || t[a].fold_end==b && t[a].replacement!=0) {
+        match value {
+            "true"=>"1",
+            "false"|"null"=>"0",
+            "undefined" if fold.unbound("undefined") && fold.unbound("NaN")=>"NaN",
+            _ if !value.ends_with('n') && (value.as_bytes()[0].is_ascii_digit() ||
+                value.starts_with('.') || value.starts_with('-')) && crate::number::value(value).is_some()=>value,
+            _=>return,
+        }
+    } else {
+        if t[a..b].iter().any(|x|x.hidden || x.replacement!=0 || x.block) ||
+            !t[a].atom || a+4>=b || text(a+1)!="?" || t[a+1].left!=a || t[a+1].right!=b {return;}
+        if numeric && b==a+7 && text(a+4)==":" && text(a+2)=="!" && text(a+5)=="!" &&
+            t[a+2].right==a+4 && t[a+5].right==b {
+            fold.pool.push(String::from("+"));
+            t[i].replacement=fold.pool.len();
+            t[i].atom=false;
+            t[i].unary=true;
+            t[i].right=end;
+            t[i+1].left=0;
+            t[i+1].right=0;
+        } else if b==a+5 && text(a+3)==":" && same(a+2) && same(a+4) {
+            clean(&mut t[i..a]);
+            t[b-1].finish=t[b].finish;
+            t[b-1].semi=t[b].semi;
+            clean(&mut t[b..end]);
+        }
+        return;
+    };
+    fold.pool.push(String::from(replacement));
+    t[i].replacement=fold.pool.len();
+    t[i].fold_end=end;
+    t[i].finish=t[b].finish;
+    t[i].semi=t[b].semi;
+    clean(&mut t[i+1..end]);
+}
+
 fn boolean_calls(src:&str,t:&mut [Token],fold:&mut Fold,dynamic:bool) {
     if t.len()<3 {return;}
     // Declarations, assignments, indirect writes and escaped bindings
     // conservatively disable the global optimization for the whole file.
-    let builtin=!dynamic && src.contains("Boolean") && !src.contains("eval") &&
-        !src.contains("global") && !src.contains("window") && !src.contains("self") &&
-        !src.contains("\\u") && !src.contains("definePropert") &&
-        (0..t.len()-1).all(|i| &src[t[i].start..t[i].end]!="Boolean" ||
-            (t[i].atom && !t[i].key && t[i+1].left==i && t[i+1].right>i+2 && raw(src,t[i+1],&fold.pool)=="("));
+    let globals=!dynamic && !src.contains("eval") && !src.contains("global") &&
+        !src.contains("window") && !src.contains("self") && !src.contains("\\u") && !src.contains("definePropert");
+    let builtin=globals && intrinsic_calls(src,t,"Boolean");
+    let direct=globals && !src.contains("this") && !src.contains("Function");
+    let number=direct && intrinsic_calls(src,t,"Number");
+    let string=direct && intrinsic_calls(src,t,"String");
+    let bigint=direct && intrinsic_calls(src,t,"BigInt");
     for i in 0..t.len()-2 {
         if t[i].hidden || t[i].replacement!=0 || t[i].jsx {continue;}
         lift_sequence(src,t,i);
         if t[i].hidden {continue;}
         negate_sequence(src,t,i);
         let s=raw(src,t[i],&fold.pool);
+        if number && s=="Number" || string && s=="String" || bigint && s=="BigInt" {
+            conversion(src,t,fold,i);
+            continue;
+        }
         let call=builtin && s=="Boolean" && t[i].atom;
         let double=s=="!" && t[i].unary && raw(src,t[i+1],&fold.pool)=="!" && t[i+1].unary &&
             t[i].right==t[i+1].right && t[i+2].group_end==t[i].right && t[i].right>i+3;
@@ -1385,7 +1607,8 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
     // object contributes any properties.
     for i in (0..tokens.len()).rev() {
         if !tokens[i].hidden && tokens[i].right>i && raw(src,tokens[i],&fold.pool)=="..." {
-            spread(src,tokens,fold,i);
+            if tokens[tokens[i].left].object_end!=0 {spread(src,tokens,fold,i);}
+            else {spread_array(src,tokens,fold,i);}
         }
     }
     for i in 0..tokens.len() {
@@ -1416,8 +1639,8 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
                     "&&" | "||" | "??" => {
                         let op = tokens[i];
                         if !dynamic && raw(src,op,&fold.pool)!="??" {strict_pair(src,tokens,fold,i,unsupported);}
-                        logical_group(src,tokens,&fold.pool,op.left,i,i);
-                        logical_group(src,tokens,&fold.pool,i+1,op.right,i);
+                        logical_group(src,tokens,&fold.pool,op.left,i,i,true);
+                        logical_group(src,tokens,&fold.pool,i+1,op.right,i,true);
                     }
                     "===" | "!==" | "==" | "!=" => {
                         type_test(src,tokens,fold,i);
@@ -1428,7 +1651,10 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
                             tokens[i+1].replacement=fold.pool.len();
                         }
                     }
-                    "?" if !dynamic => guarded_read(src,tokens,fold,i,unsupported),
+                    "?" if !dynamic => {
+                        choice_test(src,tokens,fold,i);
+                        guarded_read(src,tokens,fold,i,unsupported);
+                    }
                     "." => { string_length(src,tokens,fold,i); fold.method(src,tokens,i); }
                     "[" => { fold.string_index(src,tokens,i); member(src,tokens,fold,i); }
                     "?." => member(src,tokens,fold,i),
