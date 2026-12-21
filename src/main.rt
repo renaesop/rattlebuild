@@ -27,6 +27,7 @@ mod resources;
 mod lower_class;
 mod lower_async;
 mod lower_import;
+mod external_link;
 mod lower_expr;
 mod lower_object;
 mod types;
@@ -63,6 +64,7 @@ mod js_output;
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 250 { return external_link::emit(source); }
     if flags == 249 { return js_output::finish(source); }
     if flags == 248 { return rename::run(source); }
     if flags == 118 { return css_modules::order(source); }
@@ -94,8 +96,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let restricted=flags & 9==1 && targets & (1<<22)!=0;
     let phases=if targets & (1<<24)!=0 {parser::NO_DEFER}else{0} |
         if targets & (1<<25)!=0 {parser::NO_SOURCE}else{0};
-    // The graph linker owns bundled imports. Only transform and
-    // standalone format conversion lower them to host require calls.
+    // The graph linker owns bundled requests, including expression
+    // specifiers that have to be evaluated in the importing scope.
+    let lower_calls=targets & lower_import::TARGET!=0;
     let sync_bundle=bundle && targets & (1<<29)!=0;
     let common_bindings=bundle && targets & lower_import::NODE_MODE==0;
     let targets=targets & !(1<<22 | 1<<24 | 1<<25 | 1<<29);
@@ -266,7 +269,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     } else { source };
     let ts_options = ts_options |
         (if format!=0 {parser::FORMAT_IMPORT} else {0}) |
-        (if targets & lower_import::TARGET!=0 {parser::CHECK_IMPORT} else {0});
+        (if lower_calls {parser::CHECK_IMPORT} else {0});
     let ts_options = ts_options | phases | (if extra & 8 != 0 { 1048576 } else { 0 });
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };

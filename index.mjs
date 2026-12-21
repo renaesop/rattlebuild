@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.35'
+export const version = '0.3.0-dev.36'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -392,6 +392,7 @@ const featureTargets = [
   ['regexp-unicode-property-escapes',0,2018,Infinity,Infinity,147],
   ['import-assertions',0,Infinity,91,91,Infinity,Infinity,16.14,Infinity,1.17,Infinity],
   ['dynamic-import',0,2015,63,79,67,11,'12.20',11.1,Infinity,50],
+  ['node-colon-prefix-import',0],['node-colon-prefix-require',0],
   ['import-defer',0,Infinity],
   ['import-source',0,Infinity],
   ['import-attributes',0,Infinity,123,123,138,17.2,'18.20',17.2,1.37,109],
@@ -571,9 +572,14 @@ function targetFeatures({target, supported},css=false,frame={}) {
     // disappeared. The minimum version alone cannot express these gaps.
     if (!css && engines[engine]==='node') {
       if (major===13 && minor<2) frame.extra|=1<<26
+      const patch=parts[2]??0
+      if(!(major===12 && minor>=20 || major===14 && (minor>13 || minor===13 && patch>=1) || major>14))
+        frame.stripNodeImport=true
+      if(!(major===14 && minor>=18 || major>=16)) frame.stripNodeRequire=true
       if (major>=22) frame.extra|=1
       if (major===19 || major===20 && minor<10) frame.extra|=2
     }
+    if(!css && engine!==0 && engines[engine]!=='node') frame.stripNodeImport=frame.stripNodeRequire=true
     const old=versions.get(engine)
     if (!old || old[0]>major || old[0]===major && (old[1]>minor ||
         old[1]===minor && (old[2][2]??0)> (parts[2]??0))) versions.set(engine,[major,minor,parts])
@@ -595,6 +601,10 @@ function targetFeatures({target, supported},css=false,frame={}) {
       if (!featureTargets.some(row => row[0] === name) && !cssTargets.some(row => row[0] === name)) throw new Error('Unknown supported feature ' + name)
       if (typeof value !== 'boolean') throw new TypeError('Expected boolean for supported feature ' + name)
     }
+  }
+  if(!css && supported) {
+    if(Object.hasOwn(supported,'node-colon-prefix-import')) frame.stripNodeImport=!supported['node-colon-prefix-import']
+    if(Object.hasOwn(supported,'node-colon-prefix-require')) frame.stripNodeRequire=!supported['node-colon-prefix-require']
   }
   // Report the normalized engine set and its effective overrides.
   // Preserve the concise single-target diagnostics used by the parser.
@@ -1895,8 +1905,37 @@ function projectCheck(state) {
   if (state.canceled) throw new Error('The build was canceled')
 }
 
+// Keep built-in recognition independent of the machine running the compiler.
+// Only rewrite names with a bare built-in spelling.
+// An unknown or prefix-only name must never become a user package by accident.
+const nodeBuiltins=new Set((
+  '_http_agent _http_client _http_common _http_incoming _http_outgoing _http_server '+
+  '_stream_duplex _stream_passthrough _stream_readable _stream_transform _stream_wrap _stream_writable '+
+  '_tls_common _tls_wrap assert assert/strict async_hooks buffer child_process cluster console constants '+
+  'crypto dgram diagnostics_channel dns dns/promises domain events fs fs/promises http http2 https '+
+  'inspector inspector/promises module net os path path/posix path/win32 perf_hooks process punycode querystring '+
+  'readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers '+
+  'timers/promises tls trace_events tty url util util/types v8 vm wasi worker_threads zlib'
+).split(' '))
+
+function projectBuiltin(env,ref,kind) {
+  if(env.options.platform!=='node' || !ref.external || ref.namespace) return ref
+  const path=ref.path, prefixed=path.startsWith('node:')
+  const bare=prefixed?path.slice(5):path
+  if(!nodeBuiltins.has(bare)) return ref
+  if(prefixed) {
+    // This also initializes the frame for build.resolve() in plugins.
+    void env.features
+    const esm=env.format==='esm' && (kind==='import-statement' ||
+      kind==='dynamic-import' && !(env.frame.extra&1<<26))
+    if(esm?env.frame.stripNodeImport:env.frame.stripNodeRequire) ref.path=bare
+  }
+  ref.sideEffects=false
+  return ref
+}
+
 function projectExternal(o,name) {
-  if (o.platform==='node' && (name.startsWith('node:') || (typeof process !== 'undefined' && process.getBuiltinModule?.('node:module').isBuiltin(name)))) return true
+  if (o.platform==='node' && (name.startsWith('node:') || nodeBuiltins.has(name))) return true
   return o.external?.some(pattern=>{
     const i=pattern.indexOf('*')
     return i<0 ? pattern===name || name.startsWith(pattern+'/') : name.startsWith(pattern.slice(0,i)) && name.endsWith(pattern.slice(i+1)) && name.length>=pattern.length-1
@@ -2445,7 +2484,7 @@ function* projectResolve(env, args, result, optional=false) {
     // even for absolute paths or aliases that resolve from the cwd.
     if(!projectExternal(o,name) && !(css && /^(?:[a-z][a-z0-9+.-]*:|#)/i.test(name)))
       throw new Error('Cannot resolve a local path from a data URL')
-    return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
+    return projectBuiltin(env,{path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with},kind)
   }
   let ref=env.resolve(name,resolveDir,kind)
   let rest=''
@@ -2456,8 +2495,8 @@ function* projectResolve(env, args, result, optional=false) {
       rest=name.slice(split)
     }
   }
-  if(ref) return {namespace:ref.external?'':ref.disabled?'disabled':'file',external:false,
-    suffix:rest,sideEffects:true,with:args.with,...ref}
+  if(ref) return projectBuiltin(env,{namespace:ref.external?'':ref.disabled?'disabled':'file',external:false,
+    suffix:rest,sideEffects:true,with:args.with,...ref},kind)
   if (kind==='require-resolve' || optional && kind==='require-call') return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
   const diagnostic=projectMessage('Could not resolve '+JSON.stringify(name))
   const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
@@ -2997,7 +3036,8 @@ function projectBindings(node,lines) {
       const local=members.get(key)?.local??'__rb_member'+members.size
       members.set(key,{local,value})
       node.exports.set(key,{local})
-    } else if(type==='T') node.topLevelAwait=true
+    } else if(type==='W') (node.indirect??=[]).push({request:{local:key}})
+    else if(type==='T') node.topLevelAwait=true
     else if(type==='V') node.importValues=true
     else if(type==='J') node.imports.get(key).unread=true
     else if(type==='P') node.scriptSafe=true
@@ -3093,13 +3133,13 @@ function projectGlob(env,node,request) {
   const key=JSON.stringify([request.kind,parts,projectAttrKey(request)])
   const groups=node.patterns??=new Map()
   if(groups.has(key)){
-    node.globs.push({request,matches:groups.get(key)})
+    node.indirect.push({request,matches:groups.get(key)})
     return []
   }
   const paths=projectPaths(env,node.resolveDir,parts,parts.slice(0,-1).map(s=>s.endsWith('/')))
   const matches=paths.map(path=>({kind:request.kind,with:request.with,assert:request.assert,local:request.local,glob:true,path}))
   groups.set(key,matches)
-  ;(node.globs??=[]).push({request,matches})
+  ;(node.indirect??=[]).push({request,matches})
   if(!matches.length) {
     const id='empty-glob', level=env.policy?.overrides.get(id)??'warning'
     if(level==='error'||level==='warning') {
@@ -3540,7 +3580,7 @@ function projectStaticValue(env,node,out,needed) {
       (k==='__proto__'?'["__proto__"]':exportName(k))+':'+jsQuoted(v))
     return fields.length>1?'{\n'+fields.join(',\n')+'\n}':'{'+fields.join('')+'}'
   }
-  if(node.requests.length || node.common || node.injected || node.globs ||
+  if(node.requests.length || node.common || node.injected || node.indirect ||
       !node.exports.has('default') || node.exports.size!==1 &&
       !(node.jsonMembers && needed.size===1 && needed.has('default'))) return
   if(node.literal && node.exports.get('default').local===node.literal.name) return node.literal.value
@@ -3564,7 +3604,7 @@ function projectStaticValue(env,node,out,needed) {
 // are ordinary reads. The native define pass rewrites bindings (including
 // shorthand properties) without modifying strings or member names.
 function projectFlat(env,root,modules) {
-  if(!root.scriptSafe || root.importValues || !root.imports.size || root.exports.size || root.common || root.globs ||
+  if(!root.scriptSafe || root.importValues || !root.imports.size || root.exports.size || root.common || root.indirect ||
       [...root.imports.values()].some(b=>b.injected) ||
       root.requests.some(e=>e.local||e.dep.external||e.dep.common||!e.dep.literal||e.dep.requests.length) ||
       root.code.includes('\\u') || root.code.startsWith('#!')) return
@@ -3627,7 +3667,7 @@ function projectScopeBundle(env,root,modules,graph,out) {
         continue
       }
     }
-    if(node.common || node.importValues || node.globs || node.injected ||
+    if(node.common || node.importValues || node.indirect || node.injected ||
         node.css || node.data || !node.origins || [...node.imports.values()].some(b=>b.injected)) return
     for(const edge of node.requests) {
       // An export star referring to the current module contributes no
@@ -3779,9 +3819,115 @@ function projectAssetURL(env,dep,out) {
   return (path.startsWith('../')?path:'./'+path)+suffix
 }
 
+// The native pass only edits parser-generated request calls and unshadowed
+// import reads. A rejected scope falls back to the wrapper linker.
+function projectExternalEdit(env,text) {
+  const input=encoder.encode(' '+text)
+  input[0]=250
+  return run(env.module,input)
+}
+
+function projectModuleBridge(env,name,nodeMode) {
+  return projectExternalEdit(env,'bridge '+(nodeMode?'1 ':'0 ')+name)
+}
+
+function projectRequire(env,name) {
+  if(env.options.platform==='node') {
+    return 'import {createRequire as '+name+'Create} from "module";var '+name+'='+name+'Create(import.meta.url);\n'
+  }
+  return 'function '+name+'(id){return require(id)}\n'
+}
+
+// Keep flat host calls in the original evaluation order. Generate imports
+// in declaration order before executing the body. Never look up a module
+// through a local named require, or capture a user-visible helper name.
+function projectHostCalls(env,root,spec,groups,flat) {
+  const esm=env.format==='esm',compact=env.compact,legacy=!!(env.features&134217728)
+  if(root.exports.size || root.topLevelAwait && !esm || root.common && root.esm ||
+      !esm && root.esm && !root.scriptSafe || root.source.includes('\\u') || env.renamer?.pairs) return
+  const used=new Set([...root.source.matchAll(/[A-Za-z_$][\w$]*/g),...flat.code.matchAll(/[A-Za-z_$][\w$]*/g)].map(m=>m[0]))
+  function unique(base) {
+    let n=1,name=base
+    while(used.has(name) || used.has(name+'Create')) name=base+(++n)
+    used.add(name)
+    used.add(name+'Create')
+    return name
+  }
+  const helper=unique('__toESM'),load=esm?unique('__require'):'require'
+  const edits=[],imports=[],modules=new Map()
+  let bridge=false,loader=false
+  for(const [edge,items] of groups) {
+    const {dep,kind,local}=edge
+    if(local) {
+      if(kind==='dynamic-import' && !(env.frame.extra&1<<26)) {
+        edits.push('call '+local+' import('+spec(dep,true)+')')
+      } else if(kind==='dynamic-import') {
+        if(used.has('Promise')) return
+        const expr=helper+'('+load+'('+spec(dep)+'))'
+        const then=legacy?'function(){return '+expr+'}':'()=>'+expr
+        edits.push('call '+local+' Promise.resolve().then('+then+')')
+        bridge=loader=true
+      } else {
+        if(esm && env.options.platform!=='node' || !['require-call','require-resolve'].includes(kind)) return
+        edits.push('call '+local+' '+load+(kind==='require-resolve'?'.resolve':'')+'('+spec(dep)+')')
+        loader=true
+      }
+      continue
+    }
+    if(esm) {
+      imports.push(projectImportStatement(spec(dep),items))
+      continue
+    }
+    if(!items.length) {
+      imports.push('require('+spec(dep)+');')
+      loader=true
+      continue
+    }
+    let name=modules.get(dep)
+    if(!name) {
+      const base=edge.path.split('/').pop().replace(/\.[^.]*$/,'').replace(/[^A-Za-z0-9_$]+/g,'_')
+      name=unique('import_'+base)
+      modules.set(dep,name)
+      imports.push('var '+name+'='+helper+'(require('+spec(dep)+'));')
+      bridge=loader=true
+    }
+    for(const {local,key} of items) {
+      const field=key===null?'':/^[$A-Z_a-z][$\w]*$/.test(key)?'.'+key:'['+jsQuoted(key)+']'
+      edits.push('read '+local+' '+name+field)
+    }
+  }
+  if(loader && !esm && (/\brequire\b/.test(flat.code) || root.imports.has('require'))) return
+  if(!edits.length) return
+  const input=edits.join('\n')+'\n\n'+flat.code
+  if(encoder.encode(input).length>maxInput) return
+  try {
+    const linked=projectExternalEdit(env,input)
+    if(!linked) return
+    const source=imports.join('\n')+'\n'+linked.slice(1)
+    const options={loader:'js',minifyWhitespace:compact,charset:env.options.charset}
+    const code=transformWith(env.module,source,options,false,'Build').code
+    const before=(loader && esm?projectRequire(env,load):'')+(bridge?projectModuleBridge(env,helper,root.nodeMode):'')
+    return before+(compact?'':projectComment(root))+code
+  } catch(error) {
+    if(error instanceof SyntaxError || error instanceof RangeError) return
+    throw error
+  }
+}
+
+function projectImportStatement(path,items) {
+  const parts=[],named=[]
+  for(const {local,key} of items) {
+    if(key===null) parts.push('* as '+local)
+    else if(key==='default' && !parts.length) parts.push(local)
+    else named.push(local===key?local:exportName(key)+' as '+local)
+  }
+  if(named.length) parts.push('{ '+named.join(', ')+' }')
+  return 'import '+(parts.length?parts.join(', ')+' from ':'')+path+';'
+}
+
 function projectNativeImports(env,root,spec,edges) {
-  if(!root.requests.length || root.common || root.globs || root.injected || root.importValues ||
-      root.requests.some(e=>!e.dep.external && e.dep.loader!=='copy' || e.kind!=='import-statement' || e.star ||
+  if(!root.requests.length || root.common && env.format!=='cjs' || root.indirect || root.injected || root.importValues ||
+      root.requests.some(e=>!e.dep.external && e.dep.loader!=='copy' || e.kind!=='import-statement' && !e.local || e.star ||
         e.dep.external && (e.assert || Object.keys(e.with??{}).length)) ||
       [...root.imports.values()].some(b=>b.injected) || root.code.startsWith('#!')) return
   const groups=new Map(root.requests.map(edge=>[edge,[]]))
@@ -3803,18 +3949,12 @@ function projectNativeImports(env,root,spec,edges) {
   // Discovery includes requests pruned after resolving plugin metadata.
   // Only emit imports retained by this entry's reachability pass.
   const entries=[...groups].filter(([edge])=>edges.has(edge))
-  if(!entries.length && !flat.code) return ''
+  if(!entries.length && !flat.code && !root.exports.size) return ''
+  if(env.format==='cjs' || entries.some(([edge])=>edge.local)) return projectHostCalls(env,root,spec,entries,flat)
   for(let i=0;i<entries.length;i++) {
     const [edge,items]=entries[i]
     if(!items.length && entries[i+1]?.[0].dep===edge.dep) continue
-    const parts=[],named=[]
-    for(const {local,key} of items) {
-      if(key===null) parts.push('* as '+local)
-      else if(key==='default' && !parts.length) parts.push(local)
-      else named.push(local===key?local:exportName(key)+' as '+local)
-    }
-    if(named.length) parts.push('{ '+named.join(', ')+' }')
-    statements.push('import '+(parts.length?parts.join(', ')+' from ':'')+spec(edge.dep)+';')
+    statements.push(projectImportStatement(spec(edge.dep),items))
   }
   let head
   try {
@@ -3831,7 +3971,7 @@ function projectNativeImports(env,root,spec,edges) {
 
 function projectDirectESM(node,needed) {
   return node.esm && !node.common && !node.data && !node.css && node.exports.size &&
-    !node.requests.length && !node.globs && [...needed.get(node)].every(key=>node.exports.get(key)?.local)
+    !node.requests.length && !node.indirect && [...needed.get(node)].every(key=>node.exports.get(key)?.local)
 }
 
 function projectJS(env,root,out,graph) {
@@ -3846,7 +3986,7 @@ function projectJS(env,root,out,graph) {
   const split=!!graph.owner
   // When every require can stay in its original form, print the script
   // without a loader so calls keep the host's CommonJS scope.
-  if(!split && format==='cjs' && !root.esm && !root.globs && !root.exports.size && !env.renamer?.pairs &&
+  if(!split && format==='cjs' && !root.esm && !root.indirect && !root.exports.size && !env.renamer?.pairs &&
       !o.sourcemap && root.requests.length && root.source && !root.source.startsWith('#!') &&
       root.requests.every(e=>(e.kind==='require-call' || e.kind==='require-resolve') &&
         e.dep.external && spec(e.dep)===JSON.stringify(e.path))) {
@@ -3874,8 +4014,11 @@ function projectJS(env,root,out,graph) {
   }
   if(split) for(const member of queue) order(member)
   else order(root)
+  function hostPath(dep) {
+    return dep.loader==='copy'?JSON.stringify(projectAssetURL(env,dep,out)):projectExternalName(env,dep,out)
+  }
   function spec(dep,dynamic=false) {
-    const path=dep.loader==='copy'?JSON.stringify(projectAssetURL(env,dep,out)):projectExternalName(env,dep,out)
+    const path=hostPath(dep)
     const key=dep.assert?'assert':'with'
     const attrs=dep[key]
     if(!externalModule(dep) || !dynamic && format!=='esm' || !Object.keys(attrs??{}).length ||
@@ -3902,7 +4045,8 @@ function projectJS(env,root,out,graph) {
     }
   }
   if(!split && !o.sourcemap && !o.preserveFormatting) {
-    const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):undefined
+    const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
+      format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
     const flat=native??projectScopeBundle(env,root,modules,graph,out)
     if(flat!==undefined) return flat
   }
@@ -3915,14 +4059,14 @@ function projectJS(env,root,out,graph) {
   }
   const single=modules.filter(n=>n.code)
   if (!split && format==='esm' && single.length===1 && !root.code &&
-      modules.every(n=>!n.common && !n.globs && !n.imports.size && !n.exports.size &&
+      modules.every(n=>!n.common && !n.indirect && !n.imports.size && !n.exports.size &&
         n.requests.every(e=>!e.local && !e.dep.external))) {
     const node=single[0]
     return projectJoin(env,root,out,[{node,before:compact?'':projectComment(node),after:''}],'')
   }
   const onlyStyles=!split && root.scriptSafe && format==='iife' && !root.common && root.requests.length &&
     root.requests.every(e=>e.dep.css && !e.dep.classes && !e.dep.styleStub && !e.local && !e.bound)
-  if (!split && modules.length===1 && (!root.esm || format==='esm' || onlyStyles) && !root.globs && !root.exports.size && !root.imports.size &&
+  if (!split && modules.length===1 && (!root.esm || format==='esm' || onlyStyles) && !root.indirect && !root.exports.size && !root.imports.size &&
       root.requests.every(e=>!e.local && (e.dep.css || e.dep.external))) {
     // The discovery pass had no roots. A standalone script with no
     // imports/exports has an empty root set and can be pruned directly.
@@ -3980,10 +4124,31 @@ function projectJS(env,root,out,graph) {
     const value=common(dep)?namespace(dep,node.nodeMode):load(dep)
     return key===null?value:value+'['+jsQuoted(key)+']'
   }
+  const dynamicBridges=new Map(),dynamicLoaders=new Set()
+  let needsRequire=false
+  const loader=format==='esm'?p+'require':'require'
+  function dynamicBridge(node) {
+    const name=p+(node.nodeMode?'nodeImport':'import')
+    if(!dynamicBridges.has(name)) dynamicBridges.set(name,projectModuleBridge(env,name,node.nodeMode))
+    return name
+  }
   function thunk({kind,dep,optional},node) {
+    // Native ESM namespaces and CommonJS values are distinct. A host
+    // require in Node ESM must use a loader rooted at the output URL.
+    if(format==='esm' && o.platform==='node' && externalModule(dep) &&
+        (kind==='require-resolve' || kind==='require-call')) {
+      needsRequire=true
+      return callback(loader+(kind==='require-resolve'?'.resolve':'')+'('+hostPath(dep)+')')
+    }
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
     if (kind==='dynamic-import') {
-      if(externalModule(dep)) return callback('import('+spec(dep,true)+')')
+      if(externalModule(dep)) {
+        if(!(env.frame.extra&1<<26)) return callback('import('+spec(dep,true)+')')
+        const name=dynamicBridge(node)
+        // Attributes have already participated in resolution. The host
+        // loader takes a path, even when the output file itself is ESM.
+        return callback('Promise.resolve().then('+callback(name+'('+loader+'('+hostPath(dep)+'))')+')')
+      }
       if(split) {
         const part=graph.roots.get(dep)
         const url=JSON.stringify(projectChunkURL(env,out,part.path))
@@ -4005,6 +4170,11 @@ function projectJS(env,root,out,graph) {
     return callback(load(dep))
   }
   function helpers() {
+    if(format==='esm' && (dynamicBridges.size || needsRequire)) chunks.unshift(projectRequire(env,loader))
+    if(dynamicBridges.size) {
+      for(const code of dynamicBridges.values()) chunks.unshift(code)
+      for(const name of dynamicLoaders) chunks.unshift(projectExternalEdit(env,'runtime '+name+' '+loader))
+    }
     if(copyNeeded && legacy) {
       // Each callback owns its key, including in getters read after the loop.
       chunks.unshift('function '+copy+'(to,from,star){if(from!=null)Object.getOwnPropertyNames(Object(from)).forEach(function(k){'+
@@ -4047,7 +4217,14 @@ function projectJS(env,root,out,graph) {
       params.push(edge.local)
       args.push(thunk(edge,node))
     }
-    for (const {request,matches} of node.globs??[]) {
+    for (const {request,matches} of node.indirect??[]) {
+      if(!matches) {
+        const name=dynamicBridge(node)
+        dynamicLoaders.add(name)
+        params.push(request.local)
+        args.push(name+'Load')
+        continue
+      }
       const cases=matches.map(edge=>'case '+JSON.stringify(edge.path)+':return ('+thunk(edge,node)+')();').join(nl)
       const error='new Error("Module not found in bundle: "+path)'
       params.push(request.local)
@@ -4250,7 +4427,7 @@ function projectSignature(node) {
     [...node.imports].map(([name,b])=>[name,b.key,b.edge.dep.label]),
     [...node.exports].map(([key,b])=>[key,b?.local,b?.key,b?.edge?.dep.label]),
     node.requests.map(e=>[e.kind,e.dep.label,e.with,e.local,e.star,e.dep.external,e.assert]),
-    node.globs?.map(({matches})=>matches.map(e=>e.path))]
+    node.indirect?.map(({matches})=>matches?.map(e=>e.path))]
 }
 
 function projectContentHash(data) {

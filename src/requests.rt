@@ -261,7 +261,7 @@ impl Graph {
         }
     }
 
-    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,warn_require:bool,warnings:&mut String) -> Check {
+    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,warn_require:bool,lower_import:bool,warnings:&mut String) -> Check {
         if !self.active && !self.live_imports {return Ok(());}
         self.leave(t.len());
         let mut occupied = Vec::new();
@@ -394,13 +394,15 @@ impl Graph {
             let mut after=if dynamic && t[i].left>path && t[i].left<close {t[i].left}else{close};
             if after==close && raw(src,t,close-1)=="," {after-=1;}
             if after<=path {continue;}
+            let mut runtime=false;
             let pattern=if literal(value) && t[path+1..after].iter().all(|v| v.hidden) {None}
             else {
                 if resolve {continue;}
-                let Some(parts)=glob(src,t,path,after) else {continue;};
-                Some(parts)
+                if let Some(parts)=glob(src,t,path,after) {Some(parts)}
+                else if dynamic && lower_import {runtime=true;None}
+                else {continue;}
             };
-            let keep=if pattern.is_some() {after}else{path};
+            let keep=if pattern.is_some() || runtime {after}else{path};
             let mut attrs = String::new();
             if after < close {
                 if raw(src, t, after) != "," {
@@ -408,6 +410,7 @@ impl Graph {
                 }
                 after += 1;
                 if after < close && (!dynamic || !options(src, t, after, close, &mut attrs)?) {
+                    if dynamic && lower_import {return Err("Cannot lower dynamic import with a second argument");}
                     continue;
                 }
             }
@@ -429,7 +432,13 @@ impl Graph {
                     break;
                 }
             }
-            if let Some(parts)=pattern {
+            if runtime {
+                // Retain the argument expression, including nested requests.
+                // Only the runtime loader is supplied by the linker.
+                plan.push_str("W ");
+                plan.push_str(&local);
+                plan.push('\n');
+            } else if let Some(parts)=pattern {
                 plan.push_str("I {\"segments\":[");
                 for (j,segment) in parts.iter().enumerate() {
                     if j!=0 {plan.push(',');}

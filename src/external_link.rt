@@ -1,0 +1,88 @@
+// Link host requests only after resolution. A request record designates
+// one generated zero-argument call. A binding record instead designates
+// reads of an imported name in all scopes that don't shadow that name.
+use crate::{lexer,parser,requests,lower_import,unicode};
+
+pub fn emit(input:&str)->Result<String,&'static str> {
+    let bad="Invalid external module binding";
+    if let Some(record)=input.strip_prefix("bridge ") {
+        let (mode,name)=record.split_once(' ').ok_or(bad)?;
+        if !parser::binding_name(name) || unicode::name_end(name,0)!=name.len() {return Err(bad);}
+        let mut out=String::new();
+        lower_import::bridge(&mut out,name,mode=="1");
+        return Ok(out);
+    }
+    if let Some(record)=input.strip_prefix("runtime ") {
+        let (name,loader)=record.split_once(' ').ok_or(bad)?;
+        for key in [name,loader] {
+            if !parser::binding_name(key) || unicode::name_end(key,0)!=key.len() {return Err(bad);}
+        }
+        let mut getter=String::from(name);
+        getter.push_str("Load");
+        let mut out=String::new();
+        lower_import::runtime(&mut out,&getter,name,true,loader);
+        return Ok(out);
+    }
+    let (header,src)=input.split_once("\n\n").ok_or(bad)?;
+    let mut edits=Vec::new();
+    for row in header.lines() {
+        let (kind,record)=row.split_once(' ').ok_or(bad)?;
+        let (name,value)=record.split_once(' ').ok_or(bad)?;
+        if !matches!(kind,"call"|"read") || value.is_empty() {return Err(bad);}
+        edits.push((name,kind,value));
+    }
+    edits.sort_unstable();
+    let mut graph=requests::Graph::new(true);
+    for &(name,_,_) in &edits {
+        graph.names.push(String::from(name));
+    }
+    let mut t=lexer::scan(src)?;
+    let (graph,bindings,_)=parser::link_scope(src,&mut t,graph)?;
+    for (name,_) in &bindings {
+        if graph.names.binary_search(name).is_ok() {return Ok(String::new());}
+    }
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut next=0;
+    let mut offset=0;
+    let mut out=String::from("=");
+    let mut shadow=vec![0usize;edits.len()];
+    for i in 0..t.len()-1 {
+        graph.advance(&mut next,i,&mut shadow);
+        let raw=word(i);
+        if t[i].escaped || t[i].with_stmt || matches!(raw,"eval"|"export") {return Ok(String::new());}
+        if t[i].hidden || t[i].single_param || !t[i].atom {continue;}
+        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        if i<shadow[slot] {continue;}
+        if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
+        let (_,kind,value)=edits[slot];
+        out.push_str(&src[offset..t[i].start]);
+        if kind=="call" {
+            if t[i].key || i+2>=t.len() || word(i+1)!="(" || word(i+2)!=")" ||
+                t[i+1].left!=i || t[i+1].right!=i+3 {return Ok(String::new());}
+            out.push_str(value);
+            offset=t[i+2].end;
+        } else {
+            if t[i].key {
+                if raw=="__proto__" {out.push_str("[\"__proto__\"]");}
+                else {out.push_str(raw);}
+                out.push(':');
+            }
+            // Parentheses preserve a Reference. A call or template tag
+            // through a named import must never get the namespace as this.
+            let mut start=i;
+            let mut end=i+1;
+            while start>0 && end+1<t.len() && t[start-1].group_end==end+1 {
+                start-=1;
+                end+=1;
+            }
+            let direct=word(end)=="(" || word(end).starts_with('`') ||
+                word(end)=="?." && end+1<t.len() && word(end+1)=="(";
+            if direct {out.push_str("(0,");}
+            out.push_str(value);
+            if direct {out.push(')');}
+            offset=t[i].end;
+        }
+    }
+    out.push_str(&src[offset..]);
+    Ok(out)
+}

@@ -438,7 +438,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     p.bundle=bundle;
     p.default_name=default_name;
     let ranges = program(&mut p,shake)?;
-    if ts_options & CHECK_IMPORT!=0 && p.tokens.iter().enumerate().any(|(i,t)|
+    if !p.requests.active && ts_options & CHECK_IMPORT!=0 && p.tokens.iter().enumerate().any(|(i,t)|
         t.atom && !t.hidden && !t.key && t.right>i+2 && token_text(src,p.tokens,i)=="import" && token_text(src,p.tokens,i+1)=="(") {
         for (name,i) in p.declarations.module_declarations() {
             if !p.tokens[i].hidden && matches!(name,"require"|"Promise") {
@@ -472,7 +472,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     let strict = p.directive(0).is_some();
     let force_strict = ts_options & 33554432 != 0;
     if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
-    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,ts_options & WARN_REQUIRE!=0,warnings)?;
+    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
     // ImportMeta is supplied by the host of the output module. Mark it
     // once so the linker can require an ESM output without scanning text.

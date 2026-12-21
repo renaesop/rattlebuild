@@ -17,7 +17,7 @@ fn free(names:&[&str],base:&str)->String {
 // The host's require may return a primitive, a CommonJS object or an
 // ES module facade. Copy property descriptors as live reads, without
 // invoking any getters during enumeration or assigning to __proto__.
-fn bridge(out:&mut String,helper:&str,node:bool) {
+pub fn bridge(out:&mut String,helper:&str,node:bool) {
     out.push_str("var ");
     out.push_str(helper);
     out.push_str("=function(m){var O=({}).constructor,t=m!=null?O.create(O.getPrototypeOf(O(m))):{};");
@@ -27,13 +27,23 @@ fn bridge(out:&mut String,helper:&str,node:bool) {
     out.push_str("if(!O.prototype.hasOwnProperty.call(t,k))O.defineProperty(t,k,{get:function(){return m[k]},enumerable:O.getOwnPropertyDescriptor(m,k).enumerable})});return t};\n");
 }
 
-fn load(out:&mut String,helper:&str,specifier:&str,legacy:bool) {
+fn load(out:&mut String,helper:&str,specifier:&str,legacy:bool,loader:&str) {
     out.push_str("Promise.resolve().then(");
     out.push_str(if legacy {"function(){return "} else {"()=>"});
     out.push_str(helper);
-    out.push_str("(require(");
+    out.push('(');
+    out.push_str(loader);
+    out.push('(');
     out.push_str(specifier);
     out.push_str(if legacy {"))})"} else {")))"});
+}
+
+pub fn runtime(out:&mut String,getter:&str,helper:&str,legacy:bool,loader:&str) {
+    out.push_str("function ");
+    out.push_str(getter);
+    out.push_str("(x){var p;try{p=''.concat(x)}catch(e){return Promise.reject(e)}return ");
+    load(out,helper,"p",legacy,loader);
+    out.push_str("}\n");
 }
 
 // ECMA-262 EvaluateImportCall first evaluates GetValue in the caller,
@@ -74,7 +84,7 @@ pub fn lower(src:&str,t:&[Token],legacy:bool,targets:u32)->Result<Option<String>
         body.push_str(&src[from..t[i].start]);
         if !indirect && (close==i+3 || close==i+4 && text(i+3)==",") &&
             (arg.starts_with('"') || arg.starts_with('\'')) {
-            load(&mut body,&helper,arg,legacy);
+            load(&mut body,&helper,arg,legacy,"require");
             from=t[close].end;
         } else {
             // Leave arguments in place. Nested imports, await, yield,
@@ -85,11 +95,7 @@ pub fn lower(src:&str,t:&[Token],legacy:bool,targets:u32)->Result<Option<String>
         }
     }
     if capture {
-        out.push_str("function ");
-        out.push_str(&getter);
-        out.push_str("(x){var p;try{p=''.concat(x)}catch(e){return Promise.reject(e)}return ");
-        load(&mut out,&helper,"p",legacy);
-        out.push_str("}\n");
+        runtime(&mut out,&getter,&helper,legacy,"require");
     }
     out.push_str(&body);
     out.push_str(&src[from..]);
