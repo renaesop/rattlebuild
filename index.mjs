@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.17'
+export const version = '0.3.0-dev.18'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,17 +44,13 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','bigint','class-name-will-throw','duplicate-class-member','duplicate-object-key','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
 }
 
-function readDiagnostics(text, input, file, warnings, partialCode, policy) {
-  const bytes = input.subarray(input.sourceOffset)
-  const errors = [], diagnostics = []
-  const flag = input[input.flagIndex]
-  const css = (flag & 56) === 48 || flag === 124 || flag === 125
+function sourceLocations(bytes,file,css=false) {
   const starts = [0]
   for (let i = 0; i < bytes.length; i++) {
     if (bytes[i] === 13 && bytes[i+1] === 10) i++
@@ -66,7 +62,7 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
     if (bytes[i] === 10 || bytes[i] === 13 || (css && bytes[i] === 12)) starts.push(i+1)
   }
   const lines = new Map()
-  function location(offset, length, suggestion = '', namespace = 'file') {
+  return function location(offset, length, suggestion = '', namespace = 'file') {
     if (offset < 0) return null
     let lo = 0, hi = starts.length
     while (lo+1 < hi) {
@@ -81,6 +77,14 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
     return {file, namespace, line:lo+1, column:offset-starts[lo], length,
       lineText:lines.get(lo), suggestion}
   }
+}
+
+function readDiagnostics(text, input, file, warnings, partialCode, policy) {
+  const bytes = input.subarray(input.sourceOffset)
+  const errors = [], diagnostics = []
+  const flag = input[input.flagIndex]
+  const css = (flag & 56) === 48 || flag === 124 || flag === 125
+  const location=sourceLocations(bytes,file,css)
   for (const record of text.split('\n')) {
     if (!record) continue
     const [offset,length,message,prev,size,note,suggestion,level = 'warning',code,namespace,extraNotes,noteSuggestion] = JSON.parse(record)
@@ -591,13 +595,13 @@ export async function printParsed(source, options = {}) {
   return transformWith(await compile(), source, copy, true)
 }
 
-function transformWith(module, source, options, parserOnly = false, scope = 'Transform') {
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions) {
   const frame={}
   const policy = logPolicy(options,scope,frame)
   const {compact,syntax} = minification(options)
   const config = rawConfig(options.tsconfigRaw,'Transform')
   if(options.platform!==undefined && !['browser','node','neutral'].includes(options.platform)) fail(scope,'Invalid platform')
-  const definitions=defineHeader(options,scope)
+  const definitions=buildDefinitions??defineHeader(options,scope)
   const css=['css','local-css','global-css'].includes(options.loader)
   let features = css ? targetFeatures(options,frame) : compilerFeatures(options,'Transform',config,frame)
   const {format,globalName} = options
@@ -1309,7 +1313,7 @@ function projectSnapshot(options) {
   if (copy.stdin) copy.stdin = {...copy.stdin,contents:snapshot(copy.stdin.contents)}
   if (Array.isArray(copy.entryPoints)) copy.entryPoints = copy.entryPoints.map(x=>x && typeof x === 'object' ? {...x} : x)
   else if (copy.entryPoints && typeof copy.entryPoints === 'object') copy.entryPoints = {...copy.entryPoints}
-  for (const key of ['plugins','external','resolveExtensions','nodePaths','mainFields','conditions']) {
+  for (const key of ['plugins','inject','external','resolveExtensions','nodePaths','mainFields','conditions']) {
     if (Array.isArray(copy[key])) copy[key] = [...copy[key]]
   }
   for(const key of ['loader','outExtension','alias','banner','footer']) {
@@ -1319,8 +1323,9 @@ function projectSnapshot(options) {
 }
 
 function projectRequired(o) {
-  return ['local-css','global-css','base64','dataurl','binary','empty'].includes(o.stdin?.loader) ||
-    o.files && Object.keys(o.files).some(name=>name.endsWith('.module.css')) || ['splitting','entryNames','chunkNames','define','drop','alias','mainFields','conditions','packages','banner','footer','publicPath'].some(key=>o[key]!==undefined) ||
+  return o.inject!==undefined || ['local-css','global-css','base64','dataurl','binary','empty'].includes(o.stdin?.loader) ||
+    o.files && (o.bundle===true || Object.keys(o.files).some(name=>name.endsWith('.module.css'))) ||
+    Object.values(o.entryPoints??{}).some(item=>typeof (item?.in??item)==='string' && (item?.in??item).includes('*')) || ['splitting','entryNames','chunkNames','define','drop','alias','mainFields','conditions','packages','banner','footer','publicPath'].some(key=>o[key]!==undefined) ||
     o.logLevel!==undefined && !!o.stdin || o.write===true || o.metafile!==undefined || o.nodePaths!==undefined || o.outExtension!==undefined ||
     o.stdin && o.outfile!==undefined && !o.files || o.plugins !== undefined || o.absWorkingDir !== undefined || o.stdin?.resolveDir !== undefined ||
     (!o.files && !o.readFile && o.entryPoints !== undefined) || o.bundle === false && o.entryPoints !== undefined ||
@@ -1499,12 +1504,13 @@ function projectSystem(o) {
 }
 
 function projectOptions(o) {
-  const keys = [...jsxKeys,'splitting','entryNames','chunkNames','define','drop','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
+  const keys = [...jsxKeys,'splitting','entryNames','chunkNames','define','drop','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
     'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
     'logLevel','logOverride','target','supported','keepNames','charset','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveFormatting']
   for (const key of Object.keys(o)) if (o[key]!==undefined && !keys.includes(key)) fail('Build','Invalid option in build() call: "'+key+'"')
   for (const key of ['splitting','allowOverwrite','write','bundle','treeShaking','metafile']) if (o[key]!==undefined && typeof o[key] !== 'boolean') fail('Build','Expected boolean '+key)
+  if(o.inject!==undefined && (!Array.isArray(o.inject) || o.inject.some(s=>typeof s!=='string' || !s || s.includes('\0')))) fail('Build','Invalid inject paths')
   if(o.splitting) {
     if(!o.outdir) fail('Build','Code splitting requires "outdir"')
     if(!(o.bundle??!!o.files)) fail('Build','Code splitting requires bundling')
@@ -1534,6 +1540,10 @@ function projectOptions(o) {
   if (o.platform && !['node','neutral','browser'].includes(o.platform)) fail('Build','Invalid platform')
   if (o.format && !['iife','esm','cjs'].includes(o.format)) fail('Build','Invalid format')
   if (o.external && (!Array.isArray(o.external) || o.external.some(x=>typeof x!=='string'))) fail('Build','Invalid external paths')
+  for(const pattern of o.external??[]) {
+    if(pattern.indexOf('*')!==pattern.lastIndexOf('*'))
+      fail('Build','External path '+JSON.stringify(pattern)+' cannot have more than one "*" wildcard')
+  }
   if (o.resolveExtensions && (!Array.isArray(o.resolveExtensions) || o.resolveExtensions.some(x=>typeof x!=='string'||!x.startsWith('.')))) fail('Build','Invalid resolve extensions')
   if (o.stdin && typeof o.stdin!=='object') fail('Build','"stdin" must be an object')
   if (o.entryPoints!==undefined && (!o.entryPoints || typeof o.entryPoints!=='object')) fail('Build','"entryPoints" must be an array or an object')
@@ -1845,8 +1855,13 @@ function projectLabel(sys,node) {
     (node.namespace ? node.namespace+':' : '')+node.path) + node.suffix
 }
 
+function projectAttrKey(item) {
+  const entries=attrs=>Object.entries(attrs??{}).sort(([a],[b])=>a<b?-1:a>b?1:0)
+  return [entries(item.with),item.assert && entries(item.assert)]
+}
+
 function projectId(item) {
-  return JSON.stringify([item.namespace,item.path,item.suffix,Object.entries(item.with ?? {}).sort(([a],[b])=>a<b?-1:a>b?1:0)])
+  return JSON.stringify([item.namespace,item.path,item.suffix,projectAttrKey(item)])
 }
 
 function projectLocalCSS(env,node) {
@@ -2059,6 +2074,14 @@ function projectBindings(node,lines) {
     const [type,key,name]=line.split(' ')
     if (type==='S') node.esm=true
     else if(type==='P') node.scriptSafe=true
+    else if(type==='L') node.literal=JSON.parse(line.slice(2))
+    else if(type==='N') (node.injected??=[]).push([Number(key),name])
+    else if(type==='J') {
+      const [local,alias]=JSON.parse(line.slice(2))
+      if(explicit.has(alias)) throw new Error('Duplicate export '+alias)
+      explicit.add(alias)
+      node.exports.set(alias,{local})
+    }
     else if (type==='C') node.common=true
     else if (type==='I') {
       edge=JSON.parse(line.slice(2))
@@ -2080,6 +2103,162 @@ function projectBindings(node,lines) {
   }
 }
 
+// Each gap matches a path component, or any number of components if
+// preceded by '/'. Keep candidate offsets instead of backtracking through
+// a regular expression generated from user-controlled source text.
+function projectMatchPath(path,parts,deep) {
+  if(!path.startsWith(parts[0]) || !path.endsWith(parts.at(-1))) return false
+  let at=new Set([parts[0].length])
+  for(let i=1;i<parts.length;i++){
+    const next=new Set(), recursive=deep[i-1]
+    let available=false
+    for(let j=0;j+parts[i].length<=path.length;j++){
+      if(!recursive && path[j-1]==='/') available=false
+      if(at.has(j)) available=true
+      if(available && (recursive!==2 || !j || path[j-1]==='/') && path.startsWith(parts[i],j)) next.add(j+parts[i].length)
+    }
+    if(!next.size) return false
+    at=next
+  }
+  return at.has(path.length)
+}
+
+function projectPaths(env,resolveDir,parts,deep) {
+  const {sys,options:o}=env
+  const prefix=parts[0].slice(0,parts[0].lastIndexOf('/')+1)
+  const folder=sys.absolute(prefix,resolveDir)
+  const recurse=deep.some(Boolean) || parts.slice(1).some(s=>s.includes('/'))
+  const paths=[]
+  function consider(name) {
+    if(name && !name.includes('\\') && projectMatchPath(prefix+name,parts,deep)) paths.push(prefix+name)
+  }
+  if(sys.virtual && !(o.readFile && Object.hasOwn(o.readFile,'readDir') && typeof o.readFile.readDir==='function')) {
+    for(const file of Object.keys(o.files??{})){
+      const name=sys.relative(sys.absolute(file),folder)
+      if(name!=='..' && !name.startsWith('../')) consider(name)
+    }
+  } else {
+    const directories=['']
+    for(const relative of directories) {
+      projectCheck(env.state)
+      const dir=sys.absolute(relative,folder)
+      let entries
+      if(sys.fs) {
+        sys.watch(dir,true)
+        try { entries=sys.fs.readdirSync(dir,{withFileTypes:true}) }
+        catch(e) { if(e.code==='ENOENT'||e.code==='ENOTDIR') continue; throw e }
+      } else entries=o.readFile.readDir(sys.relative(dir))
+      for(const entry of entries) {
+        if(++env.globVisits>65536) throw new Error('Import pattern traversal limit exceeded')
+        if(!entry.name || /[\\/\0]/.test(entry.name) || entry.name==='.' || entry.name==='..') continue
+        const name=relative+entry.name
+        if(entry.isFile()) consider(name)
+        else if(recurse && entry.isDirectory() && !entry.isSymbolicLink()) {
+          if(name.split('/').length>64) throw new Error('Import pattern nesting limit exceeded')
+          directories.push(name+'/')
+        }
+      }
+    }
+  }
+  return paths.sort()
+}
+
+function projectGlob(env,node,request) {
+  const parts=request.segments
+  if(!node.resolveDir) throw new Error('Relative import pattern needs a resolve directory')
+  const key=JSON.stringify([request.kind,parts,projectAttrKey(request)])
+  const groups=node.patterns??=new Map()
+  if(groups.has(key)){
+    node.globs.push({request,matches:groups.get(key)})
+    return []
+  }
+  const paths=projectPaths(env,node.resolveDir,parts,parts.slice(0,-1).map(s=>s.endsWith('/')))
+  const matches=paths.map(path=>({kind:request.kind,with:request.with,assert:request.assert,local:request.local,glob:true,path}))
+  groups.set(key,matches)
+  ;(node.globs??=[]).push({request,matches})
+  if(!matches.length) {
+    const id='empty-glob', level=env.policy?.overrides.get(id)??'warning'
+    if(level==='error'||level==='warning') {
+      let pattern=parts[0]
+      for(let i=1;i<parts.length;i++) pattern+=(parts[i-1].endsWith('/')?'**/*':'*')+parts[i]
+      const call=request.kind==='dynamic-import'?'import':'require'
+      const message=projectMessage('The glob pattern '+call+'('+JSON.stringify(pattern)+') did not match any files')
+      message.id=id
+      if(request.offset!==undefined) {
+        node.locations??=sourceLocations(encoder.encode(node.source),node.label)
+        message.location=node.locations(request.offset,request.length)
+      }
+      env.result[level==='error'?'errors':'warnings'].push(message)
+    }
+  }
+  return matches
+}
+
+function projectAttributeText(attrs,dynamic=false) {
+  const quote=s=>"'"+JSON.stringify(s).slice(1,-1).replaceAll("'","\\'").replaceAll('\u2028','\\u2028').replaceAll('\u2029','\\u2029')+"'"
+  return '{ '+Object.entries(attrs).map(([k,v])=>(dynamic && k==='__proto__'?"['__proto__']":/^[$a-zA-Z_][$\w]*$/.test(k)?k:quote(k))+': '+quote(v)).join(', ')+' }'
+}
+
+// Resolve inject files like entry points, using the same hooks, module
+// cache and watch list. An injected module never imports itself.
+function* projectInject(env) {
+  const {options:o,sys,result,bundle}=env
+  const providers=new Set(), seen=new Set(), items=[]
+  const linker=bundle?env:{...env,bundle:true,format:'iife',compact:true,graph:new Map(),labels:new Map(),loading:new Map(),
+    options:{...o,sourcemap:false,globalName:undefined}}
+  for(let path of o.inject) {
+    const namespace=sys.has(sys.absolute(path))?'file':''
+    if(namespace && !/^(?:\.{1,2}[/\\]|[/\\]|[a-z]:[/\\])/i.test(path)) path='./'+path
+    const ref=yield* projectResolve(linker,{path,namespace,kind:'entry-point',with:{},
+      importer:'',resolveDir:sys.cwd,pluginData:undefined},result)
+    if(!ref || result.errors.length) return
+    if(ref.external) throw new Error('The injected path '+JSON.stringify(path)+' cannot be marked as external')
+    const dep=yield* projectVisit(linker,ref)
+    if(result.errors.length) return
+    if(dep.css || dep.loader==='copy') throw new Error('Invalid inject loader: '+dep.loader)
+    if(providers.has(dep)) continue
+    providers.add(dep)
+    for(const [key,binding] of dep.exports) {
+      if(!binding || key==='default' || seen.has(key)) continue
+      seen.add(key)
+      items.push({dep,key})
+    }
+  }
+  const edges=new Map()
+  for(const dep of providers) edges.set(dep,{path:dep.path,dep,kind:'import-statement',with:{},bound:true})
+  const injected={edges,items}
+  let initializer=''
+  // A sole literal with no other statements cannot change after the
+  // module is initialized. All other reads go through live getters.
+  const literals=!bundle && [...providers].every(dep=>dep.literal && !dep.requests.length) &&
+    items.every(({dep,key})=>dep.exports.get(key).local===dep.literal.name)
+  if(bundle) env.injected=injected
+  else if(!literals) {
+    const root={label:'<inject>',code:'',esm:true,requests:[...edges.values()],imports:new Map(),exports:new Map()}
+    for(const [i,{key,dep}] of items.entries()) root.exports.set('v'+i,{edge:edges.get(dep),key})
+    initializer=projectJS(linker,root,'<stdout>',projectReachable(root,o.treeShaking!==false)).trimEnd()
+  }
+  const header=env.definitions || '0\0'
+  if(initializer.includes('\0')) throw new Error('Invalid null byte in injected code')
+  let text=initializer+'\0'
+  for(const {dep,key} of items) {
+    const value=literals?dep.literal.value:''
+    if(key.includes('\0') || value.includes('\0')) throw new Error('Invalid null byte in injected code')
+    text+=key+'\0'+value+'\0'
+    if(text.length>maxInput) throw new Error('Too much inject data')
+  }
+  if(encoder.encode(text).length>maxInput) throw new Error('Too much inject data')
+  env.definitions=String.fromCharCode(header.charCodeAt(0)+4)+text+'\0'+header.slice(1)
+}
+
+function projectInjectBindings({edges,items},node) {
+  node.requests=[...edges.values(),...node.requests]
+  for(const [slot,name] of node.injected??[]) {
+    const {key,dep}=items[slot]
+    node.imports.set(name,{edge:edges.get(dep),key,injected:true})
+  }
+}
+
 function* projectVisit(env,ref,depth=0) {
   const {sys,hooks,result,options:o,state}=env
   projectCheck(state)
@@ -2092,6 +2271,13 @@ function* projectVisit(env,ref,depth=0) {
   if (depth>=64 || env.graph.size>=4096) throw new Error('Module graph limit exceeded')
   const node={...ref,id,requests:[],imports:new Map(),exports:new Map(),loading:true,code:''}
   node.label=projectLabel(sys,node)
+  const prior=env.labels.get(node.label)
+  if(prior) {
+    for(const item of [prior,node]) if(!item.disambiguated && Object.keys(item.with??{}).length) {
+      item.label+=' with '+projectAttributeText(item.with)
+      item.disambiguated=true
+    }
+  } else env.labels.set(node.label,node)
   env.graph.set(id,node)
   if(node.external) {
     node.loading=false
@@ -2125,7 +2311,7 @@ function* projectVisit(env,ref,depth=0) {
   if (node.css && o.sourcemap) throw new Error('CSS source maps are unsupported')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
-    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label),false,'Build')
+    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label),false,'Build',env.definitions)
     node.code=transformed.code
     node.map=transformed.map
     result.warnings.push(...transformed.warnings)
@@ -2133,13 +2319,24 @@ function* projectVisit(env,ref,depth=0) {
     if(node.css) node.requests=projectCSSRequests(env.module,node.source,node.loader==='local-css')
     else {
       projectBindings(node,projectRecords(env,node))
+      if(node.requests.some(e=>e.segments)) node.requests=node.requests.flatMap(e=>e.segments?projectGlob(env,node,e):[e])
+      if(result.errors.length) return
       node.data=dataLoaders.includes(node.loader)
     }
     env.loading.set(JSON.stringify([ref.namespace,ref.path]),node)
+    // Resolve once per importer. Legacy assertions affect the spelling of
+    // external imports, but only "with" attributes affect plugin resolution.
+    const resolutions=new Map()
     for(const edge of node.requests) {
-      const resolved=yield* projectResolve(env,{kind:edge.kind,path:edge.path,with:edge.with??{},namespace:ref.namespace,
-        importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result)
-      if(!resolved || result.errors.length) return
+      const key=JSON.stringify([edge.kind,edge.path,projectAttrKey(edge)[0]])
+      let resolved=resolutions.get(key)
+      if(!resolved) {
+        resolved=yield* projectResolve(env,{kind:edge.kind,path:edge.path,with:edge.with??{},namespace:ref.namespace,
+          importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result)
+        if(!resolved || result.errors.length) return
+        resolutions.set(key,resolved)
+      }
+      if(resolved.external && edge.assert) resolved={...resolved,assert:edge.assert}
       edge.dep=yield* projectVisit(env,resolved,depth+1)
       if(result.errors.length) return
       if(!node.css && edge.dep.css && !edge.dep.classes && (edge.local || edge.bound)) {
@@ -2149,6 +2346,7 @@ function* projectVisit(env,ref,depth=0) {
     }
     if(node.css) node.code=projectCSS(env,node)
     else {
+      if(env.injected && !node.data) projectInjectBindings(env.injected,node)
       const explicit=new Set(node.exports.keys())
       for (const edge of node.requests) if(edge.star) {
         if(edge.dep.common || edge.dep.external || edge.dep.dynamicStar) node.dynamicStar=true
@@ -2300,6 +2498,44 @@ function projectComment(node) {
   return '// '+node.label.replace(/[\n\r\u2028\u2029]/g,' ')+'\n'
 }
 
+// Lift primitive-only dependencies into an ESM entry when all references
+// are ordinary reads. The native define pass rewrites bindings (including
+// shorthand properties) without modifying strings or member names.
+function projectFlat(env,root,modules) {
+  if(!root.scriptSafe || !root.imports.size || root.exports.size || root.common || root.globs ||
+      [...root.imports.values()].some(b=>b.injected) ||
+      root.requests.some(e=>e.local||e.dep.external||e.dep.common||!e.dep.literal||e.dep.requests.length) ||
+      root.code.includes('\\u') || root.code.startsWith('#!')) return
+  const define=Object.create(null),bindings=new Map(),names=new Set()
+  const lines=[],compact=env.compact
+  for(const dep of modules){
+    if(dep===root) continue
+    if(!dep.literal || dep.requests.length || dep.common || !dep.esm) return
+    const {name,value}=dep.literal
+    let stem=dep.path.replace(/\\/g,'/').split('/').pop().replace(/\.[^.]*$/,'').replace(/[^a-zA-Z0-9_$]+/g,'_')
+    if(!stem || /^\d/.test(stem)) stem='_'+stem
+    const base=stem+'_default'
+    let local=base,i=1
+    while(names.has(local)||root.code.includes(local)) local=base+(++i)
+    names.add(local)
+    bindings.set(dep,{name,local})
+    lines.push((compact?'':projectComment(dep))+'var '+local+(compact?'=':' = ')+value+';')
+  }
+  for(const [local,{edge:{dep},key}] of root.imports){
+    const symbol=bindings.get(dep)
+    if(!symbol || key!=='default' || dep.exports.get(key)?.local!==symbol.name) return
+    define[local]=symbol.local
+  }
+  const code=transformWith(env.module,root.code,{define,loader:'js',minifyWhitespace:compact,charset:env.options.charset},false,'Build').code
+  lines.push((compact?'':projectComment(root))+code)
+  return lines.join(compact?'':'\n\n')
+}
+
+function projectDirectESM(node,needed) {
+  return node.esm && !node.common && !node.data && !node.css && node.exports.size &&
+    !node.requests.length && !node.globs && [...needed.get(node)].every(key=>node.exports.get(key)?.local)
+}
+
 function projectJS(env,root,out,graph) {
   const {format,options:o,compact}=env
   const legacy=!!(env.features & 134217728)
@@ -2307,7 +2543,27 @@ function projectJS(env,root,out,graph) {
   const callback=value=>legacy?'function(){return '+value+'}':'()=>'+value
   const wrapper=legacy?'(function(){':'(()=>{'
   const {edges,needed,queue}=graph
+  const nl=compact?'':'\n'
+  const prefix=globalPrefix(env.module,o.globalName,format,env.features,compact,o.charset)
   const split=!!graph.owner
+  // An isolated ESM needs no loader. Its exported local declarations
+  // are already native live bindings, including aliases and default.
+  if(graph.direct || !split && format==='esm' && projectDirectESM(root,needed)) {
+    const names=[...needed.get(root)].map(key=>root.exports.get(key).local+' as '+key)
+    return projectJoin(env,split?graph:root,out,[{node:root,before:compact?'':projectComment(root),
+      after:nl+'export{'+names.join(',')+'};'}],nl)+nl
+  }
+  // When every require can stay in its original form, print the script
+  // without a loader so calls keep the host's CommonJS scope.
+  if(!split && format==='cjs' && !root.esm && !root.globs && !root.exports.size &&
+      !o.sourcemap && root.requests.length && root.source && !root.source.startsWith('#!') &&
+      root.requests.every(e=>(e.kind==='require-call' || e.kind==='require-resolve') &&
+        e.dep.external && spec(e.dep)===JSON.stringify(e.path))) {
+    const options=projectTransformOptions(o,root.loader,root.label)
+    delete options.format
+    const code=transformWith(env.module,root.source,options,false,'Build').code
+    return (compact?'':projectComment(root))+code
+  }
   const modules=[],seen=new Set()
   function order(node) {
     if(seen.has(node) || node.external || split && graph.owner.get(node)!==graph || node.css && !node.classes && !node.styleStub) return
@@ -2326,20 +2582,30 @@ function projectJS(env,root,out,graph) {
   }
   if(split) for(const member of queue) order(member)
   else order(root)
-  const spec=dep=>projectExternalName(env,dep,out)
+  function spec(dep,dynamic=false) {
+    const path=projectExternalName(env,dep,out)
+    const key=dep.assert?'assert':'with'
+    const attrs=dep[key]
+    if(!dep.external || !dynamic && format!=='esm' || !Object.keys(attrs??{}).length ||
+        env.frame.extra & (dep.assert?1:2)) return path
+    const text=projectAttributeText(attrs,dynamic)
+    return path+(dynamic?', { '+key+': '+text+' }':' '+key+' '+text)
+  }
   const imports=node=>node.css?[]:node.requests.filter(e=>edges.has(e) && !e.local && (!e.dep.css || e.dep.classes || e.dep.styleStub))
-  const nl=compact?'':'\n'
-  const prefix=globalPrefix(env.module,o.globalName,format,env.features,compact,o.charset)
+  if(!split && format==='esm' && !o.sourcemap && !o.preserveFormatting) {
+    const flat=projectFlat(env,root,modules)
+    if(flat!==undefined) return flat
+  }
   const single=modules.filter(n=>n.code)
   if (!split && format==='esm' && single.length===1 && !root.code &&
-      modules.every(n=>!n.common && !n.imports.size && !n.exports.size &&
+      modules.every(n=>!n.common && !n.globs && !n.imports.size && !n.exports.size &&
         n.requests.every(e=>!e.local && !e.dep.external))) {
     const node=single[0]
     return projectJoin(env,root,out,[{node,before:compact?'':projectComment(node),after:''}],'')
   }
   const onlyStyles=!split && root.scriptSafe && format==='iife' && !root.common && root.requests.length &&
     root.requests.every(e=>e.dep.css && !e.dep.classes && !e.dep.styleStub && !e.local && !e.bound)
-  if (!split && modules.length===1 && (!root.esm || format==='esm' || onlyStyles) && !root.exports.size && !root.imports.size &&
+  if (!split && modules.length===1 && (!root.esm || format==='esm' || onlyStyles) && !root.globs && !root.exports.size && !root.imports.size &&
       root.requests.every(e=>!e.local && (e.dep.css || e.dep.external))) {
     const head=imports(root).map(({dep})=>format==='esm'?'import '+spec(dep)+';':'require('+spec(dep)+');')
     const before=head.join(nl)+(head.length?nl:'')
@@ -2389,8 +2655,15 @@ function projectJS(env,root,out,graph) {
   function thunk({kind,dep},node) {
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
     if (kind==='dynamic-import') {
-      if(dep.external) return callback('import('+spec(dep)+')')
-      if(split) return callback('import('+JSON.stringify(projectChunkURL(env,out,graph.roots.get(dep).path))+')')
+      if(dep.external) return callback('import('+spec(dep,true)+')')
+      if(split) {
+        const part=graph.roots.get(dep)
+        const url=JSON.stringify(projectChunkURL(env,out,part.path))
+        // The loader's object is shared by namespace imports and by
+        // repeated dynamic imports. Resolve it only after evaluation.
+        const unwrap=part.live?'.then(function(m){return m.'+part.live+'})':''
+        return callback('import('+url+')'+unwrap)
+      }
       return callback('Promise.resolve().then('+callback(common(dep)?namespace(dep,node.nodeMode):load(dep))+')')
     }
     if(dep.styleStub) return callback(load(dep))
@@ -2429,11 +2702,18 @@ function projectJS(env,root,out,graph) {
     for (const [name,binding] of node.imports) {
       params.push(name)
       const value=ref(binding,node)
-      args.push(split?callback(value):value)
+      args.push(split || binding.injected?callback(value):value)
     }
-    for (const edge of node.requests) if (edge.local) {
+    for (const edge of node.requests) if (edge.local && !edge.glob) {
       params.push(edge.local)
       args.push(thunk(edge,node))
+    }
+    for (const {request,matches} of node.globs??[]) {
+      const cases=matches.map(edge=>'case '+JSON.stringify(edge.path)+':return ('+thunk(edge,node)+')();').join(nl)
+      const error='new Error("Module not found in bundle: "+path)'
+      params.push(request.local)
+      args.push('function(path){switch(path){'+cases+'}'+
+        (request.kind==='dynamic-import'?'return Promise.reject('+error+')':'throw '+error)+'}')
     }
     for (const key of needed.get(node)) {
       const binding=node.exports.get(key)
@@ -2476,10 +2756,19 @@ function projectJS(env,root,out,graph) {
     if (root?.common) chunks.push('export default '+main+';')
     else if(root) {
       chunks.push(declare+p+'result='+main+';')
+      if(graph.live) {
+        // These are accessor properties. Freezing the containing object
+        // prevents writes and deletions without caching any binding value.
+        const result=p+'result'
+        chunks.push('if(typeof Symbol==="function"&&Symbol.toStringTag&&Object.isExtensible('+result+'))'+
+          'Object.defineProperty('+result+',Symbol.toStringTag,{value:"Module"});'+
+          'Object.freeze('+result+');export{'+result+' as '+graph.live+'};')
+      }
       let i=0
       for (const name of needed.get(root)) {
         const local=p+'e'+i++
-        chunks.push(declare+local+'='+p+'result['+JSON.stringify(name)+'];export{'+local+' as '+name+'};')
+        const alias=name.includes('.')?JSON.stringify(name):name
+        chunks.push(declare+local+'='+p+'result['+JSON.stringify(name)+'];export{'+local+' as '+alias+'};')
       }
     }
     if(split) {
@@ -2507,16 +2796,41 @@ function projectEnv(module,options,hooks) {
   const write=options.write ?? (!sys.virtual && !!(options.outfile || options.outdir))
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
-  return {module,options,hooks,sys,definitions:defineHeader(options,'Build'),styleNames:new Set(),resolve:projectPackages(sys,options),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),
+  return {module,options,hooks,sys,definitions:defineHeader(options,'Build'),styleNames:new Set(),resolve:projectPackages(sys,options),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
     frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build',frame),...minification(options)}
 }
 
-function projectEntries(o,sys) {
+function projectEntries(env) {
+  const {sys,options:o}=env
   const list=o.entryPoints??[]
-  const entries=Array.isArray(list)?list.map(x=>typeof x==='string'?{in:x}:x):Object.entries(list).map(([out,input])=>({in:input,out}))
-  for (const entry of entries) {
+  const entries=[]
+  const inputs=Array.isArray(list)?list.map(x=>typeof x==='string'?{in:x}:x):Object.entries(list).map(([out,input])=>({in:input,out}))
+  for (const entry of inputs) {
     if (!entry || typeof entry.in!=='string' || entry.out!==undefined && typeof entry.out!=='string') throw new Error('Invalid entry point')
+    if(!entry.in.includes('*')) {
+      entries.push(entry)
+      continue
+    }
+    let raw=entry.in.replace(/\\/g,'/')
+    if(!/^(\.{1,2})?\//.test(raw) && !sys.path?.isAbsolute(raw)) raw='./'+raw
+    const parts=[],deep=[]
+    let start=0
+    for(const m of raw.matchAll(/\*+/g)){
+      if(parts.length>=64) throw new Error('Entry pattern limit exceeded')
+      parts.push(raw.slice(start,m.index))
+      start=m.index+m[0].length
+      const globstar=m[0]==='**' && raw[m.index-1]==='/'
+      if(globstar && raw[start]==='/') {
+        deep.push(2)
+        start++
+      } else deep.push(globstar && start===raw.length)
+    }
+    parts.push(raw.slice(start))
+    const paths=projectPaths(env,sys.cwd,parts,deep)
+    if(!paths.length) throw new Error('The entry point pattern '+JSON.stringify(entry.in)+' did not match any files')
+    if(paths.length>1 && entry.out!==undefined) throw new Error('Multiple input files cannot share an output path')
+    for(const path of paths) entries.push({...entry,in:path})
   }
   if (o.stdin) {
     const stdin={...o.stdin}
@@ -2567,7 +2881,8 @@ function projectSignature(node) {
   return [node.label,node.code,node.classCode,node.common,node.esm,node.loader,node.suffix,
     [...node.imports].map(([name,b])=>[name,b.key,b.edge.dep.label]),
     [...node.exports].map(([key,b])=>[key,b?.local,b?.key,b?.edge?.dep.label]),
-    node.requests.map(e=>[e.kind,e.dep.label,e.with,e.local,e.star,e.dep.external])]
+    node.requests.map(e=>[e.kind,e.dep.label,e.with,e.local,e.star,e.dep.external,e.assert]),
+    node.globs?.map(({matches})=>matches.map(e=>e.path))]
 }
 
 function projectContentHash(data) {
@@ -2608,6 +2923,7 @@ function projectSplit(env,entries,base) {
     if(roots.has(node)) throw new Error('Duplicate splitting entry point')
     roots.set(node,chunk(node,projectEntryName(env,entry,node,base),o.entryNames??'[dir]/[name]'))
   }
+  const entryRoots=new Set(roots.keys())
   const rows=[]
   for(const node of nodes) {
     const deps=[]
@@ -2666,12 +2982,28 @@ function projectSplit(env,entries,base) {
       } else link(part,edge.dep)
     }
   }
+  // Native module exports require lexical bindings. For a dynamic
+  // facade over one or more wrapped modules, expose a private bridge
+  // to the existing namespace getters. Never add names to user entries.
+  for(const part of roots.values()) {
+    const node=part.root
+    if(node.common || node.css || node.data || !node.esm || !node.exports.size) continue
+    if(part.queue.length===1 && part.queue[0]===node && !part.symbols.size &&
+        !part.imports.size && projectDirectESM(node,graph.needed)) {
+      part.direct=true
+    } else if(!entryRoots.has(node) && !node.exports.has('then')) {
+      let live=prefix+'live'
+      while(node.exports.has(live) || part.symbols.has(live)) live+='_'
+      part.live=live
+    }
+  }
   // The loader names and exported symbols are part of the actual bytes.
   // Build digests after all consumers have registered what they import.
   for(const part of parts) {
     const members=part.queue.map(n=>[ids.get(n),projectSignature(n),[...graph.needed.get(n)],
       n.requests.map(e=>graph.edges.has(e)?ids.get(e.dep):null)])
     part.digest=projectContentHash([part.pattern,part.name,part.root?.label,members,[...part.symbols],
+      ...(part.direct || part.live?[part.direct,part.live]:[]),
       o.banner,o.footer,o.publicPath,o.outExtension,env.compact,o.sourcemap,o.sourcesContent,o.sourceRoot,prefix])
   }
   // Include transitive dependencies in the digest, including lazy edges.
@@ -2709,6 +3041,7 @@ function projectMetadata(env,root,graph,file) {
       dependencies.push(item)
     }
     const info={bytes:node.bytes,imports:dependencies}
+    if(Object.keys(node.with??{}).length) info.with={...node.with}
     if(node.common) info.format='cjs'
     else if(node.exports.size||node.imports.size) info.format='esm'
     Object.defineProperty(meta.inputs,node.label,{value:info,enumerable:true,configurable:true})
@@ -2716,7 +3049,7 @@ function projectMetadata(env,root,graph,file) {
   }
   const name=file.path==='<stdout>'?file.path:env.sys.relative(file.path)
   Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,
-    exports:env.format==='esm'?(root?root.common?['default']:[...root.exports.keys()].sort():[...graph.symbols].sort()):[],
+    exports:env.format==='esm'?(root?root.common?['default']:[...root.exports.keys(),...(graph.live?[graph.live]:[])].sort():[...graph.symbols].sort()):[],
     ...(root?{entryPoint:root.label}:{}),inputs:Object.fromEntries(inputs),bytes:file.contents.length}})
 }
 
@@ -2739,6 +3072,10 @@ function projectStyles(root,edges,split) {
 function* projectBuild(env) {
   const {options:o,sys,state,files,result}=env
   defineWarnings(o,env.policy,result.warnings)
+  if(o.inject?.length) {
+    yield* projectInject(env)
+    if(result.errors.length) return
+  }
   const paths=new Set(),assets=new Set()
   function add(path,contents) {
     if(paths.has(path)) throw new Error('Two output files share the same path: '+path)
@@ -2748,7 +3085,7 @@ function* projectBuild(env) {
     return output
   }
   const entries=[]
-  for (const entry of projectEntries(o,sys)) {
+  for (const entry of projectEntries(env)) {
     const ref=entry.ref ?? (yield* projectResolve(env,{path:entry.in,namespace:'file',kind:'entry-point',with:{},
       importer:'',resolveDir:sys.cwd,pluginData:undefined},result))
     if(!ref || result.errors.length) return
@@ -2983,7 +3320,7 @@ export function buildSync(options = {}) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'duplicate-class-member':14,'duplicate-object-key':15,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'delete-super-property':11,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
   'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {

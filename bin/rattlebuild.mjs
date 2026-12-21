@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { build, formatMessagesSync, version } from '../index.mjs'
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync,
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 
@@ -70,7 +70,7 @@ async function main(args, opts) {
   let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
@@ -83,6 +83,7 @@ async function main(args, opts) {
     else if (arg.startsWith('--entry-names=')) opts.entryNames=arg.slice(14)
     else if (arg.startsWith('--outdir=')) outdir=resolve(arg.slice(9))
     else if (arg.startsWith('--platform=')) opts.platform=arg.slice(11)
+    else if (arg.startsWith('--inject:')) (opts.inject??=[]).push(arg.slice(9))
     else if (arg.startsWith('--external:')) (opts.external??=[]).push(arg.slice(11))
     else if (arg.startsWith('--packages=')) opts.packages=arg.slice(11)
     else if (arg.startsWith('--charset=')) opts.charset=arg.slice(10)
@@ -160,6 +161,20 @@ async function main(args, opts) {
       if(bytes.length>262144) throw new Error('Input exceeds 256 KiB')
       return bytes
     } finally { closeSync(fd) }
+  }
+
+  readFile.readDir=name=>{
+    const dir=resolve(root,name)
+    if(outside(relative(root,dir))) throw new Error('Input escapes working directory')
+    const stat=lstatSync(dir,{throwIfNoEntry:false})
+    if(!stat) return []
+    if(!stat.isDirectory() || outside(relative(root,realpathSync(dir)))) throw new Error('Invalid input path')
+    const list=readdirSync(dir,{withFileTypes:true})
+    const actual=realpathSync(dir)
+    if(outside(relative(root,actual))) throw new Error('Invalid input path')
+    const current=statSync(actual)
+    if(current.dev!==stat.dev || current.ino!==stat.ino) throw new Error('Input changed during directory read')
+    return list
   }
 
   if (entries.length>1 && !outdir) throw new Error('Multiple entry points require --outdir')

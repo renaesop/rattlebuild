@@ -1,0 +1,256 @@
+// ECMA-262 IsLooselyEqual, IsStrictlyEqual and CaseClauseIsSelected.
+// Inspect complete operands before flow rewrites. This pass never changes
+// the expression, including property reads, calls or coercions that throw.
+use crate::{diagnostics::Log,lexer::Token,requests::Graph,strict::location};
+
+fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    if i>=t.len() {""} else {&src[t[i].start..t[i].end]}
+}
+
+fn operand(t:&[Token],mut a:usize,mut b:usize)->(usize,usize) {
+    while a<b && t[a].group_end==b {a+=1;b-=1;}
+    (a,b)
+}
+
+fn number(s:&str)->bool {
+    !s.is_empty() && (s.as_bytes()[0].is_ascii_digit() || s.starts_with('.'))
+}
+
+fn string(s:&str)->bool {
+    s.len()>=2 && matches!(s.as_bytes()[0],34|39|96) && s.as_bytes()[0]==s.as_bytes()[s.len()-1]
+}
+
+fn numeric(src:&str,t:&[Token],a:usize,b:usize)->Option<f64> {
+    if a>=b {return None;}
+    let sign=text(src,t,a);
+    let (first,last)=if matches!(sign,"-"|"+") && t[a].right==b {operand(t,a+1,b)} else {(a,b)};
+    if first+1!=last {return None;}
+    let raw=text(src,t,first);
+    if !number(raw) || raw.ends_with('n') {return None;}
+    let value=crate::number::value(raw)?;
+    Some(if sign=="-" {-value} else {value})
+}
+
+// Bracketed literals have no member suffix. In particular, a lookup on
+// a fresh array may still return the value on the other side of ===.
+fn fresh(src:&str,t:&[Token],a:usize,b:usize)->bool {
+    let first=text(src,t,a);
+    if t[a].function_end==b || t[a].object_end==b {return true;}
+    if b==a+1 && first.len()>1 && first.starts_with('/') {return true;}
+    let mut open=a;
+    if first=="class" && t[a].class_body>a {open=t[a].class_body;}
+    else if first!="[" {return false;}
+    let left=text(src,t,open);
+    let right=if left=="[" {"]"} else {"}"};
+    if text(src,t,b-1)!=right {return false;}
+    let mut depth=0;
+    for i in open..b {
+        let word=text(src,t,i);
+        if word==left {depth+=1;}
+        if word==right {
+            depth-=1;
+            if depth==0 {return i+1==b;}
+        }
+    }
+    false
+}
+
+const NAN_NOTE:&str="Floating-point equality is defined such that NaN is never equal to anything, so \"x === NaN\" always returns false. You need to use \"Number.isNaN(x)\" instead to test for NaN.";
+const ZERO_NOTE:&str="Floating-point equality is defined such that 0 and -0 are equal, so \"x === -0\" returns true for both 0 and -0. You need to use \"Object.is(x, -0)\" instead to test for -0.";
+const OBJECT_NOTE:&str="Equality with a new object is always false in JavaScript because the equality operator tests object identity. You need to write code to compare the contents of the object instead. For example, use \"Array.isArray(x) && x.length === 0\" instead of \"x === []\" to test for an empty array.";
+
+fn warn(src:&str,t:&[Token],op:usize,start:usize,end:usize,global:bool,log:&mut Log)->bool {
+    let (a,b)=operand(t,start,end);
+    if a>=b {return false;}
+    let word=text(src,t,op);
+    let case=word=="case";
+    let (mut at,mut len)=location(t,op);
+    let mut msg=String::new();
+    let nan=global && a+1==b && text(src,t,a)=="NaN" && t[a].atom;
+    let (note,id)=if text(src,t,a)=="-" && numeric(src,t,a,b)==Some(0.0) {
+        at=t[a].original;
+        // Match the original contiguous number, not whitespace or a
+        // comment between the sign and the literal.
+        len=1;
+        if t[a+1].start==t[a].end && text(src,t,a+1).as_bytes()[0].is_ascii_digit() {
+            for ch in text(src,t,a+1).bytes() {
+                if !(ch.is_ascii_alphanumeric() || matches!(ch,b'.'|b'_')) {break;}
+                len+=1;
+            }
+        }
+        msg.push_str("Comparison with -0 using ");
+        if case {msg.push_str("a case clause");}
+        else {
+            msg.push_str("the ");
+            crate::data::quote(word,&mut msg);
+            msg.push_str(" operator");
+        }
+        msg.push_str(" will also match 0");
+        (ZERO_NOTE,"equals-negative-zero")
+    } else if nan || word.len()>2 && fresh(src,t,a,b) {
+        if case {
+            msg.push_str(if nan {"This case clause will never be evaluated because equality with NaN is always false"}
+                else {"This case clause will never be evaluated because the comparison is always false"});
+        } else {
+            msg.push_str(if nan {"Comparison with NaN using the "} else {"Comparison using the "});
+            crate::data::quote(word,&mut msg);
+            msg.push_str(" operator here is always ");
+            msg.push_str(if word.starts_with('!') {"true"} else {"false"});
+        }
+        if nan {(NAN_NOTE,"equals-nan")} else {(OBJECT_NOTE,"equals-new-object")}
+    } else {return false;};
+    log.add_id(false,at,len,&msg,None,note,"",id);
+    true
+}
+
+// Encode the type and value of a case without converting numbers to
+// property keys. UTF-16 code units, including lone surrogates, are retained.
+// A member key can only contain another supported expression. A call or
+// update is deliberately not a key, even when its spelling is identical.
+fn key(src:&str,t:&[Token],a:usize,b:usize,depth:usize,out:&mut String)->Option<u8> {
+    let (a,b)=operand(t,a,b);
+    if a>=b || b-a>256 || depth>24 {return None;}
+    let word=text(src,t,a);
+    if let Some(n)=numeric(src,t,a,b) {
+        out.push('n');
+        out.push_str(&n.to_string());
+        return Some(0);
+    }
+    let mut i=a+1;
+    let mut kind=0;
+    if string(word) {
+        out.push_str(&crate::js_string::describe(word).ok()?);
+    } else if number(word) {
+        out.push_str(&crate::number::describe(word));
+    } else if matches!(word,"null"|"true"|"false") {
+        out.push_str(word);
+    } else if t[a].atom && crate::unicode::identifier(word,0,true)!=0 && word!="this" {
+        out.push('i');
+        out.push_str(word);
+        kind=1;
+    } else {return None;}
+    while i<b {
+        let op=text(src,t,i);
+        let after=t[i].right;
+        if t[i].left!=a || after<=i+1 || after>b || !matches!(op,"."|"?."|"[") {return None;}
+        if op=="?." {out.push('?');i+=1;}
+        let bracket=text(src,t,i)=="[";
+        if bracket {
+            if text(src,t,after-1)!="]" {return None;}
+            out.push('[');
+            key(src,t,i+1,after-1,depth+1,out)?;
+            out.push(']');
+        } else {
+            let name=if op=="." {i+1} else {i};
+            if name+1!=after || crate::unicode::identifier(text(src,t,name),0,true)==0 {return None;}
+            out.push('.');
+            out.push_str(text(src,t,name));
+        }
+        kind=2;
+        i=after;
+    }
+    Some(kind)
+}
+
+fn duplicates(src:&str,t:&[Token],cases:&[(usize,usize,usize)])->Vec<(usize,usize,bool)> {
+    let mut keys=Vec::new();
+    let mut owner=0;
+    let mut epoch=0;
+    // Each switch has its own CaseBlock. Intervening effectful tests
+    // can change a bare identifier before the next comparison.
+    for &(body,clause,end) in cases {
+        if owner!=body {owner=body;epoch=0;}
+        let (a,b)=operand(t,clause+1,end);
+        if a==b || a+1==b && text(src,t,a)=="NaN" {continue;}
+        let mut k=String::new();
+        let Some(kind)=key(src,t,a,b,0,&mut k) else {epoch+=1;continue;};
+        let at=if a+1==b && string(text(src,t,a)) {a} else {clause};
+        keys.push((owner,k,if kind==1 {epoch} else {0},at,kind==2));
+        if kind==2 {epoch+=1;}
+    }
+    keys.sort_unstable();
+    let mut matches=Vec::new();
+    let mut first=0;
+    for i in 1..keys.len() {
+        let x=&keys[first];
+        let y=&keys[i];
+        if x.0==y.0 && x.1==y.1 && x.2==y.2 {matches.push((y.3,x.3,y.4));}
+        else {first=i;}
+    }
+    matches.sort_unstable();
+    matches
+}
+
+fn logical(src:&str,t:&[Token],i:usize,log:&mut Log) {
+    let left=t[i].left;
+    if left<2 || text(src,t,left-1)!="=>" || t[i].right<=i+1 {return;}
+    let arrow=left-1;
+    let start=if t[arrow-1].single_param {arrow-1}
+        else if arrow>=3 && text(src,t,arrow-3)=="(" && text(src,t,arrow-1)==")" &&
+            crate::unicode::identifier(text(src,t,arrow-2),0,true)!=0 {arrow-3}
+        else {return;};
+    if t[start].function_end!=t[i].right || !src[t[arrow].end..t[left].start].trim().is_empty() {return;}
+    let truth=if left+1==i {crate::fold::literal_truth(text(src,t,left))}
+        else {numeric(src,t,left,i).map(|n| n!=0.0)};
+    let Some(truth)=truth else {return;};
+    let op=text(src,t,i);
+    let mut msg=String::from("The ");
+    crate::data::quote(op,&mut msg);
+    msg.push_str(" operator here will always return the ");
+    msg.push_str(if truth==(op=="||") {"left"} else {"right"});
+    msg.push_str(" operand");
+    log.record(false,t[i].original,2,&msg,Some((t[arrow].original,2)),
+        "The \"=>\" symbol creates an arrow function expression in JavaScript. Did you mean to use the greater-than-or-equal-to operator \">=\" here instead?",
+        "","suspicious-logical-operator",">=");
+}
+
+pub fn check(src:&str,t:&[Token],cases:&mut [(usize,usize,usize)],graph:&Graph,out:&mut String) {
+    if cases.is_empty() && !src.contains("==") && !src.contains("!=") &&
+        !src.contains("delete") && !src.contains("=>") {return;}
+    cases.sort_unstable();
+    let repeats=duplicates(src,t,cases);
+    // A case expression can contain a function with a nested switch.
+    cases.sort_unstable_by_key(|c|c.1);
+    let mut log=Log::new();
+    let mut next=0;
+    let mut until=0;
+    let mut clause=0;
+    let mut repeat=0;
+    for i in 0..t.len()-1 {
+        if repeat<repeats.len() && repeats[repeat].0==i {
+            let (_,prev,likely)=repeats[repeat];
+            let (at,size)=location(t,i);
+            let msg=if likely {"This case clause may never be evaluated because it likely duplicates an earlier case clause"}
+                else {"This case clause will never be evaluated because it duplicates an earlier case clause"};
+            log.add_id(false,at,size,msg,Some(location(t,prev)),"The earlier case clause is here:","","duplicate-case");
+            repeat+=1;
+        }
+        let token=t[i];
+        if clause<cases.len() && cases[clause].1==i {
+            let global=graph.global_nan(&mut next,&mut until,i,t.len());
+            warn(src,t,i,i+1,cases[clause].2,global,&mut log);
+            clause+=1;
+            continue;
+        }
+        if token.right<=i+1 {continue;}
+        match text(src,t,i) {
+            "==" | "===" | "!=" | "!==" if !token.hidden => {
+                let global=graph.global_nan(&mut next,&mut until,i,t.len());
+                if !warn(src,t,i,token.left,i,global,&mut log) {
+                    warn(src,t,i,i+1,token.right,global,&mut log);
+                }
+            }
+            "delete" if token.unary => {
+                let (a,b)=operand(t,i+1,token.right);
+                if a+2<b && text(src,t,a)=="super" && t[a+1].left==a && t[a+1].right==b &&
+                    matches!(text(src,t,a+1),"."|"[") {
+                    log.add_id(false,t[a].original,5,"Attempting to delete a property of \"super\" will throw a ReferenceError",
+                        None,"","","delete-super-property");
+                }
+            }
+            "&&" | "||" => logical(src,t,i,&mut log),
+            _=>{}
+        }
+    }
+    out.push_str(&log.records);
+}

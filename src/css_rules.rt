@@ -138,7 +138,8 @@ fn same(a: &[Token], b: &[Token]) -> bool {
 }
 
 fn legacy(s: &str) -> bool {
-    matches!(s,"before" | "after" | "first-line" | "first-letter")
+    matches!(crate::css_text::decode(s).to_ascii_lowercase().as_str(),
+        "before" | "after" | "first-line" | "first-letter")
 }
 
 // Selectors 4 §§3.9,17. A single invalid selector invalidates an entire
@@ -695,7 +696,10 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             }
             let redundant = media && guards.iter().any(|&(a,b)| same(&t[a..b],&head));
             if media { guards.push((start,i)); }
-            let mut children = rules(t,i+1,close,nested || style,child_unwrap,keyframes(first),guards)?;
+            // A scoped selector containing :scope is not implicitly
+            // relative. Preserve an explicit & at this boundary.
+            let child_nested = (nested || style) && first != "@scope";
+            let mut children = rules(t,i+1,close,child_nested,child_unwrap,keyframes(first),guards)?;
             if media { guards.pop(); }
             let flat = children.iter().all(|c| c.declaration);
             if redundant || (nested && unwrap && style && flat && head.len() == 1 && head[0].raw == "&") {

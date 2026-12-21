@@ -18,7 +18,9 @@ struct Scope {
 // an inner block. Parameter defaults precede the body var environment.
 pub struct Graph {
     pub active: bool,
+    observe_nan: bool,
     pub defining: bool,
+    pub writes: Vec<usize>,
     pub live_imports: bool,
     locals: Vec<(usize,String)>,
     pub names: Vec<String>,
@@ -28,13 +30,47 @@ pub struct Graph {
 
 impl Graph {
     pub fn new(active: bool) -> Self {
-        let mut g = Self { active, defining:false, live_imports:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
+        let mut g = Self { active, observe_nan:false, defining:false, writes:Vec::new(), live_imports:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
         g.enter(0, true);
         g
     }
 
+    // A diagnostic may need lexical scope ranges even when linking
+    // is disabled. Leave the module graph's active flag untouched.
+    pub fn watch_nan(&mut self) {
+        self.observe_nan=true;
+        if !self.active { self.enter(0,true); }
+    }
+
+    pub fn hide_nan(&mut self, hoist: bool) {
+        if self.observe_nan {
+            let owner=if hoist { self.scopes[self.current].var } else { self.current };
+            self.scopes[owner].mask |= 8;
+        }
+    }
+
+    // Parentheses preserve the reference in a direct eval call. A
+    // sequence, member expression or optional call is instead indirect.
+    pub fn check_eval(&mut self,src:&str,t:&[Token],mut a:usize,mut b:usize) {
+        if !self.observe_nan || a>0 && t[a-1].unary && raw(src,t,a-1)=="new" {return;}
+        while a<b && t[a].group_end==b {a+=1;b-=1;}
+        if a+1==b && t[a].atom && raw(src,t,a)=="eval" {self.hide_nan(true);}
+    }
+
+    pub fn global_nan(&self,next:&mut usize,until:&mut usize,i:usize,limit:usize) -> bool {
+        while *next<self.scopes.len() && self.scopes[*next].start<=i {
+            let scope=&self.scopes[*next];
+            if scope.mask & 8 != 0 {
+                if scope.end==0 { *until=limit; }
+                else if scope.end>*until { *until=scope.end; }
+            }
+            *next+=1;
+        }
+        i>=*until
+    }
+
     pub fn enter(&mut self, start: usize, function: bool) {
-        if !self.active {
+        if !self.active && !self.observe_nan {
             return;
         }
         let index = self.scopes.len();
@@ -44,7 +80,7 @@ impl Graph {
     }
 
     pub fn leave(&mut self, end: usize) {
-        if !self.active {
+        if !self.active && !self.observe_nan {
             return;
         }
         self.scopes[self.current].end = end;
@@ -52,6 +88,7 @@ impl Graph {
     }
 
     pub fn bind(&mut self, name: &str, hoist: bool) {
+        if name=="NaN" { self.hide_nan(hoist); }
         if !self.active {
             return;
         }
@@ -127,7 +164,7 @@ impl Graph {
         }
     }
 
-    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>) -> Check {
+    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool) -> Check {
         if !self.active {
             return Ok(());
         }
@@ -189,13 +226,16 @@ impl Graph {
             // token. Reading its source span alone would resolve just 'a'.
             let value =
                 if t[path].replacement == 0 { raw(src, t, path) } else { pool[t[path].replacement - 1].as_str() };
-            if !literal(value) {
-                continue;
-            }
-            let mut after = path + 1;
-            while after < close && t[after].hidden {
-                after += 1;
-            }
+            let mut after=if dynamic && t[i].left>path && t[i].left<close {t[i].left}else{close};
+            if after==close && raw(src,t,close-1)=="," {after-=1;}
+            if after<=path {continue;}
+            let pattern=if literal(value) && t[path+1..after].iter().all(|v| v.hidden) {None}
+            else {
+                if resolve {continue;}
+                let Some(parts)=glob(src,t,path,after) else {continue;};
+                Some(parts)
+            };
+            let keep=if pattern.is_some() {after}else{path};
             let mut attrs = String::new();
             if after < close {
                 if raw(src, t, after) != "," {
@@ -206,6 +246,7 @@ impl Graph {
                     continue;
                 }
             }
+            let assertion=after < close && matches!(raw(src,t,after+1),"assert"|"'assert'"|"\"assert\"");
             let kind = if dynamic {
                 "dynamic-import"
             } else if resolve {
@@ -223,12 +264,33 @@ impl Graph {
                     break;
                 }
             }
-            record(plan, value, kind, &attrs, &local)?;
+            if let Some(parts)=pattern {
+                plan.push_str("I {\"segments\":[");
+                for (j,segment) in parts.iter().enumerate() {
+                    if j!=0 {plan.push(',');}
+                    crate::data::quote(segment,plan);
+                }
+                plan.push(']');
+                if positions {
+                    let (last,len)=crate::strict::location(t,keep-1);
+                    plan.push_str(",\"offset\":");
+                    plan.push_str(&t[path].original.to_string());
+                    plan.push_str(",\"length\":");
+                    plan.push_str(&(last+len).saturating_sub(t[path].original).to_string());
+                }
+                plan.push_str(",\"kind\":");
+                crate::data::quote(kind,plan);
+                plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
+                plan.push_str(&attrs);
+                plan.push_str("},\"local\":");
+                crate::data::quote(&local,plan);
+                plan.push_str("}\n");
+            } else {record(plan, value, kind, &attrs, &local, assertion)?;}
             pool.push(local);
             t[i].replacement = pool.len();
             // Retain the original call delimiters and any following chain.
             for k in i + 1..close {
-                if k != open {
+                if k != open && (k<path || k>=keep) {
                     t[k].hidden = true;
                     t[k].finish = false;
                     t[k].semi = false;
@@ -250,6 +312,79 @@ fn raw<'a>(src: &'a str, t: &[Token], i: usize) -> &'a str {
         return "";
     }
     &src[t[i].start..t[i].end]
+}
+
+// A glob consists of literal segments separated by unknown substitutions.
+// Work on the parsed expression, retaining the original argument so calls,
+// coercions and exceptions still happen exactly once at the call site.
+fn glob_part(src:&str,t:&[Token],mut start:usize,mut end:usize,parts:&mut Vec<String>,depth:usize)->bool {
+    if start>=end || depth>48 || parts.len()>64 {return false;}
+    while t[start].group_end==end && start+2<end {start+=1;end-=1;}
+    let word=raw(src,t,start);
+    if start+1==end && literal(word) {
+        let Some(value)=crate::fold::string_value(word) else {return false;};
+        parts.last_mut().unwrap().push_str(&value);
+        return true;
+    }
+    if word.starts_with('`') && t[start].template_end==end {
+        let mut i=start;
+        loop {
+            let part=raw(src,t,i);
+            let mut quoted=String::from("`");
+            let stop=if part.ends_with("${") {part.len()-2}else{part.len()-1};
+            quoted.push_str(&part[1..stop]);
+            quoted.push('`');
+            let Some(value)=crate::fold::string_value(&quoted) else {return false;};
+            parts.last_mut().unwrap().push_str(&value);
+            if i+1==end {return true;}
+            let next=t[i].tag_next;
+            if next<=i+1 || next>=end || parts.len()>64 {return false;}
+            glob_operand(src,t,i+1,next,parts,depth+1);
+            i=next;
+        }
+    }
+    // Only a string on the left establishes concatenation. In particular
+    // an unknown numeric expression on the right stays one wildcard.
+    let mut op=end;
+    for j in start+1..end {
+        if t[j].left==start && t[j].right==end && raw(src,t,j)=="+" {op=j;break;}
+    }
+    if op==end || !glob_part(src,t,start,op,parts,depth+1) {return false;}
+    glob_operand(src,t,op+1,end,parts,depth+1);
+    true
+}
+
+fn glob_operand(src:&str,t:&[Token],start:usize,end:usize,parts:&mut Vec<String>,depth:usize) {
+    let count=parts.len();
+    let len=parts[count-1].len();
+    if !glob_part(src,t,start,end,parts,depth) {
+        parts.truncate(count);
+        parts[count-1].truncate(len);
+        if count==1 || len!=0 {parts.push(String::new());}
+    }
+}
+
+fn glob(src:&str,t:&[Token],start:usize,end:usize)->Option<Vec<String>> {
+    let mut parts=vec![String::new()];
+    if end-start>2048 || !glob_part(src,t,start,end,&mut parts,0) || parts.len()<2 || parts.len()>64 ||
+        !(parts[0].starts_with("./") || parts[0].starts_with("../")) {return None;}
+    Some(parts)
+}
+
+// Only single, effect-free primitive declarations can be lifted out
+// of a module without moving initialization, this or captured bindings.
+// Scan the final output to preserve its quoting and literal spelling.
+pub fn link_literal(code:&str,plan:&mut String) {
+    let Ok(t)=crate::lexer::scan(code) else {return;};
+    if !(t.len()==5 || t.len()==6 && raw(code,&t,4)==";") ||
+        !matches!(raw(code,&t,0),"let"|"const"|"var") || raw(code,&t,2)!="=" {return;}
+    let value=raw(code,&t,3);
+    if !(matches!(value,"null"|"true"|"false") || literal(value) || value.as_bytes()[0].is_ascii_digit()) {return;}
+    plan.push_str("L {\"name\":");
+    crate::data::quote(raw(code,&t,1),plan);
+    plan.push_str(",\"value\":");
+    crate::data::quote(value,plan);
+    plan.push_str("}\n");
 }
 
 fn literal(s: &str) -> bool {
@@ -281,12 +416,12 @@ pub fn key(name: &str) -> Result<String, &'static str> {
     Ok(String::from(&decoded["string\n".len()..]))
 }
 
-fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str) -> Check {
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool) -> Check {
     plan.push_str("I {\"path\":");
     text(path, plan)?;
     plan.push_str(",\"kind\":");
     crate::data::quote(kind, plan);
-    plan.push_str(",\"with\":{");
+    plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
     plan.push_str(attrs);
     plan.push('}');
     if !local.is_empty() {
@@ -380,5 +515,5 @@ pub fn statement(src: &str, t: &[Token], path: usize, end: usize, plan: &mut Str
     if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
         attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
     }
-    record(plan, raw(src, t, path), "import-statement", &attrs, "")
+    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert")
 }

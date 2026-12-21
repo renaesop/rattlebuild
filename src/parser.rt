@@ -4,6 +4,62 @@ use crate::lexer::{word, Token};
 
 type Check = Result<(), &'static str>;
 
+// Diagnostics can refer to the original JSX input without changing
+// offsets used to slice the parser's generated source text.
+#[derive(Clone, Copy)]
+pub struct Origins<'a> {
+    pub spans:&'a [(usize,usize,usize)],
+    pub imports:(usize,usize),
+    pub html:Option<(usize,usize)>,
+}
+
+impl<'a> Origins<'a> {
+    fn empty()->Self {Self {spans:&[],imports:(0,0),html:None}}
+    fn offset(&self,t:Token)->usize {
+        let mut point=[t];
+        if !self.spans.is_empty() {crate::jsx::positions(self.spans,self.imports,&mut point);}
+        point[0].original
+    }
+}
+
+// Script permits HTML comments, Module does not. Decide after parsing,
+// using grammar roles, not identifier spellings in arbitrary expressions.
+// The automatic JSX runtime import was not present in the source file.
+fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins)->Check {
+    let imports=origins.imports;
+    let mut rank=0;
+    let mut marker=0;
+    for i in 0..t.len()-1 {
+        let tok=t[i];
+        if !tok.in_list && !tok.module_marker {continue;}
+        if tok.original>=imports.0 && tok.original<imports.0+imports.1 {continue;}
+        let word=token_text(src,t,i);
+        let kind=if word=="export" && token_text(src,t,i+1)!="=" {4}
+            else if tok.module_marker && word=="import" {3}
+            else if tok.module_marker && word=="await" {2}
+            else if word=="import" && !tok.expr_stmt && token_text(src,t,i+1)!="(" {
+                if ts && ((i+2<t.len() && token_text(src,t,i+2)=="=") ||
+                    (i+3<t.len() && token_text(src,t,i+1)=="type" && token_text(src,t,i+3)=="=")) {continue;}
+                1
+            } else {continue;};
+        if kind>=rank {rank=kind;marker=i;}
+    }
+    if rank==0 {return Ok(());}
+    let note=match rank {
+        4=>"This file is considered to be an ECMAScript module because of the \"export\" keyword here:",
+        3=>"This file is considered to be an ECMAScript module because of the use of \"import.meta\" here:",
+        2=>"This file is considered to be an ECMAScript module because of the top-level \"await\" keyword here:",
+        _=>"This file is considered to be an ECMAScript module because of the \"import\" keyword here:",
+    };
+    let len=if rank==3 && marker+2<t.len() {t[marker+2].end.saturating_sub(t[marker].start)}
+        else {t[marker].end-t[marker].start};
+    let mut log=crate::diagnostics::Log::new();
+    log.add(true,comment.0,comment.1,"Legacy HTML single-line comments are not allowed in ECMAScript modules",
+        Some((origins.offset(t[marker]),len)),note,"");
+    crate::write_all(2,log.records.as_bytes());
+    Err("")
+}
+
 // ECMA-262 AssignmentTargetType. An object/array can only be
 // reinterpreted as an assignment pattern by plain assignment.
 #[derive(Clone, Copy)]
@@ -25,7 +81,7 @@ enum Context { Top, Function, Method, DerivedConstructor, Initializer }
 enum StatementSite { List, Single, IfArm, Label, RestrictedLabel }
 
 // The JS module grammar allows string export names, but local bindings
-// must be identifiers. Never forward quoted names to the linker protocol.
+// must be identifiers. Only a framed JSON record may carry an alias.
 fn module_string(name: &str) -> bool {
     name.starts_with("'") || name.starts_with("\"")
 }
@@ -109,7 +165,9 @@ fn function_restriction(src: &str, tokens: &[Token], i: usize, label: bool,
 // parse can never return a partially rewritten module.
 struct Parser<'a> {
     original: &'a str,
+    origins: Origins<'a>,
     legacy_loops: Vec<(usize,usize)>,
+    cases: Vec<(usize,usize,usize)>,
     src: &'a str,
     tokens: &'a mut [Token],
     pos: usize,
@@ -176,6 +234,9 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
         p.error_at(i,"Unexpected \"=\"")?;
     }
     let directive=p.directive(0);
+    if p.module {
+        if let Some(comment)=p.origins.html {html_module(p.src,p.tokens,p.ts,comment,p.origins)?;}
+    }
     let force_strict = p.ts_options & 33554432 != 0;
     p.strict.validate(p.src,p.tokens,p.module,directive,force_strict)?;
     p.declarations.validate(p.tokens,p.module)?;
@@ -208,39 +269,46 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
 // Parse the unmodified program first. The caller reparses substitutions
 // before folding, lowering and collecting dependencies.
 pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
-                     config: &mut crate::defines::Config) -> Result<String,&'static str> {
+                     config: &mut crate::defines::Config,origins:Origins) -> Result<String,&'static str> {
     let fold = crate::fold::Fold::new(src,tokens,false,false);
     let mut requests = crate::requests::Graph::new(true);
     requests.defining = true;
     requests.names = config.roots();
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,requests);
+    p.origins=origins;
     program(&mut p,false)?;
     p.requests.leave(p.tokens.len());
+    p.requests.writes.sort_unstable();
     config.apply(src,p.tokens,&p.requests,p.module)
 }
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src)
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty())
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
     let requests=crate::requests::Graph::new(bundle && ts_options & 67108864 != 0);
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,requests);
     p.original=original;
+    p.origins=origins;
+    if ts_options & 134217728!=0 && src.contains("NaN") { p.requests.watch_nan(); }
     p.bundle=bundle;
     p.default_name=default_name;
     p.requests.live_imports=p.requests.active && ts_options & 2 != 0;
     let ranges = program(&mut p,shake)?;
-    if ts_options & 134217728!=0 {p.declarations.warn(p.tokens,warnings);}
+    if ts_options & 134217728!=0 {
+        p.declarations.warn(p.tokens,warnings);
+        crate::comparison_warnings::check(src,p.tokens,&mut p.cases,&p.requests,warnings);
+    }
     warnings.push_str(&p.classes.warnings);
     warnings.push_str(&p.properties.log.records);
     let strict = p.directive(0).is_some();
     let force_strict = ts_options & 33554432 != 0;
-    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool)?;
+    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
     // ImportMeta is supplied by the host of the output module. Mark it
     // once so the linker can require an ESM output without scanning text.
@@ -326,7 +394,7 @@ impl<'a> Parser<'a> {
     fn new(src:&'a str,tokens:&'a mut [Token],fold:crate::fold::Fold,ts:bool,
            ts_options:u32,requests:crate::requests::Graph) -> Self {
         Self {
-            src,original:src,legacy_loops:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
+            src,original:src,origins:Origins::empty(),legacy_loops:Vec::new(),cases:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
             jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
@@ -992,7 +1060,7 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
             self.expr(1)?;
-            if tagged { self.tokens[part].tag_next = self.pos; }
+            if tagged || self.requests.active { self.tokens[part].tag_next = self.pos; }
             if !self.text(0).starts_with("}") || self.text(0).len() < 2 {
                 return Err("Invalid template substitution");
             }
@@ -1987,13 +2055,24 @@ impl<'a> Parser<'a> {
                 }
                 comma = if followed { b.end } else { 0 };
                 if m.named != 0 && b.start > m.named { named = true; }
-                if self.requests.defining && m.kind=="B" {
+                if (self.requests.defining || !self.bundle) && m.kind=="B" {
                     self.requests.bind(token_text(self.src,self.tokens,b.end-1),false);
                 }
                 if self.bundle {
                     let mut name = token_text(self.src, self.tokens, b.start);
                     let alias = token_text(self.src, self.tokens, b.end-1);
                     if m.kind == "B" && name != "*" && !named { name = "default"; }
+                    if self.requests.active && m.kind=="E" && module_name(name) && module_string(alias) {
+                        let decoded=self.alias_value(b.end-1,false)?;
+                        if decoded.split('.').all(|s| !s.is_empty() && crate::unicode::name_end(s,0)==s.len()) {
+                            plan.push_str("J [");
+                            crate::data::quote(name,&mut plan);
+                            plan.push(',');
+                            crate::data::quote(&decoded,&mut plan);
+                            plan.push_str("]\n");
+                            continue;
+                        }
+                    }
                     // Never allow string aliases or separators to become a
                     // binding, property access or new record in the host.
                     if !(module_name(name) || name == "*") || !module_name(alias) {
@@ -2347,6 +2426,8 @@ impl<'a> Parser<'a> {
                 self.requests.enter(self.pos,false);
                 if self.requests.defining { return Err("Cannot use define or drop inside a with statement"); }
                 self.requests.bind("require",false);
+                self.requests.bind("module",false);
+                self.requests.hide_nan(false);
                 let dynamic=self.declarations.dynamic;
                 self.declarations.dynamic=true;
                 self.statement()?;
@@ -2403,7 +2484,9 @@ impl<'a> Parser<'a> {
             self.jumps.push(start);
             while !self.eat("}") {
                 if self.eat("case") {
+                    let clause=self.pos-1;
                     self.expr(1)?;
+                    if self.ts_options & 134217728!=0 { self.cases.push((start,clause,self.pos)); }
                     self.need(":")?;
                 } else if self.eat("default") { self.need(":")?; }
                 else {
@@ -2462,7 +2545,12 @@ impl<'a> Parser<'a> {
                 self.tokens[self.pos-1].semi=true;
             }
         } else if self.eat("throw") {
-            if self.tokens[self.pos].newline { return Err("Unexpected newline after \"throw\""); }
+            if self.tokens[self.pos].newline {
+                let mut log=crate::diagnostics::Log::new();
+                log.add(true,self.origins.offset(self.tokens[start])+5,0,"Unexpected newline after \"throw\"",None,"","");
+                crate::write_all(2,log.records.as_bytes());
+                return Err("");
+            }
             self.sequence(true)?;
             self.end()?;
         } else if self.eat(";") {
@@ -2743,6 +2831,7 @@ impl<'a> Parser<'a> {
                 i = t.right;
                 continue;
             }
+            if t.atom {self.requests.writes.push(i);}
             self.tokens[i].atom = false;
             i += 1;
         }
@@ -3104,6 +3193,7 @@ impl<'a> Parser<'a> {
                 else if self.eat("[") { self.sequence(true)?; self.need("]")?; }
                 else { self.member_name(start)?; }
             } else if !updated && self.eat("(") {
+                self.requests.check_eval(self.src,self.tokens,start,suffix);
                 if token_text(self.src,self.tokens,suffix-1).starts_with('#') {self.tokens[suffix].tight=true;}
                 self.list(")", false)?;
                 target = Target::Invalid;

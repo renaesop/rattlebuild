@@ -9,6 +9,8 @@ pub struct State {
     pub pool: Vec<String>,
     // (generated start, original start, length) for verbatim JS spans.
     pub spans: Vec<(usize,usize,usize)>,
+    pub last_html: Option<(usize,usize)>,
+    pub trailing_newline: bool,
     pub start: usize,
     pub newline: bool,
     pub preserve: bool,
@@ -31,11 +33,25 @@ fn member(value: &str) -> bool {
 
 impl State {
     pub fn new() -> Self {
-        Self { pool: Vec::new(), spans:Vec::new(), start: 0, newline: false, preserve: false,
+        Self { pool: Vec::new(), spans:Vec::new(), last_html:None, trailing_newline:false,
+            start: 0, newline: false, preserve: false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
             collecting: false, replaying: false, arrow_hint: None, effects: false,
             factory: String::new(), fragment: String::new() }
+    }
+
+    pub fn html(&mut self,src:&str,i:usize,line_start:bool)->bool {
+        let n=crate::lexer::html_marker(src.as_bytes(),i,line_start);
+        if n==0 {return false;}
+        if !self.collecting {
+            self.last_html=Some((i,n));
+            let mut msg=String::from("Treating \"");
+            msg.push_str(&src[i..i+n]);
+            msg.push_str("\" as the start of a legacy HTML single-line comment");
+            self.log.add_id(false,i,n,&msg,None,"","","html-comment-in-js");
+        }
+        true
     }
 
     pub fn copy(&mut self, out:&mut String, start:usize, text:&str) {
@@ -325,10 +341,21 @@ fn sequence(raw: &str) -> Result<bool, &'static str> {
     Ok(comma)
 }
 
+// Only expression containers use the JS lexical goal. An HTML marker
+// in tag markup or JSX text is not a comment.
+fn expression_start(src:&str,state:&mut State,mut start:usize)->Position {
+    loop {
+        let i=spaces(src,state,start)?;
+        if !matches!(at(src.as_bytes(),i),b'<'|b'-') ||
+            !state.html(src,i,src[start..i].chars().any(|c|matches!(c,'\n'|'\r'|'\u{2028}'|'\u{2029}'))) {return Ok(i);}
+        start=crate::lexer::line_end(src.as_bytes(),i);
+    }
+}
+
 fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
               tokens: &mut Vec<Token>, state: &mut State, child: bool, spread: bool) -> Position {
     let b = src.as_bytes();
-    let mut begin = spaces(src,state,i+1)?;
+    let mut begin = expression_start(src,state,i+1)?;
     if at(b,begin) == 125 {
         if !child { return Err("Missing JSX expression"); }
         if state.preserve {
@@ -347,7 +374,7 @@ fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
     let prefix=begin;
     if !child && dots != spread { return Err("Invalid JSX spread"); }
     if dots {
-        begin = spaces(src,state,begin+3)?;
+        begin = expression_start(src,state,begin+3)?;
         if at(b,begin) == 125 { return Err("Missing JSX spread expression"); }
     }
     if state.preserve {

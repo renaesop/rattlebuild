@@ -8,11 +8,16 @@ struct Entry {
     value: String,
     shared: bool,
     local: String,
+    // One-based index into the host's injected exports, or zero for define.
+    inject: usize,
+    alias: String,
+    forward: usize,
 }
 
 pub struct Config {
     entries: Vec<Entry>,
     drop: u8,
+    initializer: String,
     // Generated start/end and original start/end of each changed span.
     spans: Vec<(usize,usize,usize,usize)>,
 }
@@ -75,19 +80,38 @@ fn replacement(src: &str) -> Result<String,&'static str> {
 
 pub fn header(mut src: &str) -> Result<(Config,&str),&'static str> {
     let bad="Invalid define header";
-    if src.is_empty() || !matches!(src.as_bytes()[0],48..=51) { return Err(bad); }
-    let drop=src.as_bytes()[0]-48;
-    let mut entries=Vec::new();
+    if src.is_empty() || !matches!(src.as_bytes()[0],48..=55) { return Err(bad); }
+    let drop=(src.as_bytes()[0]-48)&3;
+    let mut injecting=src.as_bytes()[0]>=52;
+    let mut entries:Vec<Entry> = Vec::new();
     src=&src[1..];
+    // Injected modules are resolved by the build host. Their exports
+    // precede explicit define entries so a define wins on an exact tie.
+    let mut initializer=String::new();
+    if injecting {
+        let (code,tail)=src.split_once('\0').ok_or(bad)?;
+        initializer.push_str(code);
+        src=tail;
+    }
     loop {
         let (key,tail)=src.split_once('\0').ok_or(bad)?;
         if key.is_empty() {
-            return Ok((Config { entries, drop, spans:Vec::new() },tail));
+            if injecting { injecting=false; src=tail; continue; }
+            return Ok((Config { entries, drop, initializer, spans:Vec::new() },tail));
         }
         let (value,tail)=tail.split_once('\0').ok_or(bad)?;
-        let value=replacement(value)?;
+        let inject=if injecting {entries.len()+1} else {0};
+        let value=if injecting {String::from(value)} else {replacement(value)?};
         let shared=value.starts_with('[') || value.starts_with('{');
-        entries.push(Entry { path:path(key)?, value, shared, local:String::new() });
+        let alias=String::from(if injecting {key} else {""});
+        let mut forward=0;
+        if !injecting && !shared {
+            for e in &entries {
+                if e.inject==0 {break;}
+                if e.alias==value {forward=e.inject;break;}
+            }
+        }
+        entries.push(Entry { path:path(key)?, value, shared, local:String::new(), inject, alias, forward });
         src=tail;
     }
 }
@@ -102,6 +126,17 @@ fn prelude_offset(src: &str,t: &[Token]) -> usize {
         i=end;
     }
     t[i].start
+}
+
+fn fresh(stem:&str, occupied:&[&str], generated:&[String]) -> String {
+    let stem=if identifier(stem) {stem} else {"inject"};
+    let mut i=2;
+    loop {
+        let mut name=String::from(stem);
+        name.push_str(&i.to_string());
+        if occupied.binary_search(&name.as_str()).is_err() && !generated.contains(&name) { return name; }
+        i+=1;
+    }
 }
 
 fn name_for(entry: &Entry, occupied: &[&str], generated: &[String]) -> String {
@@ -132,6 +167,17 @@ fn whole_statement(src: &str, t: &[Token], start: usize, end: usize) -> bool {
 }
 
 impl Config {
+    pub fn injected_plan(&self, plan:&mut String) {
+        for e in &self.entries {
+            if e.inject==0 || e.local.is_empty() {continue;}
+            plan.push_str("N ");
+            plan.push_str(&(e.inject-1).to_string());
+            plan.push(' ');
+            plan.push_str(&e.local);
+            plan.push('\n');
+        }
+    }
+
     pub fn roots(&self) -> Vec<String> {
         let mut roots=Vec::new();
         if self.drop & 2 != 0 { roots.push(String::from("console")); }
@@ -173,8 +219,20 @@ impl Config {
         occupied.sort_unstable();
         let mut generated=Vec::new();
         let mut prelude=String::new();
+        let mut namespace=String::new();
+        if !self.initializer.is_empty() {
+            namespace=fresh("__inject",&occupied,&generated);
+            generated.push(namespace.clone());
+            prelude.push_str("var ");
+            prelude.push_str(&namespace);
+            prelude.push('=');
+            prelude.push_str(&self.initializer);
+            if !self.initializer.ends_with(';') { prelude.push(';'); }
+        }
         let offset=prelude_offset(src,t);
         let mut changes=Vec::new();
+        let injections=self.entries.first().map_or(false,|e| e.inject!=0);
+        let mut errors=crate::diagnostics::Log::new();
         let mut i=0;
         let mut total=0;
         while i<t.len()-1 {
@@ -190,7 +248,8 @@ impl Config {
                 continue;
             }
             let meta=word=="import" && token.module_marker;
-            if !meta && (!token.atom || token.single_param) { continue; }
+            let write=injections && !token.atom && graph.writes.binary_search(&start).is_ok();
+            if !meta && !write && (!token.atom || token.single_param) { continue; }
             let root=if meta { "import.meta" } else { word };
             let Ok(slot)=graph.names.binary_search(&String::from(root)) else { continue; };
             if start<shadow[slot] { continue; }
@@ -211,16 +270,58 @@ impl Config {
                 if part==parts.len() && next>=best { best=next; selected=k; }
             }
             let mut text=String::new();
+            if write && best==0 {continue;}
             if best!=0 {
+                // Explicit defines may point to an injected symbol. Resolve
+                // exactly one hop, without recursively evaluating defines.
+                let forward=self.entries[selected].forward;
+                if forward!=0 {selected=forward-1;}
+                if write {
+                    let entry=&self.entries[selected];
+                    if entry.inject==0 {continue;}
+                    // Updating an imported object's property is legal.
+                    // Updating the imported binding itself is not.
+                    let mut left=start;
+                    let mut after=best;
+                    while left>0 && t[left-1].group_end==after+1 {
+                        left-=1;
+                        after+=1;
+                    }
+                    if !matches!(raw(src,t,after),"."|"["|"("|"?.") {
+                        let mut message=String::from("Cannot assign to \"");
+                        message.push_str(&entry.alias);
+                        message.push_str("\" because it's an import from an injected file");
+                        errors.add(true,token.original,token.end-token.start,&message,None,"","");
+                        continue;
+                    }
+                }
                 i=best;
                 let entry=&mut self.entries[selected];
                 if token.key {
                     text.push_str(root);
                     text.push(':');
                 }
-                if entry.shared {
+                if entry.inject!=0 && !namespace.is_empty() {
+                    // GetValue strips the reference's base before a call.
+                    // The namespace getter must still be read on every use.
+                    text.push_str("(0,");
+                    text.push_str(&namespace);
+                    text.push_str(".v");
+                    text.push_str(&(entry.inject-1).to_string());
+                    text.push(')');
+                } else if entry.inject!=0 && entry.value.is_empty() {
                     if entry.local.is_empty() {
-                        entry.local=name_for(entry,&occupied,&generated);
+                        entry.local=fresh(&entry.path[entry.path.len()-1],&occupied,&generated);
+                        generated.push(entry.local.clone());
+                    }
+                    text.push('(');
+                    text.push_str(&entry.local);
+                    text.push_str("())");
+                } else if entry.shared || entry.inject!=0 {
+                    if entry.local.is_empty() {
+                        entry.local=if entry.inject!=0 {
+                            fresh(&entry.path[entry.path.len()-1],&occupied,&generated)
+                        } else {name_for(entry,&occupied,&generated)};
                         generated.push(String::from(entry.local.as_str()));
                         prelude.push_str("var ");
                         prelude.push_str(&entry.local);
@@ -263,6 +364,10 @@ impl Config {
             total+=text.len();
             if total>1048576 { return Err("Expanded define data exceeds limit"); }
             changes.push((token.start,t[i-1].end,text));
+        }
+        if errors.failed {
+            crate::write_all(2,errors.records.as_bytes());
+            return Err("");
         }
         let mut out=String::new();
         let mut copied=0;

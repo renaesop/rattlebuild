@@ -69,6 +69,11 @@ fn comments(gap: &str, indent: usize, compact: bool, out: &mut String) {
             continue;
         }
         // A rewrite may have moved a token. Never search past non-trivia.
+        // Inside a trivia gap the lexer has already recognized the marker.
+        if crate::lexer::html_marker(b,i,true)!=0 {
+            i=crate::lexer::line_end(b,i);
+            continue;
+        }
         if b[i] != 47 || i+1 == b.len() || !matches!(b[i+1],42 | 47) { break; }
         let start = i;
         let line = b[i+1] == 47;

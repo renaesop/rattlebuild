@@ -40,6 +40,37 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.18 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 15,311 checks. All 15,311 previously tracked IDs ran again. Of these, 75 changed from failing to passing. No previous pass regressed. The upstream runner and archive are unchanged. This build adds relative import patterns, entry globs and injected bindings. It improves import attributes, live exports in lazy modules, script comments, comparison diagnostics and nested CSS scopes.
+
+An independent Linux build with Node.js 22.22.2 produced identical Wasm and passed all 935 project tests. All 12,458 Go comparison outcomes matched by ID on both Linux systems and in local testing.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 52 | 24 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 79 | 31 |
+| Go JS lexer comparisons | 289 | 1 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 3,725 | 206 |
+| Go JS, TS and JSX syntax minification | 1,456 | 192 |
+| Go JSX output comparisons | 670 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,852 | 50 |
+| Go automatic JSX output and diagnostic comparisons | 40 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 363 | 160 |
+| Go TS assignment semantics | 56 | 10 |
+| JS API test tables | 1,167 | 106 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 6 | 7 |
+| End-to-end CLI tests | 1,232 | 238 |
+| **Executed** | **14,244** | **1,067** |
+
+The strict runner exited with status 1. The 1,400 parent Go functions, 91 unmapped helper calls and 33 Make targets still overlap. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive remains unchanged. The CI summary groups failures by area and lists the largest remaining Go test groups.
+
 ## v0.3.0-dev.17 Linux test run
 
 Linux x64 with Node.js 22.22.0 executed 15,311 checks. All 15,311 previously tracked IDs ran again. Of these, 118 changed from failing to passing. No previous pass regressed. The upstream runner and archive are unchanged. This build tracks individual engine features and improves class and arrow lowering, regular expression diagnostics, JSX locations, control flow, call optimization and CSS number processing.

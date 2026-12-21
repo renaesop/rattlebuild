@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**551,663 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**573,800 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -163,6 +163,30 @@ console.log(result.outputFiles.map(file => file.path))
 
 The entry imports a separate chunk only when `load()` is called. Keep the relative paths intact when serving the files. The Rattle pass groups static dependencies by which entries reach them. Multiple entries share the same module cache. `entryNames` and `chunkNames` support `[dir]`, `[name]`, `[ext]` and `[hash]`. For a separate asset origin set `publicPath`. The CLI accepts `--bundle --format=esm --splitting --outdir=dist`.
 
+### Load a module by name and inject a binding
+
+```js
+import { build } from './index.mjs'
+
+const { outputFiles } = await build({
+  files: {
+    'app.js': 'export const read = key => import("./items/" + key + ".js").then(m => m.default + offset)',
+    'items/one.js': 'export default 41',
+    'settings.js': 'export const offset = 1',
+  },
+  entryPoints: ['app.js'],
+  inject: ['./settings.js'],
+  bundle: true, format: 'esm', write: false,
+})
+
+const app = await import('data:text/javascript,' + encodeURIComponent(outputFiles[0].text))
+console.log(await app.read('one')) // 42
+```
+
+The Rattle parser recognizes relative paths assembled with string concatenation or template substitutions in `import()` and `require()`. A substitution after a slash can span directories. The host lists matching files during the build. The generated code evaluates the path once per call and runs only the selected module. A missing key rejects the import promise or throws from `require`. A pattern with no matches emits `empty-glob`.
+
+Use quoted patterns such as `rattlebuild 'src/**/*.ts' --bundle --outdir=out` for entry points. The CLI accepts `--inject:./settings.js`. Injection resolves files through the build hooks and respects local bindings. Without bundling, a declaration in the entry can still shadow a global read by the injected module. Injection across dependency cycles and source maps for injected code remain incomplete.
+
 ### Bundle a CSS Module
 
 Choose **CSS Modules** in the playground to try local selectors. In the following build the JS export `name` has the value `card_title`. The second output contains the selector `.theme .card_title`.
@@ -208,12 +232,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.17 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.18 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,337,136 | 13,978,850 |
-| Wasm, gzip | 506,330 | 3,726,180 |
-| Wasm + JS | 1,488,490 | 14,032,885 |
-| Wasm + JS, gzip | 551,663 | 3,741,507 |
+| Wasm | 1,378,719 | 13,978,850 |
+| Wasm, gzip | 523,245 | 3,726,180 |
+| Wasm + JS | 1,547,232 | 14,032,885 |
+| Wasm + JS, gzip | 573,800 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -235,12 +259,12 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - Browser targets select vendor prefixes for 33 CSS properties. For example, `target: 'safari16'` adds `-webkit-user-select` before `user-select`. The `local-css` loader reports invalid `composes` selectors at their original locations. Cross-file composition remains limited.
 - Use `supported: { "color-functions": false }` for sRGB output from static `lab()`, `lch()`, `oklab()`, `oklch()` and selected `color()` values. An out-of-gamut color can generate a fallback before the original declaration. Dynamic channels and custom properties stay intact.
 - Use `supported: { "gradient-interpolation": false }` to approximate supported static gradients with sRGB stops. The compiler handles selected hue paths and transition hints. Dynamic colors and positions that require layout can leave the original gradient in the output.
-- In **CSS nesting**, switch the browser between Chrome 55, 100 and 120. The compiler uses browser targets for nested rules, media ranges, `inset`, alpha hex colors and selected color functions. Use `supported: { nesting: false }` to request just nesting lowering. Some gradient and wide-gamut conversions remain open. An older target without `:is()` may lose selector specificity when expanding lists.
+- In **CSS nesting**, switch the browser between Chrome 55, 100 and 120. The compiler uses browser targets for nested rules, media ranges, `inset`, alpha hex colors and selected color functions. Use `supported: { nesting: false }` to request just nesting lowering. Some gradient and wide-gamut conversions remain open. When expanding a parent list would change specificity, the compiler can retain `:is()` and emit `unsupported-css-nesting` for older targets.
 - The CSS loader handles scope preludes, nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Syntax minification simplifies supported `calc()` expressions and retains unresolved variables and mixed units where needed. Use `charset: "ascii"` to escape non-ASCII CSS text. At EOF, unfinished CSS blocks and functions retain their values and produce a warning with source locations. An unterminated comment raises a syntax error with the recovered CSS in `partialCode`. Some mismatched delimiters still stop compilation.
-- `logOverride` can silence or promote supported warnings in `transform` and `build`. Supported keys include `css-syntax-error`, `invalid-@layer`, `unsupported-@namespace`, `unsupported-css-property`, `impossible-typeof`, `class-name-will-throw`, `assign-to-constant`, `assert-to-with` and `bigint`. The CLI accepts `--log-override:duplicate-object-key=error` and `--log-level=silent`. Silent errors still set a nonzero exit code. A promoted error keeps its original location, notes and suggestion. Fatal syntax errors still abort compilation.
+- `logOverride` can silence or promote supported warnings in `transform` and `build`. Supported keys include `css-syntax-error`, `invalid-@layer`, `unsupported-@namespace`, `unsupported-css-property`, `impossible-typeof`, `class-name-will-throw`, `assign-to-constant`, `assert-to-with`, `empty-glob`, `equals-nan` and `bigint`. The CLI accepts `--log-override:duplicate-object-key=error` and `--log-level=silent`. Silent errors still set a nonzero exit code. A promoted error keeps its original location, notes and suggestion. Fatal syntax errors still abort compilation.
 - Formatted output is the default. Compact printing removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
-- `build` accepts `stdin`, disk entries in Node.js or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. By default each entry has its own bundle. With `splitting: true`, ESM builds require `outdir` and can emit shared chunks and lazy entry points. Choose `esm`, `cjs` or `iife` via `format`. Mutable CommonJS exports use getters. Some imports and ESM bundle exports still capture their initial value.
-- The file and plugin linker uses Rattle request records for static imports, import attributes, literal `require`, dynamic import, CSS `@import` and `url()`. It preserves separate module identities for namespaces, suffixes and attribute sets. The JS host joins native JS/TS source mappings across module wrappers. CSS and JSX bundle maps and a dev server are unsupported. Plugin filters use JavaScript regular expressions with checks for several unsupported Go patterns. Async plugins cannot run in `buildSync`.
+- `build` accepts `stdin`, disk entries in Node.js or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. By default each entry has its own bundle. With `splitting: true`, ESM builds require `outdir` and can emit shared chunks and lazy entry points. Choose `esm`, `cjs` or `iife` via `format`. Mutable CommonJS exports use getters. Isolated ESM entries and supported lazy chunks retain live exports. Some imports, complex entry re-exports and modules exporting `then` still have limitations.
+- The file and plugin linker uses Rattle request records for static imports, import attributes, literal `require`, dynamic import, CSS `@import` and `url()`. It preserves separate module identities for namespaces, suffixes and attribute sets. The JS host joins native JS/TS source mappings across module wrappers. CSS and JSX bundle maps remain unsupported. Plugin filters use JavaScript regular expressions with checks for several unsupported Go patterns. Async plugins cannot run in `buildSync`.
 - File builds support common `package.json` fields, including package imports, conditional and wildcard exports, browser mappings and entry fields. Options include `alias`, `mainFields`, `conditions`, `platform`, `packages`, `nodePaths` and `external`. Pass `plugins: []` to use this resolver with a virtual file map when using only default options. The original virtual linker still handles simple relative graphs. CommonJS interoperability includes literal `module.require`, namespace getters, re-exports and caching. Full Node.js resolution and cyclic ESM initialization remain open.
 - For `transform`, `banner` and `footer` are strings. For `build`, they are objects keyed by `js` or `css`. Binary inputs can be loaded as `binary`, `dataurl` or `base64`. The `file` loader uses content-based names and supports `assetNames` with `[name]`, `[hash]`, `[ext]` and a separate `publicPath`.
 - Standalone `transform` accepts `format: 'cjs'` and `format: 'iife'`. External static imports become runtime `require` calls. IIFE output can assign to a `globalName` identifier or a path of literal properties. The compiler rejects executable fragments and prototype traversal in these paths. `keepNames` preserves inferred names on supported function and class transformations. Module format conversion cannot currently preserve source positions.
@@ -265,7 +289,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev17-linux-test-run) records 14,169 passing and 1,142 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev18-linux-test-run) records 14,244 passing and 1,067 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

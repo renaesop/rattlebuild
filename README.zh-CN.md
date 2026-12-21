@@ -120,6 +120,30 @@ console.log(result.outputFiles.map(file => file.path))
 
 调用 `load()` 时才加载独立的 `lazy` 文件。部署时请保持文件间的相对路径。多个入口共享依赖时，Rattle 会根据静态导入关系划分共享文件，同一模块只初始化一次。可用 `entryNames`、`chunkNames` 和 `publicPath` 设置输出名称和访问地址。命令行可用 `--bundle --format=esm --splitting --outdir=dist`。
 
+## 按名称加载模块并注入变量
+
+```js
+import { build } from './index.mjs'
+
+const { outputFiles } = await build({
+  files: {
+    'app.js': 'export const read = key => import("./items/" + key + ".js").then(m => m.default + offset)',
+    'items/one.js': 'export default 41',
+    'settings.js': 'export const offset = 1',
+  },
+  entryPoints: ['app.js'],
+  inject: ['./settings.js'],
+  bundle: true, format: 'esm', write: false,
+})
+
+const app = await import('data:text/javascript,' + encodeURIComponent(outputFiles[0].text))
+console.log(await app.read('one')) // 42
+```
+
+Rattle 解析器识别 `import()` 和 `require()` 中用字符串拼接或模板生成的相对路径。紧接斜杠的动态部分可以跨目录匹配。构建时收集候选文件，运行时每次调用只计算一次路径，按需执行对应模块。路径不存在时，`import()` 返回拒绝的 Promise，`require()` 抛出异常。没有匹配文件时构建会报告 `empty-glob`。
+
+命令行支持 `rattlebuild 'src/**/*.ts' --bundle --outdir=out` 和 `--inject:./settings.js`。注入文件经过插件解析，局部声明优先。不打包时，入口的同名声明仍可能遮蔽注入模块引用的全局变量。跨循环依赖的注入与注入代码的源码映射仍不完整。
+
 ## 构建时替换常量
 
 在示例页选择 **Build constants**，切换 **Simplify syntax** 查看调试分支是否被移除。下面的代码导出字符串 `production`，函数的同名参数 `DEBUG` 保持不变。
@@ -161,10 +185,10 @@ console.log(code)
 - 浏览器目标可为 33 个 CSS 属性选择厂商前缀。例如 `target: 'safari16'` 会在 `user-select` 前插入 `-webkit-user-select`。`local-css` 加载器会标出不合法的 `composes` 选择器在源码中的位置。跨文件组合仍有限制。
 - 设置 `supported: { "color-functions": false }` 可将静态的 `lab()`、`lch()`、`oklab()`、`oklch()` 和部分 `color()` 转为 sRGB。超出色域时可在原声明前生成回退颜色，变量通道和自定义属性保持原样。
 - 设置 `supported: { "gradient-interpolation": false }` 后，编译器会用多个 sRGB 色标近似支持的静态渐变，处理部分色相路径和过渡提示。动态颜色或依赖实际布局的位置可能保留原始渐变。
-- 在 **CSS nesting** 示例中切换 Chrome 55、100 和 120，可比较嵌套选择器、带透明度的十六进制颜色、媒体查询和 `inset` 的输出。设置 `supported: { nesting: false }` 可以单独降级嵌套规则。部分渐变和广色域转换尚未实现，缺少 `:is()` 的浏览器在展开选择器列表时可能改变优先级。
+- 在 **CSS nesting** 示例中切换 Chrome 55、100 和 120，可比较嵌套选择器、带透明度的十六进制颜色、媒体查询和 `inset` 的输出。设置 `supported: { nesting: false }` 可以单独降级嵌套规则。部分渐变和广色域转换尚未实现，若展开父选择器列表会改变优先级，编译器可能保留 `:is()`，并对旧目标报告 `unsupported-css-nesting`。
 - CSS 支持 `@scope`、嵌套规则、关键帧、自定义属性、媒体查询、数学表达式和 URL。语法压缩会化简部分 `calc()`，保留依赖变量、取值范围或单位换算的表达式。使用 `charset: "ascii"` 转义非 ASCII 字符，使用 `preserveFormatting: true` 保留原文。文件结束时遇到未闭合的块或函数会保留内容并警告，未闭合的注释会抛出语法错误，可从 `partialCode` 查看已恢复的 CSS。部分括号不匹配仍会中断转换。
-- `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，部分导入及 ESM 打包导出仍是初始值快照。
-- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。CSS 和 JSX 打包映射和开发服务器仍待实现。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
+- `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，独立 ESM 入口和部分懒加载模块可读取更新后的导出值。复杂入口的再导出、部分导入和导出 `then` 的模块仍有限制。
+- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。CSS 和 JSX 打包映射仍待实现。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
 - 文件构建支持常见的 `package.json` 导入映射、条件导出、通配符子路径、浏览器替换和主入口字段。可配置 `alias`、`mainFields`、`conditions`、`platform`、`packages`、`nodePaths` 和 `external`。只传入普通虚拟文件时默认使用原有相对路径解析器，加上 `plugins: []` 可以使用文件构建的解析器。支持字面量 `module.require`、CommonJS 命名空间 getter、再导出和缓存。Node.js 完整解析规则和 ESM 循环初始化仍待补齐。
 - `transform` 的 `banner` 和 `footer` 使用字符串，`build` 使用以 `js` 或 `css` 为键的对象。二进制输入支持 `binary`、`dataurl` 和 `base64`。`binary` 返回缓冲区长度与输入一致的 `Uint8Array`。运行时支持 `Uint8Array.fromBase64` 时，可通过 `supported: { 'from-base64': true }` 启用。文件加载器默认按内容生成文件名，可用 `assetNames` 配置 `[name]`、`[hash]`、`[ext]`，用 `publicPath` 设置资源 URL 前缀。
 - 单文件转换支持 `format: 'cjs'` 和 `format: 'iife'`，外部静态依赖使用运行时 `require`。IIFE 的 `globalName` 可使用标识符及字面属性路径。支持 `keepNames` 保留部分函数与类的推断名称。格式转换暂时不保留源码位置。
@@ -188,10 +212,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.17 的 Wasm 为 1,337,136 字节，gzip 后为 506,330 字节。加上单独压缩的 JavaScript 接口共 551,663 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.18 的 Wasm 为 1,378,719 字节，gzip 后为 523,245 字节。加上单独压缩的 JavaScript 接口共 573,800 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev17-linux-test-run)中 14,169 项通过，1,142 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev18-linux-test-run)中 14,244 项通过，1,067 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

@@ -229,10 +229,27 @@ fn regex(bytes: &[u8], mut i: usize) -> Result<usize, &'static str> {
 }
 
 pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
+    scan_with_state(source,&mut crate::jsx::State::new())
+}
+
+pub fn scan_with_state(source:&str,state:&mut crate::jsx::State)->Result<Vec<Token>,&'static str> {
     let mut tokens = Vec::new();
-    let end = walk(source, 0, 0, 0, &mut tokens, &mut String::new(), &mut crate::jsx::State::new())?;
-    tokens.push(token(end,end,false));
+    let end = walk(source, 0, 0, 0, &mut tokens, &mut String::new(), state)?;
+    tokens.push(token(end,end,state.trailing_newline));
     Ok(tokens)
+}
+
+// Annex B.1.1 extends the Script lexical grammar. The closing marker
+// needs the start of input or a line terminator in intervening trivia.
+pub fn html_marker(b:&[u8],i:usize,line_start:bool)->usize {
+    if at(b,i)==b'<' && at(b,i+1)==b'!' && at(b,i+2)==b'-' && at(b,i+3)==b'-' {4}
+    else if line_start && at(b,i)==b'-' && at(b,i+1)==b'-' && at(b,i+2)==b'>' {3}
+    else {0}
+}
+
+pub fn line_end(b:&[u8],mut i:usize)->usize {
+    while i<b.len() && !line(b[i]) && !separator(b,i) {i+=1;}
+    i
 }
 
 pub fn hashbang(src: &str) -> usize {
@@ -327,7 +344,9 @@ pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result
 
 pub fn first(source: &str) -> Result<String, &'static str> {
     let mut tokens = Vec::new();
-    walk(source, 0, 32, 0, &mut tokens, &mut String::new(), &mut crate::jsx::State::new())?;
+    let mut state=crate::jsx::State::new();
+    walk(source, 0, 32, 0, &mut tokens, &mut String::new(), &mut state)?;
+    if !state.log.records.is_empty() {crate::write_all(2,state.log.records.as_bytes());}
     let Some(t) = tokens.first() else { return Ok(String::from("end")); };
     let raw = &source[t.start..t.end];
     let b = raw.as_bytes();
@@ -385,6 +404,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
     let mut i = offset;
     let mut copied = i;
     let mut newline = false;
+    let mut initial=offset==0;
     let mut prev = "";
     let mut earlier = "";
     // A control head is followed by a Statement. Its closing parenthesis
@@ -417,8 +437,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             continue;
         }
         if c == b'/' && next == b'/' {
-            i += 2;
-            while i < bytes.len() && !line(bytes[i]) && !separator(bytes, i) { i += 1; }
+            i=line_end(bytes,i+2);
             if jsx { state.comment(&source[start+2..i],start+2); }
             continue;
         }
@@ -441,6 +460,13 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             if &source[start..i] == "/* @__PURE__ */" { pure = true; }
             continue;
         }
+        if (c==b'<' || c==b'-') && state.html(source,i,newline || initial) {
+            if lower {state.copy(output,copied,&source[copied..i]);}
+            i=line_end(bytes,i);
+            if lower {copied=i;}
+            continue;
+        }
+        initial=false;
         let continuation = c == b'}' && templates.last() == Some(&braces);
         if c == b'}' && !continuation && braces == 0 && depth != 0 {
             if lower { state.copy(output,copied,&source[copied..i]); }
@@ -553,6 +579,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
     }
     if !templates.is_empty() { return Err("Unterminated template"); }
     if depth != 0 { return Err("Unclosed JSX expression"); }
+    state.trailing_newline=newline;
     if lower { state.copy(output,copied,&source[copied..]); }
     Ok(i)
 }
