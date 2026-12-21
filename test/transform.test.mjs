@@ -9,7 +9,7 @@ const cases = [
   ['typed arrows', 'const f = (n: number, step: number = 1): number => n + step;', 'const f=(n,step=1)=>n+step;'],
   ['arrays and optional chaining', 'const xs: Array<number> = [1,2]; xs?.map((x: number) => x**2) ?? [];', 'const xs=[1,2];xs?.map((x)=>x**2)??[];'],
   ['colon contexts', 'const p: {x: number} = { x: a ? b : c };', 'const p={x:a?b:c};'],
-  ['string contents', String.raw`const url: string = "https://a.test//x/*y*/\""; // remove`, String.raw`const url="https://a.test//x/*y*/\"";`],
+  ['string contents', String.raw`const url: string = "https://a.test//x/*y*/\""; // remove`, "const url='https://a.test//x/*y*/\"';"],
   ['type-only imports', 'import type { Item } from "./types"; export const x: Item = data as Item;', 'export const x=data;'],
   ['operator boundaries', 'a + +b; c - -d; ++a + ++b; 1 .toString();', 'a+ +b;c- -d;++a+ ++b;1 .toString();'],
   ['automatic semicolons', 'let n = 1\n++n\nn++\nn', 'let n=1;++n;n++;n;'],

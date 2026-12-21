@@ -23,12 +23,13 @@ type jsxOptions struct {
 }
 
 type check struct {
-	ID       string
-	Helper   string
-	Input    string
-	Expected string
-	Log      string
-	JSX      *jsxOptions `json:",omitempty"`
+	ID        string
+	Helper    string
+	Input     string
+	Expected  string
+	Log       string
+	Surrogate *uint16     `json:",omitempty"`
+	JSX       *jsxOptions `json:",omitempty"`
 }
 
 type inventory struct {
@@ -69,6 +70,22 @@ func numberLiteral(n ast.Expr) (string, bool) {
 	}
 	f, _ := constant.Float64Val(v)
 	return strconv.FormatFloat(f, 'g', -1, 64), true
+}
+
+// Go fixtures encode lone UTF-16 surrogates as three WTF-8 bytes.
+// JSON strings would silently replace them with U+FFFD. Export only
+// this exceptional literal as a number and compare the code unit.
+func surrogate(n ast.Expr) *uint16 {
+	lit, ok := n.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return nil
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil || len(s) != 3 || s[0] != 0xed || s[1] < 0xa0 || s[1] > 0xbf || s[2]&0xc0 != 0x80 {
+		return nil
+	}
+	unit := uint16(0xd000) | uint16(s[1]&63)<<6 | uint16(s[2]&63)
+	return &unit
 }
 
 func literal(n ast.Expr) (string, bool) {
@@ -260,7 +277,7 @@ func main() {
 				switch group {
 				case "js_lexer":
 					switch ident.Name {
-					case "expectLexerError", "expectNumber", "expectBigInteger", "expectHashbang", "expectIdentifier":
+					case "expectString", "expectLexerErrorString", "expectLexerError", "expectNumber", "expectBigInteger", "expectHashbang", "expectIdentifier":
 						take = len(call.Args) == 3
 					}
 				case "js_parser", "js_printer":
@@ -309,7 +326,7 @@ func main() {
 						take = group == "js_printer" && len(call.Args) == 3
 					case "expectPrintedJSXMinify", "expectPrintedJSXASCII", "expectPrintedJSXSideEffects":
 						take = len(call.Args) == 3
-					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedTSX":
+					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedTSX", "expectPrintedASCII", "expectPrintedMinifyASCII":
 						take = len(call.Args) == 3
 					}
 				case "css_printer":
@@ -323,6 +340,12 @@ func main() {
 				if take {
 					input, ok := literal(call.Args[1])
 					expected, ok2 := literal(call.Args[2])
+					var unit *uint16
+					if ident.Name == "expectString" && !ok2 {
+						unit = surrogate(call.Args[2])
+						ok2 = unit != nil
+						expected = ""
+					}
 					if ident.Name == "expectNumber" {
 						expected, ok2 = numberLiteral(call.Args[2])
 					}
@@ -331,7 +354,7 @@ func main() {
 						log, ok3 = literal(call.Args[3])
 					}
 					if ok && ok2 && ok3 {
-						result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log})
+						result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log, Surrogate: unit})
 						return true
 					}
 				}

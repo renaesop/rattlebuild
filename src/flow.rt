@@ -372,7 +372,10 @@ impl<'a> Flow<'a> {
 // Visit children and following siblings before their parent. All ranges
 // originate in the parser; punctuation inside strings cannot change them.
 pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
-    if src.contains("eval") || tokens.iter().any(|t| t.with_stmt) { return; }
+    // Moving a statement must not orphan a retained license comment.
+    if src.contains("eval") || src.contains("/*!") || src.contains("//!") ||
+        src.contains("@license") || src.contains("@preserve") ||
+        tokens.iter().any(|t| t.with_stmt) { return; }
     let mut flow = Flow { src, tokens, pool, out: Vec::new() };
     let mut i = flow.tokens.len();
     while i > 0 {

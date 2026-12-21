@@ -11,6 +11,9 @@ pub struct Reader<'a> {
     pos: usize,
     offset: usize,
     depth: usize,
+    report: bool,
+    definite: bool,
+    log: crate::diagnostics::Log,
 }
 
 #[derive(Clone, Copy)]
@@ -21,7 +24,21 @@ pub struct End {
 }
 
 fn name(text: &str) -> bool {
-    text.starts_with('#') || crate::unicode::identifier(text,0,true) != 0
+    crate::unicode::identifier(text,0,true) != 0
+}
+
+// Contextual keywords such as keyof, infer and readonly can be labels.
+// Statement and control-flow keywords cannot start a type or tuple label.
+fn reserved(text: &str) -> bool {
+    matches!(text, "break" | "case" | "catch" | "class" | "continue" | "debugger" |
+        "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" |
+        "finally" | "for" | "if" | "in" | "instanceof" | "return" | "super" |
+        "switch" | "throw" | "try" | "var" | "while" | "with")
+}
+
+fn binding_name(text: &str) -> bool {
+    name(text) && !reserved(text) && !matches!(text, "function" | "new" | "import" | "typeof" |
+        "true" | "false" | "null" | "this" | "void" | "const")
 }
 
 fn quoted(text: &str) -> bool {
@@ -34,7 +51,51 @@ fn numeric(text: &str) -> bool {
 
 impl<'a> Reader<'a> {
     pub fn new(source: &'a str, tokens: &'a [Token], pos: usize) -> Self {
-        Self {source, tokens, pos, offset: 0, depth: 0}
+        Self { source, tokens, pos, offset: 0, depth: 0, report: false, definite: false,
+            log: crate::diagnostics::Log::new() }
+    }
+
+    // Speculative parses must never write a diagnostic. A caller that
+    // knows it is in type syntax opts in to source-located diagnostics.
+    pub fn required(source: &'a str, tokens: &'a [Token], pos: usize) -> Self {
+        let mut reader = Self::new(source,tokens,pos);
+        reader.report = true;
+        reader
+    }
+
+    pub fn definite_arrow(&self) -> bool { self.definite }
+
+    fn issue(&mut self, prefix: &str, suffix: &str) {
+        if !self.report { return; }
+        let raw = self.text(0);
+        let mut message = String::from(prefix);
+        if raw.is_empty() { message.push_str("end of file"); }
+        else { crate::data::quote(raw, &mut message); }
+        message.push_str(suffix);
+        let at = if self.pos < self.tokens.len() { self.tokens[self.pos].original + self.offset }
+                 else { self.source.len() };
+        self.log.add(true,at,raw.len(),&message,None,"","");
+    }
+
+    fn fail(&self) -> Check {
+        if !self.report { return Err("Unexpected token in type"); }
+        crate::write_all(2, self.log.records.as_bytes());
+        Err("")
+    }
+
+    fn unexpected(&mut self) -> Check {
+        self.issue("Unexpected ","");
+        self.fail()
+    }
+
+    fn expected(&mut self, item: &str) -> Check {
+        if !self.report { return Err("Unexpected token in type"); }
+        let mut prefix = String::from("Expected ");
+        if matches!(item,"identifier" | "string") { prefix.push_str(item); }
+        else { crate::data::quote(item,&mut prefix); }
+        prefix.push_str(" but found ");
+        self.issue(&prefix,"");
+        self.fail()
     }
 
     fn joined_arrow(&self) -> bool {
@@ -77,11 +138,11 @@ impl<'a> Reader<'a> {
     }
 
     fn need(&mut self, word: &str) -> Check {
-        if self.eat(word) { Ok(()) } else { Err("Unexpected token in type") }
+        if self.eat(word) { Ok(()) } else { self.expected(word) }
     }
 
     fn identifier(&mut self) -> Check {
-        if !name(self.text(0)) { return Err("Expected a type name"); }
+        if !name(self.text(0)) { return self.expected("identifier"); }
         self.advance();
         Ok(())
     }
@@ -123,29 +184,66 @@ impl<'a> Reader<'a> {
 
     // Type parameters declare names. Type arguments are complete types,
     // including function types beginning with another '<'.
-    pub fn parameters(&mut self) -> Check {
-        if !self.angle(true) { return Err("Expected type parameters"); }
-        if self.angle(false) { return Ok(()); }
+    pub fn parameters(&mut self) -> Check { self.parameters_for(false,true) }
+
+    pub fn parameters_for(&mut self, variance: bool, const_param: bool) -> Check {
+        if !self.angle(true) { return self.expected("<"); }
+        // esbuild permits an empty list on a purely type-level declaration.
+        if variance && !const_param && self.angle(false) { return Ok(()); }
         loop {
-            while matches!(self.text(0),"const" | "in" | "out") && name(self.text(1)) &&
-                self.text(1) != "extends" { self.advance(); }
-            self.identifier()?;
-            if self.eat("extends") { self.ty()?; }
-            if self.eat("=") { self.ty()?; }
+            let mut input = false;
+            let mut output = false;
+            let mut invalid = false;
+            while self.pos < self.tokens.len() && !self.tokens[self.pos].escaped {
+                let modifier = self.text(0);
+                if modifier == "out" && (!name(self.text(1)) || self.text(1) == "extends") {
+                    if !variance && !invalid { self.issue("The modifier "," is not valid here:"); }
+                    break;
+                }
+                let allowed = match modifier {
+                    "in" => variance && !input && !output,
+                    "out" => variance && !output,
+                    "const" => const_param,
+                    _ => break,
+                };
+                if !allowed && !invalid {
+                    self.issue("The modifier "," is not valid here:");
+                    invalid = true;
+                }
+                if modifier == "in" { input = true; }
+                if modifier == "out" { output = true; }
+                if self.depth == 0 && modifier == "const" { self.definite = true; }
+                self.advance();
+            }
+            if !binding_name(self.text(0)) { return self.expected("identifier"); }
+            self.advance();
+            if self.eat("extends") {
+                if self.depth == 0 { self.definite = true; }
+                self.ty()?;
+            }
+            if self.eat("=") {
+                if self.depth == 0 { self.definite = true; }
+                self.ty()?;
+            }
             if self.angle(false) { break; }
-            self.need(",")?;
-            if self.angle(false) { break; }
+            if !self.eat(",") { return self.expected(">"); }
+            // async<A, B>(x) can still be a call. A trailing comma alone
+            // disambiguates a type parameter list from type arguments.
+            if self.angle(false) {
+                if self.depth == 0 { self.definite = true; }
+                break;
+            }
         }
+        if self.log.failed { return self.fail(); }
         Ok(())
     }
 
-    pub fn arguments(&mut self, expression: bool) -> Check {
-        if !self.angle(true) { return Err("Expected type arguments"); }
+    pub fn arguments(&mut self, _expression: bool) -> Check {
+        if !self.angle(true) { return self.expected("<"); }
         loop {
             self.ty()?;
             if self.angle(false) { break; }
-            self.need(",")?;
-            if !expression && self.angle(false) { break; }
+            if !self.eat(",") { return self.expected(">"); }
         }
         Ok(())
     }
@@ -153,21 +251,61 @@ impl<'a> Reader<'a> {
     pub fn can_follow_arguments(&self) -> bool {
         if self.offset != 0 { return false; }
         let next = self.text(0);
-        if matches!(next,"+" | "-" | "<" | "<<" | ">" | ">>" | ">>>" | ">=" | ">>=" | ">>>=") { return false; }
+        if matches!(next,"+" | "-" | "<" | ">" | ">>" | ">>>" | ">=" | ">>=" | ">>>=") { return false; }
         self.newline() || next.starts_with("\x60") ||
             matches!(next, "" | "(" | ")" | "." | "?." | "," | ";" | ":" | "?" | "]" | "}" |
                 "as" | "satisfies" | "in" | "instanceof" | "of" | "implements" |
-                "=" | "==" | "===" | "!=" | "!==" | "<=" | "&&" | "||" | "??" | "&" | "|" |
+                "=" | "==" | "===" | "!=" | "!==" | "<=" | "<<" | "&&" | "||" | "??" | "&" | "|" |
                 "^" | "*" | "/" | "%" | "**" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" |
                 "&&=" | "||=" | "??=" | "&=" | "|=" | "^=" | "<<=")
+    }
+
+    // A destructured function parameter is a binding pattern. Its keys can
+    // be keywords, but a shorthand property must itself be a binding name.
+    fn binding(&mut self) -> Check {
+        self.enter()?;
+        if self.eat("[") {
+            while !self.eat("]") {
+                if self.eat(",") { continue; }
+                self.eat("...");
+                self.binding()?;
+                if !self.eat(",") { self.need("]")?; break; }
+            }
+        } else if self.eat("{") {
+            while !self.eat("}") {
+                if self.eat("...") {
+                    if !binding_name(self.text(0)) { return self.unexpected(); }
+                    self.advance();
+                } else {
+                    let key = self.text(0);
+                    if !name(key) && !quoted(key) && !numeric(key) { return self.unexpected(); }
+                    self.advance();
+                    if self.eat(":") { self.binding()?; }
+                    else if !binding_name(key) { return self.expected(":"); }
+                }
+                if !self.eat(",") { self.need("}")?; break; }
+            }
+        } else if self.text(0) == "this" || binding_name(self.text(0)) { self.advance(); }
+        else { return self.unexpected(); }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    // An arrow following a parenthesized return type can belong to the
+    // outer expression. Probe only the first binding, so nested function
+    // types are never recursively parsed twice.
+    fn signature_head(&self) -> bool {
+        let mut probe = Self::new(self.source,self.tokens,self.pos+1);
+        if probe.eat(")") { return true; }
+        probe.eat("...");
+        probe.binding().is_ok() && matches!(probe.text(0), ")" | "," | "?" | ":")
     }
 
     pub fn signature(&mut self) -> Check {
         self.need("(")?;
         while !self.eat(")") {
             self.eat("...");
-            if matches!(self.text(0),"{" | "[") { self.group()?; }
-            else { self.identifier()?; }
+            self.binding()?;
             self.eat("?");
             if self.eat(":") { self.ty()?; }
             if !self.eat(",") { self.need(")")?; break; }
@@ -185,22 +323,29 @@ impl<'a> Reader<'a> {
             if self.text(0) == "[" {
                 if name(self.text(1)) && matches!(self.text(2),"in" | ":") {
                     self.advance();
-                    self.identifier()?;
-                    let mapped = self.eat("in");
-                    if !mapped { self.need(":")?; }
-                    self.ty()?;
-                    if mapped && self.eat("as") { self.ty()?; }
+                    if reserved(self.text(0)) || matches!(self.text(0),"new" | "typeof" | "import" | "function") {
+                        self.ty()?;
+                    } else {
+                        self.identifier()?;
+                        let mapped = self.eat("in");
+                        if !mapped { self.need(":")?; }
+                        self.ty()?;
+                        if mapped && self.eat("as") { self.ty()?; }
+                    }
                     self.need("]")?;
                     if matches!(self.text(0), "+" | "-") { self.advance(); }
                 } else { self.group()?; }
             } else if quoted(self.text(0)) || numeric(self.text(0)) { self.advance(); }
-            else if !matches!(self.text(0), "(" | "<") { self.identifier()?; }
+            else if !matches!(self.text(0), "(" | "<") {
+                if !name(self.text(0)) { return self.unexpected(); }
+                self.advance();
+            }
             self.eat("?");
             if self.text(0) == "<" { self.parameters()?; }
             if self.text(0) == "(" { self.signature()?; }
             if self.eat(":") { self.ty()?; }
             if !self.eat(";") && !self.eat(",") && self.text(0) != "}" && !self.newline() {
-                return Err("Expected a type member separator");
+                return self.unexpected();
             }
         }
         Ok(())
@@ -211,6 +356,7 @@ impl<'a> Reader<'a> {
             self.eat("...");
             if name(self.text(0)) && (self.text(1) == ":" ||
                 (self.text(1) == "?" && self.text(2) == ":")) {
+                if reserved(self.text(0)) || (self.text(0) == "const" && self.text(1) == ":") { return self.unexpected(); }
                 self.advance();
                 self.eat("?");
                 self.need(":")?;
@@ -236,13 +382,11 @@ impl<'a> Reader<'a> {
     }
 
     fn primary(&mut self, conditional: bool) -> Check {
-        while matches!(self.text(0),"keyof" | "readonly" | "asserts") &&
-            (name(self.text(1)) || matches!(self.text(1), "(" | "[" | "{" | "<")) {
-            self.advance();
-        }
+        if self.text(0) == "asserts" && (binding_name(self.text(1)) || self.text(1) == "this") &&
+            !self.tokens[self.pos+1].newline { self.advance(); }
+        while matches!(self.text(0),"keyof" | "readonly") { self.advance(); }
         if self.text(0) == "abstract" && self.text(1) == "new" { self.advance(); }
-        let constructor = self.text(0) == "new" && matches!(self.text(1), "(" | "<");
-        if constructor { self.advance(); }
+        let constructor = self.eat("new");
         if constructor || self.text(0) == "<" {
             if self.text(0) == "<" { self.parameters()?; }
             self.signature()?;
@@ -252,11 +396,9 @@ impl<'a> Reader<'a> {
             // Distinguish (A | B) from (x: A) => B without changing tokens.
             let start = self.pos;
             self.group()?;
-            let first = self.tokens[start+1];
-            let initial = &self.source[first.start..first.end];
-            let function = self.text(0) == "=>" && (name(initial) || matches!(initial,"{" | "[" | ")" | "..."));
+            let arrow = self.text(0) == "=>";
             self.pos = start;
-            if function {
+            if arrow && self.signature_head() {
                 self.signature()?;
                 self.need("=>")?;
                 self.read(conditional)?;
@@ -272,8 +414,7 @@ impl<'a> Reader<'a> {
             if !numeric(self.text(0)) { return Err("Expected numeric literal type"); }
             self.advance();
         } else if numeric(self.text(0)) || quoted(self.text(0)) { self.advance(); }
-        else if self.text(0) == "infer" && name(self.text(1)) {
-            self.advance();
+        else if self.eat("infer") {
             self.identifier()?;
             if self.eat("extends") {
                 self.read(false)?;
@@ -286,14 +427,15 @@ impl<'a> Reader<'a> {
         } else {
             let query = self.eat("typeof");
             let base = self.text(0);
-            if base == "import" && self.text(1) == "(" {
+            if base == "import" {
                 self.advance();
                 self.need("(")?;
-                if !quoted(self.text(0)) { return Err("Expected string in import type"); }
+                if !quoted(self.text(0)) { return self.expected("string"); }
                 self.advance();
                 if self.eat(",") && self.text(0) == "{" { self.group()?; self.eat(","); }
                 self.need(")")?;
             } else {
+                if !query && (!name(base) || reserved(base) || base == "function") { return self.unexpected(); }
                 self.identifier()?;
                 if !query && base == "unique" { self.eat("symbol"); }
             }
@@ -307,7 +449,8 @@ impl<'a> Reader<'a> {
             loop {
                 if generic && !self.newline() && matches!(self.text(0),"<" | "<<") { self.arguments(false)?; }
                 if !self.eat(".") { break; }
-                self.identifier()?;
+                if query && self.text(0).starts_with('#') { self.advance(); }
+                else { self.identifier()?; }
                 generic = true;
             }
             if !self.newline() && self.eat("is") { self.ty()?; }

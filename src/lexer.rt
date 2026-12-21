@@ -31,6 +31,7 @@ pub struct Token {
     pub function_close: bool,
     pub expr_stmt: bool,
     pub atom: bool,
+    pub key: bool,
     pub paren_end: usize,
     pub module_marker: bool,
     pub directive: bool,
@@ -64,6 +65,7 @@ pub fn token(start: usize, end: usize, newline: bool) -> Token {
             function_close: false,
             expr_stmt: false,
             atom: false,
+            key: false,
             paren_end: 0,
             module_marker: false,
             directive: false,
@@ -287,6 +289,7 @@ pub fn first(source: &str) -> Result<String, &'static str> {
     if b[0].is_ascii_digit() || (b[0] == b'.' && at(b,1).is_ascii_digit()) {
         return Ok(crate::number::describe(raw));
     }
+    if matches!(b[0],34 | 39) { return crate::js_string::describe(raw); }
     if raw.starts_with("#!") {
         let mut out = String::from("hashbang\n");
         out.push_str(raw);
@@ -419,7 +422,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             if continuation { templates.pop(); }
             i += 1;
             loop {
-                if i >= bytes.len() { return Err("Unterminated string"); }
+                if i >= bytes.len() { return Err("Unterminated string literal"); }
                 if bytes[i] == quote {
                     i += 1;
                     break;
@@ -432,9 +435,12 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
                     i += 2;
                     break;
                 } else if quote != 96 && line(bytes[i]) {
-                    return Err("Unexpected newline in string");
+                    return Err("Unterminated string literal");
                 }
                 i += 1;
+            }
+            if quote != 96 && source[start..i].contains('\\') {
+                crate::js_string::validate(&source[start..i])?;
             }
         } else if c.is_ascii_digit() || (c == b'.' && next.is_ascii_digit()) {
             i = number(source, i)?;

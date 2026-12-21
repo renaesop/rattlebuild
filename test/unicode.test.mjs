@@ -71,7 +71,7 @@ test('identifier Unicode escapes are decoded once and retain binding identity', 
     await assert.rejects(transform(src),SyntaxError)
   }
   const data=await transform(String.raw`const a='\u0061'; /* \u */ const r=/\u0061/;`)
-  assert.equal(data.code,String.raw`const a = '\u0061';
+  assert.equal(data.code,String.raw`const a = "a";
 const r = /\u0061/;
 `)
 })

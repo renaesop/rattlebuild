@@ -55,11 +55,11 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 </header>
 <div class="intro">
   <div><h1>Try the compiler.</h1><p>Edit JS, TS, TSX or CSS and see the output as you type.</p></div>
-  <div class="stamp">WASM + JS · GZIP<b>181 KB</b>v0.3.0-dev.3</div>
+  <div class="stamp">WASM + JS · GZIP<b>195 KB</b>v0.3.0-dev.4</div>
 </div>
 <div class="row">
   <label>Example
-    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option></select>
+    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option></select>
   </label>
   <label id="jsx-mode" hidden>JSX
     <select id="jsx"><option value="transform">Classic</option><option value="automatic">Automatic</option><option value="preserve">Preserve</option></select>
@@ -94,9 +94,10 @@ const samples = [
   ['main.js', 'const prices = [8, 13, 21];\n\n// Convert dollars to cents\nexport const cents = prices.map(\n  price => price * 100\n);'],
   ['main.ts', 'import { twice } from "./math.ts";\n\nexport const answer: number = twice(21);'],
   ['main.tsx', 'interface Props { name: string }\n\nexport default function Hello({name}: Props) {\n  return <h1 className="title">Hello, {name}!</h1>\n}'],
-  ['main.css', '.card {\n  padding: 1rem 2rem 1rem 2rem;\n  width: calc(100% - 2rem);\n  color: #ff0000;\n}'],
+  ['main.css', '.card {\n  padding: 1rem 2rem 1rem 2rem;\n  width: calc(100% - 2rem);\n  gap: calc(4px + 8px);\n  color: #ff0000;\n}'],
   ['main.json', '{\n  "greeting": "Hello, world!",\n  "count": 42\n}'],
   ['main.js', 'if (ready) {\n  send(6 * 7);\n} else {\n  retry(false);\n}'],
+  ['main.ts', 'interface FileHandle {\n  read(): string;\n  [Symbol.dispose](): void;\n}\n\nexport function readText(open: () => FileHandle) {\n  using file = open();\n  return file.read();\n}'],
 ]
 const source = el('source'), output = el('output'), menu = el('example')
 const bytes = s => new TextEncoder().encode(s).length + ' bytes'

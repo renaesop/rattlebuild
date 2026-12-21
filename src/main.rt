@@ -17,6 +17,8 @@ mod shake;
 mod data;
 mod css;
 mod css_min;
+mod css_calc;
+mod js_string;
 mod flow;
 mod syntax;
 mod css_text;
@@ -25,7 +27,7 @@ mod map;
 
 // A one-byte header selects TS, compaction, bundling, JSX, pruning,
 // data loaders, source maps and original whitespace, respectively.
-fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool) -> Result<String, &'static str> {
+fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
     if flags == 58 { return lexer::first(source); }
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
@@ -118,7 +120,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool) -> Res
         }
     }
     let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, bundle, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool)?;
-    let code = print::emit(source, &tokens, flags, &default_name, &pool, original, jsx.ascii);
+    let code = print::emit(source, &tokens, flags, &default_name, &pool, original, jsx.ascii || ascii, print_syntax);
     if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
     if !bundle { return Ok(code); }
     // A blank line ends the record stream, including an empty one.
@@ -151,11 +153,14 @@ fn main() -> u8 {
     if bytes.is_empty() { return 2; }
     // Prefix 59 selects parser syntax transforms, 60 also minifies the
     // printer. The flags byte is binary and must be skipped before UTF-8.
-    let extended = matches!(bytes[0],59 | 60);
+    // 61..63 request ASCII output in the ordinary, parser-only and
+    // full syntax modes. JSX and CSS have separate loader headers.
+    let extended = matches!(bytes[0],59 | 60 | 61 | 62 | 63);
     let n = if extended { 2 } else { 1 };
     if bytes.len() < n { return 2; }
     let Ok(input) = std::str::from_utf8(&bytes[n..]) else { return 2; };
-    match run(bytes[n-1], input, extended, bytes[0] == 60) {
+    let ascii = extended && bytes[0] >= 61;
+    match run(bytes[n-1],input,extended && bytes[0] != 61,matches!(bytes[0],60 | 63),ascii) {
         Ok(code) => if write_all(1, code.as_bytes()) { 0 } else { 2 },
         Err(error) => {
             write_all(2, error.as_bytes());

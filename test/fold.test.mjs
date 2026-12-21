@@ -61,7 +61,7 @@ test('prints template line endings and preserves tagged raw separators', async()
   const {code}=await transform('const x=`a\r\nb\\n${1}c\r\u2028`; const y=tag`d\r\ne\\n\u2029`;')
   assert.equal(code,'const x = `a\nb\n${1}c\n\\u2028`;\nconst y = tag`d\ne\\n\u2029`;\n')
   assert.equal((await transform('function f(){return\u2028x}')).code, 'function f() {\n  return;\n  x;\n}\n')
-  await assert.rejects(transform('const x=`a${1+}`'), /Expected expression/)
+  await assert.rejects(transform('const x=`a${1+}`'), {name:'SyntaxError',message:'Unexpected "}"'})
 })
 
 test('formats single arrow parameters and separates async from its parameter list', async()=>{

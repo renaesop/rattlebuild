@@ -96,28 +96,28 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,8889)
-  assert.equal(UnmappedCalls.length,2168)
+  assert.equal(Checks.length,9024)
+  assert.equal(UnmappedCalls.length,2033)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
-  for (const {ID,Helper,Input,Expected,Log,JSX} of Checks) {
+  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate} of Checks) {
     const first = ID.startsWith('internal/js_lexer/')
-    const diagnostic = Helper === 'expectLexerError' || Helper.startsWith('expectParseError')
+    const diagnostic = Helper === 'expectLexerError' || Helper === 'expectLexerErrorString' || Helper.startsWith('expectParseError')
     const jsx = Helper.startsWith('expectPrintedJSX')
     const effects = Helper === 'expectPrintedJSXSideEffects'
     const preserve = jsx && !JSX && !effects && !ID.endsWith(':transform')
     const loader = Helper.endsWith('TS') ? 'ts' : Helper.endsWith('TSX') ? 'tsx' : JSX || jsx || Helper.endsWith('JSX') ? 'jsx'
       : ID.startsWith('internal/css_') ? 'css' : 'js'
     const mangle = Helper.includes('Mangle')
-    const minify = Helper.endsWith('Minify')
+    const minify = Helper.endsWith('Minify') || Helper.endsWith('MinifyASCII')
     const cssQuote = Helper === 'expectPrintedString'
     const ascii = Helper.endsWith('ASCII')
     const parser = ID.startsWith('internal/css_parser/')
     const group = mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
-      : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? 'css-ascii' : parser ? 'css-parser'
+      : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? loader + '-ascii' : parser ? 'css-parser'
       : loader + (minify ? '-compact' : '-print')
     try {
-      const options = ascii ? {loader,charset:'ascii'} : {loader,minifyWhitespace:minify}
+      const options = ascii ? {loader,charset:'ascii',minifyWhitespace:minify} : {loader,minifyWhitespace:minify}
       if (mangle) options.minifySyntax = true
       if (JSX) Object.assign(options,{jsx:'automatic',jsxDev:JSX.Development,jsxSideEffects:JSX.SideEffects,
         jsxImportSource:JSX.ImportSource || undefined,jsxRuntimeImports:!JSX.OmitJSXRuntimeForTests})
@@ -146,8 +146,9 @@ async function runGo() {
       }).join('')
       if (first && !diagnostic) {
         const numeric = Helper === 'expectNumber'
-        const kind = {expectIdentifier:'identifier',expectHashbang:'hashbang',expectBigInteger:'bigint'}[Helper]
+        const kind = {expectString:'string',expectIdentifier:'identifier',expectHashbang:'hashbang',expectBigInteger:'bigint'}[Helper]
         const matches = numeric ? result.kind === 'number' && Object.is(result.value,Number(Expected))
+          : Surrogate !== undefined ? result.kind === 'string' && result.value.length === 1 && result.value.charCodeAt(0) === Surrogate
           : result.kind === kind && result.value === Expected
         record(group,ID,matches && !log ? undefined : 'First token or diagnostic differs')
       } else if (diagnostic) record(group,ID,log === Expected ? undefined : 'Diagnostic log differs')

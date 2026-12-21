@@ -221,6 +221,9 @@ fn url_value(raw: &str) -> String {
 
 fn combinator(s: &str) -> bool { matches!(s, ">" | "+" | "~") }
 fn comparison(s: &str) -> bool { matches!(s, "<" | ">" | "=" | "<=" | ">=") }
+fn custom_property(s: &str) -> bool {
+    s.starts_with("--") || (s.contains('\\') && decode(s).starts_with("--"))
+}
 
 pub fn plain_ident(s: &str) -> bool {
     !s.is_empty() && !s.as_bytes()[0].is_ascii_digit() && s != "-" &&
@@ -461,6 +464,17 @@ impl Printer {
                 i = t.pair + 1;
                 continue;
             }
+            if self.syntax && !exact && !in_selector && s.eq_ignore_ascii_case("calc") &&
+                ((nesting == 0 && !rule.is_empty() && !rule.starts_with('@')) ||
+                 (rule == "@media" && nesting == 1 && opaque == 0)) {
+                if let Some((next,value)) = crate::css_calc::reduce(tokens,begin,i,end,rule,self.compact) {
+                    self.out.push_str(&value);
+                    prev = tokens[next-1].raw;
+                    i = next;
+                    hex = false;
+                    continue;
+                }
+            }
             if self.syntax && !exact && !in_selector && nesting == 0 && !rule.starts_with('@') {
                 if let Some((next,value)) = crate::css_min::item(tokens,begin,i,end,rule,self.compact) {
                     self.out.push_str(&value);
@@ -485,7 +499,7 @@ impl Printer {
             if matches!(s, "(" | "[" | "{") {
                 nesting += 1;
                 if !exact && rule == "@supports" && s == "(" && i + 2 < end &&
-                    tokens[i+1].raw.starts_with("--") && tokens[i+2].raw == ":" {
+                    custom_property(tokens[i+1].raw) && tokens[i+2].raw == ":" {
                     exact = true;
                     exact_end = t.pair;
                 }
@@ -501,7 +515,7 @@ impl Printer {
     }
 
     fn declaration(&mut self, tokens: &[Token], begin: usize, end: usize, depth: usize) {
-        let custom = tokens[begin].raw.starts_with("--");
+        let custom = custom_property(tokens[begin].raw);
         if !ident_token(tokens[begin].raw) || begin + 1 >= end || tokens[begin+1].raw != ":" {
             if !ident_token(tokens[begin].raw) { self.log.found(tokens[begin], "Expected identifier but found "); }
             else { self.log.warn(tokens[begin+1], "Expected \":\""); }
@@ -562,7 +576,7 @@ impl Printer {
             if first == ";" && !list { begin += 1; continue; }
             let before = self.log.count;
             let at_rule = first.starts_with('@') && first.len() > 1;
-            let custom = first.starts_with("--") && begin + 1 < end && tokens[begin+1].raw == ":";
+            let custom = begin + 1 < end && tokens[begin+1].raw == ":" && custom_property(first);
             let mut i = begin;
             while i < end {
                 let s = tokens[i].raw;

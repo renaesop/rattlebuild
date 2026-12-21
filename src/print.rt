@@ -1,4 +1,5 @@
 use crate::lexer::{word, Token};
+use crate::js_string;
 
 // At a token boundary a non-ASCII leading or trailing byte can be part
 // of an identifier. Literal delimiters and all operators are ASCII.
@@ -12,7 +13,7 @@ fn space(left: &str, right: &str) -> bool {
         (x == b'/' && left.len() > 1 && word_byte(y)) ||
         (x == y && (x == b'+' || x == b'-')) ||
         (x == b'/' && (y == b'/' || y == b'*')) ||
-        (x == b'<' && y == b'!') || (x == b'-' && y == b'>') ||
+        (x == b'<' && (y == b'!' || js_string::slash_script(right.as_bytes()))) || (x == b'-' && y == b'>') ||
         (x == b'?' && y == b'.') ||
         (left.as_bytes()[0].is_ascii_digit() && y == b'.' && left.as_bytes().iter().all(|c| c.is_ascii_digit())) ||
         (x == b'.' && word_byte(y) && left.as_bytes()[0].is_ascii_digit())
@@ -37,27 +38,87 @@ fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
 }
 
 fn ascii_text(raw: &str, out: &mut String) {
-    let hex = b"0123456789ABCDEF";
     let string = matches!(raw.as_bytes()[0],34 | 39);
     let mut slash = false;
     for c in raw.chars() {
         if c.is_ascii() { out.push(c); slash = c == '\\' && !slash; continue; }
         if slash { out.pop(); slash = false; }
         let n = c as u32;
-        let short = string && n < 256;
-        let large = n > 65535;
-        out.push_str(if short { "\\x" } else if large { "\\u{" } else { "\\u" });
-        let mut shift = if short { 4 } else if !large { 12 } else if n >= 1048576 { 20 } else { 16 };
-        loop {
-            out.push(hex[((n >> shift) & 15) as usize] as char);
-            if shift == 0 { break; }
-            shift -= 4;
-        }
-        if large { out.push('}'); }
+        js_string::escape(out,n,string && n < 256);
     }
 }
 
-pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool) -> String {
+// Read trivia only where a statement list can contain a legal comment.
+// The lexer has already excluded slash sequences inside strings, regular
+// expressions, JSX text and template fragments from these gaps.
+fn comments(gap: &str, indent: usize, compact: bool, out: &mut String) {
+    let b = gap.as_bytes();
+    let mut i = 0;
+    let mut padding = 0;
+    while i < b.len() {
+        if matches!(b[i],10 | 13) { padding = 0; i += 1; continue; }
+        if crate::lexer::separator(b,i) { padding = 0; i += 3; continue; }
+        if b[i].is_ascii_whitespace() || b[i] == 11 { padding += 1; i += 1; continue; }
+        if b[i] >= 128 {
+            let n = crate::unicode::space(gap,i);
+            if n == 0 { break; }
+            padding += 1;
+            i += n;
+            continue;
+        }
+        // A rewrite may have moved a token. Never search past non-trivia.
+        if b[i] != 47 || i+1 == b.len() || !matches!(b[i+1],42 | 47) { break; }
+        let start = i;
+        let line = b[i+1] == 47;
+        i += 2;
+        if line {
+            while i < b.len() && !matches!(b[i],10 | 13) && !crate::lexer::separator(b,i) { i += 1; }
+        } else {
+            while i+1 < b.len() && !(b[i] == 42 && b[i+1] == 47) { i += 1; }
+            if i+1 >= b.len() { break; }
+            i += 2;
+        }
+        let comment = &gap[start..i];
+        if comment.as_bytes().get(2) == Some(&33) || comment.contains("@license") || comment.contains("@preserve") {
+            if !compact && !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+            if compact && out.ends_with('/') { out.push(' '); }
+            if !compact { for _ in 0..indent { out.push_str("  "); } }
+            let normalized = comment.replace("\r\n","\n").replace("\r","\n").replace("\u{2028}","\n").replace("\u{2029}","\n");
+            for (row,part) in normalized.split('\n').enumerate() {
+                let mut trim = 0;
+                if row > 0 {
+                    out.push('\n');
+                    if !compact { for _ in 0..indent { out.push_str("  "); } }
+                    while trim < padding && trim < part.len() && matches!(part.as_bytes()[trim],9 | 32) { trim += 1; }
+                }
+                js_string::protect(&part[trim..],out);
+            }
+            // Even a generated terminator on a hidden token must be
+            // outside a single-line comment.
+            if line { out.push('\n'); }
+        }
+        padding = 0;
+    }
+}
+
+fn spelling<'a>(src: &'a str, token: &Token, pool: &'a [String]) -> &'a str {
+    if token.replacement > 0 { pool[token.replacement-1].as_str() } else { &src[token.start..token.end] }
+}
+
+// Property names in the common ES5/ESNext identifier set cannot contain
+// astral characters. Private names have no bracket notation.
+fn astral_key(name: &str) -> bool {
+    !name.starts_with('#') && name.as_bytes().iter().any(|b| *b >= 240) &&
+        crate::unicode::name_end(name,0) == name.len()
+}
+
+fn property(out: &mut String, name: &str, ascii: bool) {
+    out.push('"');
+    if ascii { ascii_text(name,out); } else { out.push_str(name); }
+    out.push('"');
+}
+
+pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool, syntax: bool) -> String {
     let compact = flags & 2 != 0;
     let preserve = flags & 128 != 0 && !compact;
     let pretty = !compact && !preserve;
@@ -66,17 +127,46 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
     let mut out = String::new();
     let hash = crate::lexer::hashbang(src);
     if hash > 0 && !preserve && flags & 4 == 0 {
-        out.push_str(&src[..hash]);
+        js_string::protect(&src[..hash],&mut out);
         out.push('\n');
     }
+    let mut templates: Vec<bool> = Vec::new();
+    let mut bodies: Vec<usize> = Vec::new();
     let mut previous = "";
     let mut last_number = String::new();
     let mut unary = false;
     let mut newline = false;
     let mut indent = 0usize;
     let mut end = 0;
-    for t in tokens {
-        let raw = if t.replacement > 0 { pool[t.replacement-1].as_str() } else { &src[t.start..t.end] };
+    let mut member = false;
+    let mut gap_start = hash;
+    let mut deferred = "";
+    let mut until = 0;
+    for (index,t) in tokens.iter().enumerate() {
+        while bodies.last() == Some(&index) {
+            bodies.pop();
+            if indent > 0 { indent -= 1; }
+        }
+        let raw = spelling(src,t,pool);
+        if !preserve {
+            let before = out.len();
+            if index == until && !deferred.is_empty() {
+                comments(deferred,0,compact,&mut out);
+                deferred = "";
+            }
+            if t.start > gap_start && (t.in_list || (t.block && raw == "}") || t.start == src.len()) {
+                let gap = &src[gap_start..t.start];
+                if gap.contains('/') {
+                    // Program directives precede any leading legal comments.
+                    if index == 0 && t.expr_stmt && matches!(raw,"\"use strict\"" | "'use strict'") {
+                        deferred = gap;
+                        until = t.statement_end;
+                    } else { comments(gap,indent,compact,&mut out); }
+                }
+            }
+            if out.len() != before { newline = true; }
+            if t.end > gap_start { gap_start = t.end; }
+        }
         let mut number = None;
         if !t.hidden && !preserve && !raw.is_empty() && (raw.as_bytes()[0].is_ascii_digit() ||
             (raw.starts_with('.') && raw.len() > 1 && raw.as_bytes()[1].is_ascii_digit())) {
@@ -84,13 +174,30 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
         }
         let text = number.as_deref().unwrap_or(raw);
         if t.init {
-            if pretty && !out.is_empty() { out.push('\n'); }
+            if pretty && !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
             out.push_str("const ");
             out.push_str(default_name);
             out.push_str(if pretty { " = " } else { "=" });
             previous = "";
             newline = false;
         } else if !t.hidden && !text.is_empty() {
+            if !preserve && !t.jsx && matches!(text,"." | "?.") && index+1 < tokens.len() &&
+                !tokens[index+1].hidden && astral_key(spelling(src,&tokens[index+1],pool)) {
+                member = true;
+                if text == "." {
+                    previous = raw;
+                    end = t.end;
+                    continue;
+                }
+            }
+            // A line terminator after a control head survives removal
+            // of a line comment even when the body has no braces.
+            if pretty && t.newline && !t.in_list && !t.block && t.statement_end > index &&
+                matches!(previous,")" | "else" | "do") {
+                bodies.push(t.statement_end);
+                indent += 1;
+                newline = true;
+            }
             if (t.block && text == "}") || (t.multiline && matches!(text,")" | "}" | "]")) {
                 if indent > 0 { indent -= 1; }
                 newline = true;
@@ -98,7 +205,7 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
             if preserve {
                 out.push_str(&src[end..t.start]);
             } else if pretty && newline {
-                out.push('\n');
+                if !out.ends_with('\n') { out.push('\n'); }
                 for _ in 0..indent { out.push_str("  "); }
             } else if !previous.is_empty() && !t.tight && (if compact { space(previous, text) } else { t.pad || pretty_space(previous, text, unary) }) {
                 out.push(' ');
@@ -109,12 +216,33 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
                 map.mark(original, t.original, &out);
             }
             if pretty && t.single_param { out.push('('); }
-            if ascii && !t.jsx && !text.is_ascii() && !matches!(first,47 | 96 | 125) {
+            if member && text != "?." {
+                out.push('[');
+                property(&mut out,text,ascii);
+                out.push(']');
+                member = false;
+            } else if !preserve && !t.jsx && t.key && astral_key(text) {
+                property(&mut out,text,ascii);
+                let mut j = index+1;
+                while j < tokens.len() && tokens[j].hidden { j += 1; }
+                if j < tokens.len() && matches!(spelling(src,&tokens[j],pool), "," | "}" | "=") {
+                    out.push_str(if compact { ":" } else { ": " });
+                    if ascii { ascii_text(text,&mut out); } else { out.push_str(text); }
+                }
+            } else if !preserve && !t.jsx && (first == 96 || (first == 125 && text.len() > 1)) {
+                // The tag observes each fragment through strings.raw. Save
+                // that decision across substitutions and nested templates.
+                let tagged = if first == 96 { t.tight } else { templates.pop().unwrap_or(true) };
+                if text.ends_with("\x24{") { templates.push(tagged); }
+                if tagged { out.push_str(text); }
+                else { js_string::literal(text,false,syntax,ascii,&mut out); }
+            } else if !preserve && !t.jsx && matches!(first,34 | 39) {
+                // Imports, export names, directives and noncomputed object
+                // keys permit StringLiteral, but not TemplateLiteral.
+                let allow_template = t.atom && !t.expr_stmt && !t.directive;
+                js_string::literal(text,allow_template,syntax,ascii,&mut out);
+            } else if ascii && !t.jsx && !text.is_ascii() && !matches!(first,47 | 96 | 125) {
                 ascii_text(text,&mut out);
-            } else if !preserve && first == 39 && !text.contains('"') && !text.contains('\\') {
-                out.push('"');
-                out.push_str(&text[1..text.len() - 1]);
-                out.push('"');
             } else { out.push_str(text); }
             if pretty && t.single_param { out.push(')'); }
             if number.is_some() {

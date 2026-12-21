@@ -5,7 +5,7 @@ use crate::lexer::at;
 
 // Move the decimal point as text. Avoid rounding magnitudes such as .0012s
 // through machine floating point. The input has already been validated.
-fn shifted(raw: &str, places: i32) -> String {
+pub fn shifted(raw: &str, places: i32) -> String {
     let mut digits = String::new();
     let mut point = places;
     let mut dot = false;
@@ -37,19 +37,19 @@ fn shifted(raw: &str, places: i32) -> String {
     out
 }
 
-struct Scalar {
-    number: String,
-    unit: String,
-    end: usize,
+pub struct Scalar {
+    pub number: String,
+    pub unit: String,
+    pub end: usize,
 }
 
 // The lexer retains '.' and '%' delimiters for selector parsing. Only
 // join adjacent tokens. A comment, even without spaces, stops a number.
-fn scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
+pub fn scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
     if start >= end { return None; }
     let mut i = start;
     let mut raw = String::new();
-    while i < end && !matches!(t[i].raw, "," | "/" | ")" | "(") {
+    while i < end && !matches!(t[i].raw, "," | "/" | "*" | ")" | "(") {
         if i > start && (t[i].offset != t[i-1].offset + t[i-1].raw.len() || string(t[i].raw)) { break; }
         if raw.len() + t[i].raw.len() > 64 { return None; }
         raw.push_str(t[i].raw);
@@ -69,7 +69,7 @@ fn scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
     Some(Scalar { number:shifted(&raw[..j],0), unit:String::from(unit), end:i })
 }
 
-fn length(unit: &str) -> bool {
+pub fn length(unit: &str) -> bool {
     matches!(unit, "px" | "pt" | "pc" | "in" | "mm" | "cm" | "q" | "em" | "rem" |
         "ch" | "ex" | "lh" | "rlh" | "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax")
 }

@@ -347,8 +347,9 @@ fn arguments(src: &str, start: usize) -> Position {
             depth -= 1;
             if depth == 0 {
                 let raw = &src[start..i];
-                let tokens = crate::lexer::scan(raw)?;
-                let mut r = crate::types::Reader::new(raw,&tokens,0);
+                let mut tokens = crate::lexer::scan(raw)?;
+                for t in &mut tokens { t.original += start; }
+                let mut r = crate::types::Reader::required(raw,&tokens,0);
                 r.arguments(false)?;
                 if r.text(0) != "" { return Err("Invalid JSX type arguments"); }
                 return Ok(i);

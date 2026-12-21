@@ -1,0 +1,205 @@
+// CSS Values 4, calc-syntax / calc-simplification / calc-serialize.
+// A term either has an exactly printable scalar or remains an expression.
+// Limit each attempt so long chains cannot cause quadratic string copying.
+use crate::css::{plain_ident, synthetic, Token};
+use crate::css_min::{length, scalar, shifted};
+
+struct Term {
+    text: String,
+    value: Option<f64>,
+    unit: String,
+    precedence: u8,
+}
+
+fn number(value: f64, unit: &str) -> Option<Term> {
+    // Like the CSS printer, accept at most five decimal places, with an
+    // exact round trip. Do not approximate repeating quotients such as 1/3.
+    if !value.is_finite() || value.abs() > 90071992547.0 { return None; }
+    let digits = (value.abs() * 100000.0 + 0.5) as i64;
+    if (digits as f64) / 100000.0 != value.abs() { return None; }
+    let mut text = String::new();
+    if value < 0.0 || (value == 0.0 && 1.0/value < 0.0) { text.push('-'); }
+    text.push_str(&shifted(&digits.to_string(),-5));
+    text.push_str(unit);
+    Some(Term { text, value:Some(value), unit:String::from(unit), precedence:3 })
+}
+
+fn arithmetic(left: Term, op: &str, right: Term, compact: bool) -> Option<Term> {
+    let sum = matches!(op, "+" | "-");
+    if let (Some(x),Some(y)) = (left.value,right.value) {
+        if sum && left.unit.eq_ignore_ascii_case(&right.unit) {
+            return number(if op == "+" { x+y } else { x-y },&left.unit);
+        }
+        if op == "*" {
+            if left.unit.is_empty() { return number(x*y,&right.unit); }
+            if right.unit.is_empty() { return number(x*y,&left.unit); }
+        }
+        if op == "/" && right.unit.is_empty() {
+            if y == 0.0 { return None; }
+            // A CSS quotient is a product with an Invert node. Leave the
+            // calculation alone if direct division rounds differently.
+            let result = x * (1.0/y);
+            if result != x/y { return None; }
+            return number(result,&left.unit);
+        }
+    }
+
+    let precedence = if sum { 1 } else { 2 };
+    let mut out = String::new();
+    if left.precedence < precedence {
+        out.push('(');
+        out.push_str(&left.text);
+        out.push(')');
+    } else { out.push_str(&left.text); }
+
+    let mut operator = op;
+    let mut rhs = right.text.as_str();
+    let mut replacement = String::new();
+    if let Some(y) = right.value {
+        if sum && y < 0.0 && y.is_finite() {
+            operator = if op == "+" { "-" } else { "+" };
+            rhs = &rhs[1..];
+        } else if !sum && y != 0.0 && y.is_finite() && right.unit.is_empty() {
+            // Only exchange multiply and divide when the inverse is
+            // exact in binary and shorter (for example, * .25 -> / 4).
+            let inverse = 1.0/y;
+            let n = inverse as i32;
+            if n > 0 && n as f64 == inverse && n & (n-1) == 0 {
+                replacement = n.to_string();
+                if replacement.len() < rhs.len() {
+                    operator = if op == "*" { "/" } else { "*" };
+                    rhs = &replacement;
+                }
+            }
+        }
+    }
+    if sum || !compact { out.push(' '); }
+    out.push_str(operator);
+    if sum || !compact { out.push(' '); }
+    // An inverted product or negated sum still needs its parentheses.
+    let wrap = right.precedence < precedence || (right.precedence == precedence && matches!(op,"-" | "/"));
+    if wrap { out.push('('); }
+    out.push_str(rhs);
+    if wrap { out.push(')'); }
+    Some(Term { text:out, value:None, unit:String::new(), precedence })
+}
+
+fn expression(t: &[Token], i: &mut usize, end: usize, min: u8, compact: bool) -> Option<Term> {
+    if *i >= end { return None; }
+    let token = t[*i];
+    let raw = token.raw;
+    let mut left = if raw == "(" || raw.eq_ignore_ascii_case("calc") {
+        if raw != "(" {
+            *i += 1;
+            if *i >= end || t[*i].raw != "(" || t[*i].offset != token.offset+raw.len() { return None; }
+        }
+        let close = t[*i].pair;
+        if close >= end || synthetic(t,close) { return None; }
+        *i += 1;
+        let inner = expression(t,i,close,1,compact)?;
+        if *i != close { return None; }
+        *i += 1;
+        inner
+    } else if plain_ident(raw) && raw.is_ascii() {
+        *i += 1;
+        // Only bare identifiers are atomic. Any other function (especially
+        // var() or env()) can substitute arbitrary tokens and stops folding.
+        if *i < end && t[*i].raw == "(" { return None; }
+        let value = if raw.eq_ignore_ascii_case("infinity") { Some(f64::INFINITY) }
+            else if raw.eq_ignore_ascii_case("-infinity") { Some(-f64::INFINITY) }
+            else { None };
+        Term { text:String::from(raw), value, unit:String::new(), precedence:3 }
+    } else {
+        let n = scalar(t,*i,end)?;
+        let unit = n.unit.to_ascii_lowercase();
+        if !length(&unit) && !matches!(unit.as_str(), "" | "%" | "s" | "ms" | "hz" | "khz" |
+            "deg" | "grad" | "rad" | "turn" | "x" | "dpi" | "dpcm" | "dppx") { return None; }
+        *i = n.end;
+        // The shared scalar printer normalizes -0 to 0. Preserve the sign
+        // in CSS math, where division can distinguish the two.
+        if n.number == "0" && raw.starts_with('-') { return None; }
+        let term = number(n.number.parse::<f64>().ok()?,&n.unit)?;
+        if &term.text[..term.text.len()-n.unit.len()] != n.number.as_str() { return None; }
+        term
+    };
+    let mut pending = Vec::new();
+    while *i < end {
+        let op = t[*i];
+        let precedence = match op.raw {
+            "+" | "-" => 1,
+            "*" | "/" => 2,
+            _ => return None,
+        };
+        if precedence < min { break; }
+        if precedence == 1 && (!op.space || !t[*i+1].space) { return None; }
+        *i += 1;
+        let right = expression(t,i,end,precedence+1,compact)?;
+        // In a flat sum, collect more of the leading dimension without
+        // touching the order or signs of the remaining terms. A function
+        // that could substitute operators already aborted the whole parse.
+        if precedence == 1 && left.value.is_some() &&
+            (right.value.is_none() || !left.unit.eq_ignore_ascii_case(&right.unit)) {
+            pending.push((op.raw,right));
+            continue;
+        }
+        left = arithmetic(left,op.raw,right,compact)?;
+    }
+    for (op,term) in pending { left = arithmetic(left,op,term,compact)?; }
+    Some(left)
+}
+
+// CSS Values 4 §10.12. Out-of-range calculations clamp at computed
+// value time. Replacing one with an invalid literal could expose an older
+// fallback declaration instead. Integer contexts also round calc() values.
+fn needs_calc(property: &str, value: f64, unit: &str) -> bool {
+    if !value.is_finite() { return true; }
+    if unit.is_empty() {
+        // A bare 0 is accepted in length positions where calc(0) is
+        // rejected as a number. Keep fallback declarations effective.
+        if value == 0.0 { return true; }
+        if matches!(property, "z-index" | "order" | "grid-column" | "grid-row" | "grid-area" |
+            "counter-set" | "counter-reset" | "counter-increment") || property.starts_with("grid-") {
+            return (value as i64) as f64 != value;
+        }
+        // SVG presentation properties accept a bare number as a user
+        // length, but a calculated number can have different typing.
+        if matches!(property, "column-count" | "columns" | "orphans" | "widows" | "font-weight" |
+            "line-clamp" | "-webkit-line-clamp" | "stroke-width" | "stroke-dasharray" | "stroke-dashoffset") {
+            return true;
+        }
+    }
+    if value >= 0.0 { return false; }
+    matches!(property,"width" | "height" | "font" | "font-size" | "line-height" | "flex" |
+        "flex-basis" | "flex-grow" | "flex-shrink" | "gap" | "row-gap" | "column-gap" |
+        "box-shadow" | "text-shadow" | "animation-duration" | "transition-duration" |
+        "animation-iteration-count" | "animation" | "transition" | "background-size" |
+        "outline" | "columns" | "stroke-dasharray" | "perspective" | "zoom" | "shape-margin" |
+        "font-size-adjust" | "text-size-adjust" | "-webkit-text-size-adjust") ||
+        property.starts_with("padding") || property.starts_with("scroll-padding") ||
+        property.starts_with("border") || property.starts_with("grid-") ||
+        property.ends_with("-width") || property.ends_with("-height") || property.ends_with("-size")
+}
+
+pub fn reduce(t: &[Token], begin: usize, start: usize, end: usize, property: &str, compact: bool) -> Option<(usize,String)> {
+    if start+1 >= end || t[start+1].raw != "(" || t[start+1].offset != t[start].offset+4 { return None; }
+    let close = t[start+1].pair;
+    if close >= end || synthetic(t,close) || close-start > 256 { return None; }
+    // A scalar can merge with a neighboring token where ")" could not.
+    if start > begin && !t[start].space && !matches!(t[start-1].raw, "," | "/" | ":" | "(" | "<" | "<=" | ">" | ">=" | "=") {
+        return None;
+    }
+    let next = close+1;
+    if next < end && !t[next].space && !matches!(t[next].raw, "," | "/" | ")" | "<" | "<=" | ">" | ">=" | "=") {
+        return None;
+    }
+    let mut i = start+2;
+    let result = expression(t,&mut i,close,1,compact)?;
+    if i != close { return None; }
+    if let Some(value) = result.value {
+        if !needs_calc(property,value,&result.unit) { return Some((next,result.text)); }
+    }
+    let mut out = String::from("calc(");
+    out.push_str(&result.text);
+    out.push(')');
+    Some((next,out))
+}

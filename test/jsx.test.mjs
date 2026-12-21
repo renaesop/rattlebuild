@@ -81,7 +81,7 @@ test('automatic runtime selects helpers, handles key and respects user bindings'
 test('JSX dev metadata uses original UTF-16 coordinates and correctly quoted filenames', () => {
   const code=transformSync('const v=\r\n  <x>🍕<y/></x>',{loader:'jsx',jsx:'automatic',jsxDev:true,sourcefile:'root/a"b.tsx'}).code
   assert.match(code,/import \{ jsxDEV \} from "react\/jsx-dev-runtime";/)
-  assert.ok(code.includes('fileName: "root/a\\"b.tsx",\n    lineNumber: 2,\n    columnNumber: 8'))
+  assert.ok(code.includes('fileName: \'root/a"b.tsx\',\n    lineNumber: 2,\n    columnNumber: 8'))
   assert.ok(code.includes('lineNumber: 2,\n  columnNumber: 3'))
 })
 

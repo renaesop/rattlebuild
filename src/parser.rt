@@ -68,6 +68,9 @@ fn token_text<'a>(src: &'a str, tokens: &[Token], at: usize) -> &'a str {
 fn check_strict(src: &str, tokens: &[Token]) -> Result<(), &'static str> {
     let b = src.as_bytes();
     for t in tokens {
+        if !t.jsx && t.end > t.start && matches!(b[t.start],34 | 39) && crate::js_string::legacy(&src[t.start..t.end]) {
+            return Err("Legacy octal escape sequences cannot be used in strict mode");
+        }
         if t.with_stmt { return Err("With statements cannot be used in strict mode"); }
         if t.end >= t.start+2 && b[t.start] == b'0' && b[t.start+1].is_ascii_digit() {
             return Err("Legacy octal literals cannot be used in strict mode");
@@ -84,6 +87,7 @@ struct Parser<'a> {
     pos: usize,
     target: Target,
     context: Context,
+    await_mode: u8, // 0 disallowed, 1 async function, 2 module
     ts: bool,
     depth: usize,
     bundle: bool,
@@ -99,7 +103,7 @@ pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
-    let mut p = Parser { src, fold, tokens, pos: 0, target: Target::Invalid, context: Context::Top, ts, depth: 0, bundle, module: false, plan: String::new(), imports: Vec::new(), module_bindings: Vec::new(), default_name };
+    let mut p = Parser { src, fold, tokens, pos: 0, target: Target::Invalid, context: Context::Top, await_mode: 2, ts, depth: 0, bundle, module: false, plan: String::new(), imports: Vec::new(), module_bindings: Vec::new(), default_name };
     let mut ranges = Vec::new();
     while p.text(0) != "" {
         let start = p.pos;
@@ -166,11 +170,11 @@ impl<'a> Parser<'a> {
     }
 
     fn need(&mut self, s: &str) -> Check {
-        if self.eat(s) { Ok(()) } else { Err("Unexpected token or missing delimiter") }
+        self.module_need(s)
     }
 
     fn name(&mut self) -> Check {
-        if !identifier(self.text(0)) { return Err("Expected an identifier"); }
+        if !identifier(self.text(0)) { return module_error("Expected identifier but found ",self.text(0),""); }
         self.pos += 1;
         Ok(())
     }
@@ -186,7 +190,7 @@ impl<'a> Parser<'a> {
     }
 
     fn reader(&self) -> crate::types::Reader<'_> {
-        crate::types::Reader::new(self.src, self.tokens, self.pos)
+        crate::types::Reader::required(self.src, self.tokens, self.pos)
     }
 
     // Only commit a successful parse. Split >>= and >=> at the end of an
@@ -211,10 +215,12 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn generics(&mut self) -> Check {
+    fn generics(&mut self) -> Check { self.type_parameters(false,true) }
+
+    fn type_parameters(&mut self, variance: bool, const_param: bool) -> Check {
         if self.ts && self.text(0) == "<" {
             let mut r = self.reader();
-            r.parameters()?;
+            r.parameters_for(variance,const_param)?;
             self.erase(r.end())?;
         }
         Ok(())
@@ -227,7 +233,7 @@ impl<'a> Parser<'a> {
     }
 
     fn instantiation(&mut self) -> bool {
-        let mut r = self.reader();
+        let mut r = crate::types::Reader::new(self.src,self.tokens,self.pos);
         if r.arguments(true).is_err() || !r.can_follow_arguments() { return false; }
         let end = r.end();
         self.erase(end).is_ok()
@@ -237,7 +243,7 @@ impl<'a> Parser<'a> {
         if !self.ts || self.text(ahead) != "<" { return false; }
         let mut r = crate::types::Reader::new(self.src,self.tokens,self.pos+ahead);
         if r.parameters().is_err() || r.text(0) != "(" { return false; }
-        self.arrow_at(r.end().pos - self.pos)
+        r.definite_arrow() || self.arrow_at(r.end().pos - self.pos)
     }
 
     fn ty(&mut self) -> Check {
@@ -253,6 +259,12 @@ impl<'a> Parser<'a> {
     }
 
     fn pattern(&mut self, module: bool) -> Check {
+        self.binding(module,false,&mut Vec::new())
+    }
+
+    // BoundNames includes names in nested patterns, but excludes keys,
+    // computed expressions and default initializers.
+    fn binding(&mut self, module: bool, arrow: bool, names: &mut Vec<&'a str>) -> Check {
         self.enter()?;
         let object = self.text(0) == "{";
         if object || self.text(0) == "[" {
@@ -261,27 +273,41 @@ impl<'a> Parser<'a> {
             while !self.eat(close) {
                 if !object && self.eat(",") { continue; }
                 let rest = self.eat("...");
+                if rest && object && !identifier(self.text(0)) { return Err("Invalid binding pattern"); }
                 if object && !rest && self.eat("[") {
                     self.expr(1)?;
                     self.need("]")?;
                     self.need(":")?;
-                    self.pattern(module)?;
+                    self.binding(module,arrow,names)?;
                 } else if object && !rest {
                     if literal(self.text(0)) && !self.text(0).starts_with("\x60") {
                         self.pos += 1;
                         self.need(":")?;
-                        self.pattern(module)?;
+                        self.binding(module,arrow,names)?;
                     } else {
                         let key = self.text(0);
                         self.name()?;
-                        if self.eat(":") { self.pattern(module)?; }
+                        if self.eat(":") { self.binding(module,arrow,names)?; }
+                        else if arrow { names.push(key); }
                         else if module { self.module_bindings.push(key); }
                     }
-                } else { self.pattern(module)?; }
+                } else { self.binding(module,arrow,names)?; }
+                if arrow && object && (self.text(0) == "(" ||
+                    matches!(self.text(1),"(" | "[") && identifier(self.text(0))) {
+                    return Err("Invalid binding pattern");
+                }
+                if rest && self.text(0) == "=" { return Err("A rest argument cannot have a default initializer"); }
+                if rest && self.text(0) == "," { return Err("Unexpected \",\" after rest pattern"); }
                 if self.eat("=") { self.expr(1)?; }
                 if !self.eat(",") { self.need(close)?; break; }
             }
         } else {
+            if arrow {
+                if !identifier(self.text(0)) || matches!(self.text(0),"true" | "false" | "null" | "this" | "super") {
+                    return Err("Invalid binding pattern");
+                }
+                names.push(self.text(0));
+            }
             if module { self.module_bindings.push(self.text(0)); }
             self.name()?;
         }
@@ -291,7 +317,7 @@ impl<'a> Parser<'a> {
 
     fn class_body(&mut self) -> Check {
         let class_start = self.pos;
-        self.generics()?;
+        self.type_parameters(true,true)?;
         let derived = self.eat("extends");
         if derived {
             self.expr(14)?;
@@ -327,14 +353,19 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let outer = self.context;
                 self.context = Context::Method;
+                let mode = self.await_mode;
+                self.await_mode = 0;
                 self.block()?;
+                self.await_mode = mode;
                 self.context = outer;
                 self.tokens[self.pos - 1].finish = true;
                 continue;
             }
+            let mut async_method = false;
             if matches!(self.text(0), "get" | "set" | "async") &&
                 (identifier(self.text(1)) || literal(self.text(1)) || matches!(self.text(1), "*" | "[")) &&
                 !(self.tokens[self.pos+1].newline && (self.text(1) == "*" || self.text(0) == "async")) {
+                async_method = self.text(0) == "async";
                 self.pos += 1;
             }
             if self.eat("*") { self.tokens[self.pos - 1].unary = true; }
@@ -357,10 +388,13 @@ impl<'a> Parser<'a> {
                     erased = true;
                 } else {
                     if erased { return Err("Unexpected method body in type-only member"); }
-                    if properties.is_empty() { self.function_body(params)?; }
+                    if properties.is_empty() { self.function_body(params,async_method)?; }
                     else {
                         let open = self.pos;
+                        let mode = self.await_mode;
+                        self.await_mode = 0;
                         self.property_body(properties, derived)?;
+                        self.await_mode = mode;
                         self.tokens[self.pos-1].function_close = true;
                         self.check_function(params,open)?;
                     }
@@ -395,7 +429,7 @@ impl<'a> Parser<'a> {
                 self.end()?;
                 self.tokens[self.pos-1].properties = id;
                 initialized = true;
-            } else { self.statement()?; }
+            } else { self.tokens[self.pos].in_list = true; self.statement()?; }
         }
         if !initialized { return Err("Parameter properties require a direct super() call"); }
         self.tokens[self.pos-1].block = true;
@@ -408,6 +442,7 @@ impl<'a> Parser<'a> {
         let tagged = self.tokens[head].tight;
         loop {
             let text = self.text(0);
+            if !tagged && text.contains('\\') { crate::js_string::validate(text)?; }
             self.fold.template_part(text, &mut self.tokens[self.pos], tagged);
             self.pos += 1;
             if text.ends_with("\x60") {
@@ -456,9 +491,10 @@ impl<'a> Parser<'a> {
             }
             let global = self.eat("global");
             if !global {
+                let class = self.text(0) == "class";
                 self.pos += 1;
                 if literal(self.text(0)) { self.pos += 1; } else { self.name()?; }
-                self.generics()?;
+                self.type_parameters(true,class)?;
                 if self.eat("extends") { self.ty()?; }
             }
             self.need("{")?;
@@ -488,7 +524,7 @@ impl<'a> Parser<'a> {
             self.tokens[self.pos - 1].semi = true;
             return Ok(());
         }
-        if !self.tokens[self.pos].newline { return Err("Expected a statement separator"); }
+        if !self.tokens[self.pos].newline { return self.module_need(";"); }
         // Keep automatic semicolon insertion when newlines disappear.
         self.tokens[self.pos - 1].semi = true;
         Ok(())
@@ -524,9 +560,12 @@ impl<'a> Parser<'a> {
         check_strict(self.src,&self.tokens[params..self.pos])
     }
 
-    fn function_body(&mut self, params: usize) -> Check {
+    fn function_body(&mut self, params: usize, asynchronous: bool) -> Check {
         let open = self.pos;
+        let outer = self.await_mode;
+        self.await_mode = if asynchronous { 1 } else { 0 };
         self.block()?;
+        self.await_mode = outer;
         self.tokens[self.pos-1].function_close = true;
         self.check_function(params,open)
     }
@@ -568,6 +607,89 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // The no-LineTerminator restrictions distinguish using declarations
+    // from ordinary reads, calls, indexed assignments and for (using of xs).
+    fn resource_head(&self, in_loop: bool) -> bool {
+        let async_head = self.text(0) == "await";
+        let n = if async_head { 1 } else { 0 };
+        if self.text(n) != "using" || self.tokens[self.pos+n].escaped ||
+            (async_head && self.tokens[self.pos+n].newline) { return false; }
+        let name = self.text(n+1);
+        if !identifier(name) || self.tokens[self.pos+n+1].newline || matches!(name,"in" | "instanceof") {
+            return false;
+        }
+        !in_loop || async_head || name != "of"
+    }
+
+    fn resource_await(&mut self) -> Check {
+        if self.await_mode == 0 { return Err("Cannot use \"await\" outside an async function"); }
+        if self.await_mode == 2 {
+            if self.bundle { return Err("Asynchronous modules are not supported"); }
+            self.module = true;
+            self.tokens[self.pos-1].module_marker = true;
+        }
+        Ok(())
+    }
+
+    fn resources(&mut self, in_loop: bool, for_await: bool) -> Check {
+        let asynchronous = self.eat("await");
+        if asynchronous { self.resource_await()?; }
+        let start = self.pos;
+        self.need("using")?;
+        let mut names = Vec::new();
+        let mut nullable = self.fold.syntax && !asynchronous && !in_loop;
+        loop {
+            let name = self.text(0);
+            if !binding_name(name) { return module_error("Expected identifier but found ",name,""); }
+            self.pos += 1;
+            names.push(name);
+            if self.depth == 1 && !in_loop { self.module_bindings.push(name); }
+            self.annotation()?;
+            let initialized = self.eat("=");
+            if initialized {
+                let value = self.pos;
+                self.expr_in(1,!in_loop)?;
+                // A synchronous nullish resource has no disposal action.
+                // Never drop earlier operands of a sequence. Await-using
+                // still schedules an async step even for a nullish value.
+                let mut last = value;
+                let mut simple = self.pos == value+1;
+                if self.tokens[value].paren_end == self.pos {
+                    last = self.pos-2;
+                    simple = last == value+1 || token_text(self.src,self.tokens,last-1) == ",";
+                }
+                nullable = nullable && simple;
+                let terminal = token_text(self.src,self.tokens,last);
+                if simple && terminal == "undefined" && self.tokens[last].atom && self.fold.unbound(terminal) && self.fold.enabled {
+                    self.fold.pool.push(String::from("void 0"));
+                    self.tokens[last].replacement = self.fold.pool.len();
+                } else if terminal != "null" { nullable = false; }
+            }
+            if in_loop && self.text(0) == "of" {
+                if initialized { return Err("for-of loop variables cannot have an initializer"); }
+                if names.len() != 1 { return Err("Only one binding is allowed in a for-of loop"); }
+                return Ok(());
+            }
+            if in_loop && (self.text(0) == "in" || (asynchronous && self.text(0) == ";")) {
+                return Err(if asynchronous { "\"await using\" declarations are not allowed here" }
+                           else { "\"using\" declarations are not allowed here" });
+            }
+            if in_loop && for_await { return self.need("of"); }
+            if in_loop && !matches!(self.text(0),";" | ",") { return self.need(";"); }
+            if !initialized { return module_error("The declaration ",name," must be initialized"); }
+            if !self.eat(",") { break; }
+        }
+        names.sort_unstable();
+        for i in 1..names.len() {
+            if names[i-1] == names[i] { return module_error("The symbol ",names[i]," has already been declared"); }
+        }
+        if nullable {
+            self.fold.pool.push(String::from("const"));
+            self.tokens[start].replacement = self.fold.pool.len();
+        }
+        Ok(())
+    }
+
     fn params(&mut self) -> Check {
         self.parameter_list(false, false, &mut String::new())
     }
@@ -591,22 +713,17 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
             }
-            if arrow && identifier(self.text(0)) {
-                let binding = self.text(0);
-                if matches!(binding,"true" | "false" | "null" | "this" | "super") { return Err("Invalid binding pattern"); }
-                names.push(binding);
-            }
             if !rest && first != self.pos {
                 self.hide(first);
                 if self.text(0) == "constructor" { return Err("Invalid parameter property"); }
                 properties.push_str(self.text(0));
                 properties.push(' ');
                 self.name()?;
-            } else { self.pattern(false)?; }
+            } else { self.binding(false,arrow,&mut names)?; }
             if self.ts && self.eat("?") { self.tokens[self.pos - 1].hidden = true; }
             self.annotation()?;
             if rest && self.text(0) == "," { return Err("Unexpected \",\" after rest pattern"); }
-            if rest && self.text(0) == "=" { return Err("A rest parameter cannot have an initializer"); }
+            if rest && self.text(0) == "=" { return Err("A rest argument cannot have a default initializer"); }
             if self.eat("=") { self.expr(1)?; }
             if !self.eat(",") { self.need(")")?; break; }
         }
@@ -1039,6 +1156,10 @@ impl<'a> Parser<'a> {
                 return module_error("Unexpected ", self.text(1), "");
             }
         }
+        if self.ts && export && !default && self.text(0) == "type" && self.tokens[self.pos+1].newline && !matches!(self.text(1),"{" | "*") {
+            return Err("Unexpected newline after \"type\"");
+        }
+        if self.text(0) == "import" && self.text(1) == "<" { return Err("Unexpected \"<\""); }
         let plan_start = self.plan.len();
         if self.ts && self.text(0) == "abstract" && self.text(1) == "class" && !self.tokens[self.pos+1].newline {
             self.tokens[self.pos].hidden = true;
@@ -1082,7 +1203,7 @@ impl<'a> Parser<'a> {
         } else if self.ts && self.text(0) == "interface" && identifier(self.text(1)) && !self.tokens[self.pos+1].newline {
             self.pos += 1;
             self.name()?;
-            self.generics()?;
+            self.type_parameters(true,false)?;
             if self.eat("extends") {
                 self.ty()?;
                 while self.eat(",") { self.ty()?; }
@@ -1094,11 +1215,18 @@ impl<'a> Parser<'a> {
         } else if self.ts && self.text(0) == "type" && identifier(self.text(1)) && !self.tokens[self.pos+1].newline {
             self.pos += 1;
             self.name()?;
-            self.generics()?;
+            self.type_parameters(true,false)?;
             self.need("=")?;
             self.ty()?;
             self.end()?;
             self.hide(start);
+        } else if self.resource_head(false) {
+            if export || !self.tokens[start].in_list {
+                return module_error("Unexpected ",self.text(0),"");
+            }
+            if self.depth == 1 { self.module = true; }
+            self.resources(false,false)?;
+            self.end()?;
         } else if matches!(self.text(0), "let" | "const" | "var") {
             self.variables(export && self.bundle, false)?;
             self.end()?;
@@ -1119,7 +1247,7 @@ impl<'a> Parser<'a> {
                 if init { self.tokens[start+1].init = false; init = false; }
             } else {
                 if self.depth == 1 && module_name(name) { self.module_bindings.push(name); }
-                self.function_body(start)?;
+                self.function_body(start,async_fn)?;
             }
             self.context = outer;
         } else if self.eat("class") {
@@ -1146,11 +1274,15 @@ impl<'a> Parser<'a> {
             self.need(")")?;
             self.statement()?;
         } else if self.eat("for") {
-            self.eat("await");
+            let for_await = self.eat("await");
+            if for_await { self.resource_await()?; }
             self.need("(")?;
-            if matches!(self.text(0), "let" | "const" | "var") {
+            if self.resource_head(true) {
+                self.resources(true,for_await)?;
+            } else if matches!(self.text(0), "let" | "const" | "var") {
                 self.variables(false, true)?;
             } else if self.text(0) != ";" { self.sequence(false)?; }
+            if for_await && self.text(0) != "of" { return self.need("of"); }
             if self.eat("of") {
                 self.expr(1)?;
             } else if self.eat("in") {
@@ -1173,7 +1305,7 @@ impl<'a> Parser<'a> {
                     self.expr(1)?;
                     self.need(":")?;
                 } else if self.eat("default") { self.need(":")?; }
-                else { self.statement()?; }
+                else { self.tokens[self.pos].in_list = true; self.statement()?; }
             }
         } else if self.eat("try") {
             self.block()?;
@@ -1234,8 +1366,10 @@ impl<'a> Parser<'a> {
             if self.eat("...") {
                 self.expr(1)?;
             } else if object {
+                let mut async_method = false;
                 if matches!(self.text(0),"get" | "set" | "async") &&
                     (identifier(self.text(1)) || literal(self.text(1)) || matches!(self.text(1),"*" | "[")) {
+                    async_method = self.text(0) == "async" && !self.tokens[self.pos+1].newline;
                     self.pos += 1;
                 }
                 if self.eat("*") { self.tokens[self.pos-1].unary = true; }
@@ -1245,6 +1379,7 @@ impl<'a> Parser<'a> {
                     self.expr(1)?;
                     self.need("]")?;
                 } else if shorthand || literal(self.text(0)) {
+                    self.tokens[key].key = true;
                     self.pos += 1;
                 } else { return Err("Expected object key"); }
                 if self.fold.syntax {
@@ -1258,7 +1393,7 @@ impl<'a> Parser<'a> {
                     self.tokens[self.pos].tight = true;
                     let params = self.pos;
                     self.params()?;
-                    self.function_body(params)?;
+                    self.function_body(params,async_method)?;
                     self.context = outer;
                 }
                 else if !shorthand { return Err("Expected object value"); }
@@ -1302,13 +1437,15 @@ impl<'a> Parser<'a> {
     fn arrow_body(&mut self, start: usize, min: u8, allow_in: bool) -> Check {
         // ArrowFunction is an AssignmentExpression, not a PrimaryExpression.
         if min > 1 { return Err("Unexpected \"=>\""); }
-        if self.tokens[self.pos].newline { return Err("Newline before arrow"); }
+        if self.text(0) == "=>" && self.tokens[self.pos].newline { return Err("Unexpected newline before \"=>\""); }
         self.need("=>")?;
         if self.text(0) != "{" { return self.expr_in(1,allow_in); }
         // Arrows inherit the surrounding super/new.target context but own
         // their var bindings.
         let outer = self.module_bindings.len();
-        self.function_body(start)?;
+        let async_arrow = token_text(self.src,self.tokens,start) == "async" &&
+            token_text(self.src,self.tokens,start+1) != "=>";
+        self.function_body(start,async_arrow)?;
         self.module_bindings.truncate(outer);
         self.tokens[self.pos - 1].arrow_close = true;
         Ok(())
@@ -1366,7 +1503,7 @@ impl<'a> Parser<'a> {
             self.template()?;
         } else if first.starts_with("/") && first.len() > 1 {
             self.pos += 1;
-        } else if first == "async" && !self.tokens[start+1].newline && self.generic_arrow(1) {
+        } else if first == "async" && !self.tokens[start+1].newline && min == 1 && self.generic_arrow(1) {
             self.pos += 1;
             self.generics()?;
             self.tokens[self.pos].pad = true;
@@ -1375,12 +1512,12 @@ impl<'a> Parser<'a> {
             self.tokens[start].function_end = self.pos;
         } else if first == "async" && self.text(1) == "(" && !self.tokens[self.pos+1].newline {
             self.pos += 1;
-            if self.arrow() {
+            if self.arrow() && !(start > 0 && token_text(self.src,self.tokens,start-1) == "new") {
                 self.tokens[self.pos].pad = true;
                 self.parameter_list(false,true,&mut String::new())?;
                 self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
             } else { self.pos += 1; self.list(")", false)?; }
-        } else if first == "async" && identifier(self.text(1)) && self.text(2) == "=>" && !self.tokens[self.pos+1].newline {
+        } else if min == 1 && first == "async" && identifier(self.text(1)) && self.text(2) == "=>" && !self.tokens[self.pos+1].newline {
             self.tokens[self.pos+1].single_param = true;
             self.pos += 2;
             self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
@@ -1395,7 +1532,7 @@ impl<'a> Parser<'a> {
                 let operand = if self.text(0) == "(" && self.arrow() { min } else { 14 };
                 self.expr_in(operand,allow_in)?;
             }
-        } else if first == "(" && self.arrow() {
+        } else if min == 1 && first == "(" && self.arrow() {
             self.parameter_list(false,true,&mut String::new())?;
             self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
         } else if self.eat("(") {
@@ -1458,7 +1595,7 @@ impl<'a> Parser<'a> {
             let outer = self.context;
             self.context = Context::Function;
             self.params()?;
-            self.function_body(start)?;
+            self.function_body(start,first == "async")?;
             self.context = outer;
             self.tokens[start].function_end = self.pos;
         } else if self.bundle && first == "import" {
@@ -1469,7 +1606,7 @@ impl<'a> Parser<'a> {
             if identifier(first) && !matches!(first, "null" | "true" | "false" | "this" | "super" | "import") {
                 target = Target::Simple;
             }
-            if self.text(0) == "=>" {
+            if min == 1 && self.text(0) == "=>" {
                 if !matches!(target,Target::Simple) { return Err("Invalid binding pattern"); }
                 self.tokens[start].single_param = true;
                 self.arrow_body(start,min,allow_in)?;
@@ -1477,7 +1614,7 @@ impl<'a> Parser<'a> {
                 target = Target::Invalid;
             }
         } else {
-            return Err("Expected expression or unsupported syntax");
+            return module_error("Unexpected ",if first.starts_with("}") { "}" } else { first },"");
         }
         let mut string_tail = 0;
         let mut coalesce = false;

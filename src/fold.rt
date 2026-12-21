@@ -280,7 +280,7 @@ fn word(src: &str, token: Token) -> &str {
 
 pub struct Fold {
     pub pool: Vec<String>,
-    enabled: bool,
+    pub enabled: bool,
     pub syntax: bool,
     pub in_delete: bool,
     mask: u8,
@@ -303,7 +303,8 @@ impl Fold {
             let argument = left == "(" && right == ")" &&
                 !matches!(before,"delete" | "catch" | "++" | "--" | "(") &&
                 matches!(after,"" | ";" | ")" | "," | "." | "?." | "[" | "**");
-            let read = argument ||
+            let read = argument || (left == "," && right == ")" &&
+                matches!(after,"" | ";" | ")" | "," | "." | "?." | "[" | "**")) ||
                 matches!(left, "!" | "~" | "typeof" | "==" | "===" | "!=" | "!==" | "+" | "-" | "/" | "%" |
                     "??" | "&&" | "||" | "=" | "return" | "throw") ||
                 (left == "*" && before != "function") ||

@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.3'
+export const version = '0.3.0-dev.4'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -161,7 +161,7 @@ function minification(options) {
   return {compact:minifyWhitespace, syntax:minifySyntax}
 }
 
-function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false) {
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false) {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
   const data = dataLoaders.indexOf(loader)
   if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
@@ -176,11 +176,11 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
   const flags = mode + 64 * Number(!!header) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
   // The optional prefix leaves all eight legacy JS flags available.
-  const extended = syntax && data < 0
+  const extended = (syntax || ascii) && data < 0
   const input = encoder.encode((extended ? '  ' : ' ') + header + roots + source)
   input.flagIndex = extended ? 1 : 0
   input.sourceOffset = input.flagIndex + 1 + encoder.encode(header + roots).length
-  if (extended) input[0] = parserOnly ? 59 : 60
+  if (extended) input[0] = (syntax ? parserOnly ? 59 : 60 : 58) + (ascii ? 3 : 0)
   input[input.flagIndex] = flags | (syntax && loader === 'css' ? 64 : 0)
   if (input.length > maxInput + input.sourceOffset) throw new RangeError('Input exceeds 256 KiB')
   return input
@@ -227,7 +227,7 @@ export async function scanFirst(source) {
   input[0] = 58
   const warnings = []
   const [kind,value] = run(await compile(),input,warnings,'<stdin>').split('\n')
-  return {kind,value:kind === 'number' ? Number(value) : value,warnings}
+  return {kind,value:kind === 'number' ? Number(value) : kind === 'string' ? JSON.parse(value) : value,warnings}
 }
 
 // Internal parser tests use a normal printer even when parsing with MinifySyntax.
@@ -254,8 +254,9 @@ function transformWith(module, source, options, parserOnly = false) {
   if (sourcemap && !['js','ts'].includes(loader)) throw new Error('This loader has no source map support')
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
-  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile, syntax, parserOnly)
-  if (options.charset !== undefined && options.charset !== 'utf8') {
+  const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
+  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile, syntax, parserOnly, ascii)
+  if (!ascii && options.charset !== undefined && options.charset !== 'utf8') {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
   }

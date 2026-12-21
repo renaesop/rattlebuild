@@ -109,6 +109,7 @@ test('CSS serialization keeps distinct tokens across comments and allows empty v
   const input='x{--list:10/**/% ./**/5 +/**/2 #/**/id @/**/name fn/**/(x) //**/*; color:var(--none,)}'
   assert.equal(await css(input,{minify:true}),'x{--list:10/**/% ./**/5 +/**/2 #/**/id @/**/name fn/**/(x) //**/*;color:var(--none,)}')
   const math='x{width:calc(1px + 2px);height:calc(100% - 1rem)}'
-  assert.equal(await css(math,{minify:true}),math)
+  assert.equal(await css(math,{minifyWhitespace:true}),math)
+  assert.equal(await css(math,{minify:true}),'x{width:3px;height:calc(100% - 1rem)}')
   assert.equal((await compiler.transform(math,{loader:'css'})).warnings.length,0)
 })
