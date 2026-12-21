@@ -39,5 +39,5 @@ test('modern targets preserve fields, ES2015 lowers private fields', async () =>
   const {code} = await transform(src,{target:'es2015'})
   assert.doesNotMatch(code,/#value/)
   assert.equal((await load(code)).result,42)
-  await assert.rejects(transform(src,{target:'es5'}),/lowering/)
+  await assert.rejects(transform(src,{target:'es5'}),/Transforming class syntax to the configured target environment is not supported yet/)
 })

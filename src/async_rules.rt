@@ -1,0 +1,38 @@
+use crate::lexer::Token;
+use crate::strict::location;
+
+// ECMA-262 FormalParameters, ArrowParameters and AsyncArrowBindingIdentifier.
+// Cover grammar parses an arrow head as expressions in the enclosing
+// context, then excludes AwaitExpression and YieldExpression in the head.
+#[derive(Clone,Copy,PartialEq)]
+pub enum Position { Body, Formal, Arrow }
+
+pub fn forbidden(tokens:&[Token],i:usize,awaiting:bool,operand:&str,close:&str) -> Result<(),&'static str> {
+    let mut log=crate::diagnostics::Log::new();
+    let (at,len)=location(tokens,i);
+    let message=if awaiting {"The keyword \"await\" cannot be used here:"}
+        else {"The keyword \"yield\" cannot be used here:"};
+    log.add(true,at,len,message,None,"","");
+    // A bare identifier consumed during recovery can also leave an
+    // unconsumed operand where the formal list or computed key must end.
+    if !operand.is_empty() {
+        let mut msg=String::from("Expected ");
+        crate::data::quote(close,&mut msg);
+        msg.push_str(" but found ");
+        crate::data::quote(operand,&mut msg);
+        let (next,size)=location(tokens,i+1);
+        log.add(true,next,size,&msg,None,"","");
+    }
+    crate::write_all(2,log.records.as_bytes());
+    Err("")
+}
+
+pub fn misplaced(tokens:&[Token],i:usize,head:Option<usize>) -> Result<(),&'static str> {
+    let mut log=crate::diagnostics::Log::new();
+    let (at,len)=location(tokens,i);
+    let point=if let Some(index)=head {Some((tokens[index].original,0))} else {None};
+    let note=if point.is_some() {"Consider adding the \"async\" keyword here:"} else {""};
+    log.add(true,at,len,"\"await\" can only be used inside an \"async\" function",point,note,"");
+    crate::write_all(2,log.records.as_bytes());
+    Err("")
+}

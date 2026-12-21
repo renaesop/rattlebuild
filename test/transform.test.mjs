@@ -37,7 +37,7 @@ test('unsupported syntax never returns partial output', async () => {
   }
   await assert.rejects(transform('enum Color { Red }'), SyntaxError)
   await assert.rejects(transform('const a: number = 1;'), SyntaxError)
-  await assert.rejects(transform('let a = 1;', { target: 'es5' }), /lowering/)
+  await assert.rejects(transform('let a = 1;', { target: 'es5' }), /Transforming let to the configured target environment is not supported yet/)
   await assert.rejects(transform('', { loader: 'unknown' }), /loader/)
   await assert.rejects(transform('('.repeat(100) + '0' + ')'.repeat(100)), /Nesting/)
 })

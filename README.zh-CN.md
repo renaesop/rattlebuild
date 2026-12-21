@@ -124,8 +124,9 @@ console.log(code)
 - 在示例页选择 **Target ES2015**，可切换输出版本。`target: 'es2015'` 会降级部分公有和私有类成员、静态块、异步函数与生成器、可选链、空值合并、逻辑赋值、幂运算、对象展开、部分剩余属性和可选的 catch 绑定。`supported: { 'optional-chain': false }` 可单独请求降级可选链。部分类特性共用降级步骤。
 - 在 **Field decorator** 示例中，切换到 ESNext 会保留装饰器，切换到 ES2022 会生成公开字段的初始化代码。旧版 TypeScript 装饰器可用 `tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }` 启用。
 - 作用域检查区分词法声明、形参和提升的 `var`，类检查会在嵌套作用域中解析私有名称。诊断覆盖重复属性、重复 JSX 属性、写入私有方法，以及未用括号区分的 `??` 与 `&&`、`||` 混用。可以通过 `logOverride` 调整警告级别。
-- 目标版本设置仅覆盖部分 JavaScript 语法。ES5、私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。静态大整数属性名会转成精确的十进制键，超过 `Number.MAX_SAFE_INTEGER` 也能保持精度。运行时的大整数值仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。
-- 支持在现代运行时保留 `using` 和 `await using` 的资源释放语义。暂不向旧版 JavaScript 降级，打包时仍不支持顶层异步模块。
+- `target: 'es5'` 可转换常见箭头函数、模板字符串、对象简写与展开，以及模块包装代码。用户编写的 `let`、`const`、类和生成器等语法仍会报错。动态查找箭头函数捕获的 `arguments` 也可能阻止转换。
+- 目标版本设置仅覆盖部分 JavaScript 语法。私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。静态大整数属性名会转成精确的十进制键，超过 `Number.MAX_SAFE_INTEGER` 也能保持精度。运行时的大整数值仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。例如，箭头函数转成普通 ES5 函数后可以通过 `new` 调用。
+- 设置 `supported: { using: false }` 可降级函数、代码块和部分循环中的 `using` 与 `await using`。正常返回或抛错时，资源都按注册的逆序释放。生成代码需要词法绑定和标准内置对象。暂不支持将资源管理降级到 ES5、部分混有静态导入导出的顶层声明和异步模块打包。
 - JS 和 TS 转换可用 `charset: "ascii"` 转义标识符和字符串。带标签模板的原始文本中可能保留 `</script>`，在 HTML 中请使用独立脚本文件。
 - 设置 `supported: { "color-functions": false }` 可将静态的 `lab()`、`lch()`、`oklab()`、`oklch()` 和部分 `color()` 转为 sRGB。超出色域时可在原声明前生成回退颜色，变量通道和自定义属性保持原样。
 - 设置 `supported: { "gradient-interpolation": false }` 后，编译器会用多个 sRGB 色标近似支持的静态渐变，处理部分色相路径和过渡提示。动态颜色或依赖实际布局的位置可能保留原始渐变。
@@ -134,9 +135,9 @@ console.log(code)
 - `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，部分导入及 ESM 打包导出仍是初始值快照。
 - 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。CSS 和 JSX 打包映射和开发服务器仍待实现。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
 - 文件构建支持常见的 `package.json` 导入映射、条件导出、通配符子路径、浏览器替换和主入口字段。可配置 `alias`、`mainFields`、`conditions`、`platform`、`packages`、`nodePaths` 和 `external`。只传入普通虚拟文件时默认使用原有相对路径解析器，加上 `plugins: []` 可以使用文件构建的解析器。支持字面量 `module.require`、CommonJS 命名空间 getter、再导出和缓存。Node.js 完整解析规则和 ESM 循环初始化仍待补齐。
-- `transform` 的 `banner` 和 `footer` 使用字符串，`build` 使用以 `js` 或 `css` 为键的对象。二进制输入支持 `binary`、`dataurl` 和 `base64`。文件加载器默认按内容生成文件名，可用 `assetNames` 配置 `[name]`、`[hash]`、`[ext]`，用 `publicPath` 设置资源 URL 前缀。
+- `transform` 的 `banner` 和 `footer` 使用字符串，`build` 使用以 `js` 或 `css` 为键的对象。二进制输入支持 `binary`、`dataurl` 和 `base64`。`binary` 返回缓冲区长度与输入一致的 `Uint8Array`。运行时支持 `Uint8Array.fromBase64` 时，可通过 `supported: { 'from-base64': true }` 启用。文件加载器默认按内容生成文件名，可用 `assetNames` 配置 `[name]`、`[hash]`、`[ext]`，用 `publicPath` 设置资源 URL 前缀。
 - 单文件转换支持 `format: 'cjs'` 和 `format: 'iife'`，外部静态依赖使用运行时 `require`。IIFE 的 `globalName` 可使用标识符及字面属性路径。支持 `keepNames` 保留部分函数与类的推断名称。格式转换暂时不保留源码位置。
-- `transform` 和 `build` 的 `logOverride` 可关闭指定警告或把它提升为错误。例如 `logOverride: { 'css-syntax-error': 'error' }` 会保留 CSS 的位置和备注。语法错误仍会中断编译。
+- `transform` 和 `build` 的 `logOverride` 可关闭指定警告或把它提升为错误。例如 `logOverride: { 'css-syntax-error': 'error' }` 会保留 CSS 的位置和备注。命令行支持 `--log-override:duplicate-object-key=error` 和 `--log-level=silent`。静默模式的编译错误仍会返回非零退出码。
 - `minifySyntax: true` 可简化部分常量表达式、条件分支、返回语句和 CSS 属性值。例如 `if (ready) run(6 * 7);` 会生成 `ready && run(42);`。在示例页选择 **Conditional calls** 或 **Style sheet** 可以单独切换语法简化和紧凑排版。
 - `minifyWhitespace: true` 控制紧凑排版。`minify: true` 同时启用两项，单项显式设置为 `false` 可关闭对应功能。CLI 支持 `--minify-syntax`、`--minify-whitespace` 和 `--minify --minify-syntax=false`。尚未实现标识符重命名。
 - 打包和 IIFE 转换默认开启保守的 Tree Shaking。转换单个文件时可设置 `treeShaking: true`。压缩会移除空白和注释，包括许可证注释。保留必要的许可声明。
@@ -156,10 +157,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.12 的 Wasm 为 1,099,531 字节，gzip 后为 422,285 字节。加上单独压缩的 JavaScript 接口共 464,106 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.13 的 Wasm 为 1,167,601 字节，gzip 后为 446,818 字节。加上单独压缩的 JavaScript 接口共 489,397 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev12-linux-test-run)中 12,725 项通过，2,097 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev13-linux-test-run)中 13,206 项通过，1,616 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

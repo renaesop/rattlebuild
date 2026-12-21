@@ -27,14 +27,18 @@ test('targets compare numeric version components and allow explicit feature over
 })
 
 test('invalid targets, overrides and unsupported module operations are explicit', () => {
-  for(const target of ['es2014','es2015.1','chrome','node1.2.3.4','es5',null,{},[undefined]]) {
+  for(const target of ['es2014','es2015.1','chrome','node1.2.3.4','es4',null,{},[undefined]]) {
     assert.throws(()=>transformSync('0',{target}),/target/i)
   }
+  assert.equal(transformSync('var x = 1',{target:'es5'}).code,'var x = 1;\n')
   for(const supported of [null,[],{'optional-chain':0},{'not-a-feature':true}]) {
     assert.throws(()=>transformSync('0',{supported}),/support|feature/i)
   }
   assert.throws(()=>transformSync('await x',{target:'es2021'}),/top-level await/i)
-  assert.throws(()=>transformSync('using x=open()',{target:'es2019'}),/using/i)
+  const events=[]
+  const lowered=transformSync('using x=open();x.read()',{target:'es2019'}).code
+  Function('open',lowered)(()=>({read(){events.push('read')},[Symbol.dispose??Symbol.for('Symbol.dispose')](){events.push('close')}}))
+  assert.deepEqual(events,['read','close'])
   assert.match(transformSync('await x',{target:'es2022'}).code,/await x/)
   assert.match(transformSync('const o={using:1}',{target:'es2019'}).code,/using/)
 })

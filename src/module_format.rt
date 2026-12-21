@@ -30,8 +30,9 @@ fn print_js(src: &str,compact: bool,ascii: bool,syntax: bool) -> Result<String,&
     Ok(print::emit(src,&tokens,if compact { 2 } else { 0 },"",&pool,src,ascii,syntax))
 }
 
-pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax: bool) -> Result<String,&'static str> {
+pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax: bool,es5:bool) -> Result<String,&'static str> {
     if plan.trim().is_empty() && !iife { return Ok(String::from(code)); }
+    let binding=if es5 {"var "}else{"const "};
     let mut prefix = String::from("__rbm");
     // Avoid collisions with both emitted and imported names.
     for text in [code,plan] {
@@ -66,14 +67,14 @@ pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax
             dep = join(&[&prefix,"dep",&index.to_string()]);
             if index == paths.len() {
                 paths.push(key);
-                dependencies.push_str(&join(&["const ",&dep,"=",&require,"(",&quoted(key),");"]));
+                dependencies.push_str(&join(&[binding,&dep,"=",&require,"(",&quoted(key),");"]));
             }
         } else if kind == "B" {
             if imported.contains(&alias) { return Err("Duplicate import binding"); }
             imported.push(alias);
             let value = read(&dep,key);
             if !alias.is_ascii() || code.contains("eval") || code.contains(alias) {
-                declarations.push_str(&join(&["const ",alias,"=",&value,";"]));
+                declarations.push_str(&join(&[binding,alias,"=",&value,";"]));
             }
             references.push(value);
         } else if kind == "A" {
@@ -126,7 +127,7 @@ pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax
         result.push_str(if arrow { ")=>{\"use strict\";" } else { "){\"use strict\";" });
     } else if iife { result.push_str("(()=>{"); }
     if exposes {
-        result.push_str(&join(&["const ",&object,"=({}).constructor,", &exports,"={};",
+        result.push_str(&join(&[binding,&object,"=({}).constructor,", &exports,"={};",
             &object,".defineProperty(",&exports,",\"__esModule\",{value:true});",&getters]));
         if !iife { result.push_str(&join(&[&module,".exports=",&exports,";"])); }
     }

@@ -255,6 +255,37 @@ fn small_integer(n: f64, limit: f64) -> bool {
     n.abs() <= limit && (n as i64) as f64 == n
 }
 
+fn utf16_unit(text: &str, mut index:usize) -> Option<u32> {
+    for c in text.chars() {
+        let cp = c as u32;
+        let width = if cp > 65535 { 2 } else { 1 };
+        if index >= width { index -= width; continue; }
+        return Some(if width == 1 { cp } else if index == 0 { 0xd800 + ((cp-65536)>>10) }
+            else { 0xdc00 + ((cp-65536)&1023) });
+    }
+    None
+}
+
+fn integer_digits(n:f64, radix:f64) -> Option<String> {
+    if !small_integer(n,9007199254740991.0) || radix<2.0 || !small_integer(radix,36.0) {
+        return None;
+    }
+    let mut buf=[0u8;54];
+    let mut i=buf.len();
+    let base=radix as u64;
+    let mut v=n.abs() as u64;
+    loop {
+        i-=1;
+        buf[i]=b"0123456789abcdefghijklmnopqrstuvwxyz"[(v%base) as usize];
+        v/=base;
+        if v==0 {break;}
+    }
+    let mut result=String::new();
+    if n<0.0 {result.push('-');}
+    while i<buf.len() {result.push(buf[i] as char);i+=1;}
+    Some(result)
+}
+
 fn width(n: f64) -> usize {
     let mut digits = if n < 0.0 { 2 } else { 1 };
     let mut value = n.abs();
@@ -296,6 +327,9 @@ pub struct Fold {
     pub syntax: bool,
     pub in_delete: bool,
     mask: u8,
+    intrinsics: bool,
+    lone_undefined: bool,
+    lone_string: bool,
 }
 
 impl Fold {
@@ -303,9 +337,13 @@ impl Fold {
         // Only assume a built-in when every occurrence is unambiguously a
         // read. An uncertain binding anywhere disables it for this module.
         let mut mask = if src.contains("eval") || src.contains("with") { 0 } else { 7 };
+        let mut undefined_reads = 0;
+        let mut strings = 0;
         for i in 0..tokens.len()-1 {
+            if word(src,tokens[i])=="String" { strings+=1; }
             let bit = global_mask(word(src,tokens[i]));
             if bit == 0 { continue; }
+            if bit == 1 { undefined_reads += 1; }
             let left = if i > 0 { word(src,tokens[i-1]) } else { "" };
             let right = word(src,tokens[i+1]);
             let before = if i >= 2 { word(src,tokens[i-2]) } else { "" };
@@ -328,7 +366,13 @@ impl Fold {
                 mask &= !bit;
             }
         }
-        Fold {pool: Vec::new(),enabled,syntax,mask,in_delete:false}
+        // As in esbuild, assume standard built-in prototypes for literal
+        // conversions. Bail out for visible hooks and dynamic scope.
+        let intrinsics = enabled && !src.contains("eval") && !src.contains("with") &&
+            !src.contains("prototype") && !src.contains("Prototype") && !src.contains("__proto__") &&
+            !src.contains("definePropert") && !src.contains("Symbol") && !src.contains("\\u");
+        Fold {pool: Vec::new(),enabled,syntax,mask,in_delete:false,intrinsics,
+            lone_undefined:undefined_reads==1,lone_string:strings==1}
     }
 
     pub fn unbound(&self, name: &str) -> bool {
@@ -359,7 +403,10 @@ impl Fold {
         if self.in_delete && matches!(value.as_str(),"NaN" | "Infinity" | "undefined") { return; }
         if tokens[start..end].iter().any(|t| t.module_marker) { return; }
         self.pool.push(value);
+        let last = tokens[end-1];
         let head = &mut tokens[start];
+        head.semi=last.semi;
+        head.finish=last.finish;
         head.replacement = self.pool.len();
         head.fold_end = end;
         head.group_end = 0;
@@ -582,21 +629,109 @@ impl Fold {
         let Some(Value::Num(n)) = self.atom(src,tokens,open+1,b-1) else { return; };
         if n < 0.0 || n > 8192.0 || n != (n as usize) as f64 { return; }
         let Some(text) = string_value(self.spelling(src,tokens[a])) else { return; };
-        let mut index = n as usize;
-        for c in text.chars() {
-            let cp = c as u32;
-            let width = if cp > 65535 { 2 } else { 1 };
-            if index >= width { index -= width; continue; }
-            let unit = if width == 1 { cp } else if index == 0 { 0xd800 + ((cp-65536)>>10) }
-                else { 0xdc00 + ((cp-65536)&1023) };
+        if let Some(unit)=utf16_unit(&text,n as usize) {
             let mut out = String::from("\"");
             crate::js_string::escape(&mut out,unit,false);
             out.push('"');
             self.pool.push(out);
             tokens[a].replacement = self.pool.len();
             for t in &mut tokens[open..b] { t.hidden = true; }
-            break;
         }
+    }
+
+    // String.fromCharCode applies ToUint16 to each argument, including
+    // isolated surrogates. Keep the units escaped until JS printing.
+    fn from_char_code(&self,src:&str,tokens:&[Token],mut i:usize,b:usize) -> Option<String> {
+        let mut out=String::from("\"");
+        while i<b {
+            let end=if tokens[i].fold_end>i && tokens[i].replacement!=0 { tokens[i].fold_end } else { i+1 };
+            if end>b {return None;}
+            let v=self.atom(src,tokens,i,end)?;
+            let n=v.numeric()?;
+            if n.is_finite() && !small_integer(n,9007199254740991.0) { return None; }
+            crate::js_string::escape(&mut out,(int32(n) as u32)&65535,false);
+            if end==b {break;}
+            if word(src,tokens[end])!="," {return None;}
+            i=end+1;
+        }
+        out.push('"');
+        Some(out)
+    }
+
+    // Evaluate calls on literal receivers only. A replacement must have
+    // a value context, so a call cannot turn into a directive or target.
+    pub fn method(&mut self,src:&str,tokens:&mut [Token],dot:usize) {
+        let a=tokens[dot].left;
+        let open=dot+2;
+        if !self.intrinsics || !Self::string_context(src,tokens,a) || open>=tokens.len() ||
+            tokens[dot].right!=open || tokens[open].left!=a || word(src,tokens[open])!="(" ||
+            tokens[a].hidden || tokens[a].expr_stmt {return;}
+        let b=tokens[open].right;
+        if b<open+2 || b-a>256 || tokens[a..b].iter().any(|t|t.module_marker || t.jsx || t.pure) {return;}
+        let name=word(src,tokens[dot+1]);
+        if name=="fromCharCode" && self.lone_string && dot==a+1 && word(src,tokens[a])=="String" {
+            if let Some(text)=self.from_char_code(src,tokens,open+1,b-1) { self.replace(tokens,a,b,text); }
+            return;
+        }
+        if !matches!(name,"toString" | "charCodeAt") {return;}
+        let Some(value)=self.atom(src,tokens,a,dot) else {return;};
+        let arg=if open+2==b {None} else {
+            let Some(Value::Num(n))=self.atom(src,tokens,open+1,b-1) else {return;};
+            Some(n)
+        };
+        if name=="charCodeAt" {
+            let Value::Text(s)=value else {return;};
+            let n=arg.unwrap_or(0.0);
+            if !small_integer(n,2147483647.0) {return;}
+            let unit=if n<0.0 {None} else {utf16_unit(&s,n as usize)};
+            self.number(tokens,a,b,if let Some(c)=unit {c as f64} else {f64::NAN});
+            return;
+        }
+        let text=match (value,arg) {
+            (Value::Num(n),Some(base)) => integer_digits(n,base),
+            (Value::Undefined | Value::Null,_) => None,
+            (v,None) => v.as_text(true),
+            _ => None,
+        };
+        if let Some(s)=text {
+            let mut out=String::new();
+            crate::data::quote(&s,&mut out);
+            self.replace(tokens,a,b,protect_script(out));
+        }
+    }
+
+    // ECMA-262 ApplyStringOrNumericBinaryOperator uses ToPrimitive with
+    // the default hint. Only fresh, plain literal objects are eligible.
+    // Do not generalize this conversion to equality or numeric operators.
+    fn add_operand(&self, src: &str, tokens: &[Token], a: usize, b: usize) -> Option<Value> {
+        if let Some(v) = self.atom(src,tokens,a,b) { return Some(v); }
+        if !self.intrinsics || b < a+2 || tokens[a..b].iter().any(|t| t.hidden || t.jsx || t.module_marker) {
+            return None;
+        }
+        let head = self.spelling(src,tokens[a]);
+        if head == "{" && tokens[a].object_end == b && b == a+2 {
+            return Some(Value::Text(String::from("[object Object]")));
+        }
+        if head != "[" || word(src,tokens[b-1]) != "]" { return None; }
+        // Array.prototype.toString delegates to join. A hole can read
+        // an inherited value, unlike an explicit null or undefined.
+        let mut text = String::new();
+        let mut i = a+1;
+        while i < b-1 {
+            if !tokens[i].atom { return None; }
+            if i != a+1 { text.push(','); }
+            let s = self.spelling(src,tokens[i]);
+            if s != "undefined" || !self.lone_undefined {
+                let v = Value::read(s,self.mask)?;
+                if !matches!(v,Value::Null | Value::Undefined) { text.push_str(&v.as_text(true)?); }
+            }
+            if text.len() > 8192 { return None; }
+            i += 1;
+            if i == b-1 { break; }
+            if word(src,tokens[i]) != "," { return None; }
+            i += 1;
+        }
+        Some(Value::Text(text))
     }
 
     // Merge only the two static edges. Leave the original expression
@@ -609,9 +744,9 @@ impl Fold {
         // Coercing an unknown prefix can invoke user code. A later
         // substitution must never move ahead of that coercion.
         if a != start && right_template && mid+2 != end { return mid+1; }
-        let rhs = if right_template { None } else { self.atom(src, tokens, mid+1, end) };
+        let rhs = if right_template { None } else { self.add_operand(src, tokens, mid+1, end) };
         let next = if right_template || matches!(rhs,Some(Value::Text(_))) { mid+1 } else { 0 };
-        let lhs = if left_template { None } else { self.atom(src,tokens,a,mid) };
+        let lhs = if left_template { None } else { self.add_operand(src,tokens,a,mid) };
         let empty = matches!(&lhs,Some(Value::Text(s)) if s.is_empty()) ||
             matches!(&rhs,Some(Value::Text(s)) if s.is_empty());
         if a == start {
@@ -656,7 +791,7 @@ impl Fold {
             self.replace(tokens,edge,if complete { end } else { mid+2 },merged);
             tokens[a].template_end = end;
         } else {
-            if !Self::string_context(src,tokens,a) { return 0; }
+            if !Self::string_context(src,tokens,a) && word(src,tokens[end]) != "+" { return 0; }
             let mut out = String::new();
             crate::data::quote(&text, &mut out);
             self.replace(tokens,a,end,protect_script(out));

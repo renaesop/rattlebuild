@@ -73,3 +73,9 @@ test('dynamic and CommonJS imports of stylesheet resources yield namespace objec
   assert.deepEqual(Object.keys(m.exports.reset),[])
   assert.equal(m.exports.reset,await m.exports.load())
 })
+
+test('binary uses fromBase64 only when explicitly enabled',()=>{
+  const {code}=transformSync(Uint8Array.of(0,255,128,1,0),{loader:'binary',supported:{'from-base64':true}})
+  assert.equal(code,'module.exports = Uint8Array.fromBase64("AP+AAQA=");\n')
+  assert.doesNotMatch(transformSync(Uint8Array.of(0,255),{loader:'binary'}).code,/fromBase64/)
+})

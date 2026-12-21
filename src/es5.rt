@@ -1,0 +1,439 @@
+use crate::{lexer,lexer::Token,js_string,diagnostics::Log};
+
+pub const TARGET:u32=134217728;
+
+fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    if i>=t.len() {return "";}
+    &src[t[i].start..t[i].end]
+}
+
+// The module printer introduces exactly one collision-free default
+// binding. Its initializer must not turn a valid ES5 module into a
+// user-facing const diagnostic. Do not touch strings or source bindings.
+pub fn default_export(src:String,name:&str)->Result<String,&'static str> {
+    let t=lexer::scan(&src)?;
+    for i in 0..t.len()-1 {
+        if text(&src,&t,i)=="const" && text(&src,&t,i+1)==name {
+            let mut out=String::from(&src[..t[i].start]);
+            out.push_str("var");
+            out.push_str(&src[t[i].end..]);
+            return Ok(out);
+        }
+    }
+    Ok(src)
+}
+
+fn pairs(src:&str,t:&[Token])->Vec<usize> {
+    let mut stack=Vec::new();
+    let mut links=vec![0usize;t.len()];
+    for i in 0..t.len() {
+        if t[i].hidden {continue;}
+        match text(src,t,i) {
+            "(" | "[" | "{" => stack.push(i),
+            ")" | "]" | "}" => if let Some(start)=stack.pop() {
+                links[start]=i;
+                links[i]=start;
+            },
+            _=>{}
+        }
+    }
+    links
+}
+
+fn report(log:&mut Log,t:Token,feature:&str) {
+    let mut message=String::from("Transforming ");
+    message.push_str(feature);
+    message.push_str(" to the configured target environment is not supported yet");
+    log.add(true,t.original,t.end-t.start,&message,None,"","");
+}
+
+// A token's syntactic owner distinguishes formal parameters and patterns
+// from calls, array literals, property names, and ordinary groupings.
+pub fn check(src:&str,t:&[Token],ascii:bool)->Result<(),&'static str> {
+    let mut log=Log::new();
+    let links=pairs(src,t);
+    let mut stack:Vec<(usize,u8)>=Vec::new();
+    let mut reported=Vec::new();
+    let mut prev="";
+    let mut prior="";
+    let mut i=0;
+    while i+1<t.len() {
+        let tok=t[i];
+        if tok.hidden {i+=1;continue;}
+        let word=text(src,t,i);
+        let mut j=i+1;
+        while j+1<t.len() && t[j].hidden {j+=1;}
+        let next=text(src,t,j);
+        let (parent,kind)=stack.last().copied().unwrap_or((0,0));
+        let property=tok.key || matches!(prev,"." | "?.");
+        if ascii && word.as_bytes().iter().any(|b| *b>=240) &&
+            crate::unicode::name_end(word,0)==word.len() &&
+            (!property || tok.key && matches!(next,"," | "}")) && !reported.contains(&word) {
+            reported.push(word);
+            let mut message=String::new();
+            crate::data::quote(word,&mut message);
+            message.push_str(" cannot be escaped in the configured target environment but you can set the charset to \"utf8\" to allow unescaped Unicode characters");
+            log.add(true,tok.original,word.len(),&message,None,"","");
+        }
+        if !property && word=="class" && tok.class_body>i {report(&mut log,tok,"class syntax");}
+        if !property && matches!(word,"let"|"const") && !tok.atom && !matches!(next,":" | "," | ")" | "}" | ";" | "=") &&
+            (tok.statement_end>i || prev=="export" || kind==4) {report(&mut log,tok,word);}
+        if !property && word=="async" && tok.function_end>i && next!="=>" {report(&mut log,tok,"async functions");}
+        if word=="*" && (prev=="function" || tok.unary && !t[j].hidden) {report(&mut log,tok,"generator functions");}
+        if !property && word=="new" && next=="." && text(src,t,j+1)=="target" {report(&mut log,tok,"new.target");}
+        if word=="of" && kind==4 && !property && !tok.atom && !matches!(prev,"("| "var" | "let" | "const" | "=") {
+            report(&mut log,tok,"for-of loops");
+        }
+        if word=="=" && kind==1 {report(&mut log,tok,"default arguments");}
+        if word=="..." && kind!=2 {
+            if text(src,t,parent)=="[" {report(&mut log,tok,"array spread");}
+            if text(src,t,parent)=="(" {report(&mut log,tok,"rest arguments");}
+        }
+        if matches!(word,"(" | "[" | "{") {
+            let close=links[i];
+            let mut after=close+1;
+            while after+1<t.len() && t[after].hidden {after+=1;}
+            let following=text(src,t,after);
+            let mut child=0;
+            if word=="(" {
+                if prev=="for" || prev=="await" && prior=="for" {child=4;}
+                else if following=="=>" || following=="{" && t[after].function_end>after || prev=="catch" {
+                    child=1;
+                    if tok.tight && !matches!(prior,"get"|"set"|"*"|"async") && prev!="]" {
+                        report(&mut log,t[i-1],"object literal extensions");
+                    }
+                }
+            } else if tok.key && word=="[" {
+                report(&mut log,tok,"object literal extensions");
+            } else if !tok.block && tok.right==0 && (
+                matches!(prev,"var"|"let"|"const") ||
+                kind==1 && matches!(prev,"("|","|"...") ||
+                kind==2 && matches!(prev,"["|","|":"|"...") ||
+                following=="=" || kind==4 && matches!(following,"of"|"in")) {
+                report(&mut log,tok,"destructuring");
+                if kind==2 && prev=="..." && text(src,t,parent)=="[" {
+                    report(&mut log,tok,"non-identifier array rest patterns");
+                }
+                child=2;
+            }
+            stack.push((i,child));
+        } else if matches!(word,")"|"]"|"}") {stack.pop();}
+        prior=prev;
+        prev=word;
+        i=j;
+    }
+    if log.failed {crate::write_all(2,log.records.as_bytes());return Err("");}
+    Ok(())
+}
+
+// Template string values are cooked with the ordinary UTF-16 decoder.
+// The temporary string contains a quoted escape for every code unit.
+// The final printer chooses the shortest legal source spelling.
+pub fn cooked(part:&str)->Result<String,&'static str> {
+    if js_string::invalid_cooked(part) {return Ok(String::from("void 0"));}
+    let end=if part.ends_with("${"){part.len()-1}else{part.len()};
+    let value=js_string::describe(&part[..end])?;
+    Ok(String::from(&value[7..]))
+}
+
+fn fresh(src:&str,name:&str)->String {
+    let mut result=String::from(name);
+    for suffix in src.split(name).skip(1) {
+        let mut length=name.len();
+        for b in suffix.bytes() {
+            if b!=95 && !b.is_ascii_digit() {break;}
+            length+=1;
+        }
+        while result.len()<=length {result.push('_');}
+    }
+    result
+}
+
+fn arrow(src:&str,t:&[Token],links:&[usize],i:usize)->usize {
+    if t[i].function_end<=i {return 0;}
+    let close=if text(src,t,i)=="(" {links[i]}else{i};
+    if text(src,t,close+1)=="=>" {close+1}else{0}
+}
+
+// Find all bindings in VariableDeclarationList, including later
+// declarators. Commas in calls, groups and templates aren't separators.
+fn argument_vars(src:&str,t:&[Token],links:&[usize],marks:&mut [u8]) {
+    for i in 0..t.len()-1 {
+        if text(src,t,i)!="var" || t[i].key || i>0 && text(src,t,i-1)=="." {continue;}
+        let mut j=i+1;
+        while j+1<t.len() {
+            if text(src,t,j)=="arguments" {marks[j]|=128;}
+            j+=1;
+            if text(src,t,j)=="=" {
+                j+=1;
+                while j+1<t.len() {
+                    if matches!(text(src,t,j),","|";"|")"|"}") {break;}
+                    if links[j]>j {j=links[j]+1;}
+                    else if t[j].template_end>j {j=t[j].template_end;}
+                    else if t[j].tag_next>j {j=t[j].tag_next;}
+                    else {j+=1;}
+                }
+            }
+            if text(src,t,j)!="," {break;}
+            j+=1;
+        }
+    }
+}
+
+// Each ordinary function owns its lexical captures. An arrow nested
+// inside another arrow continues to refer to the same outer binding.
+// An explicit arrow parameter, local var or catch parameter can shadow
+// that binding without changing the owner of lexical this.
+fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u8>,&'static str> {
+    let mut marks=vec![0u8;t.len()];
+    if !src.contains("=>") {return Ok(marks);}
+    let mut refs=Vec::new();
+    let mut hazards=vec![0u8;t.len()];
+    let mut stack:Vec<(usize,usize,bool,usize)>=Vec::new();
+    let mut shadow=0;
+    let mut owner=0;
+    let mut lexical=false;
+    let mut captures_args=false;
+    if src.contains("arguments") {argument_vars(src,t,links,&mut marks);}
+    for i in 0..t.len()-1 {
+        while let Some(&(end,outer,was_arrow,was_shadow))=stack.last() {
+            if i<end {break;}
+            stack.pop();
+            owner=outer;
+            lexical=was_arrow;
+            shadow=was_shadow;
+        }
+        let word=text(src,t,i);
+        let arrow_at=arrow(src,t,links,i);
+        if word=="function" && text(src,t,i+1)=="arguments" && t[i].statement_end>i {
+            hazards[owner]|=4;
+        }
+        if word=="eval" && t[i].atom {hazards[owner]|=2;}
+        if arrow_at!=0 {
+            stack.push((t[i].function_end,owner,lexical,shadow));
+            lexical=true;
+            for k in i..arrow_at {
+                if text(src,t,k)=="arguments" {shadow=arrow_at;marks[k]|=8;}
+            }
+            // A var declaration shadows arguments throughout the
+            // arrow, even in earlier expressions and nested arrows.
+            let mut at=arrow_at+1;
+            if text(src,t,at)=="{" {
+                at+=1;
+                while at<t[i].function_end {
+                    if t[at].function_end>at {at=t[at].function_end;continue;}
+                    if marks[at]&128!=0 {marks[at]|=8;shadow=at;}
+                    at+=1;
+                }
+            }
+        } else if word=="catch" && !t[i].key && text(src,t,i+1)=="(" && text(src,t,i+2)=="arguments" &&
+            text(src,t,i+3)==")" && text(src,t,i+4)=="{" {
+            stack.push((links[i+4]+1,owner,lexical,shadow));
+            shadow=i+2;
+        } else if word=="{" && t[i].function_end>i && !(i>0 && text(src,t,i-1)=="=>") {
+            stack.push((t[i].function_end,owner,lexical,shadow));
+            shadow=0;
+            lexical=false;
+            owner=i+1;
+        } else if lexical && word=="this" && t[i].atom {
+            marks[owner]|=1;
+            marks[i]|=4;
+        } else if word=="arguments" && (t[i].atom || marks[i]&128!=0 ||
+            t[i].key && matches!(text(src,t,i+1),","|"}")) {
+            let binding=if shadow!=0 {shadow}else{owner};
+            refs.push((i,binding));
+            if lexical {
+                if shadow!=0 {marks[shadow]|=64|8;}
+                else if owner!=0 {marks[owner]|=2;}
+                else {return Err("Cannot preserve a top-level arguments reference in an ES5 arrow function");}
+                hazards[owner]|=1;
+                captures_args=true;
+            }
+        } else if lexical && t[i].atom && word=="eval" && text(src,t,i+1)=="(" {
+            return Err("Cannot preserve direct eval inside an ES5 arrow function");
+        }
+    }
+    // A closure captures a binding, not its current value. Redirect all
+    // reads and writes in the owning function, including earlier ones.
+    if captures_args {
+        if t.iter().any(|v|v.with_stmt) {
+            return Err("Cannot preserve arguments captured through with in an ES5 arrow function");
+        }
+        if hazards.iter().any(|v|*v&3==3) {
+            return Err("Cannot preserve arguments captured alongside eval in an ES5 arrow function");
+        }
+        if hazards.iter().any(|v|*v&5==5) {
+            return Err("Cannot preserve an arrow capture with a function named arguments in ES5");
+        }
+        for (i,binding) in refs {
+            if marks[binding]&(64|2)!=0 {marks[i]|=8;}
+        }
+    }
+    Ok(marks)
+}
+
+pub fn lower(src:&str,t:&[Token],compact:bool)->Result<Option<String>,&'static str> {
+    let links=pairs(src,t);
+    let mut marks=captures(src,t,&links)?;
+    let receiver=fresh(src,"_this");
+    let args=fresh(src,"_arguments");
+    let cache=fresh(src,"__rbTemplate");
+    let mut variables=String::new();
+    let mut tails:Vec<(usize,bool,bool)>=Vec::new();
+    let mut out=String::new();
+    let mut offset=0;
+    for i in 0..t.len() {
+        while let Some(&(end,body,wrap))=tails.last() {
+            if i<end {break;}
+            tails.pop();
+            out.push_str(&src[offset..t[i-1].end]);
+            offset=t[i-1].end;
+            if body {out.push_str(if compact {"}"}else{";}"});}
+            if wrap {out.push(')');}
+        }
+        let tok=t[i];
+        let word=text(src,t,i);
+        let next=text(src,t,i+1);
+        let declare=marks[i]&3;
+        if declare!=0 {
+            // In particular "use strict" must remain a Directive.
+            if (word.starts_with('"') || word.starts_with('\'')) && tok.statement_end==i+2 && next==";" {
+                marks[i+2]|=declare;
+            } else {
+                out.push_str(&src[offset..tok.start]);
+                offset=tok.start;
+                if declare&1!=0 {out.push_str("var ");out.push_str(&receiver);out.push_str("=this;");}
+                if declare&2!=0 {out.push_str("var ");out.push_str(&args);out.push_str("=arguments;");}
+            }
+        }
+        if i+1==t.len() {break;}
+        let arrow_at=arrow(src,t,&links,i);
+        if arrow_at!=0 {
+            let wrap=tok.expr_stmt;
+            out.push_str(&src[offset..tok.start]);
+            if wrap {out.push('(');}
+            out.push_str("function");
+            if word!="(" {out.push('(');}
+            for j in i..arrow_at {
+                if marks[j]&8!=0 {out.push_str(&args);}
+                else {out.push_str(text(src,t,j));}
+            }
+            if word!="(" {out.push(')');}
+            let body=text(src,t,arrow_at+1)!="{";
+            if body {out.push_str("{return ");}
+            tails.push((tok.function_end,body,wrap));
+            offset=t[arrow_at].end;
+        } else if word=="=>" || offset>tok.start {continue;}
+        else if word=="(" && i>0 && text(src,t,i-1)=="?" && matches!(next,"["|"{") &&
+            tok.group_end>i+3 && links[i+1]+2==tok.group_end && text(src,t,tok.group_end)==":" {
+            // A complete array/object literal is an AssignmentExpression
+            // already. The conditional arm cannot be a statement block.
+            marks[tok.group_end-1]|=32;
+            out.push_str(&src[offset..tok.start]);
+            offset=tok.end;
+        } else if marks[i]&32!=0 {
+            out.push_str(&src[offset..tok.start]);
+            offset=tok.end;
+        } else if marks[i]&12!=0 {
+            out.push_str(&src[offset..tok.start]);
+            if tok.key {out.push_str(word);out.push(':');}
+            out.push_str(if marks[i]&4!=0 {&receiver}else{&args});
+            offset=tok.end;
+        } else if word.len()>2 && word.starts_with('/') {
+            if let Some(at)=word.rfind('/') {
+                let flags=&word[at+1..];
+                if at!=0 && flags.chars().any(|c| !matches!(c,'g'|'i'|'m')) {
+                    if t.iter().any(|v| text_at(src,*v)=="RegExp" && !v.atom && !v.key) {
+                        return Err("Cannot lower a regular expression with a shadowed RegExp binding");
+                    }
+                    out.push_str(&src[offset..tok.start]);
+                    out.push_str("new RegExp(");
+                    crate::data::quote(&word[1..at],&mut out);
+                    out.push(',');
+                    crate::data::quote(flags,&mut out);
+                    out.push(')');
+                    offset=tok.end;
+                }
+            }
+        } else if tok.key && matches!(next,","|"}") && word!="..." {
+            if word=="__proto__" {return Err("Cannot lower an object shorthand named __proto__ without changing its prototype");}
+            out.push_str(&src[offset..tok.end]);
+            out.push(':');
+            out.push_str(word);
+            offset=tok.end;
+        } else if word.starts_with('\x60') || word.len()>1 && word.starts_with('}') {
+            out.push_str(&src[offset..tok.start]);
+            offset=tok.end;
+            let head=word.starts_with('\x60');
+            if head && tok.tight || marks[i]&16!=0 {
+                if head {
+                    if variables.is_empty() && t.iter().any(|v| text_at(src,*v)=="Object" && !v.atom && !v.key) {
+                        return Err("Unsupported shadowed Object in tagged template lowering");
+                    }
+                    let mut name=cache.clone();
+                    name.push_str(&i.to_string());
+                    variables.push_str("var ");variables.push_str(&name);variables.push(';');
+                    crate::lower::template(src,t,i,&name,&mut out,true)?;
+                }
+                if tok.tag_next!=0 {marks[tok.tag_next]|=16;out.push(',');}
+                else {out.push(')');}
+            } else {
+                let value=cooked(word)?;
+                if head {
+                    // A template is not a use-strict directive.
+                    let guard=tok.expr_stmt && tok.template_end==i+1 &&
+                        (word.contains("use strict") || next==";" &&
+                            (text(src,t,i+2).starts_with('"') || text(src,t,i+2).starts_with('\'')));
+                    if guard {out.push('(');}
+                    out.push_str(&value);
+                    if guard {out.push(')');}
+                } else {
+                    if value!="\"\"" {out.push(',');out.push_str(&value);}
+                    out.push(')');
+                }
+                // One concat per substitution ensures ToString happens
+                // before evaluating the following expression.
+                if word.ends_with("\x24{") {out.push_str(".concat(");}
+            }
+        }
+    }
+    if offset==0 {return Ok(None);}
+    out.push_str(&src[offset..]);
+    if !variables.is_empty() {out.push('\n');out.push_str(&variables);}
+    Ok(Some(out))
+}
+
+fn text_at(src:&str,t:Token)->&str {&src[t.start..t.end]}
+
+// The normal ASCII printer can use ES2015 code-point escapes. Within a
+// StringLiteral use the two UTF-16 code units instead, leaving literal
+// backslashes and regular expressions alone.
+pub fn ascii(code:String)->Result<String,&'static str> {
+    if !code.contains("\\u{") {return Ok(code);}
+    let mut out=String::new();
+    let mut offset=0;
+    for tok in lexer::scan(&code)? {
+        let s=text_at(&code,tok);
+        if !s.starts_with('"') && !s.starts_with('\'') {continue;}
+        let b=s.as_bytes();
+        let mut i=1;
+        while i+1<b.len() {
+            if b[i]!=92 {i+=1;continue;}
+            if b[i+1]!=117 || lexer::at(b,i+2)!=123 {i+=2;continue;}
+            let mut n=0u32;
+            let mut j=i+3;
+            while j<b.len() && b[j]!=125 {
+                n=n*16+(b[j] as char).to_digit(16).ok_or("Invalid Unicode escape")?;
+                j+=1;
+            }
+            if j>=b.len() || n<65536 || n>1114111 {return Err("Invalid ES5 Unicode escape");}
+            out.push_str(&code[offset..tok.start+i]);
+            js_string::escape(&mut out,0xd800+((n-65536)>>10),false);
+            js_string::escape(&mut out,0xdc00+(n&1023),false);
+            i=j+1;
+            offset=tok.start+i;
+        }
+    }
+    out.push_str(&code[offset..]);
+    Ok(out)
+}

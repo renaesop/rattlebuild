@@ -3,17 +3,24 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
-pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool) -> Result<Option<String>, &'static str> {
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool) -> Result<Option<String>, &'static str> {
     let features = if code.contains("accessor") { features | 65536 } else { features };
-    let mut changed = false;
     let mut bigint = false;
     let mut pass = 0;
+    let mut lowered_resources=false;
     let mut groups = 0;
     loop {
         if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
         let mut tokens = lexer::scan(&code)?;
         let (_,pool) = parser::parse(&code,&mut tokens,false,false,"",false,"","",
             false,false,false,false,Vec::new(),0)?;
+        if pass==0 && features & 32768 != 0 && tokens.iter().any(|token| token.resource) {
+            if lowered_resources {return Err("Incomplete resource lowering");}
+            lowered_resources=true;
+            code=crate::resources::lower(&code,&tokens,features)?;
+            changed=true;
+            continue;
+        }
         loop {
             pass += 1;
             let result = match pass {
@@ -22,7 +29,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 3 if features & 384 != 0 => lower_async::lower(&code,&tokens,features)?,
                 4 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features)?,
                 5 if features & 512 != 0 => {
-                    let value = crate::lower_object::lower(&code,&tokens)?;
+                    let value = crate::lower_object::lower(&code,&tokens,features & crate::es5::TARGET!=0)?;
                     if value.is_some() {
                         groups += 1;
                         if groups > 24 { return Err("Object spread nesting limit exceeded"); }
@@ -30,8 +37,10 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                     }
                     value
                 }
+                6 if features & crate::es5::TARGET!=0 => crate::es5::lower(&code,&tokens,flags & 2!=0)?,
                 2 | 3 | 4 | 5 => None,
                 _ => {
+                    if features & crate::es5::TARGET!=0 {crate::es5::check(&code,&tokens,ascii)?;}
                     if !changed { return Ok(None); }
                     if flags & 64 != 0 { return Err("Source maps for target lowering are unsupported"); }
                     if flags & 128 != 0 { return Err("Cannot preserve formatting during target lowering"); }
@@ -54,7 +63,7 @@ fn raw<'a>(src: &'a str, token: lexer::Token) -> &'a str {
 
 // GetTemplateObject caches per syntactic site. Keep the receiver of a
 // member tag and evaluate substitutions after creating the frozen arrays.
-fn template(src: &str,tokens: &[lexer::Token],start: usize,name: &str,out: &mut String) {
+pub fn template(src: &str,tokens: &[lexer::Token],start: usize,name: &str,out: &mut String,es5:bool) -> Result<(),&'static str> {
     let mut cooked = String::from("[");
     let mut strings = String::from("[");
     let mut i = start;
@@ -63,7 +72,8 @@ fn template(src: &str,tokens: &[lexer::Token],start: usize,name: &str,out: &mut 
         let part = raw(src,t);
         let end = if t.tag_next == 0 { part.len()-1 } else { part.len()-2 };
         let text = &part[1..end];
-        if crate::js_string::invalid_cooked(part) { cooked.push_str("void 0"); }
+        if es5 {cooked.push_str(&crate::es5::cooked(part)?);}
+        else if crate::js_string::invalid_cooked(part) { cooked.push_str("void 0"); }
         else {
             cooked.push('\x60');
             cooked.push_str(text);
@@ -84,6 +94,7 @@ fn template(src: &str,tokens: &[lexer::Token],start: usize,name: &str,out: &mut 
     out.push_str("],\"raw\",{value:Object.freeze(");
     out.push_str(&strings);
     out.push_str("])})))");
+    Ok(())
 }
 
 // ECMA-262 LiteralPropertyName uses ToString on the exact numeric
@@ -141,10 +152,7 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, bigint: &mut bool) -
         if features & 131072 != 0 && token.module_marker && word == "import" {
             return Err("import.meta is unsupported for this target");
         }
-        if features & 32768 != 0 && token.resource {
-            return Err("Unsupported lowering of using declarations");
-        }
-        if features & 262144 != 0 && token.invalid_tag {
+        if features & 262144 != 0 && features & crate::es5::TARGET==0 && token.invalid_tag {
             out.push_str(&src[from..token.start]);
             if word.starts_with('\x60') {
                 if cache.is_empty() {
@@ -161,9 +169,14 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, bigint: &mut bool) -
                 cache.push_str("var ");
                 cache.push_str(&name);
                 cache.push(';');
-                template(src,tokens,i,&name,&mut out);
+                template(src,tokens,i,&name,&mut out,false)?;
             }
             out.push(if token.tag_next == 0 { ')' } else { ',' });
+        } else if features & crate::es5::TARGET!=0 && token.key && word=="__proto__" && matches!(next,","|"}") {
+            // An explicit __proto__: value would set the prototype. Feed
+            // an own property descriptor into the existing spread pass.
+            out.push_str(&src[from..token.start]);
+            out.push_str("...Object.defineProperty({},\"__proto__\",{value:__proto__,enumerable:true,configurable:true,writable:true})");
         } else if features & 2048 != 0 && word == "," && next == ")" {
             out.push_str(&src[from..token.start]);
         } else if features & 1024 != 0 && word == "catch" && next == "{" {

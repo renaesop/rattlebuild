@@ -1,3 +1,4 @@
+use crate::async_rules::Position;
 use crate::strict::{Rules, Issue};
 use crate::lexer::{word, Token};
 
@@ -111,6 +112,7 @@ struct Parser<'a> {
     ts: bool,
     ts_options: u32,
     decorated: Vec<crate::decorators::Class>,
+    position: Position,
     generator: bool,
     fn_head: usize,
     // Last token boundary after an erased "as" or "satisfies" clause.
@@ -234,6 +236,8 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         crate::flow::optimize(src,p.tokens,&mut p.fold.pool);
         p.classes.prune_blocks(src,p.tokens);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
+    } else if optimize {
+        crate::syntax::normal(src,p.tokens,&mut p.fold);
     }
     // Flow optimization can replace the whole first statement. Attach
     // program-level metadata only after those token moves have finished.
@@ -276,7 +280,7 @@ impl<'a> Parser<'a> {
            ts_options:u32,requests:crate::requests::Graph) -> Self {
         Self {
             src,tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
-            target:Target::Invalid,context:Context::Top,await_mode:2,generator:false,fn_head:0,
+            target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
             jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
             properties:crate::properties::Keys::new(),bundle:false,module:false,default_name:"",
@@ -319,11 +323,52 @@ impl<'a> Parser<'a> {
 
     fn error_at(&self, i:usize, message:&'static str) -> Check {
         if self.ts_options & 134217728 == 0 { return Err(message); }
-        let t=self.tokens[i];
+        let (at,size)=crate::strict::location(self.tokens,i);
         let mut log=crate::diagnostics::Log::new();
-        log.add(true,t.original,t.end-t.start,message,None,"","");
+        log.add(true,at,size,message,None,"","");
         crate::write_all(2,log.records.as_bytes());
         Err("")
+    }
+
+    // Property names use IdentifierName and do not have these restrictions.
+    fn check_keyword_name(&self,i:usize) -> Check {
+        match token_text(self.src,self.tokens,i) {
+            "await" if self.await_mode!=0 || (self.position==Position::Body && self.classes.static_head==Some(self.fn_head))
+                =>self.error_at(i,"Cannot use \"await\" as an identifier here:"),
+            "yield" if self.generator=>self.error_at(i,"Cannot use \"yield\" as an identifier here:"),
+            _=>Ok(())
+        }
+    }
+
+    fn keyword_expression(&self,awaiting:bool) -> Check {
+        let i=self.pos;
+        let next=self.text(1);
+        let adjacent=(identifier(next) || literal(next) && !next.starts_with('`')) &&
+            !matches!(next,"in"|"instanceof"|"of") && !(self.ts && matches!(next,"as"|"satisfies"));
+        let active=if awaiting {self.await_mode!=0} else {self.generator};
+        if !active {
+            if adjacent && !self.tokens[i+1].newline {
+                if !awaiting {return self.error_at(i,"Cannot use \"yield\" outside a generator function");}
+                let note=if self.position==Position::Body && !matches!(self.context,Context::Initializer) {
+                    Some(self.fn_head)
+                } else {None};
+                return crate::async_rules::misplaced(self.tokens,i,note);
+            }
+            return Ok(());
+        }
+        if self.tokens[i].escaped {
+            return self.error_at(i,if awaiting {"The keyword \"await\" cannot be escaped"}
+                else {"The keyword \"yield\" cannot be escaped"});
+        }
+        if self.position==Position::Formal {
+            let close=if i>0 && token_text(self.src,self.tokens,i-1)=="[" {"]"} else {")"};
+            return crate::async_rules::forbidden(self.tokens,i,awaiting,if adjacent {next} else {""},close);
+        }
+        if self.position==Position::Arrow && !(awaiting && matches!(next,")"|","|"]"|"}"|"")) {
+            return self.error_at(i,if awaiting {"Cannot use an \"await\" expression here:"}
+                else {"Cannot use a \"yield\" expression here:"});
+        }
+        Ok(())
     }
 
     fn enter(&mut self) -> Check {
@@ -452,6 +497,7 @@ impl<'a> Parser<'a> {
                         self.name()?;
                         if self.eat(":") { self.binding(module,arrow,names)?; }
                         else {
+                            self.check_keyword_name(self.pos-1)?;
                             self.strict.name(self.pos-1,key,true);
                             names.push((key,self.pos-1));
                             if module { self.module_bindings.push(key); }
@@ -469,11 +515,12 @@ impl<'a> Parser<'a> {
             }
         } else {
             if arrow {
-                if !identifier(self.text(0)) || matches!(self.text(0),"true" | "false" | "null" | "this" | "super") {
+                if !binding_name(self.text(0)) && !crate::strict::reserved(self.text(0)) && self.text(0)!="await" {
                     return Err("Invalid binding pattern");
                 }
             }
             let name=self.text(0);
+            self.check_keyword_name(self.pos)?;
             self.strict.name(self.pos,name,true);
             names.push((name,self.pos));
             if module { self.module_bindings.push(self.text(0)); }
@@ -596,6 +643,7 @@ impl<'a> Parser<'a> {
         let lowering=self.ts_options & 2147483648u32!=0;
         let mut members=Vec::new();
         let class_start = class;
+        let named=self.pos==class+2;
         let assign = self.ts && self.ts_options & 16777216 != 0;
         self.type_parameters(true,true)?;
         let derived = self.eat("extends");
@@ -646,23 +694,22 @@ impl<'a> Parser<'a> {
                 if !annotations.is_empty() {return self.module_need(";");}
                 let outer = self.context;
                 self.context = Context::Initializer;
-                let mode = self.await_mode;
+                let saved=self.begin_body(start,false,false);
                 let head=self.classes.static_head;
                 self.classes.static_head=Some(self.fn_head);
-                self.await_mode = 0;
                 self.requests.enter(self.pos,true);
                 self.isolated_block()?;
                 self.requests.leave(self.pos);
                 self.classes.static_head=head;
                 if self.fold.syntax {self.classes.static_blocks.push((start,self.pos));}
-                self.await_mode = mode;
+                self.restore_body(saved);
                 self.context = outer;
                 self.tokens[self.pos - 1].finish = true;
                 continue;
             }
             let method = self.pos;
             let mut async_method = false;
-            if matches!(self.text(0), "get" | "set" | "async" | "accessor") &&
+            if !self.tokens[self.pos].escaped && matches!(self.text(0), "get" | "set" | "async" | "accessor") &&
                 (identifier(self.text(1)) || literal(self.text(1)) || matches!(self.text(1), "*" | "[")) &&
                 !(self.tokens[self.pos+1].newline && (self.text(1) == "*" || matches!(self.text(0),"async" | "accessor"))) {
                 async_method = self.text(0) == "async";
@@ -731,7 +778,7 @@ impl<'a> Parser<'a> {
                 self.tokens[self.pos].tight = true;
                 let mut properties = String::new();
                 let params = self.pos;
-                self.parameters_with_decorators(constructor,false,&mut properties,Some(&mut decorated_params),async_method)?;
+                self.parameter_list(constructor,false,&mut properties,Some(&mut decorated_params),async_method,generator)?;
                 self.classes.accessor(self.src,self.tokens,key_at,kind);
                 if self.ts && self.text(0) != "{" {
                     self.end()?;
@@ -745,13 +792,12 @@ impl<'a> Parser<'a> {
                     }
                     else {
                         let open = self.pos;
-                        let mode = self.await_mode;
-                        self.await_mode = 0;
+                        let saved=self.begin_body(params,false,false);
                         self.requests.enter(open,true);
                         self.property_body(properties, derived, params)?;
                         self.requests.leave(self.pos);
                         self.requests.leave(self.pos);
-                        self.await_mode = mode;
+                        self.restore_body(saved);
                         self.tokens[open].function_end = self.pos;
                         self.tokens[self.pos-1].function_close = true;
                         self.check_function(params,open)?;
@@ -761,7 +807,12 @@ impl<'a> Parser<'a> {
             } else {
                 self.context=Context::Initializer;
                 self.annotation()?;
-                if self.eat("=") {field_value=self.pos;self.expr(1)?;}
+                if self.eat("=") {
+                    field_value=self.pos;
+                    let saved=self.begin_body(field_value,false,false);
+                    self.expr(1)?;
+                    self.restore_body(saved);
+                }
                 else if assign && annotations.is_empty() && !auto && !key.starts_with('#') && !dynamic {
                     if constructor || (is_static && key=="prototype") { return Err("Invalid class field name"); }
                     erased=true;
@@ -772,6 +823,9 @@ impl<'a> Parser<'a> {
             }
             self.context = outer;
             if !erased {
+                if named && key=="[" && self.ts_options & 134217728!=0 {
+                    self.classes.computed_key(self.src,self.tokens,class+1,key_at+1,after_key-1);
+                }
                 self.classes.member(self.tokens,key_at,key,key_name,is_static,is_method,kind,generator);
                 self.properties.add(self.src,self.tokens,class,if is_static {2} else {1},key_at,after_key,kind,false);
                 if self.fold.syntax {
@@ -1058,23 +1112,35 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // ECMA-262 ClassFieldDefinitionEvaluation and static blocks also
+    // reset Yield and Await. Computed property names stay in the outer
+    // grammar, even when the field value is parsed immediately afterwards.
+    fn begin_body(&mut self,head:usize,asynchronous:bool,generator:bool) -> (usize,bool,u8,Position) {
+        let saved=(self.fn_head,self.generator,self.await_mode,self.position);
+        self.fn_head=head;
+        self.generator=generator;
+        self.await_mode=if asynchronous {1} else {0};
+        self.position=Position::Body;
+        saved
+    }
+
+    fn restore_body(&mut self,saved:(usize,bool,u8,Position)) {
+        self.fn_head=saved.0;
+        self.generator=saved.1;
+        self.await_mode=saved.2;
+        self.position=saved.3;
+    }
+
     fn function_body(&mut self, params: usize, asynchronous: bool, generator:bool) -> Check {
         let open = self.pos;
-        let outer_generator=self.generator;
-        let head=self.fn_head;
-        self.generator=generator;
-        self.fn_head=params;
-        let outer = self.await_mode;
-        self.await_mode = if asynchronous { 1 } else { 0 };
+        let saved=self.begin_body(params,asynchronous,generator);
         self.requests.enter(open,true);
         self.isolated_block()?;
         self.requests.leave(self.pos);
         self.requests.leave(self.pos); // parameters
-        self.await_mode = outer;
+        self.restore_body(saved);
         self.tokens[open].function_end = self.pos;
         self.tokens[self.pos-1].function_close = true;
-        self.generator=outer_generator;
-        self.fn_head=head;
         self.check_function(params,open)
     }
 
@@ -1164,6 +1230,7 @@ impl<'a> Parser<'a> {
     }
 
     fn resource_await(&mut self) -> Check {
+        if self.tokens[self.pos-1].escaped { return self.error_at(self.pos-1,"The keyword \"await\" cannot be escaped"); }
         if self.await_mode == 0 { return Err("Cannot use \"await\" outside an async function"); }
         if self.await_mode == 2 {
             if self.bundle { return Err("Asynchronous modules are not supported"); }
@@ -1194,6 +1261,7 @@ impl<'a> Parser<'a> {
             if initialized {
                 let value = self.pos;
                 self.expr_in(1,!in_loop)?;
+                self.tokens[value-1].right=self.pos;
                 // A synchronous nullish resource has no disposal action.
                 // Never drop earlier operands of a sequence. Await-using
                 // still schedules an async step even for a nullish value.
@@ -1235,16 +1303,30 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn params(&mut self) -> Check {
-        self.parameter_list(false, false, &mut String::new())
+    fn params(&mut self,asynchronous:bool,generator:bool) -> Check {
+        self.parameter_list(false,false,&mut String::new(),None,asynchronous,generator)
     }
 
-    fn parameter_list(&mut self, constructor: bool, arrow: bool, properties: &mut String) -> Check {
-        self.parameters_with_decorators(constructor,arrow,properties,None,false)
+    fn arrow_parameters(&mut self,asynchronous:bool) -> Check {
+        self.parameter_list(false,true,&mut String::new(),None,asynchronous,false)
+    }
+
+    fn parameter_list(&mut self,constructor:bool,arrow:bool,properties:&mut String,
+                      annotations:Option<&mut Vec<(usize,usize)>>,asynchronous:bool,generator:bool) -> Check {
+        let (mode,previous,position)=(self.await_mode,self.generator,self.position);
+        self.position=if arrow {Position::Arrow} else {Position::Formal};
+        self.await_mode=if asynchronous {1} else if arrow {mode} else {0};
+        if !arrow {self.generator=generator;}
+        let result=self.parameters_with_decorators(constructor,arrow,properties,annotations,asynchronous,(mode,previous,position));
+        self.position=position;
+        self.generator=previous;
+        self.await_mode=mode;
+        result
     }
 
     fn parameters_with_decorators(&mut self,constructor:bool,arrow:bool,properties:&mut String,
-                                 mut annotations:Option<&mut Vec<(usize,usize)>>,async_param:bool) -> Check {
+                                 mut annotations:Option<&mut Vec<(usize,usize)>>,async_param:bool,
+                                 outer:(u8,bool,Position)) -> Check {
         self.requests.enter(self.pos,false);
         if self.requests.defining && !arrow {
             self.requests.bind("this",false);
@@ -1271,7 +1353,20 @@ impl<'a> Parser<'a> {
                         "You can enable experimental decorators by adding \"experimentalDecorators\": true to your \"tsconfig.json\" file.");
                 }
                 let mut items=Vec::new();
+                // Legacy parameter decorators evaluate in the enclosing
+                // context. An async method still reserves await in its head.
+                let generator=self.generator;
+                if !async_param {
+                    self.await_mode=outer.0;
+                    self.generator=outer.1;
+                    self.position=outer.2;
+                }
                 self.decorators(&mut items,true,async_param)?;
+                if !async_param {
+                    self.await_mode=0;
+                    self.generator=generator;
+                    self.position=Position::Formal;
+                }
                 if let Some(ref mut out)=annotations {for at in items {out.push((index,at));}}
             }
             if index<2 {parameters[index]=self.pos;}
@@ -1818,6 +1913,7 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         if self.text(1) == ":" && (binding_name(self.text(0)) || crate::strict::reserved(self.text(0)) || self.text(0)=="await") {
             let label=self.text(0);
+            self.check_keyword_name(start)?;
             self.strict.name(start,label,false);
             if let Some(i)=self.label(label) {
                 let t=self.tokens[start];
@@ -1899,7 +1995,7 @@ impl<'a> Parser<'a> {
                 return self.module_need("class");
             }
         }
-        let async_fn = self.text(0) == "async" && self.text(1) == "function" && !self.tokens[self.pos+1].newline;
+        let async_fn = !self.tokens[self.pos].escaped && self.text(0) == "async" && self.text(1) == "function" && !self.tokens[self.pos+1].newline;
         let declaration = async_fn || matches!(self.text(0), "class" | "function");
         // ExpressionStatement excludes "let [" even across a newline.
         // In a single-statement body "let" followed by a line break
@@ -2008,13 +2104,22 @@ impl<'a> Parser<'a> {
             self.eat("async");
             self.need("function")?;
             let generator=self.eat("*");
+            if generator { self.tokens[self.pos-1].tight=true; }
             let name = self.text(0);
             let id=self.pos;
-            if !default || !matches!(name,"(" | "<") { self.strict.name(id,name,true); self.name()?; }
+            if !default || !matches!(name,"(" | "<") {
+                // Async declarations bind the name in the enclosing grammar.
+                // The async function expression production uses +Await instead.
+                if async_fn && name=="await" && self.await_mode!=0 {return self.error_at(id,"An async function cannot be named \"await\"");}
+                self.check_keyword_name(id)?;
+                self.strict.name(id,name,true);
+                self.name()?;
+            }
             self.generics()?;
             let outer = self.context;
             self.context = Context::Function;
-            self.params()?;
+            if name=="await" { self.tokens[self.pos].tight=true; }
+            self.params(async_fn,generator)?;
             if self.ts && self.text(0) != "{" {
                 self.end()?;
                 self.hide(start);
@@ -2043,6 +2148,7 @@ impl<'a> Parser<'a> {
             if !default || !matches!(self.text(0), "{" | "extends" | "<" | "implements") {
                 if self.depth == 1 { self.module_bindings.push(self.text(0)); }
                 let name=self.text(0);
+                self.check_keyword_name(self.pos)?;
                 self.strict.name(self.pos,name,true);
                 self.requests.bind(self.text(0),false);
                 self.declarations.bind(name,self.pos,false);
@@ -2078,6 +2184,7 @@ impl<'a> Parser<'a> {
             let for_await = self.eat("await");
             if for_await { self.resource_await()?; }
             self.need("(")?;
+            if for_await && self.text(0)==";" {return self.error_at(self.pos,"Unexpected \";\"");}
             let left = self.pos;
             if self.resource_head(true) {
                 self.resources(true,for_await)?;
@@ -2122,7 +2229,13 @@ impl<'a> Parser<'a> {
                     self.expr(1)?;
                     self.need(":")?;
                 } else if self.eat("default") { self.need(":")?; }
-                else { self.tokens[self.pos].in_list = true; self.statement()?; }
+                else {
+                    // ECMA-262 14.12.1 excludes bare using declarations
+                    // from both case and default statement lists.
+                    if self.resource_head(false) {return self.error_at(self.pos,"A using declaration in a switch clause requires a block");}
+                    self.tokens[self.pos].in_list = true;
+                    self.statement()?;
+                }
             }
             self.jumps.pop();
             self.strict.scope=old;
@@ -2218,7 +2331,7 @@ impl<'a> Parser<'a> {
             } else if object {
                 let method = self.pos;
                 let mut async_method = false;
-                if (matches!(self.text(0),"get" | "set") ||
+                if !self.tokens[self.pos].escaped && (matches!(self.text(0),"get" | "set") ||
                     (self.text(0)=="async" && !self.tokens[self.pos+1].newline)) &&
                     (identifier(self.text(1)) || literal(self.text(1)) || self.text(1)=="[" ||
                      (self.text(0)=="async" && self.text(1)=="*")) {
@@ -2254,7 +2367,7 @@ impl<'a> Parser<'a> {
                     self.context = Context::Method;
                     self.tokens[self.pos].tight = true;
                     let params = self.pos;
-                    self.params()?;
+                    self.params(async_method,generator)?;
                     if key>method { self.classes.accessor(self.src,self.tokens,key,token_text(self.src,self.tokens,method)); }
                     self.function_body(params,async_method,generator)?;
                     if async_method { self.tokens[method].function_end = self.pos; }
@@ -2268,6 +2381,7 @@ impl<'a> Parser<'a> {
                     // CoverInitializedName is only legal after the
                     // enclosing expression is reinterpreted as a pattern.
                     self.tokens[open].cover_name = true;
+                    self.check_keyword_name(key)?;
                     self.strict.name(key,token_text(self.src,self.tokens,key),false);
                     let equals=self.pos-1;
                     self.expr(1)?;
@@ -2279,6 +2393,7 @@ impl<'a> Parser<'a> {
                     if matches!(self.context,Context::Initializer) && token_text(self.src,self.tokens,key)=="arguments" {
                         return self.error_at(key,"Cannot access \"arguments\" here:");
                     }
+                    self.check_keyword_name(key)?;
                     self.strict.name(key,token_text(self.src,self.tokens,key),false);
                     if self.requests.defining || self.requests.live_imports { self.tokens[key].atom = true; }
                 }
@@ -2363,14 +2478,10 @@ impl<'a> Parser<'a> {
         let async_arrow = token_text(self.src,self.tokens,start) == "async" &&
             token_text(self.src,self.tokens,start+1) != "=>";
         if self.text(0) != "{" {
-            let outer = self.await_mode;
-            let prev=self.generator;
-            self.generator=false;
-            self.await_mode = if async_arrow { 1 } else { 0 };
+            let saved=self.begin_body(start,async_arrow,false);
             self.expr_in(1,allow_in)?;
             self.requests.leave(self.pos);
-            self.await_mode = outer;
-            self.generator=prev;
+            self.restore_body(saved);
             return Ok(());
         }
         // Arrows inherit the surrounding super/new.target context but own
@@ -2471,10 +2582,12 @@ impl<'a> Parser<'a> {
         if first=="arguments" && matches!(self.context,Context::Initializer) {
             return self.error_at(start,"Cannot access \"arguments\" here:");
         }
-        if self.classes.static_head==Some(self.fn_head) && self.await_mode==0 {
+        if self.position==Position::Body && self.classes.static_head==Some(self.fn_head) && self.await_mode==0 {
             if first=="await" { return self.error_at(start,"The keyword \"await\" cannot be used here:"); }
             if first=="yield" { self.strict.name(start,first,false); }
         }
+        if matches!(first,"await"|"yield") {self.keyword_expression(first=="await")?;}
+        let async_token=first=="async" && !self.tokens[start].escaped;
         if first == "await" && self.await_mode == 2 { self.module=true; self.tokens[start].module_marker = true; }
         if self.bundle && first == "await" && self.depth == 2 {
             return Err("Asynchronous modules are not supported");
@@ -2505,21 +2618,21 @@ impl<'a> Parser<'a> {
             self.template()?;
         } else if first.starts_with("/") && first.len() > 1 {
             self.pos += 1;
-        } else if first == "async" && !self.tokens[start+1].newline && min == 1 && self.generic_arrow(1) {
+        } else if async_token && !self.tokens[start+1].newline && min == 1 && self.generic_arrow(1) {
             self.pos += 1;
             self.generics()?;
             self.tokens[self.pos].pad = true;
-            self.parameter_list(false,true,&mut String::new())?;
+            self.arrow_parameters(true)?;
             self.arrow_body(start,min,allow_in)?;
             self.tokens[start].function_end = self.pos;
-        } else if first=="async" && self.ts_options & 268435456 != 0 && self.text(1)=="<" &&
+        } else if async_token && self.ts_options & 268435456 != 0 && self.text(1)=="<" &&
             self.text(2)=="const" && !self.tokens[self.pos+1].newline {
             return self.error_at(self.pos+2,"Unexpected \"const\"");
-        } else if first == "async" && self.text(1) == "(" && !self.tokens[self.pos+1].newline {
+        } else if async_token && self.text(1) == "(" && !self.tokens[self.pos+1].newline {
             self.pos += 1;
             if self.arrow() && !(start > 0 && token_text(self.src,self.tokens,start-1) == "new") {
                 self.tokens[self.pos].pad = true;
-                self.parameter_list(false,true,&mut String::new())?;
+                self.arrow_parameters(true)?;
                 self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
             } else {
                 let open=self.pos;
@@ -2528,14 +2641,21 @@ impl<'a> Parser<'a> {
                 self.tokens[open].left=start;
                 self.tokens[open].right=self.pos;
             }
-        } else if min == 1 && first == "async" && identifier(self.text(1)) && self.text(2) == "=>" && !self.tokens[self.pos+1].newline {
+        } else if min == 1 && async_token && identifier(self.text(1)) && !self.tokens[self.pos+1].newline &&
+            !matches!(self.text(1),"function"|"instanceof"|"in") && !(self.ts && self.text(2)==":") &&
+            (self.text(2)=="=>" || (self.text(1)!="of" && !(self.ts && matches!(self.text(1),"as"|"satisfies")))) {
+            if self.text(1)=="await" {return self.error_at(start+1,"Cannot use \"await\" as an identifier here:");}
+            self.check_keyword_name(start+1)?;
+            if !binding_name(self.text(1)) && !crate::strict::reserved(self.text(1)) {
+                return self.error_at(start+1,"Invalid binding pattern");
+            }
             self.tokens[self.pos+1].single_param = true;
             self.pos += 2;
             self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
         } else if self.ts && first == "<" {
             if self.generic_arrow(0) {
                 self.generics()?;
-                self.parameter_list(false,true,&mut String::new())?;
+                self.arrow_parameters(false)?;
                 self.arrow_body(start,min,allow_in)?;
                 self.tokens[start].function_end = self.pos;
             } else {
@@ -2544,7 +2664,7 @@ impl<'a> Parser<'a> {
                 self.expr_in(operand,allow_in)?;
             }
         } else if min == 1 && first == "(" && self.arrow() {
-            self.parameter_list(false,true,&mut String::new())?;
+            self.arrow_parameters(false)?;
             self.arrow_body(start,min,allow_in)?; self.tokens[start].function_end = self.pos;
         } else if self.eat("(") {
             self.expr(1)?;
@@ -2586,7 +2706,9 @@ impl<'a> Parser<'a> {
             if matches!(self.context,Context::Top) { return Err("Unexpected \"new.target\""); }
             self.pos += 2;
             self.need("target")?;
-        } else if matches!(first, "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "delete" | "await" | "new") {
+        } else if matches!(first, "!" | "~" | "+" | "-" | "++" | "--" | "typeof" | "void" | "delete" | "new") ||
+            (first=="await" && self.await_mode!=0) {
+            if first=="await" && matches!(self.text(1),"++"|"--") {self.tokens[start+1].pad=true;}
             self.tokens[self.pos].unary = true;
             self.pos += 1;
             let deleting = self.fold.in_delete;
@@ -2617,9 +2739,11 @@ impl<'a> Parser<'a> {
             if first=="new" { self.tokens[start].left=start; }
             self.tokens[start].right = self.pos;
             self.fold.unary(self.src,self.tokens,start,self.pos);
-        } else if self.eat("yield") {
-            if !self.tokens[self.pos].newline && !matches!(self.text(0), "" | ")" | "}" | ";" | ",") {
-                self.eat("*");
+        } else if self.generator && self.eat("yield") {
+            if min>1 {return self.error_at(start,"Unexpected \"yield\"");}
+            if self.tokens[self.pos].newline && self.text(0)=="*" {return self.error_at(self.pos,"Unexpected \"*\"");}
+            if !self.tokens[self.pos].newline && !matches!(self.text(0), "" | ")" | "}" | "]" | ":" | ";" | ",") {
+                if self.eat("*") {self.tokens[self.pos-1].tight=true;}
                 self.expr_in(1,allow_in)?;
             }
             self.tokens[start].right = self.pos;
@@ -2648,22 +2772,30 @@ impl<'a> Parser<'a> {
             self.requests.enter(self.pos,false);
             if !matches!(self.text(0), "{" | "extends" | "<") && !(self.ts && self.text(0)=="implements") {
                 let name=self.text(0);
+                self.check_keyword_name(self.pos)?;
                 self.strict.name(self.pos,name,true);
                 self.requests.bind(self.text(0),false);
                 self.name()?;
             }
             self.class_body(class,start,false,false,annotations,true)?;
             self.requests.leave(self.pos);
-        } else if first == "function" || (first == "async" && self.text(1) == "function" && !self.tokens[start+1].newline) {
+        } else if first == "function" || (async_token && self.text(1) == "function" && !self.tokens[start+1].newline) {
             self.eat("async");
             self.need("function")?;
             let generator=self.eat("*");
+            if generator { self.tokens[self.pos-1].tight=true; }
             let name=self.text(0);
-            if !matches!(name, "(" | "<") { self.strict.name(self.pos,name,true); self.name()?; }
+            if !matches!(name, "(" | "<") {
+                if generator && name=="yield" {return self.error_at(self.pos,"A generator function expression cannot be named \"yield\"");}
+                if first=="async" && name=="await" {return self.error_at(self.pos,"An async function cannot be named \"await\"");}
+                self.strict.name(self.pos,name,true);
+                self.name()?;
+            }
             self.generics()?;
             let outer = self.context;
             self.context = Context::Function;
-            self.params()?;
+            if name=="await" { self.tokens[self.pos].tight=true; }
+            self.params(first=="async",generator)?;
             self.requests.bind(name,false);
             self.function_body(start,first == "async",generator)?;
             self.context = outer;

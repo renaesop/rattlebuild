@@ -9,6 +9,7 @@ mod jsx;
 mod jsx_runtime;
 mod entities;
 mod parser;
+mod async_rules;
 mod strict;
 mod class_rules;
 mod bindings;
@@ -18,6 +19,8 @@ mod chunks;
 mod defines;
 mod type_warnings;
 mod lower;
+mod es5;
+mod resources;
 mod lower_class;
 mod lower_async;
 mod lower_expr;
@@ -73,7 +76,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     // Reuse a parser-only bit for split import getters. The original
     // input bit is also used internally to distinguish TSX from TS.
     let live_imports = if features & 268435456 != 0 { 2 } else { 0 };
-    let features = (features & 524287) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
+    let es5 = features & es5::TARGET != 0;
+    let print_syntax = print_syntax && !es5;
+    let features = (features & (524287 | es5::TARGET)) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
     if flags == 58 { return lexer::first(source); }
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
     if flags & 32 != 0 {
@@ -195,6 +200,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
     let (mut plan, pool) = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records)?;
+    if es5 { es5::check(source,&tokens,ascii || jsx.ascii)?; }
     if features & 4096 != 0 {
         for t in &tokens {
             if !t.atom || t.hidden { continue; }
@@ -232,14 +238,25 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let lowered = if features == 0 { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
+        let default_var=es5 && records && tokens.iter().any(|t| t.init);
+        let js=if default_var {
+            es5::default_export(js,&default_name)?
+        } else {js};
         // Parser-only mangling can run independently of printer shortening.
-        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax)?
+        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,default_var)?
     };
     let code = if let Some(result) = lowered { result }
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };
+    let code = if es5 && (ascii || jsx.ascii) { es5::ascii(code)? } else { code };
     if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
     if format != 0 {
-        return module_format::convert(&plan,&code,format == 2097152,flags & 2 != 0,jsx.ascii || ascii,print_syntax);
+        let converted=module_format::convert(&plan,&code,format == 2097152,flags & 2 != 0,jsx.ascii || ascii,print_syntax,es5)?;
+        if !es5 {return Ok(converted);}
+        // Format conversion can introduce getter and wrapper arrows.
+        let result=if converted.contains("=>") {
+            lower::apply(converted.clone(),es5::TARGET,flags & 2,jsx.ascii || ascii,false,false)?.unwrap_or(converted)
+        } else {converted};
+        return if ascii || jsx.ascii {es5::ascii(result)} else {Ok(result)};
     }
     if !bundle { return Ok(code); }
     // A blank line ends the record stream, including an empty one.

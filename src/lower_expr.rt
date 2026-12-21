@@ -67,11 +67,12 @@ fn temporary(stem: &str, edit: Rewrite) -> String {
 // negations preserve signed zero and the Number/BigInt distinction while
 // invoking user-defined conversion only once. Construct zero and one from
 // the operand itself so no BigInt syntax or global binding is required.
-fn power(left: &str, right: &str) -> String {
-    cat(&["((a,b)=>{let x=- -a,y=- -b;",
+fn power(left: &str, right: &str, features:u32) -> String {
+    let binding=if features & crate::es5::TARGET!=0 {"var "} else {"let "};
+    cat(&["((a,b)=>{",binding,"x=- -a,y=- -b;",
         "if(typeof x!==\"bigint\"||typeof y!==\"bigint\")return Math.pow(x,y);",
         "if(y<0)throw new RangeError(\"Exponent must be positive\");",
-        "let one=x-x;one++;let result=one;",
+        binding,"one=x-x;one++;",binding,"result=one;",
         "while(y){if(y&one)result*=x;y>>=one;if(y)x*=x;}",
         "return result;})(",left,",",right,")"])
 }
@@ -230,7 +231,7 @@ impl<'a> Lower<'a> {
     }
 
     fn assign(&self, edit: Rewrite, op: &str, lhs: &str, rhs: &str) -> String {
-        if op == "**=" { return cat(&["(",lhs,"=",&power(lhs,rhs),")"]); }
+        if op == "**=" { return cat(&["(",lhs,"=",&power(lhs,rhs,self.features),")"]); }
         let write = cat(&["(",lhs,"=",rhs,")"]);
         if op == "??=" && self.features & 16 != 0 {
             let name = temporary(&self.value,edit);
@@ -248,7 +249,7 @@ impl<'a> Lower<'a> {
         if matches!(op,"**" | "**=") && !self.math {
             return Err("Cannot lower exponentiation with a shadowed Math or RangeError binding");
         }
-        if op == "**" { return Ok(power(&self.range(a,mid,depth)?,&rhs)); }
+        if op == "**" { return Ok(power(&self.range(a,mid,depth)?,&rhs,self.features)); }
         if op == "??" {
             let lhs = self.range(a,mid,depth)?;
             if !edit.suspended { self.moved(mid+1,end)?; }

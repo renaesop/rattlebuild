@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.12'
+export const version = '0.3.0-dev.13'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['bigint','duplicate-class-member','duplicate-object-key','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['bigint','class-name-will-throw','duplicate-class-member','duplicate-object-key','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides}
@@ -257,6 +257,7 @@ const engines = ['es','chrome','edge','firefox','ios','node','safari','deno','op
 const baseTarget = [2015,51,18,53,11,6,11,1,38]
 const featureTargets = [
   // feature, mask, ES, Chrome, Edge, Firefox, iOS, Node, Safari, Deno, Opera
+  ['from-base64',0,Infinity,140,140,133,18.2,25,18.2,'2.5',124],
   ['function-name-configurable',0,2015,43,12,38,10,4,10,1,30],
   ['decorators',2147483648,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity,Infinity],
   ['class-field',1,2022,73,79,69,14,12,14,1,60],
@@ -370,7 +371,7 @@ function compilerFeatures({target, supported, keepNames = false}, scope, config)
   if (keepNames) {
     const targets = Array.isArray(target) ? target : [target]
     const override = supported && Object.hasOwn(supported,'function-name-configurable')
-    const minimum = featureTargets[0]
+    const minimum = featureTargets.find(([name]) => name === 'function-name-configurable')
     const incompatible = targets.some(name=>{
       const match = typeof name === 'string' && /^([a-z]+)([0-9]+)/.exec(name)
       const index = match ? engines.indexOf(match[1]) : -1
@@ -433,7 +434,7 @@ function targetFeatures({target, supported},css=false) {
   }
   let mask = 0
   for (const [engine,[major,minor]] of versions) {
-    if (!css && major < baseTarget[engine]) throw new Error('Unsupported target ' + engines[engine] + major + ' requires ES5 lowering')
+    if (!css && major < baseTarget[engine]) mask |= 134217728
     if (major === Infinity) continue
     for (const row of rows) {
       if (row[0] && supported && Object.hasOwn(supported,row[0])) continue
@@ -523,9 +524,10 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   for(const key of ['banner','footer']) if(options[key]!==undefined && typeof options[key]!=='string') fail(scope,'"'+key+'" must be a string')
   if(['base64','binary','dataurl','empty'].includes(loader)) {
     const item={loader,path:sourcefile,exports:new Map()}
-    projectData({options},item,source)
+    projectData({options,features},item,source)
     const value=item.expression
-    const code=format==='esm'?'export default '+value:format==='iife'?prefix+'(() => '+value+')()':'module.exports = '+value
+    const code=format==='esm'?'export default '+value:format==='iife'?prefix+
+      (features & 134217728?'(function(){return '+value+'})()':'(() => '+value+')()'):'module.exports = '+value
     return {code:projectDecorate(code+';\n',options.banner,options.footer),warnings:[]}
   }
   if (source instanceof Uint8Array) source = new TextDecoder('utf-8',{fatal:true}).decode(source)
@@ -738,13 +740,26 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
 
   const nl = minify ? '' : '\n'
   const chunks = []
+  const legacy=!!(features & 134217728)
+  const declare=legacy?'var ':'const '
   for (const node of graph) {
     const args = [...node.imports.keys()].join(',')
     const values = [...node.imports.values()].map(reference).join(',')
     const props = [...node.needed].sort().map(key => {
       const binding = node.exports.get(key)
-      return 'get [' + JSON.stringify(key) + '](){return ' + (binding.local ?? reference(binding)) + '}'
+      const value=binding.local ?? reference(binding)
+      if (legacy) return prefix+'O.defineProperty('+prefix+'ns,'+JSON.stringify(key)+
+        ',{enumerable:true,get:function(){return '+value+'}});'
+      return 'get [' + JSON.stringify(key) + '](){return ' + value + '}'
     })
+    if (legacy) {
+      // Pass the built-in and the namespace in from the outer scope so a
+      // local Object declaration and an export named __proto__ both work.
+      chunks.push('var '+node.id+'=Object.freeze((function('+(args?args+',':'')+prefix+'O,'+prefix+'ns){'+
+        (node.esm?'"use strict";':'')+nl+node.code+nl+';'+props.join('')+'return '+prefix+'ns;})('+
+        (values?values+',':'')+'Object,Object.create(null)));')
+      continue
+    }
     // Invoke a strict function for ESM so the host's receiver never
     // becomes top-level this. The module may shadow Object locally.
     const head = node.esm ? 'function(' + args + '){"use strict";' : '(' + args + ')=>{'
@@ -754,7 +769,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
   if (format === 'esm') {
     const exports = [...root.needed].map((name, i) => {
       const local = prefix + 'e' + i
-      chunks.push('const ' + local + '=' + root.id + '.' + name + ';')
+      chunks.push(declare + local + '=' + root.id + '.' + name + ';')
       return local + ' as ' + name
     })
     chunks.push('export{' + exports.join(',') + '};')
@@ -762,7 +777,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     chunks.unshift('"use strict";')
     chunks.push('module.exports=' + root.id + ';')
   } else {
-    chunks.unshift(globalName + '(()=>{"use strict";')
+    chunks.unshift(globalName + (legacy?'(function(){"use strict";':'(()=>{"use strict";'))
     chunks.push('return ' + root.id + ';})();')
   }
   return {js:chunks.join(nl), css}
@@ -1778,14 +1793,19 @@ function projectData(env,item,contents) {
     if(file.startsWith('/') || file.split('/').includes('..')) throw new Error('Invalid asset path')
     item.asset={name:file,contents:bytes}
     item.value=(env.options.publicPath?env.options.publicPath.replace(/\/?$/,'/'):'./')+file
-  } else if(loader==='dataurl' || loader==='base64') {
+  } else if(loader==='dataurl' || loader==='base64' || loader==='binary' && env.options.supported?.['from-base64']===true) {
     let data=''
     for (let i=0;i<bytes.length;i+=8192) data+=String.fromCharCode(...bytes.subarray(i,i+8192))
     const mime=({png:'image/png',svg:'image/svg+xml',gif:'image/gif',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',txt:'text/plain'})[item.path.split('.').pop()] ?? 'application/octet-stream'
     item.value=(loader==='dataurl'?'data:'+mime+';base64,':'')+btoa(data)
   }
-  item.expression=loader==='empty'?'{}':loader==='binary'?'new Uint8Array(['+bytes.join(',')+'])':JSON.stringify(item.value)
-  item.code='const __rb_data='+item.expression+';'
+  if(loader==='binary') {
+    // A byte-for-byte copy also gives a zero-length or short file its own
+    // backing store. Opt in to the built-in only for known modern runtimes.
+    item.expression=item.value===undefined?'new Uint8Array(['+bytes.join(',')+'])':
+      'Uint8Array.fromBase64('+JSON.stringify(item.value)+')'
+  } else item.expression=loader==='empty'?'{}':JSON.stringify(item.value)
+  item.code=(env.features&134217728?'var ':'const ')+'__rb_data='+item.expression+';'
   item.exports.set('default',{local:'__rb_data'})
   item.data=true
   return true
@@ -2174,6 +2194,10 @@ function projectComment(node) {
 
 function projectJS(env,root,out,graph) {
   const {format,options:o,compact}=env
+  const legacy=!!(env.features & 134217728)
+  const declare=legacy?'var ':'const '
+  const callback=value=>legacy?'function(){return '+value+'}':'()=>'+value
+  const wrapper=legacy?'(function(){':'(()=>{'
   const {edges,needed,queue}=graph
   const split=!!graph.owner
   const modules=[],seen=new Set()
@@ -2213,7 +2237,7 @@ function projectJS(env,root,out,graph) {
       const comment=!compact && (before || root.code)?projectComment(root):''
       return projectJoin(env,root,out,[{node:root,before:comment+before,after:''}],'')
     }
-    if (!root.common) return projectJoin(env,root,out,[{node:root,before:prefix+'(()=>{'+nl+before,after:nl+'})();'+nl}],'')
+    if (!root.common) return projectJoin(env,root,out,[{node:root,before:prefix+wrapper+nl+before,after:nl+'})();'+nl}],'')
   }
   const used=new Set()
   for (const node of modules) {
@@ -2240,7 +2264,7 @@ function projectJS(env,root,out,graph) {
     if(!namespaces.has(name)) {
       const value=load(dep)
       const addDefault=nodeMode?'true':'!v||!v.__esModule'
-      namespaces.set(name,'var '+name+';function '+name+'Get(){if('+name+')return '+name+';const v='+value+
+      namespaces.set(name,'var '+name+';function '+name+'Get(){if('+name+')return '+name+';'+declare+'v='+value+
         ',n=Object.create(v==null?null:Object.getPrototypeOf(v));if('+addDefault+
         ')Object.defineProperty(n,"default",{value:v,enumerable:true});return '+name+'='+copy+'(n,v,false)}')
     }
@@ -2253,23 +2277,28 @@ function projectJS(env,root,out,graph) {
     return key==='*'?value:value+'['+JSON.stringify(key)+']'
   }
   function thunk({kind,dep},node) {
-    if (kind==='require-resolve') return '()=>'+(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
+    if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
     if (kind==='dynamic-import') {
-      if(dep.external) return '()=>import('+spec(dep)+')'
-      if(split) return '()=>import('+JSON.stringify(projectChunkURL(env,out,graph.roots.get(dep).path))+')'
-      return '()=>Promise.resolve().then(()=>'+(common(dep)?namespace(dep,node.nodeMode):load(dep))+')'
+      if(dep.external) return callback('import('+spec(dep)+')')
+      if(split) return callback('import('+JSON.stringify(projectChunkURL(env,out,graph.roots.get(dep).path))+')')
+      return callback('Promise.resolve().then('+callback(common(dep)?namespace(dep,node.nodeMode):load(dep))+')')
     }
-    if(dep.styleStub) return '()=>'+load(dep)
-    if(dep.data || dep.classes) return '()=>'+load(dep)+'.default'
+    if(dep.styleStub) return callback(load(dep))
+    if(dep.data || dep.classes) return callback(load(dep)+'.default')
     if(!dep.external && !common(dep)) {
       requireViews.add(dep)
       copyNeeded=true
-      return '()=>'+ids.get(dep)+'Require()'
+      return callback(ids.get(dep)+'Require()')
     }
-    return '()=>'+load(dep)
+    return callback(load(dep))
   }
   function helpers() {
-    if(copyNeeded) chunks.unshift('function '+copy+'(to,from,star){if(from!=null)for(const k of Object.getOwnPropertyNames(from)){'+
+    if(copyNeeded && legacy) {
+      // Each callback owns its key, including in getters read after the loop.
+      chunks.unshift('function '+copy+'(to,from,star){if(from!=null)Object.getOwnPropertyNames(Object(from)).forEach(function(k){'+
+        'if(star&&(k==="default"||k==="__esModule")||Object.prototype.hasOwnProperty.call(to,k))return;'+
+        'Object.defineProperty(to,k,{enumerable:Object.prototype.propertyIsEnumerable.call(from,k),get:function(){return from[k]}})});return to}')
+    } else if(copyNeeded) chunks.unshift('function '+copy+'(to,from,star){if(from!=null)for(const k of Object.getOwnPropertyNames(from)){'+
       'if(star&&(k==="default"||k==="__esModule")||Object.prototype.hasOwnProperty.call(to,k))continue;'+
       'Object.defineProperty(to,k,{enumerable:Object.prototype.propertyIsEnumerable.call(from,k),get:()=>from[k]})}return to}')
     for(const text of namespaces.values()) chunks.push(text)
@@ -2289,7 +2318,8 @@ function projectJS(env,root,out,graph) {
     }
     for (const [name,binding] of node.imports) {
       params.push(name)
-      args.push((split?'()=>':'')+ref(binding,node))
+      const value=ref(binding,node)
+      args.push(split?callback(value):value)
     }
     for (const edge of node.requests) if (edge.local) {
       params.push(edge.local)
@@ -2297,7 +2327,12 @@ function projectJS(env,root,out,graph) {
     }
     for (const key of needed.get(node)) {
       const binding=node.exports.get(key)
-      if (binding) props.push('get ['+JSON.stringify(key)+'](){return '+(binding.local??ref(binding,node))+'}')
+      if (binding) {
+        const value=binding.local??ref(binding,node)
+        props.push(legacy?'Object.defineProperty('+mod+'.exports,'+JSON.stringify(key)+
+          ',{enumerable:true,configurable:true,get:function(){return '+value+'}});':
+          'get ['+JSON.stringify(key)+'](){return '+value+'}')
+      }
     }
     if(!compact) chunks.push(projectComment(node).trimEnd())
     const run=imports(node).map(e=>load(e.dep)+';').join(nl)
@@ -2307,9 +2342,11 @@ function projectJS(env,root,out,graph) {
     // Publish the namespace before the first statement. Re-entrant loads
     // then see getters for the partially initialized ES module.
     const inside=split&&!node.common
-    const initialize=node.common?'':mod+'.exports={__proto__:null,'+props.join(',')+'};'+(inside?run:'')+dynamic
+    const setup=legacy?mod+'.exports=Object.create(null);'+props.join(''):
+      mod+'.exports={__proto__:null,'+props.join(',')+'};'
+    const initialize=node.common?'':setup+(inside?run:'')+dynamic
     const before='var '+cache+';function '+id+'(){if('+cache+')return '+cache+'.exports;'+nl+
-      'const '+mod+'='+cache+'={exports:{}};try{'+nl+(inside?'':run+nl)+
+      declare+mod+'='+cache+'={exports:{}};try{'+nl+(inside?'':run+nl)+
       '(function('+params.join(',')+'){'+(node.common?'':'"use strict";')+initialize+nl
     const after=nl+'}).call('+
       [node.common?mod+'.exports':'void 0',...args].join(',')+');'+nl+
@@ -2321,18 +2358,18 @@ function projectJS(env,root,out,graph) {
   if (format==='cjs') {
     if (!root.common && !root.exports.size && !root.dynamicStar) chunks.push(main+';')
     else {
-      chunks.push('const '+p+'result='+main+';')
+      chunks.push(declare+p+'result='+main+';')
       if(!root.common && !root.exports.has('__esModule')) chunks.push('Object.defineProperty('+p+'result,"__esModule",{value:true});')
       chunks.push('if(typeof module!=="undefined")module.exports='+p+'result;else if(typeof exports!=="undefined")Object.assign(exports,'+p+'result);')
     }
   } else if (format==='esm') {
     if (root?.common) chunks.push('export default '+main+';')
     else if(root) {
-      chunks.push('const '+p+'result='+main+';')
+      chunks.push(declare+p+'result='+main+';')
       let i=0
       for (const name of needed.get(root)) {
         const local=p+'e'+i++
-        chunks.push('const '+local+'='+p+'result['+JSON.stringify(name)+'];export{'+local+' as '+name+'};')
+        chunks.push(declare+local+'='+p+'result['+JSON.stringify(name)+'];export{'+local+' as '+name+'};')
       }
     }
     if(split) {
@@ -2344,7 +2381,7 @@ function projectJS(env,root,out,graph) {
     }
     for(const [dep,id] of external) chunks.unshift('import * as '+id+' from '+spec(dep)+';')
   } else {
-    chunks.unshift(prefix+'(()=>{')
+    chunks.unshift(prefix+wrapper)
     chunks.push('return '+main+'})();')
   }
   return projectJoin(env,split?graph:root,out,chunks,nl)+nl
@@ -2772,7 +2809,7 @@ export function buildSync(options = {}) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'bigint':6,'duplicate-class-member':14,'duplicate-object-key':15,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'bigint':6,'class-name-will-throw':8,'duplicate-class-member':14,'duplicate-object-key':15,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-nullish-coalescing':28,
   'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {

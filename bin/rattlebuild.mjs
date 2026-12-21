@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { build, version } from '../index.mjs'
+import { build, formatMessagesSync, version } from '../index.mjs'
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
@@ -65,13 +65,12 @@ function outside(path) {
   return path === '..' || path.startsWith('..' + sep) || isAbsolute(path)
 }
 
-async function main(args) {
+async function main(args, opts) {
   const entries=[]
   let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
-  const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
@@ -130,7 +129,12 @@ async function main(args) {
     else if (arg.startsWith('--loader=')) loader = arg.slice(9)
     else if (arg.startsWith('--format=')) format = arg.slice(9)
     else if (arg.startsWith('--global-name=')) globalName = arg.slice(14)
-    else if (/^--log-level=(warning|silent|error|info)$/.test(arg)) continue
+    else if (/^--log-level=(warning|silent|error|info|debug|verbose)$/.test(arg)) opts.logLevel=arg.slice(12)
+    else if (arg.startsWith('--log-override:')) {
+      const match=/^--log-override:([a-z0-9@.-]+)=(silent|verbose|debug|info|warning|error)$/.exec(arg)
+      if(!match) throw new Error('Expected --log-override:id=level')
+      ;(opts.logOverride??=Object.create(null))[match[1]]=match[2]
+    }
     else if (arg.startsWith('-')) throw new Error('Unsupported option ' + arg)
     else entries.push(arg)
   }
@@ -182,6 +186,9 @@ async function main(args) {
     bundle,format:format??(opts.splitting?'esm':bundle?(opts.platform==='node'?'cjs':opts.platform==='neutral'?'esm':'iife'):undefined),
     globalName,outfile,outdir,metafile:true})
   if(!outfile && !outdir && result.outputFiles.length>1) throw new Error('Multiple outputs require --outfile or --outdir')
+  if(opts.logLevel!=='silent' && opts.logLevel!=='error' && result.warnings.length) {
+    for(const warning of formatMessagesSync(result.warnings,{kind:'warning'})) process.stderr.write(warning)
+  }
   const outputs=result.outputFiles.map(file=>{
     const path=file.path==='<stdout>'?undefined:file.path
     let data=file.contents
@@ -197,7 +204,8 @@ async function main(args) {
 
 }
 
-main(process.argv.slice(2)).catch(error => {
-  console.error(error.message)
+const options={}
+main(process.argv.slice(2),options).catch(error => {
+  if (options.logLevel!=='silent') console.error(error.message)
   process.exitCode = 1
 })

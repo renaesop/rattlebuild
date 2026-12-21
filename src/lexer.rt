@@ -309,7 +309,7 @@ pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result
             escaped(src,t.start+if private { 1 } else { 0 },&mut value)?;
             if !private && matches!(value.as_str(), "if" | "while" | "for" | "do" | "function" |
                 "class" | "var" | "let" | "const" | "import" | "export" | "with" | "return" | "throw" |
-                "new" | "this" | "super" | "default" | "true" | "false" | "null" | "yield" | "await" |
+                "new" | "this" | "super" | "default" | "true" | "false" | "null" |
                 "in" | "instanceof" | "typeof" | "void" | "delete" | "break" | "continue" | "case" |
                 "switch" | "catch" | "try" | "finally" | "else" | "extends" | "debugger" | "enum") {
                 return Err("Unexpected escaped keyword");

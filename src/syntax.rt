@@ -64,6 +64,15 @@ fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bo
     } else if prev != "delete" { return; }
     if a >= b || tokens[a].hidden { return; }
     let name = raw(src,tokens[a],&fold.pool);
+    // Unary numeric expressions have already performed GetValue.
+    // A later property access outside the group would change the target.
+    if prev=="delete" && tokens[i-1].right==end && b==end-1 &&
+        ((tokens[a].unary && tokens[a].right==b && matches!(name,"-" | "+" | "~")) ||
+         (tokens[a].fold_end==b && tokens[a].replacement!=0 && name.starts_with('-'))) {
+        clean(&mut tokens[i..a]);
+        tokens[end-1].hidden=true;
+        return;
+    }
     let single = a+1 == b;
     let literal = primitive(name);
     if !tokens[a].atom || (!literal && crate::unicode::name_end(name,0) != name.len()) { return; }
@@ -118,31 +127,29 @@ fn mark_directives(src: &str, tokens: &mut [Token], start: usize) {
     }
 }
 
-// Substitution expressions still undergo ToString, even when the
-// resulting string is unused. Never inspect a tagged template's raw parts.
-fn unused_template(src: &str, tokens: &mut [Token], fold: &mut Fold, a: usize, b: usize) {
-    let mut i = a;
-    while i+1 < b {
-        if i+2 >= b || !tokens[i+1].atom || !raw(src,tokens[i+2],&fold.pool).starts_with('}') { return; }
-        i += 2;
-    }
-    let mut open = a;
-    i = a;
-    while i+1 < b {
-        if primitive(raw(src,tokens[i+1],&fold.pool)) {
-            tokens[i+1].hidden = true;
-            tokens[i+2].hidden = true;
-        } else {
-            fold.pool.push(String::from(if open == a { "\x60\x24{" } else { "}\x24{" }));
-            tokens[open].replacement = fold.pool.len();
-            open = i+2;
+// Even without syntax minification, a statically selected logical
+// operand may replace a group, with the same Reference barriers. Do not
+// expose a following string as a new Directive Prologue.
+pub fn normal(src: &str, tokens: &mut [Token], fold: &mut Fold) {
+    let dynamic = tokens.iter().any(|t| t.with_stmt);
+    for i in 0..tokens.len()-1 {
+        let t = tokens[i];
+        if t.hidden || t.jsx { continue; }
+        if t.paren_end > i+2 {
+            let prev = if i>0 { raw(src,tokens[i-1],&fold.pool) } else { "" };
+            let op = raw(src,tokens[i+2],&fold.pool);
+            if matches!(op,"&&" | "||" | "??") || (prev == "delete" && !matches!(op,"," | "?")) {
+                group(src,tokens,fold,i,dynamic);
+            }
         }
-        i += 2;
-    }
-    if open == a { let end = tokens[a].statement_end; clean(&mut tokens[a..end]); }
-    else {
-        fold.pool.push(String::from("}\x60"));
-        tokens[open].replacement = fold.pool.len();
+        if t.in_list && t.expr_stmt && t.unary && raw(src,t,&fold.pool)=="void" &&
+            raw(src,tokens[i+1],&fold.pool)=="0" {
+            let end = t.statement_end;
+            if end != i+2 && !(end == i+3 && raw(src,tokens[i+2],&fold.pool)==";") { continue; }
+            if end == tokens.len()-1 || raw(src,tokens[end],&fold.pool)=="}" {
+                clean(&mut tokens[i..end]);
+            }
+        }
     }
 }
 
@@ -152,9 +159,13 @@ fn unused_add(src: &str, tokens: &mut [Token], fold: &mut Fold, a: usize, b: usi
     let mut string = false;
     let mut i = a;
     while i < b {
-        if !tokens[i].atom || (i+1 < b && (raw(src,tokens[i+1],&fold.pool) != "+" ||
-            tokens[i+1].left != a || tokens[i+1].right != i+3)) { return; }
-        i += 2;
+        if tokens[i].hidden || (!tokens[i].atom && tokens[i].replacement==0) { return; }
+        let mut next = i+1;
+        while next < b && tokens[next].hidden { next+=1; }
+        if next > i+1 && (tokens[i].fold_end!=next || !quoted(raw(src,tokens[i],&fold.pool))) { return; }
+        if next < b && (raw(src,tokens[next],&fold.pool) != "+" || tokens[next].left != a ||
+            tokens[next].right != next+2) { return; }
+        i = next+1;
     }
     i = a;
     while i < b {
@@ -166,7 +177,9 @@ fn unused_add(src: &str, tokens: &mut [Token], fold: &mut Fold, a: usize, b: usi
                 string = true;
             }
         }
-        i += 2;
+        i += 1;
+        while i < b && tokens[i].hidden { i+=1; }
+        i += 1;
     }
 }
 
@@ -295,7 +308,7 @@ fn primitive_result(src: &str, tokens: &[Token], pool: &[String], mut a: usize, 
 // A read of a fresh local is repeatable after its declaration has
 // completed. Stay in the same statement list and accept only simple
 // declarators, so a pattern or a later initializer cannot reassign it.
-pub fn recent_binding(src: &str, tokens: &[Token], pool: &[String], stmt: usize, name: &str, literal: bool) -> bool {
+pub fn recent_binding(src: &str, tokens: &[Token], pool: &[String], stmt: usize, name: &str, literal: bool, allow_var: bool) -> bool {
     if !tokens[stmt].in_list || stmt < 2 { return false; }
     let mut i = stmt;
     while i > 0 && stmt-i < 128 {
@@ -304,7 +317,7 @@ pub fn recent_binding(src: &str, tokens: &[Token], pool: &[String], stmt: usize,
         if tokens[i].in_list && tokens[i].statement_end == stmt { break; }
     }
     if !tokens[i].in_list || tokens[i].statement_end != stmt ||
-        !matches!(raw(src,tokens[i],pool),"let" | "const") { return false; }
+        !(matches!(raw(src,tokens[i],pool),"let" | "const") || (allow_var && raw(src,tokens[i],pool)=="var")) { return false; }
     i += 1;
     let mut found = false;
     let stop = if raw(src,tokens[stmt-1],pool) == ";" { stmt-1 } else { stmt };
@@ -344,7 +357,7 @@ fn guarded_read(src: &str, tokens: &mut [Token], fold: &mut Fold, q: usize, unsu
     if !matches!(eq,"==" | "!=") { return; }
     let nullish = |i:usize| text(i) == "null" || (text(i) == "undefined" && fold.unbound("undefined"));
     let name = if nullish(a) { a+2 } else if nullish(a+2) { a } else { return; };
-    if !tokens[name].atom || !recent_binding(src,tokens,&fold.pool,stmt,text(name),true) { return; }
+    if !tokens[name].atom || !recent_binding(src,tokens,&fold.pool,stmt,text(name),true,false) { return; }
     let (chain,stop,fallback) = if eq == "!=" { (q+1,b-2,b-1) } else { (q+3,b,q+1) };
     let colon = if eq == "!=" { b-2 } else { q+2 };
     if text(colon) != ":" || !tokens[colon].pad || text(chain) != text(name) ||
@@ -405,7 +418,7 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
                         logical_group(src,tokens,&fold.pool,i+1,op.right,i);
                     }
                     "?" if !dynamic => guarded_read(src,tokens,fold,i,unsupported),
-                    "." => string_length(src,tokens,fold,i),
+                    "." => { string_length(src,tokens,fold,i); fold.method(src,tokens,i); }
                     "[" => { fold.string_index(src,tokens,i); member(src,tokens,fold,i); }
                     "?." => member(src,tokens,fold,i),
                     "..." => spread(src,tokens,fold,i),
@@ -452,9 +465,8 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
                 tokens[end-1].hidden = true;
             }
         }
-        if end > i+2 && !tokens[i..end].iter().any(|t| t.hidden || t.jsx || t.module_marker) {
-            if t.template_end == end { unused_template(src,tokens,fold,i,end); continue; }
-            if tokens[i+1].right == i+3 && raw(src,tokens[i+1],&fold.pool) == "+" {
+        if end > i+2 && !tokens[i..end].iter().any(|t| t.jsx || t.module_marker) {
+            if raw(src,tokens[i+1],&fold.pool) == "+" {
                 unused_add(src,tokens,fold,i,end);
             }
         }

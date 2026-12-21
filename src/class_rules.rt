@@ -101,6 +101,31 @@ impl<'a> Classes<'a> {
         Self { scopes:Vec::new(),current:0,uses:Vec::new(),writes:Vec::new(),errors:Log::new(),warnings:String::new(),static_head:None,parameters:[0,0],static_blocks:Vec::new() }
     }
 
+    // ECMA-262 ClassDefinitionEvaluation evaluates computed property
+    // names before initializing the inner class binding. The leading
+    // operand is evaluated unconditionally. Do not scan into closures,
+    // member names, arrow bindings or conditional branches.
+    pub fn computed_key(&mut self,src:&str,tokens:&[Token],name:usize,mut i:usize,end:usize) {
+        let text=|j:usize| &src[tokens[j].start..tokens[j].end];
+        while i<end {
+            let t=tokens[i];
+            if (text(i)=="(" && t.paren_end>i) ||
+                (t.unary && matches!(text(i),"!"|"~"|"+"|"-"|"typeof"|"void"|"await"|"new")) {
+                i+=1;
+                continue;
+            }
+            if t.atom && !t.single_param && t.function_end==0 && text(i)==text(name) &&
+                (i+1>=end || !matches!(text(i+1),"=>"|"=")) {
+                let (at,len)=location(tokens,i);
+                let msg=message("Accessing class ",text(name)," before initialization will throw");
+                let mut log=Log::new();
+                log.add_id(false,at,len,&msg,None,"","","class-name-will-throw");
+                self.warnings.push_str(&log.records);
+            }
+            break;
+        }
+    }
+
     pub fn prune_blocks(&self,src:&str,tokens:&mut [Token]) {
         for &(start,end) in &self.static_blocks {
             if end<start+3 || tokens[start].hidden || tokens[start+2..end-1].iter().any(|t| !t.hidden || t.module_marker) {continue;}

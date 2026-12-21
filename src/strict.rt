@@ -11,6 +11,7 @@ pub struct Rules<'a> {
     pub ranges: Vec<(usize,usize,usize)>,
     pub issues: Vec<(usize,Issue)>,
     pub scope: usize,
+    await_name: Option<usize>,
     pub functions: Vec<(usize,&'a str,usize)>,
 }
 
@@ -44,10 +45,14 @@ fn duplicate(tokens:&[Token], name:&str, i:usize, first:usize) -> Result<(),&'st
 
 impl<'a> Rules<'a> {
     pub fn new() -> Self {
-        Self { ranges:Vec::new(),issues:Vec::new(),scope:0,functions:Vec::new() }
+        Self { ranges:Vec::new(),issues:Vec::new(),scope:0,await_name:None,functions:Vec::new() }
     }
 
     pub fn name(&mut self, i:usize, s:&str, binding:bool) {
+        // IdentifierReference, BindingIdentifier and LabelIdentifier all
+        // exclude await in a Module, including in nested ordinary functions.
+        // The module marker may occur after the first such identifier.
+        if s=="await" && self.await_name.is_none() { self.await_name=Some(i); }
         if reserved(s) { self.issues.push((i,Issue::Reserved)); }
         if binding && matches!(s,"eval"|"arguments") { self.issues.push((i,Issue::Binding)); }
     }
@@ -70,6 +75,7 @@ impl<'a> Rules<'a> {
         if module || directive.is_some() || force {
             let mut marker=directive.unwrap_or(tokens.len());
             if module {
+                if let Some(i)=self.await_name {self.issues.push((i,Issue::Reserved));}
                 for (i,t) in tokens.iter().enumerate() {
                     if t.module_marker || (t.in_list && (word(i)=="export" || (word(i)=="import" && !t.expr_stmt))) {
                         marker=i;

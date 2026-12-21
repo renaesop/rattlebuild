@@ -9,6 +9,11 @@ const COPY: &str = "((d,s,x)=>{if(s!==null&&s!==void 0){let o=Object(s);for(let 
 // another spread. Transfer descriptors without invoking the getters.
 const DEFINE: &str = "((d,s)=>{for(let k of Reflect.ownKeys(s)){let p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){let old=Object.getOwnPropertyDescriptor(d,k);if(old){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d})(";
 
+// ES5 has Object.getOwnPropertyNames but no Reflect or for-of.
+// Engines that add Symbols expose those own keys in a separate list.
+const COPY5:&str="(function(d,s){if(s!==null&&s!==void 0){var o=Object(s),a;if(typeof Reflect!==\"undefined\"&&Reflect.ownKeys)a=Reflect.ownKeys(o);else{a=Object.getOwnPropertyNames(o);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(o))}for(var i=0;i<a.length;i++){var k=a[i],p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d})(";
+const DEFINE5:&str="(function(d,s){var a=Object.getOwnPropertyNames(s);for(var i=0;i<a.length;i++){var k=a[i],p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){var old=Object.getOwnPropertyDescriptor(d,k);if(old){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d})(";
+
 fn raw<'a>(src: &'a str,tokens: &[Token],i: usize) -> &'a str {
     &src[tokens[i].start..tokens[i].end]
 }
@@ -105,7 +110,7 @@ fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out:
     Ok(end)
 }
 
-fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut String) -> Result<usize,&'static str> {
+fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut String,es5:bool) -> Result<usize,&'static str> {
     let end = tokens[open].object_end;
     if end == 0 || tokens[open].rest_assignment || raw(src,tokens,end) == "of" {
         return Err("Unsupported object rest assignment for target lowering");
@@ -141,14 +146,14 @@ fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut Strin
     // Prefix the calls in reverse evaluation order. User expressions
     // remain in the original lexical scope, including yield and await.
     while let Some(group) = reverse.pop() {
-        if group { out.push_str(DEFINE); }
-        out.push_str(COPY);
+        if group { out.push_str(if es5 {DEFINE5}else{DEFINE}); }
+        out.push_str(if es5 {COPY5}else{COPY});
     }
     out.push_str(&tail);
     Ok(end)
 }
 
-pub fn lower(src: &str,tokens: &[Token]) -> Result<Option<String>,&'static str> {
+pub fn lower(src: &str,tokens: &[Token],es5:bool) -> Result<Option<String>,&'static str> {
     if !src.contains("...") { return Ok(None); }
     let mut links = Vec::new();
     for _ in tokens { links.push(0usize); }
@@ -185,7 +190,7 @@ pub fn lower(src: &str,tokens: &[Token]) -> Result<Option<String>,&'static str> 
             name.push_str(&i.to_string());
             if tokens[dots].key { rest(src,tokens,i,dots,&name,&mut out)? }
             else { assignment(src,tokens,i,dots,&name,&mut out)? }
-        } else { spread(src,tokens,i,&links,&mut out)? };
+        } else { spread(src,tokens,i,&links,&mut out,es5)? };
         from = tokens[i-1].end;
         if out.len() > 4194304 { return Err("Object spread output limit exceeded"); }
     }

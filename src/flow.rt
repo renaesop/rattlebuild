@@ -363,7 +363,7 @@ impl<'a> Flow<'a> {
     // reads are initialized lexical bindings, never global lookups.
     fn common_call(&mut self, a: usize, b: usize, yes: usize, colon: usize, no: usize) -> bool {
         if yes != a+2 || !self.tokens[a].atom || !self.discarded(a,b) ||
-            !crate::syntax::recent_binding(self.src,self.tokens,self.pool,a,self.text(a),false) { return false; }
+            !crate::syntax::recent_binding(self.src,self.tokens,self.pool,a,self.text(a),false,false) { return false; }
         if colon == yes+1 && b == no+1 && self.tokens[yes].atom && self.text(yes) == self.text(no) &&
             !self.text(yes).starts_with("'") && !self.text(yes).starts_with('"') {
             if !self.value(yes,colon,0) { return false; }
@@ -371,7 +371,7 @@ impl<'a> Flow<'a> {
             return true;
         }
         if colon < yes+4 || colon-yes != b-no || !self.tokens[yes].atom || self.text(yes) != self.text(no) ||
-            !crate::syntax::recent_binding(self.src,self.tokens,self.pool,a,self.text(yes),false) ||
+            !crate::syntax::recent_binding(self.src,self.tokens,self.pool,a,self.text(yes),false,false) ||
             self.text(yes+1) != "(" || self.tokens[yes+1].right != colon ||
             self.text(no+1) != "(" || self.tokens[no+1].right != b ||
             self.tokens[a..b].iter().any(|t| t.pure) { return false; }
@@ -1153,6 +1153,127 @@ impl<'a> Flow<'a> {
         else { self.commit(start,end,true); }
     }
 
+    // A simple local declarator immediately before the expression has
+    // already been initialized. Do not assume arbitrary reads are inert.
+    fn initialized(&self, stmt: usize, i: usize) -> bool {
+        crate::syntax::recent_binding(self.src,self.tokens,self.pool,stmt,self.text(i),false,true)
+    }
+
+    // A discarded substitution still performs ToString with a string
+    // hint and may throw for a Symbol. Conditional expressions with two
+    // literal arms need only evaluate their test, in its original slot.
+    fn template_effects(&mut self, a:usize, b:usize) -> bool {
+        let mut i=a+1;
+        let mut open=false;
+        while i<b {
+            if !self.tokens[i].atom { return false; }
+            if i+5<b && self.text(i+1)=="?" && self.tokens[i+1].left==i &&
+                self.tokens[i+1].right==i+5 && self.text(i+3)==":" &&
+                self.pure_truth(i+2,i+3).is_some() && self.pure_truth(i+4,i+5).is_some() {
+                // In particular a literal test must not become a
+                // Directive Prologue when it is the only substitution.
+                if self.pure_truth(i,i+1).is_none() && !self.text(i).starts_with('"') && !self.text(i).starts_with('\'') {
+                    if open { self.put(i-1,"}\x60"); open=false; }
+                    if !self.out.is_empty() { self.put(i-1,","); }
+                    if !self.value(i,i+1,0) {return false;}
+                }
+                i+=5;
+            } else {
+                if self.pure_truth(i,i+1).is_none() {
+                    if !open && !self.out.is_empty() { self.put(i-1,","); }
+                    self.put(i-1,if open { "}\x24{" } else { "\x60\x24{" });
+                    self.out.push(self.tokens[i]);
+                    open=true;
+                }
+                i+=1;
+            }
+            if i>=b || !self.text(i).starts_with('}') || self.text(i).len()<2 {return false;}
+            i+=1;
+        }
+        if open {self.put(b-1,"}\x60");}
+        true
+    }
+
+    // Keep spread in its original container (GetIterator for arrays,
+    // CopyDataProperties for objects). A computed key requires
+    // ToPropertyKey, which differs from both + "" and template ToString.
+    fn list_effects(&mut self, stmt:usize, a:usize, b:usize, object:bool) -> bool {
+        let mut i=a+1;
+        let mut kept=false;
+        while i<b-1 {
+            if !object && self.text(i)=="," { i+=1; continue; }
+            let first=i;
+            let spread=self.text(i)=="...";
+            let computed=object && self.text(i)=="[";
+            if spread { i+=1; }
+            else if computed {
+                if i+4>=b-1 || !self.tokens[i].key || !self.tokens[i+1].atom ||
+                    self.text(i+2)!="]" || self.text(i+3)!=":" { return false; }
+                i+=4;
+            } else if object {
+                if !self.tokens[i].key {return false;}
+                if self.text(i+1)==":" {i+=2;}
+            }
+            if i>=b-1 || (!self.tokens[i].atom && !(object && i==first)) {return false;}
+            let value=i;
+            i+=1;
+            if i+1<b-1 && self.text(i)=="(" && self.tokens[i].right==i+2 && self.text(i+1)==")" {
+                i+=2;
+            }
+            if i<b-1 && self.text(i)!="," {return false;}
+            let inert=i==value+1 && (self.pure_truth(value,i).is_some() || self.initialized(stmt,value));
+            if spread || computed || !inert {
+                if kept {self.put(first-1,",");}
+                else {
+                    if object {self.put(stmt,"(");}
+                    self.put(a,if object {"{"} else {"["});
+                }
+                kept=true;
+                let stop=if computed && inert {value} else {i};
+                for j in first..stop { self.out.push(self.tokens[j]); }
+                if stop<i {self.put(value,"0");}
+            }
+            i+=1;
+        }
+        if kept {
+            self.put(b-1,if object {"}"} else {"]"});
+            if object {self.put(b,")");}
+        }
+        true
+    }
+
+    fn discarded_effects(&mut self, a:usize) {
+        let head=self.tokens[a];
+        let end=head.statement_end;
+        if !head.in_list || !head.expr_stmt || head.directive || end<=a || end-a>256 ||
+            self.tokens[a..end].iter().any(|t|t.hidden || t.block || t.pure || t.jsx || t.module_marker) {return;}
+        let b=if self.text(end-1)==";" {end-1} else {end};
+        self.out.clear();
+        if head.template_end==b && b>a+1 {
+            if !self.template_effects(a,b) {return;}
+        } else if b>=a+2 && self.text(a)=="[" && self.text(b-1)=="]" {
+            // The brackets must cover a single literal, not a following
+            // computed member access such as [f][key].
+            if (a+1..b).any(|i|self.text(i)=="[" && self.tokens[i].right>i) {return;}
+            if (a+1..b-1).any(|i|self.text(i)=="...") {
+                if !self.list_effects(a,a,b,false) {return;}
+            } else {
+                if (a+1..b-1).any(|i| !matches!(self.text(i),"[" | "]" | ",") && !self.tokens[i].atom) ||
+                    !self.argument_effects(a,b,0) {return;}
+            }
+        } else if head.group_end==b && b>=a+4 && self.tokens[a+1].object_end==b-1 {
+            if !self.list_effects(a,a+1,b-1,true) {return;}
+        } else if b==a+3 && self.tokens[a+1].left==a && self.tokens[a+1].right==b &&
+            matches!(self.text(a+1),"&&" | "||" | "??") && self.tokens[a].atom &&
+            self.tokens[a+2].atom && self.initialized(a,a+2) {
+            if !self.initialized(a,a) && !self.value(a,a+1,0) {return;}
+        } else if b!=a+1 || !head.atom || !(self.initialized(a,a) || (a==0 && self.text(a)=="this")) {
+            return;
+        }
+        if self.out.is_empty() { self.remove(a,end); }
+        else { self.replace(a,b); }
+    }
+
     // Discarding an array or an object literal still evaluates its values
     // from left to right. A computed key performs ToPropertyKey. Spread
     // can iterate or read accessors. Keep those containers intact.
@@ -1329,6 +1450,9 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
         src.contains("@license") || src.contains("@preserve") ||
         tokens.iter().any(|t| t.with_stmt) { return; }
     let mut flow = Flow { src, tokens, pool, out: Vec::new() };
+    for i in 0..flow.tokens.len() {
+        if flow.tokens[i].expr_stmt { flow.discarded_effects(i); }
+    }
     for i in 0..flow.tokens.len() {
         if flow.tokens[i].right > i && !flow.tokens[i].hidden {
             if flow.text(i)=="!" && flow.tokens[i].unary { flow.negated_test(i,flow.tokens[i].right); }

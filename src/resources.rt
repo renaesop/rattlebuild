@@ -1,0 +1,262 @@
+use crate::lexer::Token;
+
+// ECMA-262 7.5. Capture the cleanup method during registration, not at
+// disposal. Each evaluation of a block gets an independent stack. The
+// helper only returns an awaitable step when the algorithm calls Await,
+// so synchronous cleanup never adds a microtask.
+const HELPER:&str = "
+function @(){
+  var g=typeof globalThis==='object'&&globalThis||{Object:({}).constructor,Symbol:Symbol,Reflect:Reflect,
+    Promise:Promise,Error:Error,TypeError:TypeError,SuppressedError:typeof SuppressedError==='function'?SuppressedError:void 0};
+  var stack=[],failed=false,failure,needs=false,awaited=false;
+  function record(e){
+    if(failed){
+      if(typeof g.SuppressedError==='function')e=new g.SuppressedError(e,failure);
+      else {
+        var combined=new g.Error();
+        g.Object.defineProperties(combined,{
+          name:{value:'SuppressedError',writable:true,configurable:true},
+          error:{value:e,writable:true,configurable:true},
+          suppressed:{value:failure,writable:true,configurable:true}
+        });
+        e=combined;
+      }
+    }
+    failed=true;
+    failure=e;
+  }
+  function use(v,mode){
+    if(v===null||v===void 0){
+      if(mode)stack.push([v,null,3]);
+      return v;
+    }
+    if(typeof v!=='object'&&typeof v!=='function')throw new g.TypeError('Object expected');
+    var f;
+    if(mode)f=v[g.Symbol.asyncDispose||g.Symbol.for('Symbol.asyncDispose')];
+    if(f===null||f===void 0){
+      f=v[g.Symbol.dispose||g.Symbol.for('Symbol.dispose')];
+      if(mode)mode=2;
+    }
+    if(typeof f!=='function')throw new g.TypeError('Object not disposable');
+    stack.push([v,f,mode]);
+    return v;
+  }
+  function next(){
+    while(stack.length){
+      var item=stack[stack.length-1],kind=item[2],result;
+      if(!kind&&needs&&!awaited){needs=false;return [void 0]}
+      stack.pop();
+      if(kind===3){needs=true;continue}
+      try{
+        if(kind===2){
+          try{g.Reflect.apply(item[1],item[0],[]);result=g.Promise.resolve()}
+          catch(e){result=g.Promise.reject(e)}
+        } else result=g.Reflect.apply(item[1],item[0],[]);
+        if(kind){awaited=true;return [result]}
+      }catch(e){record(e)}
+    }
+    if(needs&&!awaited){needs=false;return [void 0]}
+    if(failed)throw failure;
+  }
+  return {use:use,record:record,next:next};
+}
+";
+
+struct Region {
+    owner:usize,
+    start:usize,
+    end:usize,
+    name:String,
+    asynchronous:bool,
+    loop_body:bool,
+    register:String,
+}
+
+type Edits=Vec<(usize,usize,usize,String)>;
+
+fn wrap(region:&Region,helper:&str,edits:&mut Edits,limit:usize) {
+    let name=&region.name;
+    let mut enter=String::new();
+    if region.loop_body {enter.push('{');}
+    enter.push_str("const ");
+    enter.push_str(name);
+    enter.push('=');
+    enter.push_str(helper);
+    enter.push_str("();try{");
+    enter.push_str(&region.register);
+    let mut leave=String::from("}catch(@e){@.record(@e)}finally{");
+    if region.asynchronous {
+        leave.push_str("let @r;while((@r=@.next())){try{await @r[0]}catch(@e){@.record(@e)}}");
+    } else {leave.push_str("@.next();");}
+    leave.push('}');
+    if region.loop_body {leave.push('}');}
+    // An outer for-of and an inner ordinary loop can share both byte
+    // boundaries. Their binding sites still have distinct lexical order.
+    edits.push((region.start,limit+1+region.owner,region.start,enter));
+    edits.push((region.end,limit-region.owner,region.end,leave.replace("@",name)));
+}
+
+pub fn lower(src:&str,t:&[Token],features:u32) -> Result<String,&'static str> {
+    let text=|i:usize| &src[t[i].start..t[i].end];
+    // Reserve a short prefix for the whole family of generated names.
+    // A very long user identifier must not grow every generated call.
+    let mut occupied=vec![false;t.len()+1];
+    for i in 0..t.len() {
+        if !text(i).starts_with("__rbUsing") {continue;}
+        let bytes=text(i).as_bytes();
+        let mut j=9usize;
+        let mut n=0usize;
+        while j<bytes.len() && bytes[j].is_ascii_digit() && n<t.len() {
+            n=n*10+(bytes[j]-b'0') as usize;
+            j+=1;
+        }
+        if n<t.len() && j>9 && j<bytes.len() && bytes[j]==b'_' {occupied[n]=true;}
+    }
+    let mut serial=0usize;
+    while occupied[serial] {serial+=1;}
+    let mut helper=String::from("__rbUsing");
+    helper.push_str(&serial.to_string());
+    helper.push('_');
+    let mut edits=Edits::new();
+    let mut regions:Vec<Region>=Vec::new();
+    let mut parents=Vec::new();
+    let mut ends=vec![0usize;t.len()+1];
+    let mut region_at=vec![0usize;t.len()+1];
+    ends[0]=t.len()-1;
+    for i in 0..t.len()-1 {
+        if !t[i].block {continue;}
+        if text(i)=="{" {parents.push(i+1);}
+        if text(i)=="}" {
+            if let Some(open)=parents.pop(){ends[open]=i;}
+        }
+    }
+    parents.clear();
+    let limit=src.len();
+    for i in 0..t.len()-1 {
+        if t[i].block {
+            if text(i)=="{" {parents.push(i+1);}
+            if text(i)=="}" {parents.pop();}
+        }
+        if !t[i].resource {continue;}
+        let asynchronous=i>0 && text(i-1)=="await";
+        let first=if asynchronous {i-1} else {i};
+        if asynchronous && t[first].module_marker && features&8192!=0 {
+            return Err("Top-level await is not available in the configured target environment");
+        }
+        let loop_head=first>=2 && text(first-1)=="(" &&
+            (text(first-2)=="for" || (first>=3 && text(first-2)=="await" && text(first-3)=="for"));
+        let iteration=loop_head && text(i+2)=="of";
+        let owner=if loop_head {i+1} else {parents.last().copied().unwrap_or(0)};
+        if region_at[owner]==0 {
+            let mut name=helper.clone();
+            name.push_str(&owner.to_string());
+            let mut start=owner;
+            let mut end=ends[owner];
+            if loop_head {
+                let head=if text(first-2)=="for" {first-2} else {first-3};
+                end=t[head].statement_end;
+                if end<=i+2 || end>=t.len(){return Err("Invalid using loop body");}
+                if iteration {
+                    // Keep the loop binding in its original head. This
+                    // retains its TDZ on the right and per-iteration identity.
+                    let mut depth=1usize;
+                    start=i+3;
+                    while start<end && depth>0 {
+                        if text(start)=="(" {depth+=1;}
+                        if text(start)==")" {depth-=1;}
+                        start+=1;
+                    }
+                    if start==end {return Err("Missing using loop body");}
+                } else {
+                    start=head;
+                    while start>=2 && text(start-1)==":" && t[start-2].statement_end==end {start-=2;}
+                }
+            } else {
+                // A function's directive prologue must stay before the
+                // generated try block. Static imports stay in module scope.
+                while start<end && t[start].statement_end>start {
+                    let word=text(start);
+                    let after=t[start].statement_end;
+                    let directive=(word.starts_with('"') || word.starts_with('\'')) &&
+                        (after==start+1 || (after==start+2 && text(start+1)==";"));
+                    if directive || (owner==0 && word=="import" && !t[start].expr_stmt) {start=after;}
+                    else {break;}
+                }
+                if owner==0 {
+                    for j in start..end {
+                        if t[j].in_list && matches!(text(j),"export"|"import") && !t[j].expr_stmt {
+                            return Err("Cannot lower top-level using across module declarations");
+                        }
+                    }
+                }
+            }
+            if start>=end {return Err("Invalid using scope");}
+            let end_pos=if loop_head {t[end-1].end} else {t[end].start};
+            regions.push(Region {owner,start:t[start].start,end:end_pos,name,asynchronous:false,
+                loop_body:loop_head,register:String::new()});
+            region_at[owner]=regions.len();
+        }
+        let region=&mut regions[region_at[owner]-1];
+        region.asynchronous=region.asynchronous || asynchronous;
+        edits.push((t[first].start,2*limit+2,t[i].end,String::from("const")));
+        let mode=if asynchronous {",1)"} else {",0)"};
+        let mut call=region.name.clone();
+        call.push_str(".use(");
+        if iteration {
+            call.push_str(text(i+1));
+            call.push_str(mode);
+            call.push(';');
+            region.register=call;
+        } else {
+            // The parser records a range per initializer, including nested
+            // calls, destructuring defaults and comma expressions.
+            let mut eq=i+2;
+            loop {
+                if eq>=t.len() || text(eq)!="=" || t[eq].right<=eq+1 || t[eq].right>=t.len() {
+                    return Err("Invalid resource initializer");
+                }
+                let after=t[eq].right;
+                let mut before=call.clone();
+                let mut finish=String::new();
+                // A call argument has no inferred name. A property value
+                // supplies it at the original evaluation point, before any
+                // static class initializer or disposal method lookup.
+                let mut value=eq+1;
+                while value<after && text(value)=="(" {value+=1;}
+                if matches!(text(value),"class"|"function"|"async") ||
+                    (value+1<after && text(value+1)=="=>") ||
+                    (t[eq+1].paren_end>0 && t[eq+1].paren_end<after && text(t[eq+1].paren_end)=="=>") {
+                    let mut key=String::new();
+                    crate::data::quote(text(eq-1),&mut key);
+                    before.push_str("({");
+                    if text(eq-1)=="__proto__" {before.push('[');}
+                    before.push_str(&key);
+                    if text(eq-1)=="__proto__" {before.push(']');}
+                    before.push(':');
+                    finish.push_str("})[");
+                    finish.push_str(&key);
+                    finish.push(']');
+                }
+                finish.push_str(mode);
+                edits.push((t[eq+1].start,2*limit+2,t[eq+1].start,before));
+                edits.push((t[after-1].end,0,t[after-1].end,finish));
+                if text(after)!="," {break;}
+                eq=after+2;
+            }
+        }
+    }
+    for region in &regions {wrap(region,&helper,&mut edits,limit);}
+    edits.sort_unstable();
+    let mut output=String::new();
+    let mut from=0;
+    for (at,_,end,s) in edits {
+        if at<from {return Err("Overlapping resource declarations");}
+        output.push_str(&src[from..at]);
+        output.push_str(&s);
+        if output.len()>4194304 {return Err("Target lowering output limit exceeded");}
+        from=end;
+    }
+    output.push_str(&src[from..]);
+    output.push_str(&HELPER.replace("@",&helper));
+    Ok(output)
+}
