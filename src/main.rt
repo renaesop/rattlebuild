@@ -15,12 +15,14 @@ mod lower_async;
 mod lower_expr;
 mod lower_object;
 mod types;
+mod ts_runtime;
 mod print;
 mod number;
 mod fold;
 mod shake;
 mod data;
 mod css;
+mod css_rules;
 mod css_min;
 mod css_calc;
 mod js_string;
@@ -29,17 +31,27 @@ mod syntax;
 mod css_text;
 mod css_warn;
 mod map;
+mod global_name;
+mod module_format;
 
 // A one-byte header selects TS, compaction, bundling, JSX, pruning,
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 121 { return global_name::emit(source,features); }
+    let format = features & 3145728;
+    let records = bundle || format != 0;
+    let keep_names = features & 524288 != 0 || format != 0;
+    // alwaysStrict applies to JS as well. TS field and import policies
+    // only affect TS/TSX, including mixed-language module graphs.
+    let ts_options = features & (if flags & 1 != 0 { 62914560 } else { 33554432 });
+    let features = (features & 524287) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
     if flags == 58 { return lexer::first(source); }
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
     if flags & 32 != 0 {
         return match flags & 24 {
-            0 => data::emit(source, true, bundle),
-            8 => data::emit(source, false, bundle),
+            0 => data::emit(source, true, bundle, format),
+            8 => data::emit(source, false, bundle, format),
             16 => css::emit(source, flags),
             24 => {
                 let mut out = String::new();
@@ -56,8 +68,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         flags &= !64;
         source = jsx.header(source)?;
     }
+    if format != 0 && flags & 192 != 0 { return Err("Cannot preserve source positions across module format conversion"); }
     let shake = flags & 16 != 0;
-    let mut keep = "";
+    let mut keep = if format != 0 { "*" } else { "" };
     let mut imports = "";
     if bundle && shake {
         let (roots, tail) = source.split_once('\n').ok_or("Missing roots")?;
@@ -133,8 +146,17 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let mut normalized = String::new();
     if tokens.iter().any(|t| t.escaped) { lexer::normalize(source,&mut tokens,&mut normalized)?; }
     let source = if normalized.is_empty() { source } else { normalized.as_str() };
+    let runtime = if flags & 1 != 0 && !jsx.preserve &&
+        (source.contains("enum") || source.contains("namespace") || source.contains("module")) {
+        ts_runtime::lower(source,&tokens)?
+    } else { None };
+    let source = if let Some(ref js) = runtime {
+        if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering TypeScript runtime declarations"); }
+        tokens = lexer::scan(js)?;
+        js.as_str()
+    } else { source };
     let mut default_name = String::from("__rb_default");
-    if bundle {
+    if records {
         for t in &tokens {
             let name = &source[t.start..t.end];
             if name.starts_with("__rb_default") && name.len() >= default_name.len() {
@@ -142,7 +164,19 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             }
         }
     }
-    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, bundle, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool)?;
+    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options)?;
+    if records && keep_names {
+        // Anonymous default exports acquire the name "default" before
+        // class static evaluation. Avoid the temporary binding's name.
+        for i in 0..tokens.len()-1 {
+            if !tokens[i].init || i == 0 { continue; }
+            let mut end = tokens[i-1].statement_end;
+            if end <= i+1 { return Err("Invalid default export range"); }
+            if &source[tokens[end-1].start..tokens[end-1].end] == ";" { end -= 1; }
+            tokens[i].default_start = true;
+            tokens[end-1].default_end = true;
+        }
+    }
     let lowered = if features == 0 { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
@@ -151,6 +185,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let code = if let Some(result) = lowered { result }
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };
     if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
+    if format != 0 {
+        return module_format::convert(&plan,&code,format == 2097152,flags & 2 != 0,jsx.ascii || ascii,print_syntax);
+    }
     if !bundle { return Ok(code); }
     // A blank line ends the record stream, including an empty one.
     if plan.is_empty() { plan.push('\n'); }

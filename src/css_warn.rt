@@ -6,11 +6,12 @@ use crate::data::quote;
 pub struct Log {
     pub records: String,
     pub count: usize,
+    pub recovered_layers: usize,
     pub explained_eof: bool,
 }
 
 impl Log {
-    pub fn new() -> Self { Self { records: String::new(), count: 0, explained_eof: false } }
+    pub fn new() -> Self { Self { records: String::new(), count: 0, recovered_layers:0, explained_eof: false } }
 
     fn position(&mut self, token: Token) {
         self.records.push_str(&token.offset.to_string());
@@ -20,31 +21,39 @@ impl Log {
     }
 
     pub fn note(&mut self, token: Token, message: &str, prev: Option<Token>, note: &str) {
-        self.record(token, message, prev, note, "", false);
+        self.record(token, message, prev, note, "", false, "");
+    }
+
+    pub fn coded(&mut self, token: Token, message: &str, id: &str) {
+        self.record(token,message,None,"","",false,id);
     }
 
     pub fn unfinished_comment(&mut self, eof: Token, opener: Token) {
         self.record(eof, "Expected \"*/\" to terminate multi-line comment", Some(opener),
-            "The multi-line comment starts here:", "", true);
+            "The multi-line comment starts here:", "", true, "");
     }
 
     fn record(&mut self, token: Token, message: &str, prev: Option<Token>, note: &str,
-              suggestion: &str, error: bool) {
+              suggestion: &str, error: bool, id: &str) {
         // A warning limit must never suppress a fatal diagnostic.
         if self.count >= 128 && !error { return; }
         self.count += 1;
         self.records.push('[');
         self.position(token);
         quote(message, &mut self.records);
-        if !note.is_empty() {
+        if !note.is_empty() || !id.is_empty() {
             self.records.push(',');
             if let Some(t) = prev { self.position(t); }
             else { self.records.push_str("-1,0,"); }
             quote(note, &mut self.records);
-            if !suggestion.is_empty() || error {
+            if !suggestion.is_empty() || error || !id.is_empty() {
                 self.records.push(',');
                 quote(suggestion, &mut self.records);
                 if error { self.records.push_str(",\"error\""); }
+                else if !id.is_empty() {
+                    self.records.push_str(",\"warning\",");
+                    quote(id,&mut self.records);
+                }
             }
         }
         self.records.push_str("]\n");
@@ -65,9 +74,13 @@ impl Log {
     // substitution, adjacent transposition or omitted character. Preserve
     // the original spelling and skip custom properties and vendor prefixes.
     pub fn property(&mut self, t: Token) {
-        if self.count >= 128 || t.raw.len() < 4 || t.raw.len() > 24 || t.raw.starts_with('-') ||
-            !t.raw.as_bytes().iter().all(|&c| c.is_ascii_alphabetic() || c == b'-') { return; }
-        let name = t.raw.to_ascii_lowercase();
+        if self.count >= 128 || t.raw.len() < 4 || t.raw.len() > 24*8 || t.raw.starts_with('-') { return; }
+        let decoded = crate::css_text::decode(t.raw);
+        let escaped = t.raw.contains('\\');
+        if decoded.len() < 4 || decoded.len() > 24 || decoded.starts_with('-') ||
+            !decoded.as_bytes().iter().all(|&c| c.is_ascii_alphabetic() || c == b'-' ||
+                (escaped && c > 32 && c < 127 && !c.is_ascii_digit())) { return; }
+        let name = decoded.to_ascii_lowercase();
         let a = name.as_bytes();
         let mut suggestion = "";
         let names = "color width height min-width min-height max-width max-height background
@@ -95,12 +108,12 @@ impl Log {
         }
         if !suggestion.is_empty() {
             let mut msg = String::new();
-            quote(t.raw,&mut msg);
+            quote(&decoded,&mut msg);
             msg.push_str(" is not a known CSS property");
             let mut note = String::from("Did you mean ");
             quote(suggestion,&mut note);
             note.push_str(" instead?");
-            self.record(t,&msg,None,&note,suggestion,false);
+            self.record(t,&msg,None,&note,suggestion,false,"");
         }
     }
 
@@ -111,15 +124,27 @@ impl Log {
 
     // CSS Cascade 6. Both the root selector list and the "to" clause
     // are optional. Each selector list must occupy its own simple block.
+    fn scope_selector(&mut self, t: &[Token], open: usize) -> usize {
+        let mut i = open+1;
+        while i < t[open].pair {
+            if t[i].raw == "{" {
+                self.found(t[i],"Unexpected ");
+                break;
+            }
+            i = t[i].pair+1;
+        }
+        t[open].pair+1
+    }
+
     pub fn scope(&mut self, t: &[Token], mut i: usize, end: usize) {
-        if i < end && t[i].raw == "(" { i = t[i].pair + 1; }
+        if i < end && t[i].raw == "(" { i = self.scope_selector(t,i); }
         if i < end && t[i].raw.eq_ignore_ascii_case("to") {
             i += 1;
             if i == end || t[i].raw != "(" {
                 self.found(t[i], "Expected \"(\" but found ");
                 return;
             }
-            i = t[i].pair + 1;
+            i = self.scope_selector(t,i);
         }
         if i < end { self.found(t[i], "Expected \"{\" but found "); }
     }
@@ -231,6 +256,16 @@ impl Log {
                 if t[i].raw == "," { multiple = true; }
                 name = false;
             } else {
+                // Cascade 5 §6.4.1 reserves CSS-wide keywords in every
+                // segment of a dotted name, including escaped spellings.
+                let decoded = crate::css_text::decode(t[i].raw);
+                if matches!(decoded.to_ascii_lowercase().as_str(),"initial" | "inherit" | "unset" | "revert" | "revert-layer") {
+                    let mut message = String::new();
+                    quote(&decoded,&mut message);
+                    message.push_str(" cannot be used as a layer name");
+                    self.coded(t[i],&message,"invalid-@layer");
+                    return;
+                }
                 if name {
                     self.found(t[i], "Unexpected ");
                     if t[end].raw.is_empty() { self.semicolon(t[end]); }
@@ -239,7 +274,12 @@ impl Log {
                 name = true;
             }
         }
-        if (block && multiple) || (!block && t[end].raw != ";") { self.semicolon(t[end]); }
+        if (block && multiple) || (!block && t[end].raw != ";") {
+            // Syntax 3 §5.5.2. A nested at-rule can end at the closing
+            // brace. Keep esbuild's warning at the original boundary.
+            if name && !multiple && t[end].raw == "}" { self.recovered_layers += 1; }
+            self.semicolon(t[end]);
+        }
         else if !block && !name { self.found(t[end], "Unexpected "); }
     }
 

@@ -1,0 +1,577 @@
+// TypeScript executable declarations. This pass runs before type erasure.
+// Delegate all expression and statement boundaries to the normal parser,
+// including comma-containing type arguments, templates and arrow bodies.
+use crate::lexer::Token;
+
+type Output = Result<String,&'static str>;
+
+#[derive(Clone, Copy)]
+struct Decl {
+    name: usize,
+    open: usize,
+    exported: bool,
+    ambient: bool,
+    enumeration: bool,
+}
+
+#[derive(Clone)]
+enum Value { Number(f64), Text(String), Unknown }
+
+struct Member {
+    owner: String,
+    name: String,
+    value: Value,
+}
+
+struct Runtime<'a> {
+    src: &'a str,
+    tokens: &'a [Token],
+    work: Vec<Token>,
+    pairs: Vec<usize>,
+    members: Vec<Member>,
+    locals: Vec<(String,&'a str)>,
+    parents: Vec<(String,String)>,
+    floor: usize,
+    changed: bool,
+}
+
+fn id(s: &str) -> bool {
+    crate::unicode::identifier(s,0,true) != 0
+}
+
+fn quoted(s: &str) -> bool {
+    s.starts_with('"') || s.starts_with('\'')
+}
+
+fn join(parts: &[&str]) -> String {
+    let mut value = String::new();
+    for part in parts { value.push_str(part); }
+    value
+}
+
+fn property(name: &str) -> String {
+    let mut value = String::new();
+    crate::data::quote(name,&mut value);
+    value
+}
+
+fn name(raw: &str) -> Output {
+    if id(raw) { return Ok(String::from(raw)); }
+    if quoted(raw) { return crate::fold::string_value(raw).ok_or("Invalid enum member name"); }
+    Err("Expected identifier in enum")
+}
+
+fn comma(before: bool, key: &str) -> Result<(String,bool),&'static str> {
+    let prefix = if before { "Expected \",\" before " } else { "Expected \",\" after " };
+    let message = join(&[prefix,&property(key)," in enum"]);
+    crate::write_all(2,message.as_bytes());
+    Err("")
+}
+
+fn int(n: f64) -> i32 {
+    if n.is_finite() { ((n % 4294967296.0) as i64) as i32 } else { 0 }
+}
+
+fn numeric(op: &str, a: f64, b: f64) -> Value {
+    let shift = (int(b) as u32) & 31;
+    Value::Number(match op {
+        "+" => a+b, "-" => a-b, "*" => a*b, "/" => a/b, "%" => a%b,
+        "|" => (int(a) | int(b)) as f64,
+        "&" => (int(a) & int(b)) as f64,
+        "^" => (int(a) ^ int(b)) as f64,
+        ">>" => (int(a) >> shift) as f64,
+        ">>>" => ((int(a) as u32) >> shift) as f64,
+        "<<" => (int(a) << shift) as f64,
+        "**" if b.abs() <= 64.0 && (b as i32) as f64 == b => {
+            let mut v = 1.0;
+            for _ in 0..b.abs() as usize { v *= a; }
+            if b < 0.0 { 1.0/v } else { v }
+        }
+        _ => return Value::Unknown,
+    })
+}
+
+fn number(n: f64) -> String {
+    if n.is_nan() { return String::from("NaN"); }
+    if n == f64::INFINITY { return String::from("Infinity"); }
+    if n == -f64::INFINITY { return String::from("-Infinity"); }
+    n.to_string()
+}
+
+pub fn lower(src: &str, tokens: &[Token]) -> Result<Option<String>, &'static str> {
+    if tokens.len()<4 || !(src.contains("enum") || src.contains("namespace") || src.contains("module")) {
+        return Ok(None);
+    }
+    let mut pairs = Vec::new();
+    let mut stack = Vec::new();
+    for (i,t) in tokens.iter().enumerate() {
+        pairs.push(0);
+        match &src[t.start..t.end] {
+            "(" | "[" | "{" => stack.push(i),
+            ")" | "]" | "}" => {
+                let Some(open) = stack.pop() else { return Ok(None); };
+                pairs[open] = i;
+                pairs[i] = open;
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() { return Ok(None); }
+    let mut work=Vec::new();
+    work.extend_from_slice(tokens);
+    let mut rt = Runtime { src, tokens, work, pairs, members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false };
+    let last = tokens.len()-1;
+    let mut out = String::from(&src[..tokens[0].start]);
+    out.push_str(&rt.scope(0,last,0)?);
+    if !rt.changed { return Ok(None); }
+    out.push_str(&src[tokens[last-1].end..]);
+    Ok(Some(out))
+}
+
+impl<'a> Runtime<'a> {
+    fn text(&self,i:usize) -> &'a str {
+        if i>=self.tokens.len() { return ""; }
+        let t = self.tokens[i];
+        &self.src[t.start..t.end]
+    }
+
+    fn declaration(&self, mut i:usize, end:usize) -> Option<Decl> {
+        let exported = self.text(i)=="export";
+        if exported { i+=1; }
+        let ambient = self.text(i)=="declare";
+        if ambient { i+=1; }
+        if self.text(i)=="const" && self.text(i+1)=="enum" { i+=1; }
+        let enumeration = self.text(i)=="enum";
+        if !enumeration && !matches!(self.text(i),"namespace" | "module") { return None; }
+        let name = i+1;
+        if !id(self.text(name)) || (!enumeration && self.tokens[name].newline) { return None; }
+        let mut open = name+1;
+        while !enumeration && self.text(open)=="." && id(self.text(open+1)) { open+=2; }
+        if self.text(open)!="{" || self.pairs[open]>=end { return None; }
+        Some(Decl {name,open,exported,ambient,enumeration})
+    }
+
+    fn scope(&mut self, start:usize, end:usize, depth:usize) -> Output {
+        if depth>96 { return Err("Nesting limit exceeded in TypeScript declaration"); }
+        if start>=end { return Ok(String::new()); }
+        let mark=self.members.len();
+        let saved=self.floor;
+        self.floor=mark;
+        let mut bound=Vec::new();
+        let mut out=String::new();
+        let mut i=start;
+        let mut cursor=self.tokens[start].start;
+        while i<end {
+            let raw=self.text(i);
+            let at_start=i==start || self.tokens[i].newline || matches!(self.text(i-1),";" | "}");
+            if at_start {
+                if let Some(d)=self.declaration(i,end) {
+                    out.push_str(&self.src[cursor..self.tokens[i].start]);
+                    self.changed=true;
+                    if i>start && self.tokens[i].newline && !matches!(self.text(i-1),";" | "}") {
+                        out.push(';');
+                    }
+                    if !d.ambient {
+                        out.push_str(&self.object(d,"","",&mut bound,depth)?);
+                    }
+                    i=self.pairs[d.open]+1;
+                    if self.text(i)==";" { i+=1; }
+                    cursor=self.tokens[i-1].end;
+                    continue;
+                }
+            }
+            if matches!(raw,"class" | "function") {
+                let j=if self.text(i+1)=="*" { i+2 } else { i+1 };
+                let mut p=i;
+                if i>start && self.text(i-1)=="async" { p-=1; }
+                let exported=p>start && self.text(p-1)=="export";
+                if id(self.text(j)) && (exported || p==start || self.tokens[p].newline || matches!(self.text(p-1),";" | "}")) {
+                    bound.push((self.text(j),exported));
+                }
+            }
+            if raw=="{" {
+                let close=self.pairs[i];
+                if close<=i || close>=end { return Err("Invalid TypeScript block"); }
+                out.push_str(&self.src[cursor..self.tokens[i].end]);
+                if i+1<close {
+                    out.push_str(&self.src[self.tokens[i].end..self.tokens[i+1].start]);
+                    out.push_str(&self.scope(i+1,close,depth+1)?);
+                    cursor=self.tokens[close-1].end;
+                } else { cursor=self.tokens[i].end; }
+                i=close;
+            }
+            i+=1;
+        }
+        out.push_str(&self.src[cursor..self.tokens[end-1].end]);
+        self.members.truncate(mark);
+        self.floor=saved;
+        Ok(out)
+    }
+
+    fn known(&self,owner:&str,key:&str) -> Option<&Member> {
+        let mut i=self.members.len();
+        while i>self.floor {
+            i-=1;
+            let m=&self.members[i];
+            if m.owner==owner && m.name==key {return Some(m);}
+        }
+        None
+    }
+
+    fn constant(&self,start:usize,end:usize,owner:&str,depth:usize) -> Value {
+        if start>=end || depth>=64 { return Value::Unknown; }
+        let t=self.work[start];
+        let raw=self.text(start);
+        if t.group_end==end { return self.constant(start+1,end-1,owner,depth+1); }
+        if end==start+1 {
+            if quoted(raw) || raw.starts_with('\x60') {
+                if let Some(s)=crate::fold::string_value(raw) { return Value::Text(s); }
+            }
+            if !raw.is_empty() && (raw.as_bytes()[0].is_ascii_digit() || raw.starts_with('.')) {
+                if let Some(n)=crate::number::value(raw) { return Value::Number(n); }
+            }
+            if let Some(m)=self.known(owner,raw) { return m.value.clone(); }
+        }
+        if id(raw) && end==start+3 && self.text(start+1)=="." {
+            if let Some(m)=self.known(raw,self.text(start+2)) { return m.value.clone(); }
+        }
+        if id(raw) && end==start+4 && self.text(start+1)=="[" && quoted(self.text(start+2)) {
+            if let Some(key)=crate::fold::string_value(self.text(start+2)) {
+                if let Some(m)=self.known(raw,&key) { return m.value.clone(); }
+            }
+        }
+        if t.unary && t.right==end {
+            if let Value::Number(n)=self.constant(start+1,end,owner,depth+1) {
+                return match raw {
+                    "-" => Value::Number(-n), "+" => Value::Number(n),
+                    "~" => Value::Number((!int(n)) as f64), _ => Value::Unknown,
+                };
+            }
+        }
+        for i in start+1..end {
+            if self.work[i].left==start && self.work[i].right==end {
+                let op=self.text(i);
+                let left=self.constant(start,i,owner,depth+1);
+                let right=self.constant(i+1,end,owner,depth+1);
+                return match (left,right) {
+                    (Value::Number(a),Value::Number(b))=>numeric(op,a,b),
+                    (Value::Text(a),Value::Text(b)) if op=="+"=>Value::Text(join(&[&a,&b])),
+                    (Value::Text(a),Value::Number(b)) if op=="+" && b.abs()<=9007199254740991.0 && (b as i64) as f64==b =>
+                        Value::Text(join(&[&a,&(b as i64).to_string()])),
+                    (Value::Number(a),Value::Text(b)) if op=="+" && a.abs()<=9007199254740991.0 && (a as i64) as f64==a =>
+                        Value::Text(join(&[&(a as i64).to_string(),&b])),
+                    _=>Value::Unknown,
+                };
+            }
+        }
+        Value::Unknown
+    }
+
+    fn param(&self,key:&str,start:usize,end:usize,enumeration:bool) -> String {
+        let mut i=start;
+        let mut conflict=false;
+        while i<end {
+            let word=self.text(i);
+            if (word==key || (quoted(word) && name(word).ok().as_deref()==Some(key))) &&
+                (if enumeration { i==start || matches!(self.text(i-1),"," | ";") }
+                 else { i>start && matches!(self.text(i-1),"var" | "const" | "let" | "class" | "function" | "enum" | "module" | "namespace") }) {
+                conflict=true;
+                break;
+            }
+            if self.pairs[i]>i { i=self.pairs[i]; }
+            i+=1;
+        }
+        let mut s=String::from(key);
+        if conflict {
+            s=join(&["_",key]);
+            while self.src.contains(s.as_str()) { s=join(&["_",&s]); }
+        }
+        s
+    }
+
+    fn enumeration(&mut self, d:Decl, owner:&str, param:&str) -> Result<(String,bool),&'static str> {
+        let mut i=d.open+1;
+        let end=self.pairs[d.open];
+        let mut out=String::new();
+        let mut next=Some(0.0);
+        let mut pure=true;
+        while i<end {
+            let key=name(self.text(i))?;
+            i+=1;
+            let initialized=self.text(i)=="=";
+            let mut dynamic=String::new();
+            let mut string=false;
+            let value=if initialized {
+                i+=1;
+                let begin=i;
+                let first=self.text(i);
+                if matches!(first,"await" | "yield") && self.known(owner,first).is_some() &&
+                    matches!(self.text(i+1),"}" | "," | ";") { i+=1; }
+                else {
+                    if first=="await" { return Err("\"await\" can only be used inside an \"async\" function"); }
+                    if first=="yield" { return Err("Cannot use \"yield\" outside a generator function"); }
+                    i=crate::parser::ts_end(self.src,&mut self.work,i,false)?;
+                }
+                if i<=begin || i>end { return Err("Invalid enum initializer"); }
+                let val=self.constant(begin,i,owner,0);
+                if matches!(val,Value::Unknown) {
+                    pure=false;
+                    dynamic=self.rewrite(begin,i,owner,param,true)?;
+                    string=first.starts_with('\x60') && self.work[begin].template_end==i;
+                }
+                val
+            } else if let Some(n)=next { Value::Number(n) } else { Value::Unknown };
+            if i<end {
+                if !matches!(self.text(i),"," | ";") {
+                    if initialized { return comma(true,&name(self.text(i))?); }
+                    return comma(false,&key);
+                }
+                i+=1;
+            }
+            next=None;
+            let expression=match &value {
+                Value::Number(n)=>{next=Some(*n+1.0);number(*n)}
+                Value::Text(text)=>{string=true;property(text)}
+                Value::Unknown=>if initialized {dynamic} else {String::from("void 0")},
+            };
+            let quoted=property(&key);
+            if !string { out.push_str(param); out.push('['); }
+            out.push_str(&join(&[param,"[",&quoted,"]=",&expression]));
+            if !string { out.push_str("]="); out.push_str(&quoted); }
+            out.push(';');
+            self.members.push(Member {owner:String::from(owner),name:key,value});
+        }
+        Ok((out,pure))
+    }
+
+    // A reference may be shadowed by a parameter, including inside a nested
+    // closure. Method keys, type annotations and property accesses are not
+    // references to namespace or enumeration members.
+    fn shadowed(&self, start:usize, pos:usize, word:&str) -> bool {
+        for i in start..pos {
+            let t=self.work[i];
+            if self.text(i)=="{" && t.block && self.pairs[i]>pos {
+                let mut p=i+1;
+                while p<self.pairs[i] {
+                    if matches!(self.text(p),"let" | "const" | "var" | "function" | "class") &&
+                        self.text(p+1)==word {return true;}
+                    if self.pairs[p]>p { p=self.pairs[p]; }
+                    p+=1;
+                }
+            }
+            if t.function_end<=pos { continue; }
+            let mut a=i;
+            if self.text(i)=="{" {
+                if i==0 { continue; }
+                let mut j=i-1;
+                if self.text(j)=="=>" && j>0 { j-=1; }
+                if self.text(j)!=")" { continue; }
+                a=self.pairs[j];
+            }
+            if self.text(a)==word && self.text(a+1)=="=>" { return true; }
+            if self.text(a)!="(" { continue; }
+            for j in a+1..self.pairs[a] {
+                if self.text(j)==word && !self.work[j].atom && !self.work[j].hidden { return true; }
+            }
+        }
+        false
+    }
+
+    fn rewrite(&self,start:usize,end:usize,owner:&str,param:&str,enumeration:bool) -> Output {
+        if start>=end { return Ok(String::new()); }
+        let mut cursor=self.tokens[start].start;
+        let mut out=String::new();
+        let mut ordinary=0;
+        let mut function=0;
+        let mut class_end=0;
+        let mut initializer=false;
+        for i in start..end {
+            let t=self.work[i];
+            let word=self.text(i);
+            if t.hidden { continue; }
+            if t.class_body>i {class_end=self.pairs[t.class_body];initializer=false;}
+            if i<class_end {
+                if word=="=" || (word=="{" && i>0 && self.text(i-1)=="static") { initializer=true; }
+                if word==";" {initializer=false;}
+            }
+            if t.function_end>i {
+                if function<t.function_end {function=t.function_end;}
+                if word=="{" && self.text(i-1)!="=>" && ordinary<t.function_end {ordinary=t.function_end;}
+            }
+            if word=="return" && t.statement_end>i && i>=function {
+                return Err("A return statement cannot be used here:");
+            }
+            if word=="this" && t.atom && i>=ordinary && !(i<class_end && initializer) { return Err("Cannot use \"this\" here:"); }
+            if word=="await" && t.unary && i>=function { return Err("\"await\" can only be used inside an \"async\" function"); }
+            let shorthand=t.key && matches!(self.text(i+1),"," | "}");
+            if !(t.atom || shorthand) || self.locals.iter().any(|entry| entry.0==owner && entry.1==word) {continue;}
+            let mut target=param;
+            if self.known(owner,word).is_none() {
+                let mut j=self.parents.len();
+                target="";
+                while j>0 {
+                    j-=1;
+                    let parent=&self.parents[j];
+                    if self.locals.iter().any(|entry| entry.0==parent.0 && entry.1==word) {break;}
+                    if self.known(&parent.0,word).is_some() {target=parent.1.as_str();break;}
+                }
+                if target.is_empty() {continue;}
+            }
+            if self.shadowed(start,i,word) {continue;}
+            out.push_str(&self.src[cursor..self.tokens[i].start]);
+            if shorthand {out.push_str(word);out.push(':');}
+            out.push_str(target);
+            if enumeration {
+                out.push('[');out.push_str(&property(word));out.push(']');
+            } else { out.push('.');out.push_str(word); }
+            cursor=self.tokens[i].end;
+        }
+        out.push_str(&self.src[cursor..self.tokens[end-1].end]);
+        Ok(out)
+    }
+
+    fn object(&mut self,d:Decl,parent:&str,parent_path:&str,bound:&mut Vec<(&'a str,bool)>,depth:usize) -> Output {
+        if depth>64 { return Err("TypeScript declaration nesting limit exceeded"); }
+        let key=self.text(d.name);
+        let path=if parent_path.is_empty(){String::from(key)}else{join(&[parent_path,".",key])};
+        let param=self.param(key,d.open+1,self.pairs[d.open],d.enumeration);
+        let (body,pure)=if d.enumeration { self.enumeration(d,&path,&param)? }
+        else if d.name+1<d.open {
+            let child=Decl {name:d.name+2,open:d.open,exported:true,ambient:false,enumeration:false};
+            let body=self.object(child,&param,&path,&mut Vec::new(),depth+1)?;
+            if body.is_empty() {return Ok(String::new());}
+            (body,false)
+        } else {
+            let Some(body)=self.namespace(d,&path,&param,depth)? else {return Ok(String::new());};
+            (body,false)
+        };
+        let mut out=String::new();
+        let mut existing=false;
+        let mut exposed=false;
+        for entry in &mut *bound {
+            if entry.0==key {
+                existing=true;
+                exposed=entry.1;
+                if d.exported { entry.1=true; }
+                break;
+            }
+        }
+        if !existing {bound.push((key,d.exported));}
+        if d.exported && parent.is_empty() && !exposed {
+            if existing {out.push_str(&join(&["export {",key,"};"]));}
+            else {out.push_str("export ");}
+        }
+        // A top-level enum returns its object. A block declaration must
+        // instead introduce a lexical binding, even inside a function.
+        let global=d.enumeration && depth==0;
+        if global {
+            out.push_str(&join(&["var ",key,"="]));
+            if pure { out.push_str("/* @__PURE__ */ "); }
+        } else if !existing {
+            out.push_str(if depth==0 {"var "} else {"let "});
+            out.push_str(key);out.push(';');
+        }
+        out.push_str(&join(&["((",&param,")=>{",&body]));
+        if global {out.push_str(&join(&["return ",&param,";"]));}
+        out.push_str("})(");
+        if global {out.push_str(&join(&[key,"||{}"]));}
+        else if d.exported && !parent.is_empty() {
+            out.push_str(&join(&[key,"=",parent,".",key,"||(",parent,".",key,"={})"]));
+            self.members.push(Member {owner:String::from(parent_path),name:String::from(key),value:Value::Unknown});
+        } else {out.push_str(&join(&[key,"||(",key,"={})"]));}
+        out.push_str(");");
+        Ok(out)
+    }
+
+    fn namespace(&mut self,d:Decl,path:&str,param:&str,depth:usize) -> Result<Option<String>,&'static str> {
+        let end=self.pairs[d.open];
+        let mut i=d.open+1;
+        let mut body=String::new();
+        let mut bound=Vec::new();
+        let mut runtime=false;
+        // Exported variables are properties, including in a function that
+        // precedes their declaration. Local bindings in a reopened namespace
+        // hide older properties only within this particular declaration.
+        let mark=self.locals.len();
+        let mut scan=i;
+        while scan<end {
+            let kind=self.text(scan);
+            let public=scan>i && self.text(scan-1)=="export";
+            if matches!(kind,"var" | "let" | "const" | "function" | "class") &&
+                id(self.text(scan+1)) && self.text(scan+1)!="enum" {
+                let key=self.text(scan+1);
+                if public && matches!(kind,"var" | "let" | "const") {
+                    self.members.push(Member {owner:String::from(path),name:String::from(key),value:Value::Unknown});
+                } else { self.locals.push((String::from(path),key)); }
+            }
+            if self.pairs[scan]>scan {scan=self.pairs[scan];}
+            scan+=1;
+        }
+        while i<end {
+            if let Some(child)=self.declaration(i,end) {
+                if !child.ambient {
+                    self.parents.push((String::from(path),String::from(param)));
+                    let object=self.object(child,param,path,&mut bound,depth+1)?;
+                    self.parents.pop();
+                    runtime=runtime || !object.is_empty();
+                    body.push_str(&object);
+                }
+                i=self.pairs[child.open]+1;
+                if self.text(i)==";" {i+=1;}
+                continue;
+            }
+            let exported=self.text(i)=="export";
+            let mut first=if exported {i+1}else{i};
+            let ambient=self.text(first)=="declare";
+            if ambient {first+=1;}
+            let kind=self.text(first);
+            if exported && matches!(kind,"default" | "{" | "*") {return Err("Unsupported namespace export");}
+            if kind=="import" && self.text(first+1)!="type" && self.text(first+2)!="=" {
+                return Err("A namespace cannot contain a module import");
+            }
+            let last=crate::parser::ts_end(self.src,&mut self.work,i,true)?;
+            if last<=i || last>end {return Err("Invalid namespace statement");}
+            if matches!(kind,"type" | "interface") || (kind=="import" && self.text(first+1)=="type") {
+                i=last;continue;
+            }
+            runtime=true;
+            if exported && matches!(kind,"let" | "const" | "var") {
+                let mut j=first+1;
+                while j<last && self.text(j)!=";" {
+                    let key=self.text(j);
+                    if !id(key) {return Err("Unsupported namespace binding pattern");}
+                    self.members.push(Member {owner:String::from(path),name:String::from(key),value:Value::Unknown});
+                    j+=1;
+                    while j<last && self.work[j].hidden && !ambient {j+=1;}
+                    if j<last && self.text(j)=="=" && !ambient {
+                        let start=j+1;
+                        j=crate::parser::ts_end(self.src,&mut self.work,start,false)?;
+                        if j<=start || j>last {return Err("Invalid namespace initializer");}
+                        let expr=self.rewrite(start,j,path,param,false)?;
+                        body.push_str(&join(&[param,".",key,"=",&expr,";"]));
+                    }
+                    if j<last && self.text(j)=="," { j+=1; } else { break; }
+                }
+            } else if !ambient {
+                let mut p=first;
+                if matches!(kind,"async" | "abstract") {p+=1;}
+                let declaration=matches!(self.text(p),"class" | "function");
+                let key=if self.text(p+1)=="*" {self.text(p+2)}else{self.text(p+1)};
+                if declaration {bound.push((key,exported));}
+                if !self.work[first].hidden || kind=="abstract" {
+                    let statement=self.rewrite(first,last,path,param,false)?;
+                    body.push_str(&statement);
+                    if self.text(last-1)!=";" && (!declaration || self.text(last-1)!="}") {body.push(';');}
+                    if exported {
+                        if !declaration && kind!="import" {return Err("Unsupported namespace declaration");}
+                        body.push_str(&join(&[param,".",key,"=",key,";"]));
+                        self.members.push(Member {owner:String::from(path),name:String::from(key),value:Value::Unknown});
+                    }
+                }
+            }
+            i=last;
+        }
+        self.locals.truncate(mark);
+        if runtime {Ok(Some(body))}else{Ok(None)}
+    }
+}

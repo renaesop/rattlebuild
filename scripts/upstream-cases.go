@@ -171,13 +171,25 @@ func automaticJSX(call *ast.CallExpr) bool {
 		(id.Name == "expectPrintedJSXAutomatic" || id.Name == "expectParseErrorJSXAutomatic")
 }
 
+func cssLogCall(call *ast.CallExpr) bool {
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok || (id.Obj != nil && id.Obj.Kind != ast.Fun) || len(call.Args) != 4 {
+		return false
+	}
+	switch id.Name {
+	case "expectPrinted", "expectPrintedMinify", "expectPrintedMangle", "expectPrintedMangleMinify":
+		return true
+	}
+	return false
+}
+
 // Only count direct, unconditional statements. For a named configuration,
 // resolve its actual local declaration and require every other use of the
 // binding to pass its value to one of the same helpers. This rules out
 // reassignment, field mutation, address-taking, and aliases even in branches.
-func jsxArgument(body *ast.BlockStmt, call *ast.CallExpr) *jsxOptions {
+func fixedArgument(body *ast.BlockStmt, call *ast.CallExpr, slot int, accepts func(*ast.CallExpr) bool) ast.Expr {
 	var declaration *ast.AssignStmt
-	arg, named := call.Args[1].(*ast.Ident)
+	arg, named := call.Args[slot].(*ast.Ident)
 	if named {
 		if arg.Obj == nil {
 			return nil
@@ -201,7 +213,7 @@ func jsxArgument(body *ast.BlockStmt, call *ast.CallExpr) *jsxOptions {
 	if !direct || !declared {
 		return nil
 	}
-	initial := call.Args[1]
+	initial := call.Args[slot]
 	allowed := make(map[ast.Node]bool)
 	if named {
 		initial = declaration.Rhs[0]
@@ -216,8 +228,8 @@ func jsxArgument(body *ast.BlockStmt, call *ast.CallExpr) *jsxOptions {
 		case *ast.BranchStmt:
 			safe = safe && x.Tok != token.GOTO
 		case *ast.CallExpr:
-			if automaticJSX(x) {
-				allowed[x.Args[1]] = true
+			if accepts(x) {
+				allowed[x.Args[slot]] = true
 			}
 		case *ast.Ident:
 			if named && x.Obj == arg.Obj && !allowed[x] {
@@ -229,7 +241,7 @@ func jsxArgument(body *ast.BlockStmt, call *ast.CallExpr) *jsxOptions {
 	if !safe {
 		return nil
 	}
-	return jsxLiteral(initial)
+	return initial
 }
 
 func main() {
@@ -284,7 +296,7 @@ func main() {
 				case "js_parser", "js_printer":
 					switch ident.Name {
 					case "expectPrintedTarget", "expectPrintedTargetASCII", "expectPrintedTargetMinify", "expectPrintedTargetMangle",
-						"expectPrintedMangleTarget", "expectPrintedTargetTS", "expectParseErrorTarget", "expectParseErrorTargetASCII", "expectParseErrorTargetTS":
+						"expectPrintedMangleTarget", "expectPrintedTargetTS", "expectPrintedAssignSemanticsTargetTS", "expectParseErrorTarget", "expectParseErrorTargetASCII", "expectParseErrorTargetTS":
 						// The target is a separate integer argument. Preserve every
 						// expected byte, including helper references and diagnostics.
 						if len(call.Args) == 4 {
@@ -305,7 +317,7 @@ func main() {
 							input, a := literal(call.Args[2])
 							expected, b := literal(call.Args[3])
 							if a && b {
-								if options := jsxArgument(fn.Body, call); options != nil {
+								if options := jsxLiteral(fixedArgument(fn.Body, call, 1, automaticJSX)); options != nil {
 									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, JSX: options})
 									return true
 								}
@@ -342,7 +354,7 @@ func main() {
 						take = group == "js_printer" && len(call.Args) == 3
 					case "expectPrintedJSXMinify", "expectPrintedJSXASCII", "expectPrintedJSXSideEffects":
 						take = len(call.Args) == 3
-					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedTSX", "expectPrintedASCII", "expectPrintedMinifyASCII":
+					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedAssignSemanticsTS", "expectPrintedTSX", "expectPrintedASCII", "expectPrintedMinifyASCII":
 						take = len(call.Args) == 3
 					}
 				case "css_printer":
@@ -368,6 +380,9 @@ func main() {
 					log, ok3 := "", true
 					if len(call.Args) == 4 {
 						log, ok3 = literal(call.Args[3])
+						if !ok3 && group == "css_parser" && cssLogCall(call) {
+							log, ok3 = literal(fixedArgument(fn.Body, call, 3, cssLogCall))
+						}
 					}
 					if ok && ok2 && ok3 {
 						result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log, Surrogate: unit})

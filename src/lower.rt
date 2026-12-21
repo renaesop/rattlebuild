@@ -12,7 +12,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
         if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
         let mut tokens = lexer::scan(&code)?;
         let (_,pool) = parser::parse(&code,&mut tokens,false,false,"",false,"","",
-            false,false,false,false,Vec::new())?;
+            false,false,false,false,Vec::new(),0)?;
         loop {
             pass += 1;
             let result = match pass {

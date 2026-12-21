@@ -9,7 +9,7 @@ pub struct Token<'a> {
     pub raw: &'a str,
     pub offset: usize,
     pub space: bool,
-    comment: bool,
+    pub comment: bool,
     bad_url: bool,
     pub pair: usize,
 }
@@ -221,7 +221,7 @@ fn url_value(raw: &str) -> String {
 
 fn combinator(s: &str) -> bool { matches!(s, ">" | "+" | "~") }
 fn comparison(s: &str) -> bool { matches!(s, "<" | ">" | "=" | "<=" | ">=") }
-fn custom_property(s: &str) -> bool {
+pub fn custom_property(s: &str) -> bool {
     s.starts_with("--") || (s.contains('\\') && decode(s).starts_with("--"))
 }
 
@@ -256,7 +256,7 @@ fn separator(left: &str, right: &str) -> bool {
     (name_byte(a[a.len()-1]) || left.contains('\\')) && (word || right == "(" || right == ".")
 }
 
-fn keyframes(rule: &str) -> bool {
+pub fn keyframes(rule: &str) -> bool {
     matches!(rule, "@keyframes" | "@-webkit-keyframes" | "@-moz-keyframes" | "@-o-keyframes" | "@-ms-keyframes")
 }
 
@@ -442,8 +442,11 @@ impl Printer {
                     }
                 } else if s.starts_with('#') && !ident_token(&s[1..]) {
                     self.log.found(t, "Unexpected ");
-                } else if s == ":" && tokens[i+1].space {
-                    self.log.warn(tokens[i+1], "Expected identifier but found whitespace");
+                } else if matches!(s,":" | ".") && tokens[i+1].space {
+                    let mut gap = t;
+                    gap.offset += s.len();
+                    gap.raw = " ";
+                    self.log.warn(gap, "Expected identifier but found whitespace");
                 } else if matches!(prev,")" | "]") && !t.space && ident_token(s) {
                     self.log.found(t, "Unexpected ");
                 } else if s == "|" && prev == "|" {
@@ -514,6 +517,42 @@ impl Printer {
         }
     }
 
+    // A standalone matrix that wasn't reduced to scale() is printed in
+    // rows. Only delimiters at the matrix argument level count.
+    fn matrix(&mut self, t: &[Token], start: usize, end: usize, depth: usize) -> bool {
+        if start+2 >= end || t[start+1].raw != "(" || t[start+1].pair+1 != end ||
+            t[start+1].space || t[start+1].comment { return false; }
+        let width = if t[start].raw.eq_ignore_ascii_case("matrix") { 2 }
+            else if t[start].raw.eq_ignore_ascii_case("matrix3d") { 4 } else { return false };
+        if self.syntax && crate::css_min::item(t,start,start,end,"transform",false).is_some() { return false; }
+        let mut commas = 0;
+        let mut i = start+2;
+        let mut rows = Vec::new();
+        while i < end-1 {
+            if t[i].raw == "," {
+                commas += 1;
+                if commas % width == 0 { rows.push(i); }
+            }
+            i = t[i].pair+1;
+        }
+        if commas != (if width == 2 { 5 } else { 15 }) { return false; }
+        rows.push(end-1);
+        self.newline();
+        self.indent(depth+1);
+        self.out.push_str(t[start].raw);
+        self.out.push('(');
+        let mut row = start+2;
+        for stop in rows {
+            self.newline();
+            self.indent(depth+2);
+            self.values(t,row,stop,false,"",false,0);
+            if stop != end-1 { self.out.push(','); }
+            row = stop+1;
+        }
+        self.out.push(')');
+        true
+    }
+
     fn declaration(&mut self, tokens: &[Token], begin: usize, end: usize, depth: usize) {
         let custom = custom_property(tokens[begin].raw);
         if !ident_token(tokens[begin].raw) || begin + 1 >= end || tokens[begin+1].raw != ":" {
@@ -529,6 +568,10 @@ impl Printer {
         let important = end >= start + 2 && tokens[end-2].raw == "!" &&
             tokens[end-1].raw.eq_ignore_ascii_case("important");
         let stop = if important { end - 2 } else { end };
+        if !self.compact && tokens[begin].raw.eq_ignore_ascii_case("transform") && self.matrix(tokens,start,stop,depth) {
+            if important { self.out.push_str(" !important"); }
+            return;
+        }
         let mut commas = 0;
         let mut broken = false;
         let mut i = start;
@@ -551,6 +594,9 @@ impl Printer {
             }
         }
         self.values(tokens, start, stop, false, rule, custom, if broken { depth } else { wrap });
+        if !custom && !self.compact && !important && stop > start && tokens[stop-1].raw == "," {
+            self.out.push(' ');
+        }
         if broken && stop > start && starts_string(tokens[stop-1].raw) && !string(tokens[stop-1].raw) {
             self.indent(depth);
         }
@@ -611,6 +657,9 @@ impl Printer {
                 before_import = Some(tokens[begin]);
             }
             if rule == "@media" { self.log.media(tokens, begin + 1, i); }
+            if rule == "@namespace" {
+                self.log.coded(tokens[begin],"\"@namespace\" rules are not supported","unsupported-@namespace");
+            }
             if rule == "@layer" { self.log.layer(tokens, begin, i); }
             if rule == "@scope" { self.log.scope(tokens, begin+1, i); }
             if prior.is_none() { prior = Some(tokens[begin]); }
@@ -702,6 +751,15 @@ pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
         let raw = tokens[end-1].raw;
         if starts_string(raw) && !string(raw) && tokens[end-1].offset + raw.len() == src.len() {
             p.log.warn(eof, "Unterminated string token");
+        }
+    }
+    // Preserve original diagnostics. A missing final layer semicolon can
+    // be recovered unambiguously. Other warnings disable rule rewriting.
+    if p.syntax && p.log.count == p.log.recovered_layers && p.log.count < 128 && end == tokens.len()-1 {
+        if let Some(reduced) = crate::css_rules::reduce(&tokens) {
+            let mut next = Printer { out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii };
+            next.rules(&reduced,0,reduced.len()-1,0,true,false);
+            if next.log.count == 0 { p.out = next.out; }
         }
     }
     if !crate::write_all(2, p.log.records.as_bytes()) { return Err("Could not write CSS diagnostics"); }

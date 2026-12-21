@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.5'
+export const version = '0.3.0-dev.6'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -38,10 +38,22 @@ export function stop() {
   pending = cached = undefined
 }
 
-function readDiagnostics(text, input, file, warnings, partialCode) {
+function logPolicy(options, scope) {
+  const {logOverride:levels} = options
+  if (levels === undefined) return
+  if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
+  const overrides = new Map(Object.entries(levels))
+  for (const [id,value] of overrides) {
+    if (!['bigint','css-syntax-error','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+        !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
+  }
+  return {scope,overrides}
+}
+
+function readDiagnostics(text, input, file, warnings, partialCode, policy) {
   const bytes = input.subarray(input.sourceOffset)
   const errors = [], diagnostics = []
-  const css = (input[0] & 56) === 48
+  const css = (input[input.flagIndex] & 56) === 48
   const starts = [0]
   for (let i = 0; i < bytes.length; i++) {
     if (bytes[i] === 13 && bytes[i+1] === 10) i++
@@ -72,21 +84,30 @@ function readDiagnostics(text, input, file, warnings, partialCode) {
     if (!record) continue
     const [offset,length,message,prev,size,note,suggestion,level = 'warning',code] = JSON.parse(record)
     const id = code ?? (level === 'error' ? '' : suggestion ? 'unsupported-css-property' : 'css-syntax-error')
+    const severity = level === 'error' ? level : policy?.overrides.get(id) ?? level
+    if (severity !== 'warning' && severity !== 'error') continue
     const item = {id,pluginName:'',text:message,location:location(offset,length,suggestion),
       notes:note ? [{text:note,location:location(prev,size)}] : [],detail:undefined}
     diagnostics.push(item)
-    if (level === 'error') errors.push(item)
+    if (severity === 'error') errors.push(item)
     else warnings.push(item)
   }
   if (errors.length) {
-    const error = new SyntaxError(errors[0].text)
+    let message = errors[0].text
+    if (policy && errors.some(e=>e.id && policy.overrides.get(e.id) === 'error')) {
+      message = policy.scope + ' failed with ' + errors.length + (errors.length === 1 ? ' error:' : ' errors:')
+      for (const {location:at,text} of errors) {
+        message += '\n' + (at ? at.file + ':' + at.line + ':' + at.column + ': ' : '') + 'ERROR: ' + text
+      }
+    }
+    const error = new SyntaxError(message)
     Object.assign(error,{errors,warnings,diagnostics,partialCode})
     throw error
   }
 }
 
 // Each call owns its memory, input cursor, and output. Only compiled code is shared.
-function run(module, input, warnings, sourcefile) {
+function run(module, input, warnings, sourcefile, policy) {
   let cursor = 0
   const stdout = []
   const stderr = []
@@ -119,11 +140,11 @@ function run(module, input, warnings, sourcefile) {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   const text = (status ? stderr : stdout)
     .map(chunk => decoder.decode(chunk, { stream: true })).join('') + decoder.decode()
-  if (status && text.startsWith('[')) readDiagnostics(text,input,sourcefile,warnings ?? [],'')
+  if (status && text.startsWith('[')) readDiagnostics(text,input,sourcefile,warnings ?? [],'',policy)
   if (status) throw new SyntaxError(text || 'Invalid source')
   if (warnings && stderr.length) {
     const log = stderr.map(chunk => decoder.decode(chunk,{stream:true})).join('') + decoder.decode()
-    readDiagnostics(log,input,sourcefile,warnings,text)
+    readDiagnostics(log,input,sourcefile,warnings,text,policy)
   }
   return text
 }
@@ -177,7 +198,7 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
   // The optional prefix leaves all eight legacy JS flags available.
   const extended = (syntax || ascii) && data < 0
-  const prefix = data < 0 && features ? 5 : 0
+  const prefix = features && (data < 0 || (data < 2 && (features & 3145728))) ? 5 : 0
   const input = encoder.encode(' '.repeat(prefix + (extended ? 2 : 1)) + header + roots + source)
   if (prefix) {
     input[0] = 120
@@ -215,6 +236,7 @@ const engines = ['es','chrome','edge','firefox','ios','node','safari','deno','op
 const baseTarget = [2015,51,18,53,11,6,11,1,38]
 const featureTargets = [
   // feature, mask, ES, Chrome, Edge, Firefox, iOS, Node, Safari, Deno, Opera
+  ['function-name-configurable',0,2015,43,12,38,10,4,10,1,30],
   ['class-field',1,2022,73,79,69,14,12,14,1,60],
   ['class-static-field',1,2022,73,79,75,14.5,12,14.1,1,60],
   ['class-private-field',2,2022,84,84,90,14.5,14.6,14.1,1,70],
@@ -242,6 +264,104 @@ for (const kind of ['accessor','static-accessor','static-field','static-method']
   const from = kind === 'static-field' ? 'field' : 'method'
   const [, ...row] = featureTargets.find(([name]) => name === 'class-private-' + from)
   featureTargets.push(['class-private-' + kind,...row])
+}
+
+// Inline configuration has no file system or module resolution. Only
+// strip comments outside strings, and retain whitespace between tokens.
+function jsonConfig(text, scope) {
+  if (text.length > maxInput) fail(scope,'tsconfigRaw exceeds 256 KiB')
+  const chars = text.split('')
+  if (chars[0] === '\uFEFF') chars[0] = ' '
+  let last = -1
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]
+    if (ch === '"') {
+      for (i++; i < chars.length && chars[i] !== '"'; i++) if (chars[i] === '\\') i++
+    } else if (ch === '/' && (chars[i+1] === '/' || chars[i+1] === '*')) {
+      const line = chars[i+1] === '/'
+      chars[i++] = ' '
+      chars[i++] = ' '
+      if (line) {
+        while (i < chars.length && !/[\n\r]/.test(chars[i])) chars[i++] = ' '
+        i--
+      } else {
+        while (i < chars.length && !(chars[i] === '*' && chars[i+1] === '/')) chars[i++] = ' '
+        if (i === chars.length) fail(scope,'Unterminated comment in tsconfigRaw')
+        chars[i++] = ' '
+        chars[i] = ' '
+      }
+      continue
+    } else if (/[ \n\r\t]/.test(ch)) continue
+    else if ((ch === '}' || ch === ']') && chars[last] === ',') {
+      let prev = last-1
+      while (prev >= 0 && /[ \n\r\t]/.test(chars[prev])) prev--
+      if (prev >= 0 && !'[,{'.includes(chars[prev])) chars[last] = ' '
+    }
+    last = i
+  }
+  try { return JSON.parse(chars.join('')) }
+  catch { fail(scope,'Invalid JSON in tsconfigRaw') }
+}
+
+function rawConfig(value, scope) {
+  if (value === undefined) return {}
+  const obj = typeof value === 'string' ? jsonConfig(value,scope) : value
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) fail(scope,'Invalid tsconfigRaw')
+  const c = Object.hasOwn(obj,'compilerOptions') ? obj.compilerOptions : undefined
+  if (c === undefined) return {}
+  if (!c || typeof c !== 'object' || Array.isArray(c)) fail(scope,'Invalid tsconfigRaw.compilerOptions')
+  return {...c}
+}
+
+function jsxConfig(options, c) {
+  const {jsx,jsxFactory,jsxFragmentFactory,jsxImportSource} = c
+  const mode = typeof jsx === 'string' ? jsx.toLowerCase() : ''
+  const automatic = mode === 'react-jsx' || mode === 'react-jsxdev'
+  return {...options,
+    jsx:options.jsx ?? (automatic ? 'automatic' : undefined),
+    jsxDev:options.jsxDev ?? (mode === 'react-jsxdev'),
+    jsxFactory:options.jsxFactory ?? jsxFactory,
+    jsxFragment:options.jsxFragment ?? jsxFragmentFactory,
+    jsxImportSource:options.jsxImportSource ?? jsxImportSource}
+}
+
+function compilerFeatures({target, supported, keepNames = false}, scope, config) {
+  if (typeof keepNames !== 'boolean') fail(scope,'Expected a boolean "keepNames" option')
+  if (keepNames) {
+    const targets = Array.isArray(target) ? target : [target]
+    const override = supported && Object.hasOwn(supported,'function-name-configurable')
+    const minimum = featureTargets[0]
+    const incompatible = targets.some(name=>{
+      const match = typeof name === 'string' && /^([a-z]+)([0-9]+)/.exec(name)
+      const index = match ? engines.indexOf(match[1]) : -1
+      return index >= 0 && name !== 'es6' && +match[2] < minimum[index+2]
+    })
+    if (override ? supported['function-name-configurable'] === false : incompatible) {
+      const count = Object.keys(supported ?? {}).length
+      const label = targets.map(name=>JSON.stringify(name ?? 'esnext')).join(', ')
+      const extra = count ? ' + ' + count + (count === 1 ? ' override' : ' overrides') : ''
+      fail(scope,'The "keep names" setting cannot be used with the configured target environment (' + label + extra + ')')
+    }
+  }
+  let mask = targetFeatures({target,supported}) | (keepNames ? 524288 : 0)
+  if (config.verbatimModuleSyntax === true || ['preserve','error'].includes(config.importsNotUsedAsValues)) mask |= 4194304
+  if (config.verbatimModuleSyntax === true || config.preserveValueImports === true) mask |= 8388608
+  // The TS target determines the default field policy, independently
+  // of the requested JS output target.
+  const oldFields = typeof config.target === 'string' && /^es(3|5|6|201[5-9]|202[01])$/i.test(config.target)
+  if ((config.useDefineForClassFields ?? !oldFields) === false) mask |= 16777216
+  if ((config.alwaysStrict ?? config.strict) === true) mask |= 33554432
+  return mask
+}
+
+function globalPrefix(module, name, format, features, compact, charset) {
+  if (name === undefined) return ''
+  if (typeof name !== 'string' || format !== 'iife') throw new TypeError('Expected a global identifier for iife')
+  const input = inputFor(name,'js',false,false,false,'','','',false,false,false,
+    (features & 32) | Number(charset !== 'utf8') | (compact ? 2 : 0))
+  input[input.flagIndex] = 121
+  try { return run(module,input) }
+  catch (error) { throw new SyntaxError('Invalid global identifier: ' + error.message) }
 }
 
 function targetFeatures({target, supported}) {
@@ -283,6 +403,12 @@ function targetFeatures({target, supported}) {
 
 function snapshotOptions(options) {
   const copy = {...options}
+  if (copy.logOverride && typeof copy.logOverride === 'object' && !Array.isArray(copy.logOverride)) copy.logOverride = {...copy.logOverride}
+  if (copy.tsconfigRaw && typeof copy.tsconfigRaw === 'object' && !Array.isArray(copy.tsconfigRaw)) {
+    const {compilerOptions} = {...copy.tsconfigRaw}
+    copy.tsconfigRaw = {compilerOptions: compilerOptions && typeof compilerOptions === 'object' && !Array.isArray(compilerOptions)
+      ? {...compilerOptions} : compilerOptions}
+  }
   if (Array.isArray(copy.target)) copy.target = [...copy.target]
   if (copy.supported && typeof copy.supported === 'object' && !Array.isArray(copy.supported)) copy.supported = {...copy.supported}
   return copy
@@ -310,16 +436,23 @@ export async function printParsed(source, options = {}) {
   return transformWith(await compile(), source, copy, true)
 }
 
-function transformWith(module, source, options, parserOnly = false) {
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform') {
+  const policy = logPolicy(options,scope)
   const {compact,syntax} = minification(options)
-  const features = targetFeatures(options)
-  const { loader = 'js', treeShaking = false, preserveFormatting = false,
+  const config = rawConfig(options.tsconfigRaw,'Transform')
+  let features = compilerFeatures(options,'Transform',config)
+  const {format,globalName} = options
+  if (format !== undefined && !['cjs','esm','iife'].includes(format)) fail('Transform','Invalid format')
+  const prefix = globalPrefix(module,globalName,format,features,compact,options.charset)
+  if (format === 'cjs') features |= 1048576
+  if (format === 'iife') features |= 2097152
+  const { loader = 'js', treeShaking = format === 'iife', preserveFormatting = false,
     sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
   if (source instanceof Uint8Array) source = new TextDecoder('utf-8', {fatal:true}).decode(source)
   if (typeof source !== 'string') fail('Transform','The input to "transform" must be a string or a Uint8Array')
   for (const name of Object.keys(options)) {
     if (options[name] === undefined) continue
-    if (![...jsxKeys,'loader','charset','target','supported','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+    if (![...jsxKeys,'tsconfigRaw','logOverride','loader','charset','target','supported','keepNames','format','globalName','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
@@ -329,7 +462,7 @@ function transformWith(module, source, options, parserOnly = false) {
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
   const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
-  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile, syntax, parserOnly, ascii, features)
+  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features)
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8') {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
@@ -337,7 +470,11 @@ function transformWith(module, source, options, parserOnly = false) {
   if (sourcemap) input[input.flagIndex] |= 64
   if (preserveFormatting) input[input.flagIndex] |= 128
   const warnings = []
-  const result = run(module, input, warnings, sourcefile)
+  let result = run(module, input, warnings, sourcefile, policy)
+  if (prefix && loader !== 'css') {
+    const offset = result.startsWith('#!') ? result.indexOf('\n') + 1 : 0
+    result = result.slice(0,offset) + prefix + result.slice(offset)
+  }
   if (!sourcemap) return {code:result, warnings}
   const boundary = result.indexOf('\n')
   if (boundary < 0) throw new Error('Missing source map')
@@ -417,7 +554,7 @@ function origin(binding) {
 // The Rattle parser emits import and export records separately from the code.
 // Link the acyclic graph in dependency order and resolve stars after explicit
 // exports so an explicit alias always wins, independent of source order.
-function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax, features) {
+function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax, features, policy) {
   const done = new Map()
   const visiting = new Set()
   const styles = new Map()
@@ -430,10 +567,10 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     const loader = ext === '.txt' ? 'text' : ext.replace(/^\.m?/, '')
     const source = sources.get(path)
     if (loader === 'css') {
-      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false, false, '', '', path, syntax),warnings,path))
+      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false, false, '', '', path, syntax),warnings,path,policy))
       return {css:true}
     }
-    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features),warnings,path)
+    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features),warnings,path,policy)
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
     visiting.add(path)
@@ -466,6 +603,11 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
         }
       } else throw new Error('Invalid module record')
     }
+    // A local export may refer to an import declared later. Link its
+    // origin directly so namespace getters keep observing later writes.
+    for (const [name,binding] of exports) {
+      if (imports.has(binding.local)) exports.set(name,imports.get(binding.local))
+    }
     const explicit = new Set(exports.keys())
     for (const dep of stars) {
       for (const [key, binding] of dep.exports) {
@@ -476,7 +618,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
       }
     }
     visiting.delete(path)
-    const node = { path, source, loader, exports, imports,
+    const node = { path, source, loader, exports, imports, esm: boundary > 0,
       needed: new Set(), code: result.slice(boundary + 2) }
     done.set(path, node)
     return node
@@ -526,10 +668,12 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     const values = [...node.imports.values()].map(reference).join(',')
     const props = [...node.needed].sort().map(key => {
       const binding = node.exports.get(key)
-      return '["' + key + '"]:' + (binding.local ?? reference(binding))
+      return 'get [' + JSON.stringify(key) + '](){return ' + (binding.local ?? reference(binding)) + '}'
     })
-    // Freeze outside the module scope, where a user may shadow Object.
-    chunks.push('const ' + node.id + '=Object.freeze(((' + args + ')=>{' + nl + node.code +
+    // Invoke a strict function for ESM so the host's receiver never
+    // becomes top-level this. The module may shadow Object locally.
+    const head = node.esm ? 'function(' + args + '){"use strict";' : '(' + args + ')=>{'
+    chunks.push('const ' + node.id + '=Object.freeze((' + head + nl + node.code +
       nl + ';return {__proto__:null' + (props.length ? ',' + props.join(',') : '') + '}})(' + values + '));')
   }
   if (format === 'esm') {
@@ -543,14 +687,16 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     chunks.unshift('"use strict";')
     chunks.push('module.exports=' + root.id + ';')
   } else {
-    chunks.unshift((globalName ? 'var ' + globalName + '=' : '') + '(()=>{"use strict";')
+    chunks.unshift(globalName + '(()=>{"use strict";')
     chunks.push('return ' + root.id + ';})();')
   }
   return {js:chunks.join(nl), css}
 }
 
 function buildWith(module, options) {
-  const features = targetFeatures(options)
+  const policy = logPolicy(options,'Build')
+  const config = rawConfig(options.tsconfigRaw,'Build')
+  const features = compilerFeatures(options,'Build',config)
   if (options.stdin !== undefined) {
     const {stdin, write = false, bundle = false, outfile, ...rest} = options
     if (write !== false) throw new Error('Expected write: false')
@@ -561,7 +707,7 @@ function buildWith(module, options) {
       if (Object.hasOwn(rest.files ?? {},name)) throw new Error('Duplicate stdin module')
       return buildWith(module,{format:'iife',...rest,files:{...rest.files,[name]:contents},entryPoints:[name],outfile,bundle:true})
     }
-    const {code,map,warnings} = transformWith(module,contents,{...rest,loader,sourcefile})
+    const {code,map,warnings} = transformWith(module,contents,{...rest,loader,sourcefile},false,'Build')
     const path = outfile === undefined ? '<stdout>' : normalize(outfile)
     const outputFiles = [{path,text:code,contents:encoder.encode(code)}]
     if (map) outputFiles.unshift({path:path + '.map',text:map,contents:encoder.encode(map)})
@@ -572,7 +718,7 @@ function buildWith(module, options) {
   const { files, entryPoints, write = false, bundle = true,
     treeShaking = true, format = 'esm', globalName, outfile, outdir } = options
   for (const key of Object.keys(options)) {
-    if (![...jsxKeys, 'files', 'readFile', 'entryPoints', 'target', 'supported', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
+    if (![...jsxKeys, 'tsconfigRaw', 'logOverride', 'files', 'readFile', 'entryPoints', 'target', 'supported', 'keepNames', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
       throw new TypeError('Unknown option ' + key)
     }
   }
@@ -582,8 +728,7 @@ function buildWith(module, options) {
   }
   if (typeof treeShaking !== 'boolean') throw new TypeError('Expected boolean treeShaking')
   if (!['esm','cjs','iife'].includes(format)) throw new Error('Unsupported format')
-  if (globalName !== undefined && (format !== 'iife' || typeof globalName !== 'string' ||
-      !/^[a-zA-Z_$][\w$]*$/.test(globalName))) throw new Error('Expected a global identifier for iife')
+  const prefix = globalPrefix(module,globalName,format,features,compact,options.charset)
   if (outfile !== undefined && (entryPoints.length !== 1 || outdir !== undefined)) throw new Error('Expected one outfile or an outdir')
   if (!files || typeof files !== 'object') throw new TypeError('Expected a virtual file map')
   const cache = new Map()
@@ -622,9 +767,9 @@ function buildWith(module, options) {
     emitted.add(path)
     outputFiles.push({path, text, contents:encoder.encode(text)})
   }
-  const jsx = jsxHeader(options,'Build')
+  const jsx = jsxHeader(jsxConfig(options,config),'Build')
   for (const {entry, path} of entries) {
-    const {js, css} = link(module, sources, entry, compact, treeShaking, format, globalName, warnings, jsx, syntax, features)
+    const {js, css} = link(module, sources, entry, compact, treeShaking, format, prefix, warnings, jsx, syntax, features, policy)
     if (js !== undefined) emit(path, js)
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path

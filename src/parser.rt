@@ -22,7 +22,7 @@ fn module_name(name: &str) -> bool {
     identifier(name) && !name.starts_with("#")
 }
 
-fn binding_name(name: &str) -> bool {
+pub fn binding_name(name: &str) -> bool {
     module_name(name) && !matches!(name,
         "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" |
         "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" |
@@ -89,6 +89,7 @@ struct Parser<'a> {
     context: Context,
     await_mode: u8, // 0 disallowed, 1 async function, 2 module
     ts: bool,
+    ts_options: u32,
     depth: usize,
     bundle: bool,
     module: bool,
@@ -99,11 +100,23 @@ struct Parser<'a> {
     default_name: &'a str,
 }
 
+// Parse a TS runtime member on the caller's scratch tokens. Do not
+// rescan the full module to discover intrinsic references for each member.
+pub fn ts_end(src: &str, tokens: &mut [Token], pos: usize, statement: bool) -> Result<usize,&'static str> {
+    if pos+1 >= tokens.len() { return Err("Unexpected end of TypeScript member"); }
+    let fold = crate::fold::Fold::new("",&tokens[..1],false,false);
+    let mut p = Parser { src, fold, tokens, pos, target: Target::Invalid,
+        context: Context::Top, await_mode: 2, ts:true, ts_options:0, depth:0, bundle:false,
+        module:false, plan:String::new(), imports:Vec::new(), module_bindings:Vec::new(), default_name:"" };
+    if statement { p.statement()?; } else { p.expr(1)?; }
+    Ok(p.pos)
+}
+
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
-    let mut p = Parser { src, fold, tokens, pos: 0, target: Target::Invalid, context: Context::Top, await_mode: 2, ts, depth: 0, bundle, module: false, plan: String::new(), imports: Vec::new(), module_bindings: Vec::new(), default_name };
+    let mut p = Parser { src, fold, tokens, pos: 0, target: Target::Invalid, context: Context::Top, await_mode: 2, ts, ts_options, depth: 0, bundle, module: false, plan: String::new(), imports: Vec::new(), module_bindings: Vec::new(), default_name };
     let mut ranges = Vec::new();
     while p.text(0) != "" {
         let start = p.pos;
@@ -112,9 +125,24 @@ pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
         p.statement()?;
         if shake { ranges.push((start, p.pos)); }
     }
-    if p.module || p.use_strict(0) { check_strict(src,p.tokens)?; }
+    if p.tokens.iter().any(|t| t.cover_name && !t.rest_assignment) {
+        return Err("Invalid shorthand property initializer");
+    }
+    let strict = p.use_strict(0);
+    let force_strict = ts_options & 33554432 != 0;
+    if p.module || strict || force_strict { check_strict(src,p.tokens)?; }
     if !p.imports.is_empty() { p.elide_imports()?; }
     if shake {
+        let mut roots = String::new();
+        if keep == "*" {
+            for line in p.plan.lines() {
+                if line.starts_with("E ") {
+                    roots.push_str(line.split_whitespace().nth(1).unwrap_or(""));
+                    roots.push(' ');
+                }
+            }
+        }
+        let keep = if keep == "*" { roots.as_str() } else { keep };
         crate::shake::prune(src, p.tokens, &ranges, keep, imports, &mut p.plan);
     }
     if syntax {
@@ -122,6 +150,9 @@ pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
         crate::flow::optimize(src,p.tokens,&mut p.fold.pool);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
     }
+    // Flow optimization can replace the whole first statement. Attach
+    // program-level metadata only after those token moves have finished.
+    p.tokens[0].strict_directive = force_strict && !strict;
     Ok((p.plan, p.fold.pool))
 }
 
@@ -319,6 +350,7 @@ impl<'a> Parser<'a> {
 
     fn class_body(&mut self, class: usize) -> Check {
         let class_start = self.pos;
+        let assign = self.ts && self.ts_options & 16777216 != 0;
         self.type_parameters(true,true)?;
         let derived = self.eat("extends");
         if derived {
@@ -374,6 +406,21 @@ impl<'a> Parser<'a> {
             }
             if self.eat("*") { self.tokens[self.pos - 1].unary = true; }
             let constructor = !is_static && self.text(0) == "constructor";
+            // A TypeScript index signature describes keys but evaluates
+            // neither a computed key nor an initializer at run time.
+            if self.ts && self.text(0)=="[" && identifier(self.text(1)) && self.text(2)==":" {
+                self.pos+=3;
+                self.ty()?;
+                self.need("]")?;
+                self.need(":")?;
+                self.ty()?;
+                self.end()?;
+                self.hide(start);
+                continue;
+            }
+            let key=self.text(0);
+            let auto = self.pos != method && token_text(self.src,self.tokens,method) == "accessor";
+            let dynamic=key=="[" && !(literal(self.text(1)) && self.text(2)=="]");
             if self.eat("[") { self.expr(1)?; self.need("]")?; }
             else if literal(self.text(0)) { self.pos += 1; }
             else { self.name()?; }
@@ -411,6 +458,10 @@ impl<'a> Parser<'a> {
             } else {
                 self.annotation()?;
                 if self.eat("=") { self.expr(1)?; }
+                else if assign && !auto && !key.starts_with('#') && !dynamic {
+                    if constructor || (is_static && key=="prototype") { return Err("Invalid class field name"); }
+                    erased=true;
+                }
                 self.end()?;
             }
             self.context = outer;
@@ -423,6 +474,20 @@ impl<'a> Parser<'a> {
     // TypeScript parameter properties create own fields. Assigning to
     // this in a derived constructor must wait for super() to finish.
     fn property_body(&mut self, properties: String, derived: bool) -> Check {
+        if self.ts_options & 16777216 != 0 {
+            // The class pass needs the bindings before it moves initializers
+            // into the constructor. Carry them on its opening delimiter. The
+            // intermediate printer strips ordinary source comments, so this
+            // annotation can only originate from a parameter property.
+            let open=self.pos;
+            self.block()?;
+            let mut marker=String::from("{/*__rb_params ");
+            marker.push_str(&properties);
+            marker.push_str("*/");
+            self.fold.pool.push(marker);
+            self.tokens[open].replacement=self.fold.pool.len();
+            return Ok(());
+        }
         self.fold.pool.push(properties);
         let id = self.fold.pool.len();
         self.need("{")?;
@@ -1108,7 +1173,9 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if self.ts { self.mark_imports(); }
+        let preserve_values = self.ts_options & 8388608 != 0;
+        let preserve_effects = self.ts_options & 4194304 != 0;
+        if self.ts && !preserve_values { self.mark_imports(); }
         let mut plan = String::new();
         let mut cursor = 0;
         for m in &self.imports {
@@ -1116,7 +1183,12 @@ impl<'a> Parser<'a> {
             let mut comma = 0;
             let mut named = false;
             let empty = !m.items.iter().any(|b| b.keep);
-            if empty && self.ts && matches!(m.kind, "B" | "X") {
+            // A value-less import may still evaluate its module. Explicit
+            // "import type" was erased earlier and never reaches this pass.
+            if empty && self.ts && preserve_effects && !preserve_values && m.kind == "B" {
+                for t in &mut self.tokens[m.start+1..m.path] { t.hidden = true; }
+            }
+            if empty && self.ts && !preserve_effects && matches!(m.kind, "B" | "X") {
                 for t in &mut self.tokens[m.start..m.end] {
                     t.hidden = true;
                     t.semi = false;
@@ -1134,7 +1206,7 @@ impl<'a> Parser<'a> {
                     let path = token_text(self.src, self.tokens, m.path);
                     let value = &path[1..path.len()-1];
                     for &c in value.as_bytes() {
-                        if !word(c) && c != b'.' && c != b'/' && c != b'-' { return Err("Unsupported module path"); }
+                        if !word(c) && !matches!(c,b'.' | b'/' | b'-' | b':' | b'@' | b'+') { return Err("Unsupported module path"); }
                     }
                     plan.push_str("I ");
                     plan.push_str(value);
@@ -1164,7 +1236,7 @@ impl<'a> Parser<'a> {
                 }
             }
             if comma != 0 { self.tokens[comma].hidden = true; }
-            if m.kind == "B" && self.ts && m.named != 0 && !named {
+            if m.kind == "B" && self.ts && m.named != 0 && !named && !(empty && preserve_values && preserve_effects) {
                 for t in &mut self.tokens[m.named..m.path-1] { t.hidden = true; }
             }
         }
@@ -1213,8 +1285,8 @@ impl<'a> Parser<'a> {
                 }
             } else if declaration {
                 self.export_name(name, name);
-            } else if !matches!(self.text(0), "{" | "*" | "const" | "type" | "interface" | "declare" | "import") {
-                return Err("Bundling supports named const, function and class exports");
+            } else if !matches!(self.text(0), "{" | "*" | "const" | "var" | "let" | "type" | "interface" | "declare" | "import") {
+                return Err("Unsupported export declaration");
             }
         }
         let type_list = export && !default && self.ts && self.text(0) == "type" && matches!(self.text(1), "{" | "*");
@@ -1441,6 +1513,12 @@ impl<'a> Parser<'a> {
                     self.function_body(params,async_method)?;
                     if async_method { self.tokens[method].function_end = self.pos; }
                     self.context = outer;
+                }
+                else if shorthand && self.eat("=") {
+                    // CoverInitializedName is only legal after the
+                    // enclosing expression is reinterpreted as a pattern.
+                    self.tokens[open].cover_name = true;
+                    self.expr(1)?;
                 }
                 else if !shorthand { return Err("Expected object value"); }
             } else {

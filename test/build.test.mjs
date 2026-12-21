@@ -40,9 +40,18 @@ test('rejects unresolved, cyclic or unsupported module graphs', async () => {
     ['import "../out.js";', /escapes/],
     ['import "pkg";', /relative/],
     ['import {x} from "./empty.js";', /Missing export/],
-    ['export let x=1;', /named const/],
+    ['export let x=;', SyntaxError],
     ['export default 42; export default 7;', /Duplicate export/],
     ['import("./dynamic.js");', SyntaxError],
   ]) await assert.rejects(bundle({ 'main.ts': source, 'empty.js': '' }), reason)
   await assert.rejects(build({entryPoints: [], files: {}}), /one virtual/)
+})
+
+test('top-level let and var exports retain live values in CommonJS',async()=>{
+  const {outputFiles:[file]}=await build({stdin:{contents:'export let x=1; export var y=2; export function inc(){x++;y++}'},bundle:true,format:'cjs'})
+  const module={exports:{}}
+  Function('module',file.text)(module)
+  assert.equal(module.exports.x,1)
+  module.exports.inc()
+  assert.deepEqual([module.exports.x,module.exports.y],[2,3])
 })

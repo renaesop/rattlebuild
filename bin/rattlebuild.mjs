@@ -23,7 +23,7 @@ async function main(args) {
   const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--target=es2015] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
@@ -32,6 +32,9 @@ async function main(args) {
     else if (arg === '--tree-shaking=true' || arg === '--tree-shaking=false') opts.treeShaking = arg.endsWith('true')
     else if (arg.startsWith('--outfile=')) outfile = resolve(arg.slice(10))
     else if (arg.startsWith('--metafile=')) metafile = resolve(arg.slice(11))
+    else if (arg === '--keep-names' || arg === '--keep-names=true') opts.keepNames = true
+    else if (arg === '--keep-names=false') opts.keepNames = false
+    else if (arg.startsWith('--tsconfig-raw=')) opts.tsconfigRaw = arg.slice(15)
     else if (arg.startsWith('--target=')) opts.target = arg.slice(9).split(',')
     else if (arg.startsWith('--supported:')) {
       const match = /^--supported:([\w-]+)=(true|false)$/.exec(arg)
@@ -83,7 +86,7 @@ async function main(args) {
   const name = entry ? relative(root,resolve(entry)).split(sep).join('/') : '<stdin>'
   if (!entry) metadata.inputs[name] = {bytes:Buffer.byteLength(source)}
   const outputs = []
-  if (bundle || (format !== undefined && format !== 'esm')) {
+  if (bundle) {
     const virtual = (entry ? name.slice(0,name.length - extname(name).length) : 'stdin') + '.' + (loader === 'text' ? 'txt' : loader)
     const result = await build({...opts, entryPoints:[virtual], files:{[virtual]:source},
       readFile:bundle ? readFile : undefined, format:format ?? 'iife', globalName})
@@ -93,7 +96,7 @@ async function main(args) {
       outputs.push({path,text:file.text})
     }
   } else {
-    const {code} = await transform(source,{...opts,loader,sourcefile:name})
+    const {code} = await transform(source,{...opts,loader,sourcefile:name,format,globalName})
     outputs.push({path:outfile,text:code})
   }
   if (!outfile && outputs.length > 1) throw new Error('Multiple outputs require --outfile')

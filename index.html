@@ -55,11 +55,11 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 </header>
 <div class="intro">
   <div><h1>Try the compiler.</h1><p>Edit JS, TS, TSX or CSS and see the output as you type.</p></div>
-  <div class="stamp">WASM + JS · GZIP<b>235 KB</b>v0.3.0-dev.5</div>
+  <div class="stamp">WASM + JS · GZIP<b>287 KB</b>v0.3.0-dev.6</div>
 </div>
 <div class="row">
   <label>Example
-    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option><option>Target ES2015</option></select>
+    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option><option>Target ES2015</option><option>Enum and namespace</option></select>
   </label>
   <label id="target-mode">Target
     <select id="target"><option value="esnext">ESNext</option><option value="es2022">ES2022</option><option value="es2020">ES2020</option><option value="es2019">ES2019</option><option value="es2017">ES2017</option><option value="es2015">ES2015</option></select>
@@ -102,6 +102,7 @@ const samples = [
   ['main.js', 'if (ready) {\n  send(6 * 7);\n} else {\n  retry(false);\n}'],
   ['main.ts', 'interface FileHandle {\n  read(): string;\n  [Symbol.dispose](): void;\n}\n\nexport function readText(open: () => FileHandle) {\n  using file = open();\n  return file.read();\n}'],
   ['main.ts', 'export class Score {\n  #base = 6;\n\n  async compute(options?: { boost?: number }) {\n    const boost = (await options)?.boost ?? 1;\n    return this.#base ** 2 + boost;\n  }\n}', 'es2015'],
+  ['main.ts', 'export enum Status { Ready = 1, Done }\n\nexport namespace Status {\n  export function label(value: Status) {\n    return Status[value];\n  }\n}\n\nexport const message = Status.label(Status.Done);'],
 ]
 const source = el('source'), output = el('output'), menu = el('example')
 const bytes = s => new TextEncoder().encode(s).length + ' bytes'

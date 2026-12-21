@@ -32,9 +32,10 @@ test('preserveFormatting keeps comments and spacing', async () => {
 })
 
 test('unsupported syntax never returns partial output', async () => {
-  for (const source of ['const a = 1; const b = ', 'const s = "open', '/*', 'function f(){', 'const n = /unterminated;', 'throw\nerr', 'enum Color { Red }', 'const x = <p/>']) {
+  for (const source of ['const a = 1; const b = ', 'const s = "open', '/*', 'function f(){', 'const n = /unterminated;', 'throw\nerr', 'enum Color { Red Green }', 'const x = <p/>']) {
     await assert.rejects(transform(source, compact), SyntaxError, source)
   }
+  await assert.rejects(transform('enum Color { Red }'), SyntaxError)
   await assert.rejects(transform('const a: number = 1;'), SyntaxError)
   await assert.rejects(transform('let a = 1;', { target: 'es5' }), /lowering/)
   await assert.rejects(transform('', { loader: 'unknown' }), /loader/)

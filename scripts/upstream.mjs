@@ -2,9 +2,8 @@
 // installForTests/buildBinary entry points would otherwise build esbuild.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { createRequire } from 'node:module'
+import { loadGroups,runIsolated } from './upstream-child.mjs'
 import { fileURLToPath } from 'node:url'
-import { compileFunction, constants } from 'node:vm'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -39,35 +38,13 @@ function record(group, id, reason) {
   }
 }
 
-// Only change the final runner invocation in memory. Test functions, setup,
-// assertions and expected output come directly from the verified archive.
-function loadGroups(file, names, marker = 'main().catch(') {
-  const filename = join(dir, 'scripts', file + '.js')
-  const source = readFileSync(filename, 'utf8')
-  const end = source.lastIndexOf('\n' + marker)
-  assert.ok(end > 0, 'Missing upstream entry point')
-  const load = createRequire(filename)
-  const require = name => {
-    if (name === './esbuild' || name === './esbuild.js') {
-      const {removeRecursiveSync, writeFileAtomic} = load(name)
-      return {removeRecursiveSync, writeFileAtomic, dirname:dirname(filename),
-        buildBinary:() => join(root,'bin/rattlebuild.mjs')}
-    }
-    return load(name)
-  }
-  const init = compileFunction(source.slice(0,end) + '\nreturn {' + names.join(',') + '}', ['require','__dirname','__filename','console'],
-    {filename,importModuleDynamically:constants.USE_MAIN_CONTEXT_DEFAULT_LOADER})
-  return init(require, dirname(filename), filename, file === 'end-to-end-tests'
-    ? {...console,error:() => {}} : console)
-}
-
 async function runJS() {
   const suites = [
     ['js-api-tests', ['buildTests','watchTests','serveTests','transformTests','formatTests','analyzeTests','apiSyncTests','childProcessTests','serialTests']],
     ['plugin-tests', ['pluginTests','syncTests']],
   ]
   for (const [file,names] of suites) {
-    const tests = loadGroups(file,names)
+    const tests = loadGroups(dir, file,names)
     for (const [group, table] of Object.entries(tests)) {
       assert.ok(Object.keys(table).length, 'No tests found in ' + group)
       for (const [name, fn] of Object.entries(table)) {
@@ -96,8 +73,8 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,9534)
-  assert.equal(UnmappedCalls.length,1523)
+  assert.equal(Checks.length,9615)
+  assert.equal(UnmappedCalls.length,1442)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
   for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target} of Checks) {
@@ -113,11 +90,13 @@ async function runGo() {
     const cssQuote = Helper === 'expectPrintedString'
     const ascii = Helper.endsWith('ASCII')
     const parser = ID.startsWith('internal/css_parser/')
-    const group = Target ? loader + '-target' : mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
+    const assign = Helper.startsWith('expectPrintedAssignSemantics')
+    const group = assign ? 'ts-assign' : Target ? loader + '-target' : mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
       : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? loader + '-ascii' : parser ? 'css-parser'
       : loader + (minify ? '-compact' : '-print')
     try {
       const options = ascii ? {loader,charset:'ascii',minifyWhitespace:minify} : {loader,minifyWhitespace:minify}
+      if (assign) options.tsconfigRaw = {compilerOptions:{useDefineForClassFields:false}}
       if (Target) options.target = 'es' + Target
       if (mangle) options.minifySyntax = true
       if (JSX) Object.assign(options,{jsx:'automatic',jsxDev:JSX.Development,jsxSideEffects:JSX.SideEffects,
@@ -189,7 +168,7 @@ async function runCLI(e2e,wasm) {
       const index = next++
       const id = 'end-to-end-tests/' + index
       try {
-        const passed = await e2e[index]()
+        const passed = await runIsolated(join(root,'scripts/upstream-child.mjs'),dir,index)
         record('end-to-end',id,passed === true ? undefined : 'Upstream runner reported failure')
       } catch (e) { record('end-to-end',id,String(e)) }
     }
@@ -209,8 +188,8 @@ try {
   if (!only || only === '--js') await runJS()
   // Index other runners without executing the official compiler or counting
   // unadapted cases as successful.
-  const {tests:e2e} = loadGroups('end-to-end-tests',['tests'],'main()')
-  const {tests:wasm} = loadGroups('wasm-tests',['tests'])
+  const {tests:e2e} = loadGroups(dir, 'end-to-end-tests',['tests'],'main()')
+  const {tests:wasm} = loadGroups(dir, 'wasm-tests',['tests'])
   if (!only || only === '--cli') await runCLI(e2e,wasm)
   else {
     pending.push(...e2e.map((_,index) => 'end-to-end-tests/' + index))

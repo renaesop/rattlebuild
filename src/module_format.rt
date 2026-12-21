@@ -1,0 +1,140 @@
+// Non-bundled transforms consume the same native module records as the
+// linker. No module is opened during transformation. Only the resulting
+// JavaScript can invoke require, once per distinct specifier.
+use crate::{data,lexer,parser,print};
+
+fn join(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts { out.push_str(part); }
+    out
+}
+
+fn quoted(name: &str) -> String {
+    let mut out = String::new();
+    data::quote(name,&mut out);
+    out
+}
+
+fn read(dep: &str,key: &str) -> String {
+    if key == "*" { return String::from(dep); }
+    if key == "default" {
+        return join(&["(",dep,"&&",dep,".__esModule?",dep,".default:",dep,")"]);
+    }
+    join(&[dep,"[",&quoted(key),"]"])
+}
+
+fn print_js(src: &str,compact: bool,ascii: bool,syntax: bool) -> Result<String,&'static str> {
+    let mut tokens = lexer::scan(src)?;
+    let (_,pool) = parser::parse(src,&mut tokens,false,false,"",false,"","",
+        false,false,false,compact,Vec::new(),0)?;
+    Ok(print::emit(src,&tokens,if compact { 2 } else { 0 },"",&pool,src,ascii,syntax))
+}
+
+pub fn convert(plan: &str,code: &str,iife: bool,compact: bool,ascii: bool,syntax: bool) -> Result<String,&'static str> {
+    if plan.trim().is_empty() && !iife { return Ok(String::from(code)); }
+    let mut prefix = String::from("__rbm");
+    // Avoid collisions with both emitted and imported names.
+    for text in [code,plan] {
+        for part in text.split("__rbm").skip(1) {
+            let mut count = 0;
+            for b in part.bytes() { if b != b'_' { break; } count += 1; }
+            while prefix.len() <= count+5 { prefix.push('_'); }
+        }
+    }
+    let exports = join(&[&prefix,"exports"]);
+    let object = join(&[&prefix,"object"]);
+    let module = join(&[&prefix,"module"]);
+    let require = join(&[&prefix,"require"]);
+    let mut paths = Vec::new();
+    let mut dep = String::new();
+    let mut dependencies = String::new();
+    let mut declarations = String::new();
+    let mut getters = String::new();
+    let mut stars = String::new();
+    let mut names = Vec::new();
+    let mut imported = Vec::new();
+    let mut references = Vec::new();
+    let mut exposed = Vec::new();
+    for line in plan.lines() {
+        let mut fields = line.split_whitespace();
+        let kind = fields.next().unwrap_or("");
+        let key = fields.next().unwrap_or("");
+        let alias = fields.next().unwrap_or("");
+        if kind == "I" {
+            let mut index = 0;
+            while index < paths.len() && paths[index] != key { index += 1; }
+            dep = join(&[&prefix,"dep",&index.to_string()]);
+            if index == paths.len() {
+                paths.push(key);
+                dependencies.push_str(&join(&["const ",&dep,"=",&require,"(",&quoted(key),");"]));
+            }
+        } else if kind == "B" {
+            if imported.contains(&alias) { return Err("Duplicate import binding"); }
+            imported.push(alias);
+            let value = read(&dep,key);
+            if !alias.is_ascii() || code.contains("eval") || code.contains(alias) {
+                declarations.push_str(&join(&["const ",alias,"=",&value,";"]));
+            }
+            references.push(value);
+        } else if kind == "A" {
+            stars.push_str(&join(&[&object,".keys(",&dep,").forEach(k=>{if(k!=='default'&&k!=='__esModule'&&!",
+                &object,".prototype.hasOwnProperty.call(",&exports,",k))",&object,".defineProperty(",
+                &exports,",k,{enumerable:true,get:()=>",&dep,"[k]})});"]));
+        } else if kind == "E" || kind == "X" {
+            if names.contains(&alias) { return Err("Duplicate export"); }
+            if alias == "__esModule" { return Err("Cannot export __esModule to CommonJS"); }
+            names.push(alias);
+            let direct = if kind == "X" { read(&dep,key) } else { String::new() };
+            exposed.push((key,alias,direct));
+        } else if !matches!(kind,"" | "U") { return Err("Invalid module record"); }
+    }
+    // Resolve local re-exports after collecting every import. The getter
+    // must read through to the dependency even if the export came first.
+    for (key,alias,direct) in exposed {
+        let mut value = if direct.is_empty() { key } else { direct.as_str() };
+        if direct.is_empty() {
+            for i in 0..imported.len() {
+                if imported[i] == key { value = references[i].as_str(); break; }
+            }
+        }
+        getters.push_str(&join(&[&object,".defineProperty(",&exports,",",&quoted(alias),
+            ",{enumerable:true,get:()=>",value,"});"]));
+    }
+    let exposes = !getters.is_empty() || !stars.is_empty();
+    let hash = lexer::hashbang(code);
+    let mut result = String::from(&code[..hash]);
+    if hash > 0 && !result.ends_with('\n') { result.push('\n'); }
+    // Strict function invocation gives ESM its undefined top-level
+    // receiver. Capture the host bindings outside the user's scope, as
+    // "module", "exports" and "require" may be local declarations.
+    let esm = !plan.trim().is_empty();
+    let mut args = String::new();
+    if esm {
+        // An arrow is equivalent if lexical this cannot be observed.
+        // Keep a normal function for direct eval and receiver references.
+        let arrow = iife && !code.contains("this") && !code.contains("eval");
+        result.push_str(if arrow { "((" } else { "(function(" });
+        if !iife && exposes {
+            result.push_str(&module);
+            args.push_str("module");
+        }
+        if !dependencies.is_empty() {
+            if !args.is_empty() { result.push(','); args.push(','); }
+            result.push_str(&require);
+            args.push_str("require");
+        }
+        result.push_str(if arrow { ")=>{\"use strict\";" } else { "){\"use strict\";" });
+    } else if iife { result.push_str("(()=>{"); }
+    if exposes {
+        result.push_str(&join(&["const ",&object,"=({}).constructor,", &exports,"={};",
+            &object,".defineProperty(",&exports,",\"__esModule\",{value:true});",&getters]));
+        if !iife { result.push_str(&join(&[&module,".exports=",&exports,";"])); }
+    }
+    result.push_str(&dependencies);
+    result.push_str(&declarations);
+    result.push_str(&stars);
+    result.push_str(&code[hash..]);
+    if iife && exposes { result.push_str(&join(&["\n;return ",&exports,";"])); }
+    if esm || iife { result.push_str(&join(&["\n})(",&args,");"])); }
+    print_js(&result,compact,ascii,syntax)
+}

@@ -33,7 +33,7 @@ fn candidate<'a>(src: &'a str, tokens: &[Token]) -> &'a str {
     }
     if head[0] == "function" { return head[1]; }
     if head[0] == "async" && head[1] == "function" { return head[2]; }
-    if head[0] != "const" || head[2] != "=" || crate::unicode::identifier(head[1],0,true) == 0 {
+    if !matches!(head[0],"const" | "var" | "let") || head[2] != "=" || crate::unicode::identifier(head[1],0,true) == 0 {
         return "";
     }
     let value = head[3];

@@ -164,6 +164,207 @@ impl<'a> Flow<'a> {
             (end == self.tokens.len() || self.tokens[end].hidden || self.text(end) != "}");
     }
 
+    // Replace only the expression. Its enclosing statement, punctuation
+    // and association with the parent if/else stay at their original indices.
+    fn replace(&mut self, a: usize, b: usize) {
+        let n = self.out.len();
+        if n == 0 || n > b-a { return; }
+        let first = self.tokens[a];
+        let last = self.tokens[b-1];
+        for i in 0..n { self.tokens[a+i] = self.out[i]; }
+        hide(&mut self.tokens[a+n..b]);
+        self.tokens[a].in_list = first.in_list;
+        self.tokens[a].statement_end = first.statement_end;
+        self.tokens[a].expr_stmt = first.expr_stmt;
+        self.tokens[a+n-1].finish = last.finish;
+        self.tokens[a+n-1].semi = last.semi;
+    }
+
+    fn discarded(&self, a: usize, b: usize) -> bool {
+        let head = self.tokens[a];
+        head.expr_stmt && (head.statement_end == b ||
+            (head.statement_end == b+1 && self.text(b) == ";"))
+    }
+
+    // Only a complete if test, or the left operand of an unused logical
+    // expression, can discard the distinction between truth and value.
+    fn truth_test(&mut self, a: usize, b: usize, left: bool, truth: bool) {
+        let test = a >= 2 && self.tokens[a-2].if_body == b+1;
+        let group = a > 0 && self.tokens[a-1].group_end == b+1 && b+1 < self.tokens.len() &&
+            self.tokens[b+1].left == a-1 && self.tokens[b+1].right > b+1 &&
+            matches!(self.text(b+1),"&&" | "||") && self.discarded(a-1,self.tokens[b+1].right);
+        if !test && !group { return; }
+        if left != truth { self.put(a,"!"); }
+        if !self.value(a,a+1,6) { return; }
+        self.put(a+1,if truth { "||" } else { "&&" });
+        let other = if left { b-1 } else { a+2 };
+        if !self.value(other,other+1,6) { return; }
+        if group && (!truth || self.text(b+1) != "&&") { self.replace(a-1,b+1); }
+        else { self.replace(a,b); }
+    }
+
+    // Unsigned right shift always produces a uint32 on normal completion.
+    // Signed shifts and bitwise operators can also return a BigInt. Keep
+    // their comparison, and only commute a literal that has no effects.
+    fn zero_test(&mut self, a: usize, b: usize) {
+        if b <= a+2 || b-a > 256 || self.tokens[a..b].iter().any(|t| t.hidden || t.jsx || t.block) { return; }
+        let flip = self.text(a) == "0";
+        if !flip && self.text(b-1) != "0" { return; }
+        let op = if flip { a+1 } else { b-2 };
+        if self.tokens[op].left != a || self.tokens[op].right != b ||
+            !matches!(self.text(op),"==" | "!=" | "===" | "!==") { return; }
+        let x = if flip { op+1 } else { a };
+        let y = if flip { b } else { op };
+        let grouped = self.tokens[x].group_end == y;
+        let mut strip = false;
+        self.out.clear();
+        if grouped {
+            for i in x+2..y-1 {
+                if self.tokens[i].left != x+1 || self.tokens[i].right != y-1 { continue; }
+                let inner = self.text(i);
+                if inner == ">>>" {
+                    let equal = self.text(op).starts_with('=');
+                    if equal { self.put(x,"!"); }
+                    if self.value(x+1,y-1,if equal { 6 } else { 0 }) { self.replace(a,b); }
+                    return;
+                }
+                strip = matches!(inner,"+" | "-" | "*" | "/" | "%" | "<<" | ">>");
+                break;
+            }
+        }
+        if !strip && !flip { return; }
+        if strip {
+            if !self.value(x+1,y-1,0) { return; }
+        } else if !self.value(x,y,5) { return; }
+        if !self.value(op,op+1,0) { return; }
+        let zero = if flip { a } else { b-1 };
+        if self.value(zero,zero+1,0) { self.replace(a,b); }
+    }
+
+    // IsLooselyEqual treats undefined and null identically. Only a
+    // folded void expression or a literal may move past the other operand.
+    fn null_test(&mut self, op: usize) {
+        let a = self.tokens[op].left;
+        let b = self.tokens[op].right;
+        if a >= op || b <= op+1 || b-a > 256 || self.tokens[a].hidden ||
+            self.tokens[a..b].iter().any(|t| t.jsx || t.module_marker || t.block) { return; }
+        let loose = self.text(op).len() == 2;
+        if loose && self.text(op+1) == "void 0" && self.tokens[op+1].fold_end == b {
+            self.pool.push(String::from("null"));
+            self.tokens[op+1].replacement = self.pool.len();
+            return;
+        }
+        let null = op == a+1 && self.text(a) == "null";
+        let empty = self.text(a) == "void 0" && self.tokens[a].fold_end == op;
+        if (!null && !empty) || !self.tokens[op+1].atom || self.tokens[op+1..b].iter().any(|t| t.hidden) { return; }
+        if b != op+2 && !(b == op+4 && matches!(self.text(op+2),"." | "?.") && self.tokens[op+2].right == b) { return; }
+        self.out.clear();
+        if !self.value(op+1,b,0) || !self.value(op,op+1,0) { return; }
+        self.put(a,if loose || null { "null" } else { "void 0" });
+        self.replace(a,b);
+    }
+
+    // Move the last comma operand and its fallback into one group.
+    // Only extend a single atom or unary expression, never an assignment
+    // or conditional whose precedence would capture the fallback.
+    fn coalesce(&mut self, mid: usize) {
+        let a = self.tokens[mid].left;
+        let b = self.tokens[mid].right;
+        if mid < a+5 || b != mid+2 || b-a > 256 || self.tokens[a].paren_end != mid ||
+            self.tokens[a].group_end != 0 || !self.tokens[mid+1].atom ||
+            self.tokens[a..b].iter().any(|t| t.hidden || t.module_marker || t.block || t.jsx) { return; }
+        let mut x = mid-2;
+        if !self.tokens[x].atom { return; }
+        while x > a+2 && self.tokens[x-1].unary && self.tokens[x-1].right == mid-1 { x -= 1; }
+        if self.text(x-1) != "," { return; }
+        self.out.clear();
+        if !self.value(x,mid-1,0) { return; }
+        self.put(mid,"??");
+        if !self.value(mid+1,b,0) { return; }
+        self.put(mid-1,")");
+        self.replace(x,b);
+        self.tokens[a].paren_end = b;
+    }
+
+    fn ternary(&mut self, q: usize) {
+        let a = self.tokens[q].left;
+        let b = self.tokens[q].right;
+        if a >= q || b <= q+3 || b-a > 256 ||
+            self.tokens[a..b].iter().any(|t| t.hidden || t.module_marker || t.block || t.jsx || t.properties != 0) { return; }
+        self.out.clear();
+        let mut colon = 0;
+        for i in q+1..b {
+            if matches!(self.text(i),"?" | "=>" | "class" | "function") { return; }
+            if self.text(i) == ":" {
+                if colon != 0 || !self.tokens[i].pad { return; }
+                colon = i;
+            }
+        }
+        if colon <= q+1 || colon+1 >= b { return; }
+        let yes = q+1;
+        let no = colon+1;
+        if colon == yes+1 && b == no+1 {
+            let t = self.text(yes);
+            let f = self.text(no);
+            let name = q == a+1 && self.tokens[a].atom;
+            if matches!((t,f),("true","false") | ("false","true")) {
+                let boolean = self.text(a) == "!" && self.tokens[a].right == q;
+                let comparison = (a+1..q).any(|i| self.tokens[i].left == a && self.tokens[i].right == q &&
+                    matches!(self.text(i),"==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "in" | "instanceof"));
+                if !name && !boolean && !comparison { return; }
+                let invert = t == "false";
+                if invert || name { self.put(a,"!"); }
+                if !invert && name { self.put(a,"!"); }
+                if self.value(a,q,if invert { 6 } else { 0 }) { self.replace(a,b); }
+                return;
+            }
+            if name && self.tokens[yes].atom && self.tokens[no].atom {
+                if let Some(truth) = self.constant(yes,colon) {
+                    self.truth_test(a,b,true,truth);
+                } else if let Some(truth) = self.constant(no,b) {
+                    self.truth_test(a,b,false,truth);
+                }
+                if !self.out.is_empty() { return; }
+            }
+        }
+        if !self.discarded(a,b) { return; }
+        let dead_yes = self.constant(yes,colon).is_some();
+        let dead_no = self.constant(no,b).is_some();
+        if dead_yes || dead_no {
+            let level = if dead_yes && dead_no { 0 } else if dead_yes { 3 } else { 4 };
+            if self.text(a).starts_with("'") || self.text(a).starts_with('"') ||
+                !self.value(a,q,level) { return; }
+            if dead_yes != dead_no {
+                self.put(q,if dead_yes { "||" } else { "&&" });
+                if dead_yes {
+                    if !self.value(no,b,3) { return; }
+                } else if !self.value(yes,colon,4) { return; }
+            }
+        } else if let Some(truth) = self.constant(a,q) {
+            let (x,y) = if truth { (yes,colon) } else { (no,b) };
+            if self.text(x).starts_with("'") || self.text(x).starts_with('"') || !self.value(x,y,0) { return; }
+        } else if colon-yes == b-no && (0..b-no).all(|k| {
+            let text = self.text(yes+k);
+            text == self.text(no+k) && !text.contains('`') && !text.starts_with('/')
+        }) {
+            // Preserve GetValue of the test even when it is a single name.
+            // Tagged templates and regexps have site-specific identities.
+            if !self.value(a,q,0) { return; }
+            self.put(q,",");
+            if !self.value(yes,colon,0) { return; }
+        } else {
+            let mut x = a;
+            while x < q && self.text(x) == "!" && self.tokens[x].right == q { x += 1; }
+            if x == a || !self.value(x,q,2) { return; }
+            let swap = (x-a)%2 != 0;
+            self.put(q,"?");
+            if !self.value(if swap { no } else { yes },if swap { b } else { colon },1) { return; }
+            self.put(colon,":");
+            if !self.value(if swap { yes } else { no },if swap { colon } else { b },1) { return; }
+        }
+        self.replace(a,b);
+    }
+
     fn remove(&mut self, start: usize, end: usize) {
         // Preserve a required loop/if body, and never turn a subsequent
         // string expression into a new directive prologue.
@@ -377,6 +578,17 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
         src.contains("@license") || src.contains("@preserve") ||
         tokens.iter().any(|t| t.with_stmt) { return; }
     let mut flow = Flow { src, tokens, pool, out: Vec::new() };
+    for i in 0..flow.tokens.len() {
+        if flow.tokens[i].right > i && !flow.tokens[i].hidden {
+            if flow.text(i) == "?" { flow.ternary(i); }
+            else if flow.text(i) == "??" { flow.coalesce(i); }
+            else if matches!(flow.text(i),"==" | "!=" | "===" | "!==") { flow.null_test(i); }
+        }
+    }
+    for i in 0..flow.tokens.len() {
+        let body = flow.tokens[i].if_body;
+        if body > i+3 { flow.zero_test(i+2,body-1); }
+    }
     let mut i = flow.tokens.len();
     while i > 0 {
         i -= 1;

@@ -1,0 +1,69 @@
+name: Build native compiler
+on:
+  workflow_dispatch:
+    inputs:
+      compatibility:
+        description: Compare the generated compiler with the Linux baseline
+        type: boolean
+        default: false
+  push:
+    branches: ['compiler/**']
+permissions:
+  contents: read
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.22.0
+      - run: npm ci --ignore-scripts
+      - run: npm run setup
+      - run: npm run build
+      - run: sha256sum dist/rattlebuild.wasm
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: compiler
+          path: dist/rattlebuild.wasm
+          if-no-files-found: error
+          retention-days: 3
+      - run: npm run size:report
+      - run: npm test
+      - name: Prepare the native reference for two upstream comparisons
+        if: inputs.compatibility || contains(github.event.head_commit.message, '[compat]')
+        run: |
+          mkdir -p .tools
+          cd .tools
+          npm pack @esbuild/linux-x64@0.28.2 --silent --ignore-scripts
+          tar -xzf esbuild-linux-x64-0.28.2.tgz package/bin/esbuild
+          echo 'e1698a3d5c6c0798fee4fd3b5cc816651f460c63d390a7a26ea4beb0b1884100  package/bin/esbuild' | sha256sum -c
+      - name: Measure compatibility on the new binary
+        if: inputs.compatibility || contains(github.event.head_commit.message, '[compat]')
+        run: |
+          export ESBUILD_NATIVE_REFERENCE="$PWD/.tools/package/bin/esbuild"
+          status=0
+          npm run test:upstream > .tools/upstream.log 2>&1 || status=$?
+          if [ ! -f .tools/upstream.json ]; then
+            echo "Upstream runner exited $status before writing a report"
+            grep -Eo '^[A-Za-z]+Tests \{|^([A-Za-z]+Error|Error):|[a-zA-Z-]+\.(mjs|js):[0-9]+(:[0-9]+)?|^FATAL ERROR:' .tools/upstream.log | tail -20 || true
+            exit 1
+          fi
+          node scripts/compat-summary.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+          node -e "const {commit,sha256,selection,groups,passed,failed,pending}=require('./.tools/upstream.json');require('node:fs').writeFileSync('report.json',JSON.stringify({commit,sha256,selection,groups,passed,failed,pending}))"
+          echo "Strict compatibility exit code was $status" >> "$GITHUB_STEP_SUMMARY"
+          # This preview checks the delta. The separate upstream job on
+          # main and pull requests requires complete compatibility.
+          test "$status" -le 1
+          node scripts/compat-coverage.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() && hashFiles('report.json') != '' }}
+        with:
+          name: comparisons
+          path: report.json
+          retention-days: 3

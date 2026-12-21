@@ -1,0 +1,106 @@
+// Parse globalName with the JS lexer. Only an identifier, this, or
+// import.meta followed by literal property accesses can reach the output.
+// Never interpolate the original option as a JavaScript expression.
+use crate::{data, fold, js_string, lexer, parser, unicode};
+
+fn escaped(value: &str, ascii: bool) -> String {
+    if !ascii { return String::from(value); }
+    let mut out = String::new();
+    for ch in value.chars() {
+        let n = ch as u32;
+        if n < 128 { out.push(ch); }
+        else if n <= 65535 { js_string::escape(&mut out,n,false); }
+        else {
+            js_string::escape(&mut out,0xd800 + ((n-65536) >> 10),false);
+            js_string::escape(&mut out,0xdc00 + ((n-65536) & 1023),false);
+        }
+    }
+    out
+}
+
+fn identifier(word: &str) -> bool {
+    !word.is_empty() && unicode::name_end(word,0) == word.len()
+}
+
+fn property(name: &str, ascii: bool) -> Result<String,&'static str> {
+    // Compound global creation must not traverse Object.prototype.
+    if matches!(name,"__proto__" | "prototype" | "constructor") {
+        return Err("Unsafe global name property");
+    }
+    let mut result = String::new();
+    if identifier(name) && !name.as_bytes().iter().any(|c| *c >= 240) {
+        result.push('.');
+        result.push_str(&escaped(name,ascii));
+    } else {
+        let mut quoted = String::new();
+        data::quote(name,&mut quoted);
+        result.push('[');
+        result.push_str(&escaped(&quoted,ascii));
+        result.push(']');
+    }
+    Ok(result)
+}
+
+pub fn emit(src: &str, options: u32) -> Result<String,&'static str> {
+    let ascii = options & 1 != 0;
+    let compact = options & 2 != 0;
+    let logical = options & 32 == 0;
+    let assign = if compact { "=" } else { " = " };
+    let newline = if compact { ";" } else { ";\n" };
+    let bad = "Expected a global identifier or property path";
+    if src.len() > 4096 { return Err(bad); }
+    let tokens = lexer::scan(src)?;
+    let mut words = Vec::new();
+    for t in tokens { words.push(&src[t.start..t.end]); }
+    if words.len() < 2 { return Err(bad); }
+    let mut i = 1;
+    let meta = words.len() > 3 && words[0] == "import" && words[1] == "." && words[2] == "meta";
+    // A pair of surrogate escapes is valid in a string, but cannot
+    // replace a non-BMP scalar in the spelling of an IdentifierName.
+    let astral = ascii && identifier(words[0]) && words[0].as_bytes().iter().any(|c| *c >= 240);
+    let special = meta || words[0] == "this" || astral;
+    let mut path = if meta { i = 3; String::from("import.meta") }
+        else if astral { String::from("this") }
+        else if special || (parser::binding_name(words[0]) && identifier(words[0])) { escaped(words[0],ascii) }
+        else { return Err(bad); };
+    let mut props = Vec::new();
+    if astral { props.push(property(words[0],true)?); }
+    while i < words.len()-1 {
+        if props.len() >= 64 { return Err("Global name nesting limit exceeded"); }
+        let value = words[i+1];
+        if words[i] == "." && identifier(value) {
+            props.push(property(value,ascii)?);
+            i += 2;
+        } else if words[i] == "[" && (value.starts_with('"') || value.starts_with('\'')) &&
+                  i+2 < words.len() && words[i+2] == "]" {
+            let name = fold::string_value(value).ok_or(bad)?;
+            props.push(property(&name,ascii)?);
+            i += 3;
+        } else { return Err(bad); }
+    }
+    if special && props.is_empty() { return Err(bad); }
+    let mut out = String::new();
+    if !special { out.push_str("var "); }
+    if !special && !props.is_empty() && logical {
+        out.push_str(&path);
+        out.push_str(newline);
+    }
+    for (k,prop) in props.iter().enumerate() {
+        if !special || k != 0 {
+            if logical {
+                path.insert_str(0,"(");
+                path.push_str(if compact { "||={})" } else { " ||= {})" });
+            } else {
+                out.push_str(&path);
+                out.push_str(assign);
+                out.push_str(&path);
+                out.push_str(if compact { "||{}" } else { " || {}" });
+                out.push_str(newline);
+            }
+        }
+        path.push_str(prop);
+    }
+    out.push_str(&path);
+    out.push_str(assign);
+    Ok(out)
+}

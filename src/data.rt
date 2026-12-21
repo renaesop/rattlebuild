@@ -119,8 +119,11 @@ impl<'a> Json<'a> {
     }
 }
 
-pub fn emit(src: &str, json: bool, bundle: bool) -> Result<String, &'static str> {
-    let mut out = String::from(if bundle { "E __rb_data default\n\nconst __rb_data=" } else { "export default " });
+pub fn emit(src: &str, json: bool, bundle: bool, format: u32) -> Result<String, &'static str> {
+    let mut out = String::from(if bundle { "E __rb_data default\n\nconst __rb_data=" }
+        else if format == 1048576 { "module.exports=" }
+        else if format == 2097152 { "(() => (" }
+        else { "export default " });
     if json {
         let mut parser = Json { src, pos: 0 };
         parser.value(&mut out, 0)?;
@@ -129,6 +132,7 @@ pub fn emit(src: &str, json: bool, bundle: bool) -> Result<String, &'static str>
     } else {
         quote(src, &mut out);
     }
+    if format == 2097152 { out.push_str("))()"); }
     out.push(';');
     Ok(out)
 }

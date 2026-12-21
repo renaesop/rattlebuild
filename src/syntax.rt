@@ -29,11 +29,11 @@ fn clean(tokens: &mut [Token]) {
 fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bool) {
     let end = tokens[i].paren_end;
     if end <= i+2 || end-i > 256 || tokens[i].hidden || tokens[end-1].hidden ||
-        tokens[i].replacement != 0 || tokens[i].expr_stmt || i == 0 ||
-        tokens[i..end].iter().any(|t| t.module_marker) { return; }
-    let prev = raw(src,tokens[i-1],&fold.pool);
+        tokens[i].replacement != 0 || tokens[i..end].iter().any(|t| t.module_marker) { return; }
+    let prev = if i == 0 { "" } else { raw(src,tokens[i-1],&fold.pool) };
     let next = raw(src,tokens[end],&fold.pool);
-    if tokens[i-1].hidden || tokens[end].hidden || matches!(prev,"new" | "++" | "--") { return; }
+    if (i == 0 || tokens[i].expr_stmt) && !(tokens[end].tight && next.starts_with('\x60')) { return; }
+    if (i > 0 && tokens[i-1].hidden) || tokens[end].hidden || matches!(prev,"new" | "++" | "--") { return; }
     let mut a = i+1;
     let mut b = end-1;
     let head = raw(src,tokens[a],&fold.pool);
@@ -118,11 +118,137 @@ fn mark_directives(src: &str, tokens: &mut [Token], start: usize) {
     }
 }
 
+// Substitution expressions still undergo ToString, even when the
+// resulting string is unused. Never inspect a tagged template's raw parts.
+fn unused_template(src: &str, tokens: &mut [Token], fold: &mut Fold, a: usize, b: usize) {
+    let mut i = a;
+    while i+1 < b {
+        if i+2 >= b || !tokens[i+1].atom || !raw(src,tokens[i+2],&fold.pool).starts_with('}') { return; }
+        i += 2;
+    }
+    let mut open = a;
+    i = a;
+    while i+1 < b {
+        if primitive(raw(src,tokens[i+1],&fold.pool)) {
+            tokens[i+1].hidden = true;
+            tokens[i+2].hidden = true;
+        } else {
+            fold.pool.push(String::from(if open == a { "\x60\x24{" } else { "}\x24{" }));
+            tokens[open].replacement = fold.pool.len();
+            open = i+2;
+        }
+        i += 2;
+    }
+    if open == a { let end = tokens[a].statement_end; clean(&mut tokens[a..end]); }
+    else {
+        fold.pool.push(String::from("}\x60"));
+        tokens[open].replacement = fold.pool.len();
+    }
+}
+
+// Once a concatenation produces a string, further literal fragments are
+// immaterial. The initial empty string still forces ToPrimitive in order.
+fn unused_add(src: &str, tokens: &mut [Token], fold: &mut Fold, a: usize, b: usize) {
+    let mut string = false;
+    let mut i = a;
+    while i < b {
+        if !tokens[i].atom || (i+1 < b && (raw(src,tokens[i+1],&fold.pool) != "+" ||
+            tokens[i+1].left != a || tokens[i+1].right != i+3)) { return; }
+        i += 2;
+    }
+    i = a;
+    while i < b {
+        if quoted(raw(src,tokens[i],&fold.pool)) {
+            if string { tokens[i-1].hidden = true; tokens[i].hidden = true; }
+            else {
+                fold.pool.push(String::from("\"\""));
+                tokens[i].replacement = fold.pool.len();
+                string = true;
+            }
+        }
+        i += 2;
+    }
+}
+
+// A static access still produces the same property Reference, including
+// its receiver. Numeric spellings must round-trip exactly through ToString.
+fn member(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize) {
+    let b = tokens[i].right;
+    let optional = raw(src,tokens[i],&fold.pool) == "?.";
+    let open = if optional { i+1 } else { i };
+    let key = open+1;
+    if b < key+2 || raw(src,tokens[open],&fold.pool) != "[" || tokens[key].hidden ||
+        (b != key+2 && (optional || tokens[key].fold_end != b-1)) { return; }
+    let text = raw(src,tokens[key],&fold.pool);
+    if !quoted(text) { return; }
+    let Some(name) = crate::fold::string_value(text) else { return; };
+    if name.is_empty() { return; }
+    if crate::unicode::name_end(&name,0) == name.len() {
+        if optional { tokens[open].hidden = true; }
+        else { fold.pool.push(String::from(".")); tokens[open].replacement = fold.pool.len(); }
+        tokens[b-1].hidden = true;
+        tokens[key].atom = false;
+        tokens[key].fold_end = 0;
+        tokens[key].key = true;
+    } else {
+        let Some(n) = name.parse::<i32>().ok() else { return; };
+        if n.to_string() != name { return; }
+    }
+    fold.pool.push(name);
+    tokens[key].replacement = fold.pool.len();
+}
+
+// CopyDataProperties ignores nullish values and primitives without
+// enumerable own keys. Plain shorthand properties already evaluate as
+// ordinary data properties, unlike getters or a prototype setter.
+fn spread(src: &str, tokens: &mut [Token], fold: &Fold, i: usize) {
+    let open = tokens[i].left;
+    let a = i+1;
+    let b = tokens[i].right;
+    if open >= i || b <= a || b-i > 256 || tokens[open].object_end <= b ||
+        tokens[open].rest_assignment || tokens[a].hidden ||
+        tokens[a..b].iter().any(|t| t.module_marker || t.jsx) { return; }
+    let text = raw(src,tokens[a],&fold.pool);
+    if tokens[a].object_end == b && text == "{" {
+        if b > a+2 {
+            let mut j = a+1;
+            while j < b-1 {
+                if !tokens[j].key || tokens[j].hidden ||
+                    (j+1 < b-1 && raw(src,tokens[j+1],&fold.pool) != ",") { return; }
+                j += 2;
+            }
+            if j != b { return; }
+            tokens[i].hidden = true;
+            tokens[a].hidden = true;
+            tokens[b-1].hidden = true;
+            return;
+        }
+    } else if tokens[a].function_end != b {
+        if b != a+1 && tokens[a].fold_end != b { return; }
+        if !matches!(text,"true" | "false" | "null" | "void 0" | "''" | "\"\"") &&
+            !text.as_bytes()[0].is_ascii_digit() && !text.starts_with('/') { return; }
+    }
+    clean(&mut tokens[i..b]);
+    if raw(src,tokens[b],&fold.pool) == "," { tokens[b].hidden = true; }
+    else if raw(src,tokens[i-1],&fold.pool) == "," { tokens[i-1].hidden = true; }
+}
+
 pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold) {
     let dynamic = tokens.iter().any(|t| t.with_stmt);
     mark_directives(src,tokens,0);
     for i in 0..tokens.len() {
         if tokens[i].block && &src[tokens[i].start..tokens[i].end] == "{" { mark_directives(src,tokens,i+1); }
+        if !tokens[i].hidden && !tokens[i].jsx {
+            if tokens[i].template_end > i+1 && !tokens[i].expr_stmt { fold.template_literals(src,tokens,i); }
+            if tokens[i].right > i {
+                match raw(src,tokens[i],&fold.pool) {
+                    "[" => { fold.string_index(src,tokens,i); member(src,tokens,fold,i); }
+                    "?." => member(src,tokens,fold,i),
+                    "..." => spread(src,tokens,fold,i),
+                    _ => {}
+                }
+            }
+        }
         if tokens[i].paren_end != 0 { group(src,tokens,fold,i,dynamic); }
     }
     for i in 0..tokens.len() {
@@ -150,8 +276,35 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold) {
             }
         }
         if end-i > 256 { continue; }
+        if t.unary && t.fold_end == end && s == "typeof" && end >= i+6 &&
+            tokens[i+1].paren_end == end && raw(src,tokens[i+2],&fold.pool) == "0" &&
+            raw(src,tokens[i+3],&fold.pool) == "," {
+            let mut x = i+4;
+            while x < end-1 && tokens[x].hidden { x += 1; }
+            if x < end-1 && tokens[x].atom && tokens[x+1..end-1].iter().all(|t| t.hidden) &&
+                !matches!(raw(src,tokens[x],&fold.pool),"let" | "async") &&
+                !primitive(raw(src,tokens[x],&fold.pool)) {
+                clean(&mut tokens[i..x]);
+                tokens[end-1].hidden = true;
+            }
+        }
+        if end > i+2 && !tokens[i..end].iter().any(|t| t.hidden || t.jsx || t.module_marker) {
+            if t.template_end == end { unused_template(src,tokens,fold,i,end); continue; }
+            if tokens[i+1].right == i+3 && raw(src,tokens[i+1],&fold.pool) == "+" {
+                unused_add(src,tokens,fold,i,end);
+            }
+        }
         for j in i+1..end {
-            if tokens[j].hidden || !tokens[j].sequence { continue; }
+            if tokens[j].hidden { continue; }
+            // Strict equality only performs GetValue on both operands.
+            // Discard its result, preserving operand order and TDZ errors.
+            if tokens[j].left == i && tokens[j].right == end &&
+                matches!(raw(src,tokens[j],&fold.pool),"===" | "!==") {
+                fold.pool.push(String::from(","));
+                tokens[j].replacement = fold.pool.len();
+                break;
+            }
+            if !tokens[j].sequence { continue; }
             if j+2 < end && tokens[j+2].sequence && !tokens[j+1].hidden && primitive(raw(src,tokens[j+1],&fold.pool)) {
                 tokens[j].hidden = true;
                 tokens[j+1].hidden = true;

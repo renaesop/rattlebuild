@@ -130,6 +130,15 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
         js_string::protect(&src[..hash],&mut out);
         out.push('\n');
     }
+    let strict = tokens[0].strict_directive;
+    if strict {
+        if preserve && hash > 0 {
+            out.push_str(&src[..hash]);
+            out.push('\n');
+        }
+        out.push_str("\"use strict\";");
+        if pretty { out.push('\n'); }
+    }
     let mut templates: Vec<bool> = Vec::new();
     let mut bodies: Vec<usize> = Vec::new();
     let mut previous = "";
@@ -137,7 +146,7 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
     let mut unary = false;
     let mut newline = false;
     let mut indent = 0usize;
-    let mut end = 0;
+    let mut end = if strict && preserve { hash } else { 0 };
     let mut member = false;
     let mut gap_start = hash;
     let mut deferred = "";
@@ -178,6 +187,7 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
             out.push_str("const ");
             out.push_str(default_name);
             out.push_str(if pretty { " = " } else { "=" });
+            if t.default_start { out.push_str("({default:"); }
             previous = "";
             newline = false;
         } else if !t.hidden && !text.is_empty() {
@@ -257,6 +267,7 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
         } else if preserve && text.is_empty() {
             out.push_str(&src[end..]);
         }
+        if t.default_end { out.push_str("}).default"); }
         if (t.semi && (!preserve || flags & 20 != 0)) || (pretty && t.finish && !t.block && text != ";") {
             out.push(';');
             previous = "";
