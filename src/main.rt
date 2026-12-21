@@ -95,7 +95,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if targets & (1<<25)!=0 {parser::NO_SOURCE}else{0};
     // The graph linker owns bundled imports. Only transform and
     // standalone format conversion lower them to host require calls.
-    let targets=targets & !(1<<22 | 1<<24 | 1<<25);
+    let sync_bundle=bundle && targets & (1<<29)!=0;
+    let targets=targets & !(1<<22 | 1<<24 | 1<<25 | 1<<29);
     let targets=if bundle {targets & !(lower_import::TARGET | lower_import::NODE_MODE)} else {targets};
     // Optional configuration is length-bounded by the input frame.
     // Member paths are parsed as syntax, never emitted as source.
@@ -303,6 +304,18 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records,original,origins,&pure);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
+    // A statement nested under an if is still at module level. Use the
+    // parser's execution context, not expression depth, for all await forms.
+    // Validate strict mode first. Only the lowering pass can prove that an
+    // await is unreachable and remove it for a synchronous output format.
+    let mut features=features;
+    if records && tokens.iter().any(|t| t.module_marker && &source[t.start..t.end]=="await") {
+        if bundle && ts_options & 67108864==0 {
+            return Err("Asynchronous modules are not supported by the relative linker");
+        }
+        if sync_bundle || format!=0 {features|=8192;}
+        if bundle && features & 8192==0 {plan.push_str("T\n");}
+    }
     if let Some(ref result)=runtime {
         // An intermediate reparse can change byte positions.
         if decorated.is_none() && definitions.is_none() {

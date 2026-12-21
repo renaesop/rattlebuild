@@ -1708,7 +1708,6 @@ impl<'a> Parser<'a> {
             return crate::async_rules::misplaced(self.tokens,self.pos-1,head);
         }
         if self.await_mode == 2 {
-            if self.bundle { return Err("Asynchronous modules are not supported"); }
             self.module = true;
             self.tokens[self.pos-1].module_marker = true;
         }
@@ -1808,7 +1807,7 @@ impl<'a> Parser<'a> {
     fn parameters_with_decorators(&mut self,constructor:bool,arrow:bool,properties:&mut String,
                                  mut annotations:Option<&mut Vec<(usize,usize)>>,async_param:bool,
                                  outer:(u8,bool,Position)) -> Check {
-        self.requests.enter(self.pos,false);
+        self.requests.enter_parameters(self.pos);
         if !arrow && (self.requests.defining || !self.requests.names.is_empty()) {
             self.requests.bind("this",false);
             self.requests.bind("arguments",false);
@@ -3324,9 +3323,6 @@ impl<'a> Parser<'a> {
         if matches!(first,"await"|"yield") {self.keyword_expression(first=="await")?;}
         let async_token=first=="async" && !self.tokens[start].escaped;
         if first == "await" && self.await_mode == 2 { self.module=true; self.tokens[start].module_marker = true; }
-        if self.bundle && first == "await" && self.depth == 2 {
-            return Err("Asynchronous modules are not supported");
-        }
         if self.tokens[start].jsx && first.starts_with("<") {
             // Preserved markup is split at expression containers. Parse
             // each in the enclosing context, including super and new.target.

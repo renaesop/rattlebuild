@@ -188,7 +188,9 @@ console.log(code)
 - 独立转换和不打包的构建可以为旧目标降级动态导入，也可通过 `supported: { 'dynamic-import': false }` 启用。转换后的代码在异步加载前读取模块路径，依赖运行环境提供 `Promise` 和 `require`。遇到同名的顶层绑定或 `with` 中的动态导入时会报错。
 - 独立转换时，动态导入的条件表达式有两条字面量路径就可以拆分。目标环境不支持两种导入选项语法时，若第二个参数可能产生副作用，编译器会报错。打包时尚未完整支持条件路径。
 - 可选链降级会使用宽松的空值判断，并可能读取简单标识符两次。`document.all` 和带访问器的全局变量可能与原生语法表现不同。
-- 设置 `supported: { using: false }` 可降级函数、代码块和部分循环中的 `using` 与 `await using`。正常返回或抛错时，资源都按注册的逆序释放。生成代码需要词法绑定和标准内置对象。暂不支持将资源管理降级到 ES5、部分混有静态导入导出的顶层声明和异步模块打包。
+- 设置 `supported: { using: false }` 可降级函数、代码块和部分循环中的 `using` 与 `await using`。正常返回或抛错时，资源都按注册的逆序释放。生成代码需要词法绑定和标准内置对象。暂不支持将资源管理降级到 ES5，也不支持部分混有静态导入导出的顶层声明。
+- 设置 `bundle: true` 和 `format: 'esm'` 后，项目打包器可以保留入口模块的顶层 `await` 和 `for await`，也支持能够安全合并到同一作用域的单链静态依赖。暂不支持多个独立异步依赖、需要包装函数的循环依赖或异步分块打包。同步格式遇到可执行的顶层 `await` 会报错，见[模块测试](test/module-await33.test.mjs)。
+- `try` 块内的字面量 `require` 未找到模块时可以保留到运行时。同一文件的其他位置如果必须加载这个模块，构建仍需解析成功。插件和已找到的依赖内部报错时构建会失败，见[可选依赖测试](test/optional-require33.test.mjs)。
 - JS 和 TS 转换可用 `charset: "ascii"` 转义标识符和字符串。带标签模板的原始文本中可能保留 `</script>`，在 HTML 中请使用独立脚本文件。
 - 浏览器目标可为 33 个 CSS 属性选择厂商前缀。例如 `target: 'safari16'` 会在 `user-select` 前插入 `-webkit-user-select`。`local-css` 加载器会标出不合法的 `composes` 选择器在源码中的位置。跨文件组合仍有限制。
 - 设置 `supported: { "color-functions": false }` 可将静态的 `lab()`、`lch()`、`oklab()`、`oklch()` 和部分 `color()` 转为 sRGB。超出色域时可在原声明前生成回退颜色，变量通道和自定义属性保持原样。
@@ -235,10 +237,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.32 的 Wasm 为 1,656,337 字节，gzip 后为 620,488 字节。加上单独压缩的 JavaScript 接口共 688,495 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.33 的 Wasm 为 1,657,852 字节，gzip 后为 620,998 字节。加上单独压缩的 JavaScript 接口共 689,470 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev32-linux-test-run)中 15,470 项通过，865 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev33-linux-test-run)中 15,476 项通过，859 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

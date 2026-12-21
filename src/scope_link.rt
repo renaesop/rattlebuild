@@ -44,7 +44,9 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut receiver=false;
     for i in 0..t.len()-1 {
         let raw=word(i);
-        if t[i].escaped || t[i].module_marker || t[i].with_stmt ||
+        // A validated static ES module chain keeps await in module
+        // scope. import.meta still depends on the original module URL.
+        if t[i].escaped || t[i].module_marker && raw!="await" || t[i].with_stmt ||
             matches!(raw,"eval"|"import"|"export") {return Ok(String::new());}
         if matches!(raw,"this"|"arguments"|"super") {receiver=true;}
         if matches!(raw,"this"|"arguments"|"super"|"function"|"class"|"new"|"return"|"delete"|"throw"|
@@ -112,7 +114,16 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     // A plain sequence of calls is insensitive to strict mode. A
     // stylesheet import should not change its generated JS. Writes
     // (including member updates) can instead throw in strict mode.
-    if !pure_prefix && (!script || (0..t.len()-1).any(|i| {
+    // A statically false, single-literal test with no else evaluates
+    // neither a loop target nor a write in its body. Keep the directive for
+    // declarations (including Annex B functions), live arms and test effects.
+    let inert=bindings.is_empty() && !ranges.is_empty() && ranges.iter().all(|&(a,b)| {
+        let body=t[a].if_body;
+        body==a+4 && body<b && word(a)=="if" && t[body].statement_end==b &&
+            crate::fold::literal_truth(word(a+2))==Some(false) &&
+            !(body..b).any(|i|word(i)=="function")
+    });
+    if !pure_prefix && !inert && (!script || (0..t.len()-1).any(|i| {
         let raw=word(i);
         raw.ends_with('=') || matches!(raw,"for"|"{"|"yield"|"await")
     })) {out.push('X');}

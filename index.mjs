@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.32'
+export const version = '0.3.0-dev.33'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -2383,7 +2383,7 @@ function projectPackages(sys,o,result,raw) {
   return {resolve,configFor}
 }
 
-function* projectResolve(env, args, result) {
+function* projectResolve(env, args, result, optional=false) {
   const {sys,hooks,options:o,state}=env
   const {path:name,kind,resolveDir}=args
   projectCheck(state)
@@ -2430,7 +2430,7 @@ function* projectResolve(env, args, result) {
   }
   if(ref) return {namespace:ref.external?'':ref.disabled?'disabled':'file',external:false,
     suffix:rest,sideEffects:true,with:args.with,...ref}
-  if (kind==='require-resolve') return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
+  if (kind==='require-resolve' || optional && kind==='require-call') return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
   const diagnostic=projectMessage('Could not resolve '+JSON.stringify(name))
   const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
   if (parent?.pluginName && !resolveDir) diagnostic.notes.push({location:null,text:'The plugin "'+parent.pluginName+'" didn\'t set a resolve directory for the file "'+args.namespace+':'+args.importer+'", so esbuild did not search for '+JSON.stringify(name)+' on the file system.'})
@@ -2808,8 +2808,9 @@ function projectRecords(env,node,roots='',live=true) {
   const config=node.config
   const features=config?(config.features??=compilerFeatures(env.options,'Build',config.compilerOptions,env.frame)):env.features
   const jsx=config?(config.jsx??=jsxHeader(jsxConfig(env.options,config.compilerOptions),'Build')):env.jsx
+  const extra=env.frame.extra | (node.tsModule?noAmbiguousLessThan:0) | (env.format==='esm'?0:1<<29)
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,node.tsModule?env.frame.extra|noAmbiguousLessThan:env.frame.extra,env.annotations)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,env.annotations)
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
@@ -2837,6 +2838,7 @@ function projectBindings(node,lines) {
   for (const line of lines) {
     const [type,key,name]=/^[BEX] /.test(line)?moduleBinding(line):line.split(' ')
     if (type==='S') node.esm=true
+    else if(type==='T') node.topLevelAwait=true
     else if(type==='V') node.importValues=true
     else if(type==='J') node.imports.get(key).unread=true
     else if(type==='P') node.scriptSafe=true
@@ -3101,12 +3103,15 @@ function* projectVisit(env,ref,depth=0,kind) {
     // Resolve once per importer. Legacy assertions affect the spelling of
     // external imports, but only "with" attributes affect plugin resolution.
     const resolutions=new Map()
+    // A request can be shared between guarded and mandatory call sites.
+    // Never let the first occurrence weaken a later required lookup.
+    const mandatory=new Set(node.requests.filter(e=>e.kind==='require-call' && !e.optional).map(e=>e.path))
     for(const edge of node.requests) {
       const key=JSON.stringify([edge.kind,edge.path,projectAttrKey(edge)[0]])
       let resolved=resolutions.get(key)
       if(!resolved) {
         resolved=yield* projectResolve(env,{kind:edge.kind,path:edge.path,with:edge.with??{},namespace:ref.namespace,
-          importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result)
+          importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result,edge.optional && !mandatory.has(edge.path))
         if(!resolved || result.errors.length) return
         resolutions.set(key,resolved)
       }
@@ -3681,6 +3686,23 @@ function projectJS(env,root,out,graph) {
     return path+(dynamic?', { '+key+': '+text+' }':' '+key+' '+text)
   }
   const imports=node=>node.css?[]:node.requests.filter(e=>edges.has(e) && !e.local && (!e.dep.css || e.dep.classes || e.dep.styleStub))
+  const asynchronous=modules.some(node=>node.topLevelAwait)
+  if(asynchronous) {
+    // A dependency's await cannot serialize unrelated siblings. Only a
+    // single static chain can be concatenated in dependency order here.
+    // Requiring async modules and invoking them in sync wrappers is invalid.
+    if(format!=='esm' || split || modules.some(node=>node.common ||
+        node.requests.some(e=>edges.has(e) && e.kind!=='import-statement'))) {
+      throw new Error('Unsupported asynchronous module graph with top-level await')
+    }
+    if(modules.some(node=>node!==root && node.topLevelAwait)) {
+      for(let i=0;i<modules.length;i++) {
+        const deps=new Set(modules[i].requests.filter(e=>edges.has(e)).map(e=>e.dep))
+        if(deps.size!==(i?1:0) || i && !deps.has(modules[i-1]))
+          throw new Error('Cannot merge independent asynchronous modules with top-level await')
+      }
+    }
+  }
   if(!split && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):undefined
     const flat=native??projectScopeBundle(env,root,modules,graph,out)
@@ -3723,6 +3745,7 @@ function projectJS(env,root,out,graph) {
     }
     if (!root.common) return projectJoin(env,root,out,[{node:root,before:prefix+wrapper+nl+before,after:nl+'})();'+nl}],'')
   }
+  if(asynchronous) throw new Error('Cannot wrap a module with top-level await in a synchronous function')
   const used=new Set()
   for (const node of modules) {
     for (const match of (node.source??node.code).matchAll(/__rb\d+_/g)) used.add(match[0])
@@ -3759,7 +3782,7 @@ function projectJS(env,root,out,graph) {
     const value=common(dep)?namespace(dep,node.nodeMode):load(dep)
     return key===null?value:value+'['+JSON.stringify(key)+']'
   }
-  function thunk({kind,dep},node) {
+  function thunk({kind,dep,optional},node) {
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
     if (kind==='dynamic-import') {
       if(externalModule(dep)) return callback('import('+spec(dep,true)+')')
@@ -3773,7 +3796,7 @@ function projectJS(env,root,out,graph) {
       }
       return callback('Promise.resolve().then('+callback(common(dep)?namespace(dep,node.nodeMode):load(dep))+')')
     }
-    if(dep.loader==='copy' || dep.external && format!=='esm') return callback('require('+spec(dep)+')')
+    if(dep.loader==='copy' || dep.external && (format!=='esm' || optional)) return callback('require('+spec(dep)+')')
     if(dep.styleStub) return callback(load(dep))
     if(dep.data || dep.classes) return callback(load(dep)+'.default')
     if(!dep.external && !common(dep)) {

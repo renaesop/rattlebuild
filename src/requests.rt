@@ -91,6 +91,13 @@ impl Graph {
         self.current = index;
     }
 
+    pub fn enter_parameters(&mut self,start:usize) {
+        self.enter(start,false);
+        // Default values run at invocation. The surrounding try protects
+        // the function definition, but may be gone by the time it is called.
+        if self.active || self.live_imports {self.scopes[self.current].mask|=16;}
+    }
+
     pub fn leave(&mut self, end: usize) {
         if !self.active && !self.observe_nan && !self.live_imports && self.names.is_empty() {
             return;
@@ -270,10 +277,12 @@ impl Graph {
         let mut dead=0;
         let mut deferred:Vec<(usize,usize)>=Vec::new();
         for i in 0..t.len() - 1 {
-            if warn_require {
-                // A nested function does not run in the enclosing try block.
+            // A nested function does not run in the enclosing try block.
+            if self.active || warn_require {
                 while !handlers.is_empty() && handlers[handlers.len()-1].0<=i { handlers.pop(); }
                 if t[i].function_end>i { handlers.push((t[i].function_end,false)); }
+            }
+            if warn_require {
                 // An else branch starts after the live arm. Delay marking
                 // it unreachable until the traversal reaches that point.
                 while let Some(&(start,end))=deferred.last() {
@@ -308,8 +317,11 @@ impl Graph {
             }
             while next < self.scopes.len() && self.scopes[next].start <= i {
                 let scope = &self.scopes[next];
-                if warn_require && scope.start>0 && raw(src,t,scope.start)=="{" && raw(src,t,scope.start-1)=="try" {
-                    handlers.push((scope.end,true));
+                if self.active || warn_require {
+                    if scope.mask & 16 != 0 {handlers.push((scope.end,false));}
+                    else if scope.start>0 && raw(src,t,scope.start)=="{" && raw(src,t,scope.start-1)=="try" {
+                        handlers.push((scope.end,true));
+                    }
                 }
                 for j in 0..3 {
                     if scope.mask & (1 << j) != 0 && scope.end > shadow[j] {
@@ -434,7 +446,10 @@ impl Graph {
                 plan.push_str("},\"local\":");
                 crate::data::quote(&local,plan);
                 plan.push_str("}\n");
-            } else {record(plan, value, kind, &attrs, &local, assertion)?;}
+            } else {
+                let optional=kind=="require-call" && !handlers.is_empty() && handlers[handlers.len()-1].1;
+                record(plan,value,kind,&attrs,&local,assertion,optional)?;
+            }
             pool.push(local);
             t[i].replacement = pool.len();
             // Retain the original call delimiters and any following chain.
@@ -590,9 +605,10 @@ pub fn key(name: &str) -> Result<String, &'static str> {
     Ok(String::from(&decoded["string\n".len()..]))
 }
 
-fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool) -> Check {
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool) -> Check {
     plan.push_str("I {\"path\":");
     text(path, plan)?;
+    if optional {plan.push_str(",\"optional\":true");}
     plan.push_str(",\"kind\":");
     crate::data::quote(kind, plan);
     plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
@@ -689,5 +705,5 @@ pub fn statement(src: &str, t: &[Token], path: usize, end: usize, plan: &mut Str
     if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
         attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
     }
-    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert")
+    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false)
 }
