@@ -66,3 +66,54 @@ pub fn partition(input: &str) -> Result<String,&'static str> {
     }
     Ok(out)
 }
+
+// esbuild reserves part zero for the namespace. The other indices refer to
+// source statements before tree shaking. Imports to plain ES modules and
+// local export lists leave gaps even though neither emits code. The linker
+// appends an additional part to each entry (including dynamic entries).
+pub fn ranges(src:&str,t:&[crate::lexer::Token],statements:&[(usize,usize)],entry:bool,plan:&mut String) {
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut next=1usize;
+    let mut start=0;
+    plan.push('K');
+    for &(a,b) in statements {
+        let kind=word(a);
+        let import=kind=="import" && !matches!(word(a+1),"("|".");
+        let export=kind=="export" && matches!(word(a+1),"{"|"*");
+        let indirect=export && (word(a+1)=="*" || (a+2..b).any(|i|word(i)=="from" && word(i-1)=="}"));
+        let visible=indirect || !import && !export && kind!=";" && t[a..b].iter().any(|token|!token.hidden);
+        if visible && start==0 {start=next;}
+        if !visible && start!=0 {
+            interval(plan,start,next);
+            start=0;
+        }
+        // Top-level declarators are independently removable. Only count
+        // commas outside the initializer's parentheses, brackets or braces.
+        let head=if kind=="export" {a+1}else{a};
+        if matches!(word(head),"let"|"const"|"var") {
+            let mut depth=0usize;
+            for i in head+1..b {
+                match word(i) {
+                    "("|"["|"{" => depth+=1,
+                    ")"|"]"|"}" => depth=depth.saturating_sub(1),
+                    "," if depth==0 => next+=1,
+                    _=>{}
+                }
+            }
+        }
+        next+=1;
+    }
+    if entry {
+        if start==0 {start=next;}
+        next+=1;
+    }
+    if start!=0 {interval(plan,start,next);}
+    plan.push('\n');
+}
+
+fn interval(plan:&mut String,first:usize,end:usize) {
+    plan.push(' ');
+    plan.push_str(&first.to_string());
+    plan.push(' ');
+    plan.push_str(&end.to_string());
+}

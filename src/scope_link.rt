@@ -108,9 +108,15 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut graph=requests::Graph::new(true);
     let mut aliases=Vec::new();
     let mut exposed=Vec::new();
+    let mut dynamic=Vec::new();
     let mut synthetic="";
     let mut allocated="";
     for pair in header.split_ascii_whitespace() {
+        if let Some(s)=pair.strip_prefix('?') {
+            if !name(s) || src.contains('\0') {return Ok(String::new());}
+            dynamic.push((s,dynamic.len()));
+            continue;
+        }
         if let Some(s)=pair.strip_prefix('~') {
             let (local,target)=s.split_once('=').ok_or("Missing default target")?;
             if !name(local) || !name(target) || !synthetic.is_empty() {return Ok(String::new());}
@@ -127,11 +133,13 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if !name(local) || !name(target) {return Ok(String::new());}
         aliases.push((String::from(local),String::from(target)));
     }
+    dynamic.sort_unstable();
     aliases.sort_unstable();
     exposed.sort_unstable();
     for (local,_) in &aliases {graph.names.push(local.clone());}
     let mut t=lexer::scan(src)?;
-    let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
+    let (graph,mut bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
+    bindings.sort_unstable_by_key(|item|item.1);
     let word=|i:usize| &src[t[i].start..t[i].end];
     let mut out=String::from("D");
     for (s,_,_) in &bindings {
@@ -151,10 +159,12 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             matches!(raw,"eval"|"import"|"export") {return Ok(String::new());}
         if matches!(raw,"this"|"arguments"|"super") {receiver=true;}
         if matches!(raw,"this"|"arguments"|"super"|"function"|"class"|"new"|"return"|"delete"|"throw"|
-            "=>"|"++"|"--"|"="|"require"|"exports"|"module") {script=false;}
+            "++"|"--"|"="|"require"|"exports"|"module") || raw=="=>" && dynamic.is_empty() {script=false;}
         if unicode::identifier(raw,0,true)!=0 {
             if unicode::name_end(raw,0)!=raw.len() {return Ok(String::new());}
-            used.push((raw,i));
+            // An explicit property key in a pattern is not a reference
+            // or a declaration. Shorthand and computed keys still count.
+            if t[i].property_name!=1 || word(i+1)!=":" {used.push((raw,i));}
         }
     }
     used.sort_unstable();
@@ -310,8 +320,23 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             offset=t[i].end;
             continue;
         }
-        if aliases.is_empty() || t[i].hidden || t[i].single_param {continue;}
+        if t[i].hidden || t[i].single_param {continue;}
         let raw=word(i);
+        // Only generated request callees can become import expressions.
+        // Delimit the path slot out of band, so literal text, property
+        // names and user strings never participate in substitution.
+        if !dynamic.is_empty() && t[i].atom && !t[i].key {
+            if let Ok(j)=dynamic.binary_search_by(|item|item.0.cmp(raw)) {
+                if i+2>=t.len() || word(i+1)!="(" || word(i+2)!=")" {return Ok(String::new());}
+                out.push_str(&src[offset..t[i].start]);
+                out.push_str("import(\"\0");
+                out.push_str(&dynamic[j].1.to_string());
+                out.push_str("\0\")");
+                offset=t[i+2].end;
+                continue;
+            }
+        }
+        if aliases.is_empty() {continue;}
         if unicode::identifier(raw,0,true)==0 {continue;}
         let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
         if i<shadow[slot] {continue;}

@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.40'
+export const version = '0.3.0-dev.41'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3434,6 +3434,25 @@ function* projectVisit(env,ref,depth=0,kind) {
     const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode)
     node.code=transformed.code
     node.map=transformed.map
+    if(result.metafile && !node.css && !dataLoaders.includes(loader)) {
+      // Keep the input's format separate from conversion of the output.
+      // Discovery never resolves or loads dependencies in pass-through mode.
+      const input={...node,requests:[],imports:new Map(),exports:new Map()}
+      try {
+        projectBindings(input,projectRecords({...env,format:'esm'},input,'',false))
+        node.esm=input.esm
+        node.common=input.common
+        if(!o.format || o.format==='esm') {
+          node.outputExports=input.common?(o.format==='esm'?['default']:[]):[...input.exports.keys()].sort()
+          node.outputImports=input.requests.filter(e=>e.path!==undefined).map(({path,kind,with:attrs})=>({
+            path,kind,external:true,...(attrs && Object.keys(attrs).length?{with:attrs}:{})
+          }))
+        }
+      } catch(error) {
+        // A valid transform may require syntax unsupported by the bundler.
+        if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
+      }
+    }
     result.warnings.push(...transformed.warnings)
   } else {
     if(node.css) node.requests=projectCSSRequests(env.module,node.source,!!node.sheet)
@@ -4839,14 +4858,18 @@ function projectEntries(env) {
   return entries
 }
 
-function projectPath(env,pattern,logical,ext,hash) {
-  const {sys,options:o}=env
+function projectPathFields(logical,ext) {
   const parts=logical.replace(/\\/g,'/').split('/').filter(x=>x&&x!=='.')
     .map(x=>x==='..'?'_.._':x.replace(/[<>:"|?*\x00-\x1f]+/g,'_'))
   const emptyStem=logical==='' || logical.endsWith('/')
   const name=emptyStem?'':parts.pop()
   if(name===undefined || !name && !ext) throw new Error('Invalid output path')
-  const fields={dir:parts.join('/')||'.',name,ext:ext.slice(1),hash}
+  return {dir:parts.join('/')||'.',name,ext:ext.slice(1)}
+}
+
+function projectPath(env,pattern,logical,ext,hash) {
+  const {sys,options:o}=env
+  const fields={...projectPathFields(logical,ext),hash}
   const file=pattern.replace(/\[(dir|name|hash|ext)\]/g,(_,key)=>fields[key])+ext
   const base=sys.absolute(o.outdir),dest=sys.absolute(file,base)
   if (!file || /^(?:\/|[a-z]:)/i.test(file) || file.split('/').includes('..') ||
@@ -4869,6 +4892,11 @@ function projectBase(env,entries) {
 function projectEntryName(env,entry,node,base) {
   if(entry.out!==undefined) {
     if(!entry.out || /[\\/]$/.test(entry.out)) throw new Error('Invalid output path')
+    if(env.sys.path?.isAbsolute(entry.out) || entry.out.startsWith('/')) {
+      const relative=env.sys.relative(entry.out,env.sys.absolute(env.options.outdir))
+      if(!relative || relative==='..' || relative.startsWith('../')) throw new Error('Invalid output path')
+      return relative
+    }
     return entry.out
   }
   const input=node.namespace==='file' && !node.stdin ? env.sys.relative(node.path,base) : entry.in
@@ -4889,6 +4917,55 @@ function projectContentHash(data) {
   return projectAssetHash(encoder.encode(JSON.stringify(data)))
 }
 
+// Match the linker's isolated chunk hash. String fields are UTF-8 with
+// little-endian byte lengths, while xxHash's Sum writes big-endian bytes.
+// Include the template before normalizing slashes for filesystem access.
+function projectIsolatedHash(env,node,ranges,pattern,logical,ext,pieces) {
+  const fields=projectPathFields(logical,ext)
+  fields.dir=fields.dir==='.'?'/':'/'+fields.dir
+  const template=(pattern.startsWith('./')?'':'./')+pattern+ext
+  const data=[]
+  for(let i=0;i<ranges.length;i+=2)
+    data.push(node.namespace,node.namespace==='file'?node.label:node.path,ranges[i],ranges[i+1])
+  for(const span of template.split('[hash]'))
+    data.push(span.replace(/\[(dir|name|ext)\]/g,(_,key)=>fields[key]))
+  if(env.options.publicPath) data.push(env.options.publicPath)
+  for(const piece of pieces) data.push(piece)
+  data.push('','','') // no source map prefix, mappings or suffix
+  let size=0
+  for(let i=0;i<data.length;i++) {
+    size+=4
+    if(typeof data[i]==='string') size+=(data[i]=encoder.encode(data[i])).length
+  }
+  const bytes=new Uint8Array(size),view=new DataView(bytes.buffer)
+  let offset=0
+  for(const field of data) {
+    const number=typeof field==='number'
+    view.setUint32(offset,number?field:field.length,true)
+    offset+=4
+    if(!number) {bytes.set(field,offset);offset+=field.length}
+  }
+  return projectDigest(bytes)
+}
+
+// Post-order each entry separately. A diamond contributes its dependency
+// once and a dynamic back edge terminates without a hash fixed point.
+function projectLinkedHash(root) {
+  const order=[],seen=new Set(),stack=[{part:root}]
+  while(stack.length) {
+    const {part,done}=stack.pop()
+    if(done) order.push(part.isolated)
+    else if(!seen.has(part)) {
+      seen.add(part)
+      stack.push({part,done:true})
+      for(let i=part.dependencies.length-1;i>=0;i--) stack.push({part:part.dependencies[i]})
+    }
+  }
+  const bytes=new Uint8Array(order.length*8),view=new DataView(bytes.buffer)
+  order.forEach((digest,i)=>view.setBigUint64(i*8,digest))
+  return projectAssetHash(bytes)
+}
+
 function projectDestination(env,entry,node,base,graph) {
   const {options:o,sys}=env
   if(o.outfile) return sys.absolute(o.outfile)
@@ -4899,6 +4976,15 @@ function projectDestination(env,entry,node,base,graph) {
       o.entryNames?.includes('[hash]')?projectAssetHash(node.asset.contents):'')
   }
   const ext=node.css?'.css':'.js'
+  if(!env.bundle && !node.css && !node.data && !node.expression && !o.sourcemap &&
+      !env.renamer.identifiers && o.entryNames?.includes('[hash]')) {
+    const logical=projectEntryName(env,entry,node,base),suffix=o.outExtension?.[ext]??ext
+    const code=projectDecorate(node.code,o.banner?.js,o.footer?.js)
+    // In pass-through mode the entire script is a single part followed by
+    // the synthetic entry part. No statement-level tree shaking takes place.
+    const isolated=projectIsolatedHash(env,node,code?[1,3]:[1,2],o.entryNames,logical,suffix,[code])
+    return projectPath(env,o.entryNames,logical,suffix,projectLinkedHash({isolated,dependencies:[]}))
+  }
   const hash=o.entryNames?.includes('[hash]')?projectContentHash([graph.queue.map(projectSignature),
     o.banner,o.footer,o.format,o.publicPath,env.compact,o.outExtension]):''
   return projectPath(env,o.entryNames??'[dir]/[name]',projectEntryName(env,entry,node,base),o.outExtension?.[ext]??ext,hash)
@@ -4907,8 +4993,167 @@ function projectDestination(env,entry,node,base,graph) {
 function projectChunkURL(env,from,to) {
   const {options:o,sys}=env
   const relative=sys.relative(to,o.publicPath?sys.absolute(o.outdir):sys.dirname(from))
-  const url=relative.split('/').map(encodeURIComponent).join('/')
+  const url=relative.split('/').map(part=>encodeURIComponent(part).replaceAll('%3D','=')).join('/')
   return o.publicPath ? o.publicPath.replace(/\/?$/,'/')+url : url.startsWith('../')?url:'./'+url
+}
+
+// A chunk containing one ES module can use native live bindings across
+// files. A root whose body belongs to a shared chunk is an import/export
+// facade. Validate the entire graph before replacing any wrapper edges.
+function projectBindingChunks(env,parts,owner,roots) {
+  const {options:o,compact}=env
+  if(o.sourcemap || o.preserveFormatting || o.keepNames || o.treeShaking===false ||
+      env.renamer.identifiers || env.renamer.filter || env.syntax) return
+  const plans=new Map(),names=new Map(),ext=o.outExtension?.['.js']??'.js'
+  for(const part of parts) {
+    if(part.queue.length>1) return
+    const node=part.queue[0]
+    if(node && (node.css || node.data || node.common || !node.origins || node.importValues ||
+        node.indirect || node.injected || node.topLevelAwait || node.code.includes('\0') ||
+        node.label.includes('\0') || node.requests.some(e=>e.dep.external || e.dep.loader==='copy' ||
+          e.assert || Object.keys(e.with??{}).length || !['import-statement','dynamic-import'].includes(e.kind)))) return
+    if(node?.generatedDefault) names.set(node,projectDefaultName(env,node))
+    plans.set(part,{...part,node,live:undefined,imports:new Map(),symbols:new Set(),expose:[],
+      targets:[],assigned:new Map(),ranges:[],body:'',dependencies:[]})
+  }
+  function symbol(node,name) {
+    return node.generatedDefault===name?names.get(node):name
+  }
+  for(const part of plans.values()) {
+    const {node,root,imports,assigned}=part
+    function dependency(dep) {
+      const other=plans.get(owner.get(dep))
+      if(other!==part && !imports.has(other)) imports.set(other,new Set())
+      return other
+    }
+    function read(origin) {
+      if(!origin?.name) return
+      const other=dependency(origin.node)
+      if(!other) return
+      const name=symbol(origin.node,origin.name)
+      if(other!==part) {
+        if(assigned.has(name) && assigned.get(name)!==other) return
+        assigned.set(name,other)
+        imports.get(other).add(name)
+        other.symbols.add(name)
+      }
+      return name
+    }
+    if(root && root!==node) dependency(root)
+    if(node) for(const edge of node.requests) {
+      if(!part.edges.has(edge)) continue
+      if(edge.kind==='import-statement') {
+        if(!dependency(edge.dep)) return
+      } else {
+        const other=plans.get(roots.get(edge.dep))
+        if(!edge.local || !other) return
+        part.targets.push({local:edge.local,other})
+      }
+    }
+    if(root) for(const key of [...part.needed.get(root)].sort()) {
+      const name=read(root.origins.get(key))
+      if(!name) return
+      part.expose.push(name===key?key:name+' as '+exportName(key))
+    }
+    if(!node) continue
+    const keep=new Set()
+    for(const key of part.needed.get(node)) {
+      const origin=node.origins.get(key)
+      if(origin?.node===node) keep.add(origin.name)
+    }
+    const header=(roots.has(node)?'#entry ':'#chunk ')+[...keep].join(' ')+'\n'+[...node.imports.keys()].join(' ')+'\n'
+    const copy={...node}
+    const records=projectRecords(env,copy,header,false)
+    const range=records.find(line=>line==='K' || line.startsWith('K '))
+    if(!range) return
+    part.ranges=range.split(' ').slice(1).map(Number)
+    const used=new Set(records.filter(line=>line.startsWith('U ')).map(line=>line.slice(2)))
+    const aliases=[...keep].map(name=>'!'+symbol(node,name))
+    if(node.generatedDefault) aliases.push('~'+node.generatedDefault+'='+names.get(node))
+    for(const {local} of part.targets) aliases.push('?'+local)
+    const locals=new Map()
+    for(const [local,{edge,key,injected}] of node.imports) {
+      if(injected || key===null) return
+      if(!used.has(local)) continue
+      const name=read(edge.dep.origins.get(key))
+      if(!name) return
+      locals.set(local,name)
+      aliases.push(local+'='+name)
+    }
+    const input=encoder.encode('w'+aliases.join(' ')+'\n'+copy.code)
+    if(input.length>maxInput) return
+    const result=run(env.module,input)
+    if(!result) return
+    const first=result.indexOf('\n'),second=result.indexOf('\n',first+1),third=result.indexOf('\n',second+1)
+    if(first<0 || second<0 || third<0 || result[0]!=='D' || result[first+1]!=='R' || result[second+1]!=='F') return
+    part.declarations=result.slice(0,first).split(' ').slice(1)
+    const references=new Set(result.slice(first+1,second).split(' ').slice(1))
+    const context=result.slice(second+2,third)
+    if(!node.esm && (!context.includes('P') || context.includes('T'))) return
+    for(const name of assigned.keys()) {
+      if(part.declarations.includes(name) || references.has(name) && locals.get(name)!==name) return
+    }
+    for(const key of keep) if(!part.declarations.includes(symbol(node,key))) return
+    part.body=result.slice(third+1).trim()
+  }
+  // Use path slots only in generated syntax. Keep static import order and
+  // sort specifiers within each import. Shared exports use declaration order.
+  const nl=compact?'':'\n'
+  for(const part of plans.values()) {
+    const head=[],{node,root,targets}=part
+    for(const [dep,keys] of part.imports) {
+      const path='"\0'+targets.length+'\0"'
+      targets.push({other:dep})
+      const sorted=[...keys].sort()
+      head.push(!keys.size?'import'+(compact?'':' ')+path+';':compact?
+        'import{'+sorted.join(',')+'}from'+path+';':'import {\n  '+sorted.join(',\n  ')+'\n} from '+path+';')
+    }
+    if(!root) {
+      part.expose=[...new Set(part.declarations.filter(name=>part.symbols.has(name)))]
+      if(part.expose.length!==part.symbols.size) return
+    }
+    let code=head.join(nl)
+    if(part.body) code+=(code?nl+nl:'')+(compact?'':projectComment(node))+part.body
+    if(part.expose.length) code+=(code?root?nl:nl+nl:'')+(compact?
+      'export{'+part.expose.join(',')+'};':'export {\n  '+part.expose.join(',\n  ')+'\n};')
+    if(code) code+='\n'
+    part.code=code
+    const pieces=code.split(/\0\d+\0/)
+    if(pieces.length!==targets.length+1) return
+    pieces[0]=(o.banner?.js?o.banner.js+'\n':'')+pieces[0]
+    if(o.footer?.js) pieces[pieces.length-1]+=o.footer.js+'\n'
+    part.isolated=projectIsolatedHash(env,node,part.ranges,part.pattern,part.name,ext,pieces)
+    part.dependencies=[...new Set([...part.imports.keys(),...part.dynamic].map(dep=>plans.get(dep)??dep))]
+  }
+  for(const part of plans.values()) {
+    const hash=part.pattern.includes('[hash]')?projectLinkedHash(part):''
+    part.path=projectPath(env,part.pattern,part.name,ext,hash)
+  }
+  for(const part of plans.values()) {
+    const render=text=>text.replace(/\0(\d+)\0/g,(_,i)=>
+      jsQuoted(projectChunkURL(env,part.path,part.targets[i].other.path)).slice(1,-1))
+    part.linked=render(part.code)
+    part.bodyBytes=part.body?encoder.encode(render(part.body)+'\n').length:0
+    part.dynamic=new Set([...part.dynamic].map(dep=>plans.get(dep)))
+  }
+  // Compare the entry bit sets byte by byte. When two independent groups
+  // of entries each share a module, the first shared output can precede
+  // later entries. A lazy edge starts another root instead of adding a bit.
+  const sorted=[...plans.values()]
+  for(const part of sorted) part.bits=new Uint8Array(Math.ceil(roots.size/8))
+  let index=0
+  for(const entry of roots.values()) {
+    const reachable=new Set([plans.get(entry)])
+    for(const part of reachable) {
+      part.bits[index>>3]|=1<<(index&7)
+      for(const dep of part.imports.keys()) reachable.add(dep)
+    }
+    index++
+  }
+  return sorted.sort((a,b)=>{
+    for(let i=0;i<a.bits.length;i++) if(a.bits[i]!==b.bits[i]) return a.bits[i]-b.bits[i]
+    return 0
+  })
 }
 
 function projectSplit(env,entries,base) {
@@ -4932,7 +5177,9 @@ function projectSplit(env,entries,base) {
       if(!graph.edges.has(edge)||edge.dep.external||edge.dep.loader==='copy') continue
       if(edge.kind==='dynamic-import') {
         if(!roots.has(edge.dep)) {
-          const file=edge.dep.path.replace(/\\/g,'/').split('/').pop().replace(/\.[^./]*$/,'')
+          const path=edge.dep.namespace==='file'?env.sys.relative(edge.dep.path,base):edge.dep.path
+          const stem=path.replace(/\\/g,'/').replace(/\.[^./]*$/,'')
+          const file=stem.endsWith('/index') && !stem.endsWith('../index')?stem.slice(0,-6).replace(/\.[^./]*$/,''):stem
           roots.set(edge.dep,chunk(edge.dep,file||'chunk',o.chunkNames??'[name]-[hash]'))
         }
       } else deps.push(index.get(edge.dep))
@@ -4991,6 +5238,12 @@ function projectSplit(env,entries,base) {
     // digest and output set, without assigning an executable chunk.
     for(const dep of copies) part.queue.push(dep)
   }
+  try {
+    const linked=projectBindingChunks(env,parts,owner,roots)
+    if(linked) return linked
+  } catch(error) {
+    if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
+  }
   // Native module exports require lexical bindings. For a dynamic
   // facade over one or more wrapped modules, expose a private bridge
   // to the existing namespace getters. Never add names to user entries.
@@ -5032,7 +5285,7 @@ function projectSplit(env,entries,base) {
 function projectMetadata(env,root,graph,file) {
   const meta=env.result.metafile
   if(!meta) return
-  const imports=[], inputs=[]
+  const imports=root?.outputImports??[],inputs=[]
   const outputName=part=>metaPath(env,part.path)
   if(graph.owner) {
     for(const dep of graph.imports.keys()) imports.push({path:outputName(dep),kind:'import-statement'})
@@ -5063,16 +5316,21 @@ function projectMetadata(env,root,graph,file) {
     const info={bytes:node.bytes,imports:dependencies}
     if(Object.keys(node.with??{}).length) info.with={...node.with}
     if(node.common) info.format='cjs'
-    else if(!node.asset && (node.exports.size||node.imports.size)) info.format='esm'
+    else if(!node.asset && (node.esm||node.exports.size||node.imports.size)) info.format='esm'
     const label=displayPath(node,'metafile')
     Object.defineProperty(meta.inputs,label,{value:info,enumerable:true,configurable:true})
     if(reachable.has(node) && (root===node || node.loader!=='copy')) {
-      inputs.push([label,{bytesInOutput:node.loader==='copy'?node.bytes:encoder.encode(node.code).length}])
+      inputs.push([label,{bytesInOutput:graph.bodyBytes??(node.loader==='copy'?node.bytes:encoder.encode(node.code).length)}])
     }
   }
   const name=metaPath(env,file.path)
-  Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,
-    exports:env.format==='esm'?(root?root.common?['default']:[...root.exports.keys(),...(graph.live?[graph.live]:[])].sort():[...graph.symbols].sort()):[],
+  let exported=root?.outputExports
+  if(!exported && env.format==='esm') {
+    if(!root) exported=[...graph.symbols].sort()
+    else if(root.common) exported=['default']
+    else exported=[...root.exports.keys(),...(graph.live?[graph.live]:[])].sort()
+  }
+  Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,exports:exported??[],
     ...(root?{entryPoint:displayPath(root,'metafile')}:{}),inputs:Object.fromEntries(inputs),bytes:file.contents.length}})
 }
 
@@ -5160,8 +5418,8 @@ function* projectBuild(env) {
         }
       }
     }
-    if(!node && !graph.symbols.size) continue
-    let code=node?.css?(env.bundle?projectCSS(env,[node],path):node.code):env.bundle?projectJS(env,node,path,graph):
+    if(!node && !graph.symbols.size && graph.linked===undefined) continue
+    let code=graph.linked!==undefined?graph.linked:node?.css?(env.bundle?projectCSS(env,[node],path):node.code):env.bundle?projectJS(env,node,path,graph):
       node.expression?'module.exports = '+node.expression+';\n':node.code
     const type=node?.css?'css':'js'
     if(type==='js' && renamer.identifiers) code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting)
