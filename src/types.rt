@@ -1,0 +1,344 @@
+use crate::lexer::Token;
+
+type Check = Result<(), &'static str>;
+
+// A type argument list in an expression is ambiguous until the token
+// after its closing angle. Look ahead without touching the JS token stream.
+// A cursor can point inside a shift or assignment token containing '>'.
+pub struct Reader<'a> {
+    source: &'a str,
+    tokens: &'a [Token],
+    pos: usize,
+    offset: usize,
+    depth: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct End {
+    pub pos: usize,
+    pub offset: usize,
+    pub arrow: bool,
+}
+
+fn name(text: &str) -> bool {
+    if text.is_empty() { return false; }
+    let c = text.as_bytes()[0];
+    c.is_ascii_alphabetic() || matches!(c, b'$' | b'_' | b'#')
+}
+
+fn quoted(text: &str) -> bool {
+    text.starts_with('"') || text.starts_with('\'')
+}
+
+fn numeric(text: &str) -> bool {
+    !text.is_empty() && text.as_bytes()[0].is_ascii_digit()
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(source: &'a str, tokens: &'a [Token], pos: usize) -> Self {
+        Self {source, tokens, pos, offset: 0, depth: 0}
+    }
+
+    fn joined_arrow(&self) -> bool {
+        if self.offset == 0 || self.pos+1 >= self.tokens.len() { return false; }
+        let t = self.tokens[self.pos];
+        let next = self.tokens[self.pos+1];
+        t.end == next.start && &self.source[t.start+self.offset..t.end] == "=" &&
+            &self.source[next.start..next.end] == ">"
+    }
+
+    pub fn end(&self) -> End {
+        End {pos: self.pos, offset: self.offset, arrow: self.joined_arrow()}
+    }
+
+    pub fn text(&self, ahead: usize) -> &'a str {
+        let mut i = self.pos + ahead;
+        if self.joined_arrow() {
+            if ahead == 0 { return "=>"; }
+            i += 1;
+        }
+        if i >= self.tokens.len() { return ""; }
+        let t = self.tokens[i];
+        let offset = if ahead == 0 { self.offset } else { 0 };
+        &self.source[t.start+offset..t.end]
+    }
+
+    fn newline(&self) -> bool {
+        self.offset == 0 && self.pos < self.tokens.len() && self.tokens[self.pos].newline
+    }
+
+    fn advance(&mut self) {
+        self.pos += if self.joined_arrow() { 2 } else { 1 };
+        self.offset = 0;
+    }
+
+    fn eat(&mut self, word: &str) -> bool {
+        if self.text(0) != word { return false; }
+        self.advance();
+        true
+    }
+
+    fn need(&mut self, word: &str) -> Check {
+        if self.eat(word) { Ok(()) } else { Err("Unexpected token in type") }
+    }
+
+    fn identifier(&mut self) -> Check {
+        if !name(self.text(0)) { return Err("Expected a type name"); }
+        self.advance();
+        Ok(())
+    }
+
+    fn angle(&mut self, open: bool) -> bool {
+        let t = self.text(0);
+        if open {
+            if !matches!(t, "<" | "<<") { return false; }
+        } else if !t.starts_with('>') { return false; }
+        if t.len() == 1 { self.advance(); }
+        else { self.offset += 1; }
+        true
+    }
+
+    fn enter(&mut self) -> Check {
+        if self.depth >= 96 { return Err("Nesting limit exceeded in type"); }
+        self.depth += 1;
+        Ok(())
+    }
+
+    // Balanced sub-expressions are only skipped inside erased syntax such
+    // as computed member keys, destructured bindings and import attributes.
+    fn group(&mut self) -> Check {
+        self.enter()?;
+        let end = match self.text(0) {
+            "(" => ")", "[" => "]", "{" => "}", _ => return Err("Expected type delimiter"),
+        };
+        self.advance();
+        while !self.eat(end) {
+            match self.text(0) {
+                "(" | "[" | "{" => self.group()?,
+                ")" | "]" | "}" | "" => return Err("Unclosed type delimiter"),
+                _ => self.advance(),
+            }
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    // Type parameters declare names. Type arguments are complete types,
+    // including function types beginning with another '<'.
+    pub fn parameters(&mut self) -> Check {
+        if !self.angle(true) { return Err("Expected type parameters"); }
+        if self.angle(false) { return Ok(()); }
+        loop {
+            while matches!(self.text(0),"const" | "in" | "out") && name(self.text(1)) &&
+                self.text(1) != "extends" { self.advance(); }
+            self.identifier()?;
+            if self.eat("extends") { self.ty()?; }
+            if self.eat("=") { self.ty()?; }
+            if self.angle(false) { break; }
+            self.need(",")?;
+            if self.angle(false) { break; }
+        }
+        Ok(())
+    }
+
+    pub fn arguments(&mut self, expression: bool) -> Check {
+        if !self.angle(true) { return Err("Expected type arguments"); }
+        loop {
+            self.ty()?;
+            if self.angle(false) { break; }
+            self.need(",")?;
+            if !expression && self.angle(false) { break; }
+        }
+        Ok(())
+    }
+
+    pub fn can_follow_arguments(&self) -> bool {
+        if self.offset != 0 { return false; }
+        let next = self.text(0);
+        if matches!(next,"+" | "-" | "<" | "<<" | ">" | ">>" | ">>>" | ">=" | ">>=" | ">>>=") { return false; }
+        self.newline() || next.starts_with("\x60") ||
+            matches!(next, "" | "(" | ")" | "." | "?." | "," | ";" | ":" | "?" | "]" | "}" |
+                "as" | "satisfies" | "in" | "instanceof" | "of" | "implements" |
+                "=" | "==" | "===" | "!=" | "!==" | "<=" | "&&" | "||" | "??" | "&" | "|" |
+                "^" | "*" | "/" | "%" | "**" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" |
+                "&&=" | "||=" | "??=" | "&=" | "|=" | "^=" | "<<=")
+    }
+
+    pub fn signature(&mut self) -> Check {
+        self.need("(")?;
+        while !self.eat(")") {
+            self.eat("...");
+            if matches!(self.text(0),"{" | "[") { self.group()?; }
+            else { self.identifier()?; }
+            self.eat("?");
+            if self.eat(":") { self.ty()?; }
+            if !self.eat(",") { self.need(")")?; break; }
+        }
+        Ok(())
+    }
+
+    pub fn members(&mut self) -> Check {
+        while !self.eat("}") {
+            if self.eat(";") { continue; }
+            if matches!(self.text(0),"+" | "-") && self.text(1) == "readonly" { self.advance(); }
+            if matches!(self.text(0),"readonly" | "get" | "set" | "new") &&
+                (name(self.text(1)) || quoted(self.text(1)) || numeric(self.text(1)) ||
+                 matches!(self.text(1),"[" | "<")) { self.advance(); }
+            if self.text(0) == "[" {
+                if name(self.text(1)) && matches!(self.text(2),"in" | ":") {
+                    self.advance();
+                    self.identifier()?;
+                    let mapped = self.eat("in");
+                    if !mapped { self.need(":")?; }
+                    self.ty()?;
+                    if mapped && self.eat("as") { self.ty()?; }
+                    self.need("]")?;
+                    if matches!(self.text(0), "+" | "-") { self.advance(); }
+                } else { self.group()?; }
+            } else if quoted(self.text(0)) || numeric(self.text(0)) { self.advance(); }
+            else if !matches!(self.text(0), "(" | "<") { self.identifier()?; }
+            self.eat("?");
+            if self.text(0) == "<" { self.parameters()?; }
+            if self.text(0) == "(" { self.signature()?; }
+            if self.eat(":") { self.ty()?; }
+            if !self.eat(";") && !self.eat(",") && self.text(0) != "}" && !self.newline() {
+                return Err("Expected a type member separator");
+            }
+        }
+        Ok(())
+    }
+
+    fn tuple(&mut self) -> Check {
+        while !self.eat("]") {
+            self.eat("...");
+            if name(self.text(0)) && (self.text(1) == ":" ||
+                (self.text(1) == "?" && self.text(2) == ":")) {
+                self.advance();
+                self.eat("?");
+                self.need(":")?;
+            }
+            self.ty()?;
+            self.eat("?");
+            if !self.eat(",") { self.need("]")?; break; }
+        }
+        Ok(())
+    }
+
+    fn template(&mut self) -> Check {
+        loop {
+            let chunk = self.text(0);
+            self.advance();
+            if chunk.ends_with("\x60") { break; }
+            self.ty()?;
+            if !self.text(0).starts_with("}") || self.text(0).len() < 2 {
+                return Err("Unterminated template literal type");
+            }
+        }
+        Ok(())
+    }
+
+    fn primary(&mut self, conditional: bool) -> Check {
+        while matches!(self.text(0),"keyof" | "readonly" | "asserts") &&
+            (name(self.text(1)) || matches!(self.text(1), "(" | "[" | "{" | "<")) {
+            self.advance();
+        }
+        if self.text(0) == "abstract" && self.text(1) == "new" { self.advance(); }
+        let constructor = self.text(0) == "new" && matches!(self.text(1), "(" | "<");
+        if constructor { self.advance(); }
+        if constructor || self.text(0) == "<" {
+            if self.text(0) == "<" { self.parameters()?; }
+            self.signature()?;
+            self.need("=>")?;
+            self.read(conditional)?;
+        } else if self.text(0) == "(" {
+            // Distinguish (A | B) from (x: A) => B without changing tokens.
+            let start = self.pos;
+            self.group()?;
+            let first = self.tokens[start+1];
+            let initial = &self.source[first.start..first.end];
+            let function = self.text(0) == "=>" && (name(initial) || matches!(initial,"{" | "[" | ")" | "..."));
+            self.pos = start;
+            if function {
+                self.signature()?;
+                self.need("=>")?;
+                self.read(conditional)?;
+            } else {
+                self.need("(")?;
+                self.ty()?;
+                self.need(")")?;
+            }
+        } else if self.eat("[") { self.tuple()?; }
+        else if self.eat("{") { self.members()?; }
+        else if self.text(0).starts_with("\x60") { self.template()?; }
+        else if self.eat("-") {
+            if !numeric(self.text(0)) { return Err("Expected numeric literal type"); }
+            self.advance();
+        } else if numeric(self.text(0)) || quoted(self.text(0)) { self.advance(); }
+        else if self.text(0) == "infer" && name(self.text(1)) {
+            self.advance();
+            self.identifier()?;
+            if self.eat("extends") {
+                self.read(false)?;
+                if conditional && self.eat("?") {
+                    self.ty()?;
+                    self.need(":")?;
+                    self.ty()?;
+                }
+            }
+        } else {
+            let query = self.eat("typeof");
+            let base = self.text(0);
+            if base == "import" && self.text(1) == "(" {
+                self.advance();
+                self.need("(")?;
+                if !quoted(self.text(0)) { return Err("Expected string in import type"); }
+                self.advance();
+                if self.eat(",") && self.text(0) == "{" { self.group()?; self.eat(","); }
+                self.need(")")?;
+            } else {
+                self.identifier()?;
+                if !query && base == "unique" { self.eat("symbol"); }
+            }
+            let mut generic = query || !matches!(base, "number" | "string" | "boolean" | "symbol" |
+                "bigint" | "any" | "object" | "unknown" | "never" | "null" | "undefined" |
+                "false" | "true" | "this" | "void" | "const");
+            if base == "unique" && self.pos > 0 {
+                let prev = self.tokens[self.pos-1];
+                if &self.source[prev.start..prev.end] == "symbol" { generic = false; }
+            }
+            loop {
+                if generic && !self.newline() && matches!(self.text(0),"<" | "<<") { self.arguments(false)?; }
+                if !self.eat(".") { break; }
+                self.identifier()?;
+                generic = true;
+            }
+            if !self.newline() && self.eat("is") { self.ty()?; }
+        }
+        while !self.newline() {
+            if self.eat("!") { continue; }
+            if !self.eat("[") { break; }
+            if !self.eat("]") { self.ty()?; self.need("]")?; }
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, conditional: bool) -> Check {
+        self.enter()?;
+        if matches!(self.text(0), "|" | "&") { self.advance(); }
+        loop {
+            self.primary(conditional)?;
+            if !self.eat("|") && !self.eat("&") { break; }
+        }
+        if conditional && !self.newline() && self.eat("extends") {
+            self.read(false)?;
+            self.need("?")?;
+            self.ty()?;
+            self.need(":")?;
+            self.ty()?;
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    pub fn ty(&mut self) -> Check { self.read(true) }
+}

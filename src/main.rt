@@ -5,6 +5,7 @@ use std::os::linux;
 mod lexer;
 mod jsx;
 mod parser;
+mod types;
 mod print;
 mod number;
 mod fold;
@@ -45,7 +46,7 @@ fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
     }
     let mut lowered = String::new();
     let source = if flags & 8 != 0 {
-        lexer::walk(source, 0, true, 0, &mut Vec::new(), &mut lowered)?;
+        lexer::walk(source, 0, flags, 0, &mut Vec::new(), &mut lowered)?;
         lowered.as_str()
     } else { source };
     let mut tokens = lexer::scan(source)?;

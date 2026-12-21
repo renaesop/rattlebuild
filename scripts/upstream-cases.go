@@ -94,6 +94,8 @@ func main() {
 				switch group {
 				case "js_parser", "js_printer":
 					switch ident.Name {
+					case "expectParseError", "expectParseErrorTS", "expectParseErrorJSX", "expectParseErrorTSX":
+						take = group == "js_parser" && len(call.Args) == 3
 					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedTSX":
 						take = len(call.Args) == 3
 					}

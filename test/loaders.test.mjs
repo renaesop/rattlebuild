@@ -46,7 +46,10 @@ test('CSS keeps strings, descendant selectors, math spaces and escaped character
   assert.equal((await transform(source,{loader:'css',preserveFormatting:true})).code, source)
   assert.equal((await transform(source,{loader:'css',minify:true})).code,
     '.a :hover,.a .b{color:red;width:calc(100% - 2px);content:"/* x */"}')
-  for (const invalid of ['a{', '}', 'b{content:"x}', 'a{width:calc(1px}', '/*']) {
+  const recovered=await transform('a{',{loader:'css'})
+  assert.equal(recovered.code,'a {\n}\n')
+  assert.equal(recovered.warnings[0].text,'Expected "}" to go with "{"')
+  for (const invalid of ['}', 'b{content:"x}', 'a{width:calc(1px}', '/*']) {
     await assert.rejects(transform(invalid,{loader:'css'}), SyntaxError)
   }
 })

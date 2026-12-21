@@ -10,6 +10,7 @@ pub struct Token {
     pub finish: bool,
     pub unary: bool,
     pub tight: bool,
+    pub pure: bool,
     pub arrow_close: bool,
     pub single_param: bool,
     pub pad: bool,
@@ -18,6 +19,7 @@ pub struct Token {
     pub function_end: usize,
     pub fold_end: usize,
     pub replacement: usize,
+    pub properties: usize,
 }
 
 fn token(start: usize, end: usize, newline: bool) -> Token {
@@ -28,6 +30,7 @@ fn token(start: usize, end: usize, newline: bool) -> Token {
             finish: false,
             unary: false,
             tight: false,
+            pure: false,
             arrow_close: false,
             single_param: false,
             pad: false,
@@ -35,6 +38,7 @@ fn token(start: usize, end: usize, newline: bool) -> Token {
             group_end: 0,
             function_end: 0,
             fold_end: 0,
+            properties: 0,
             replacement: 0 }
 }
 
@@ -100,7 +104,7 @@ fn operator(input: &[u8], i: usize) -> usize {
 fn before_value(prev: &str) -> bool {
     if prev.is_empty() { return true; }
     match prev {
-        "return" | "throw" | "case" | "yield" | "await" | "default" | "typeof" | "void"
+        "return" | "throw" | "case" | "else" | "do" | "yield" | "await" | "default" | "typeof" | "void"
         | "delete" | "new" | "in" | "of" | "instanceof" => true,
         ")" | "]" | "}" | "++" | "--" | "." | "?." => false,
         _ => {
@@ -133,29 +137,49 @@ fn regex(bytes: &[u8], mut i: usize) -> Result<usize, &'static str> {
 
 pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
     let mut tokens = Vec::new();
-    let end = walk(source, 0, false, 0, &mut tokens, &mut String::new())?;
+    let end = walk(source, 0, 0, 0, &mut tokens, &mut String::new())?;
     tokens.push(token(end,end,false));
     Ok(tokens)
 }
 
-// TSX uses the trailing comma in <T,>(...) to disambiguate a generic
-// arrow from a JSX tag. A comma cannot occur here in a tag name.
-fn generic_arrow(bytes: &[u8], mut i: usize) -> bool {
-    while word(at(bytes, i)) { i += 1; }
-    while at(bytes, i).is_ascii_whitespace() { i += 1; }
-    at(bytes, i) == b','
+// TSX has no prefix angle assertions. A comma, default or constraint
+// distinguishes a type parameter list from a tag with a boolean attribute.
+fn generic_arrow(src: &str, mut i: usize) -> bool {
+    let b = src.as_bytes();
+    loop {
+        while at(b,i).is_ascii_whitespace() { i += 1; }
+        let start = i;
+        while word(at(b,i)) { i += 1; }
+        if start == i { return false; }
+        let part = &src[start..i];
+        while at(b,i).is_ascii_whitespace() { i += 1; }
+        if part != "const" || !word(at(b,i)) { break; }
+    }
+    if matches!(at(b,i), b',' | b'=') { return true; }
+    if !src[i..].starts_with("extends") || word(at(b,i+7)) { return false; }
+    i += 7;
+    while at(b,i).is_ascii_whitespace() { i += 1; }
+    !matches!(at(b,i), b'/' | b'>' | b'=' | 0)
 }
 
 // In JSX mode only, copy ordinary JS unchanged and lower elements at expression
 // boundaries. Stop at the matching brace when walking an embedded expression.
-pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
+pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             tokens: &mut Vec<Token>, output: &mut String) -> Result<usize, &'static str> {
     if depth > 64 { return Err("JSX nesting limit exceeded"); }
+    let jsx = mode & 8 != 0;
+    let tsx = mode & 9 == 9;
+    let mut type_line = false;
+    let mut pure = false;
     let bytes = source.as_bytes();
     let mut i = offset;
     let mut copied = i;
     let mut newline = false;
     let mut prev = "";
+    let mut earlier = "";
+    // A control head is followed by a Statement. Its closing parenthesis
+    // changes the lexical goal to InputElementRegExp, unlike a call.
+    let mut heads: Vec<bool> = Vec::new();
     let mut braces = 0usize;
     let mut templates: Vec<usize> = Vec::new();
     while i < bytes.len() {
@@ -185,6 +209,7 @@ pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
             }
             if i == bytes.len() { return Err("Unterminated block comment"); }
             i += 2;
+            if &source[start..i] == "/* @__PURE__ */" { pure = true; }
             continue;
         }
         let continuation = c == b'}' && templates.last() == Some(&braces);
@@ -192,9 +217,11 @@ pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
             output.push_str(&source[copied..i]);
             return Ok(i);
         }
-        if jsx && c == b'<' && before_value(prev) && !generic_arrow(bytes, i + 1) {
+        if jsx && c == b'<' && (before_value(prev) || (tsx && newline && type_line)) &&
+            !(tsx && generic_arrow(source,i+1)) {
             output.push_str(&source[copied..i]);
-            i = crate::jsx::element(source, i, output, depth + 1)?;
+            i = crate::jsx::element(source, i, output, depth + 1, mode)?;
+            type_line = false;
             prev = ")";
             copied = i;
             continue;
@@ -236,9 +263,25 @@ pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
         if c == b'{' { braces += 1; }
         if c == b'}' && !continuation && braces > 0 { braces -= 1; }
         let text = &source[start..i];
-        prev = if (c == 96 || continuation) && text.ends_with("{") { "" } else { text };
+        if text == "(" {
+            heads.push((matches!(prev,"if" | "while" | "for" | "switch" | "catch" | "with") &&
+                !matches!(earlier,"." | "?.")) || (prev == "await" && earlier == "for"));
+        }
+        let statement = text == ")" && heads.pop().unwrap_or(false);
+        if tsx {
+            // A type-only declaration can end before a JSX statement.
+            // A colon in a method signature or conditional cannot.
+            if text == "=" { type_line = earlier == "type"; }
+            if text == ":" { type_line = matches!(earlier,"let" | "const" | "var"); }
+            if matches!(text,";" | "{" | "}") { type_line = false; }
+        }
+        earlier = prev;
+        prev = if statement || ((c == 96 || continuation) && text.ends_with("{")) { "" } else { text };
         if !jsx {
-            tokens.push(token(start, i, newline));
+            let mut t = token(start,i,newline);
+            t.pure = pure && text == "React";
+            tokens.push(t);
+            pure = false;
         }
         newline = false;
     }

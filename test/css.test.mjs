@@ -40,7 +40,7 @@ test('CSS escapes terminate before hex digits and whitespace, including non-BMP 
 })
 
 test('invalid delimiters, quotes and excessive nesting fail without poisoning later calls',async()=>{
-  for(const input of ['a{color:url("bad)}','a{color:var(--x]}','a{--x:{broken;}', 'a{'.repeat(130)+'}'.repeat(130)]) {
+  for(const input of ['a{color:url("bad)}','a{color:var(--x]}','a{--x:{broken;]', 'a{'.repeat(130)+'}'.repeat(130)]) {
     await assert.rejects(css(input), SyntaxError)
   }
   assert.equal(await css('a{b:c}'),'a {\n  b: c;\n}\n')
@@ -69,4 +69,46 @@ test('CSS string escaping, keyframe percentages and attribute selector boundarie
   assert.equal(await css('[data-x *= "sample" i] > a {display:block}',{minify:true}),'[data-x*=sample i]>a{display:block}')
   assert.equal(await css('a{content:"</style>"}',{minify:true}),'a{content:"<\\/style>"}')
   assert.equal(await css('@media (width<=48em){a+b{color:red}}'),'@media (width <= 48em) {\n  a + b {\n    color: red;\n  }\n}\n')
+})
+
+test('CSS Syntax 3 returns incomplete blocks and functions at EOF with a source note',async()=>{
+  const result=await compiler.transform('a {\n  color: var(--x, red',{loader:'css',sourcefile:'a.css'})
+  assert.equal(result.code,'a {\n  color: var(--x, red);\n}\n')
+  assert.equal(result.warnings.length,1)
+  const [warning]=result.warnings
+  assert.equal(warning.text,'Expected ")" to go with "("')
+  assert.equal(warning.location.line,2)
+  assert.equal(warning.location.length,0)
+  assert.equal(warning.location.column,21)
+  assert.equal(warning.notes[0].text,'The unbalanced "(" is here:')
+  assert.equal(warning.notes[0].location.column,12)
+  assert.equal(warning.notes[0].location.file,'a.css')
+  assert.equal(await css('a{color:red',{minify:true}),'a{color:red}')
+  const custom=await compiler.transform('a{--x:{broken;}',{loader:'css'})
+  assert.equal(custom.code,'a {\n  --x:{broken;};\n}\n')
+  assert.equal(custom.warnings[0].text,'Expected "}" to go with "{"')
+  assert.equal(await css('a{background:url(icon.svg'),'a {\n  background: url(icon.svg);\n}\n')
+})
+
+test('Selectors 4 treats descendant spaces, attribute namespaces, operators and flags separately',async()=>{
+  assert.equal(await css('section :hover > [ns|attr ~= "value" i]{}',{minify:true}),'section :hover>[ns|attr~=value i]{}')
+  for (const [input,message] of [
+    ['[] {}','Expected identifier but found "]"'],
+    ['[x i] {}','Expected "]" to go with "["'],
+    ['[x ~ = "v"] {}','Expected "=" but found whitespace'],
+    ['a: b {}','Expected identifier but found whitespace'],
+    ['#-0 {}','Unexpected "#-0"'],
+  ]) {
+    const {warnings}=await compiler.transform(input,{loader:'css'})
+    assert.equal(warnings[0]?.text,message,input)
+  }
+  assert.equal(await css('[x ~ = "v"] {}',{minify:true}),'[x ~ = "v"]{}')
+})
+
+test('CSS serialization keeps distinct tokens across comments and allows empty var fallbacks',async()=>{
+  const input='x{--list:10/**/% ./**/5 +/**/2 #/**/id @/**/name fn/**/(x) //**/*; color:var(--none,)}'
+  assert.equal(await css(input,{minify:true}),'x{--list:10/**/% ./**/5 +/**/2 #/**/id @/**/name fn/**/(x) //**/*;color:var(--none,)}')
+  const math='x{width:calc(1px + 2px);height:calc(100% - 1rem)}'
+  assert.equal(await css(math,{minify:true}),math)
+  assert.equal((await compiler.transform(math,{loader:'css'})).warnings.length,0)
 })

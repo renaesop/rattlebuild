@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. A small JavaScript host loads the module and links virtual files.
 
-**105,956 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**118,889 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -51,19 +51,21 @@ console.log(outputFiles[0].text) // ES module exporting answer = 42
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.0 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.1 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 232,512 | 13,978,850 |
-| Wasm, gzip | 99,132 | 3,726,180 |
-| Wasm + JS | 254,076 | 14,032,885 |
-| Wasm + JS, gzip | 105,956 | 3,741,507 |
+| Wasm | 269,836 | 13,978,850 |
+| Wasm, gzip | 112,065 | 3,726,180 |
+| Wasm + JS | 291,400 | 14,032,885 |
+| Wasm + JS, gzip | 118,889 | 3,741,507 |
 
 Run `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
 ## Scope
 
-- `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. JSX uses the classic React factory. No type checking. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
-- The CSS loader handles nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Use `charset: "ascii"` to escape non-ASCII CSS text. Some syntax warnings include source locations and notes. CSS error recovery remains incomplete.
+The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar rules to source files and regression tests. The compiler also implements parts of TypeScript and JSX.
+
+- `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. JSX uses the classic React factory. No type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Derived parameter properties currently require a direct `super()` statement. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
+- The CSS loader handles nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Use `charset: "ascii"` to escape non-ASCII CSS text. At EOF, unfinished CSS blocks and functions retain their values and produce a warning with source locations. Some mismatched delimiters and malformed strings still raise syntax errors.
 - Formatted output is the default. `minify: true` removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
 - `build` accepts `stdin` or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. Each entry has its own bundle. Choose `esm`, `cjs` or `iife` via `format`. Exports are snapshots.
 - `treeShaking` defaults to true for bundles and false for transforms. The Rattle pass follows references to selected exports. It conservatively keeps calls, property reads and classes. Direct eval and large inputs can disable pruning.
@@ -81,7 +83,7 @@ The CLI reads stdin or one entry file. Relative imports are restricted to the wo
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev0-linux-test-run) records 3,417 passing and 3,374 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev1-linux-test-run) records 3,993 passing and 4,132 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

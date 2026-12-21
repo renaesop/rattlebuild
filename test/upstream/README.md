@@ -21,7 +21,8 @@ The strict command returns a nonzero status while any check fails or coverage is
 
 - The JS API and plugin test tables are loaded in memory. The final call to the upstream installer is replaced with a return of the tables. Original test functions receive the local Rattlebuild module. Assertions and expected values stay intact.
 - The CLI adapter uses the original end-to-end test functions with the local executable. Two Wasm CLI tests additionally need an independent native esbuild 0.28.2 executable at `ESBUILD_NATIVE_REFERENCE` to generate comparison output. CI verifies the Linux binary digest. Without it those two checks remain pending. There is no official Wasm dependency.
-- A Go standard library AST reader inventories all 34 Go test files and 1,400 top-level test functions. It extracts 3,938 direct comparisons. The runner compares the emitted text byte for byte. For 700 CSS parser checks it also compares the complete expected diagnostic text, including notes and empty logs. The 289 CSS printer checks include 34 ASCII cases and 28 string quoting cases. These comparisons cover individual assertions. Parent Go tests can contain many more assertions, generated inputs and internal compiler checks.
+- A Go standard library AST reader inventories all 34 Go test files and 1,400 top-level test functions. It extracts 5,272 direct comparisons. For 3,938 output comparisons the runner compares emitted text byte for byte. For 700 CSS parser checks it also compares the complete expected diagnostic text, including notes and empty logs. The 289 CSS printer checks include 34 ASCII cases and 28 string quoting cases. These comparisons cover individual assertions. Parent Go tests can contain many more assertions, generated inputs and internal compiler checks.
+- The other 1,334 checks compare the diagnostic stream expected by `expectParseError`, `expectParseErrorJSX`, `expectParseErrorTS` and `expectParseErrorTSX`. The upstream helper checks log text, including 238 cases with an empty expected log. The adapter formats a compiler syntax error with the default input label and error severity. A different error message or an unrelated runtime exception fails the check. These assertions do not validate printed output.
 - All parent Go functions, unsupported helper sites and remaining Make targets are recorded separately. They overlap. Never add these counts together as a total, count pending items as passes, or use the number of executed cases as the size of the complete upstream suite. Platform-specific guards and generated tests can change the executed set.
 
 ## Checking for regressions
@@ -31,6 +32,24 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 ## Remaining work
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
+
+## v0.3.0-dev.1 Linux test run
+
+The Linux x64 run used Node.js 22.22.0. All 6,791 checks from the previous run executed again. Of those, 252 changed from failing to passing, and none regressed. The runner also executed 1,334 newly mapped diagnostic checks. Of those, 324 passed and 1,010 failed. The expanded set is the new Linux baseline.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go CSS printer comparisons | 289 | 0 |
+| Go CSS parser comparisons | 641 | 59 |
+| Go JS, TS and TSX output comparisons | 1,983 | 966 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 324 | 1,010 |
+| JS API test tables | 398 | 875 |
+| Plugin test tables | 0 | 97 |
+| Wasm CLI tests | 6 | 7 |
+| End-to-end CLI tests | 352 | 1,118 |
+| **Executed** | **3,993** | **4,132** |
+
+The strict command exited with status 1. The inventory lists 1,400 parent Go functions, 4,706 unmapped helper calls and 33 Make targets. These lists overlap. See [parser references and tests](../../docs/parser-specs.md) for the current scope of the grammar checks.
 
 ## v0.3.0-dev.0 Linux test run
 
