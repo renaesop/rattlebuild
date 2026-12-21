@@ -9,6 +9,33 @@ pub struct Token {
     pub block: bool,
     pub finish: bool,
     pub unary: bool,
+    pub tight: bool,
+    pub arrow_close: bool,
+    pub single_param: bool,
+    pub pad: bool,
+    pub template_end: usize,
+    pub group_end: usize,
+    pub function_end: usize,
+    pub fold_end: usize,
+    pub replacement: usize,
+}
+
+fn token(start: usize, end: usize, newline: bool) -> Token {
+    Token { start, end, newline, hidden: false,
+            semi: false,
+            init: false,
+            block: false,
+            finish: false,
+            unary: false,
+            tight: false,
+            arrow_close: false,
+            single_param: false,
+            pad: false,
+            template_end: 0,
+            group_end: 0,
+            function_end: 0,
+            fold_end: 0,
+            replacement: 0 }
 }
 
 pub fn word(c: u8) -> bool {
@@ -21,6 +48,10 @@ fn line(c: u8) -> bool {
 
 pub fn at(bytes: &[u8], i: usize) -> u8 {
     if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+fn separator(bytes: &[u8], i: usize) -> bool {
+    at(bytes, i) == 0xe2 && at(bytes, i + 1) == 0x80 && matches!(at(bytes, i + 2), 0xa8 | 0xa9)
 }
 
 fn number(bytes: &[u8], start: usize) -> usize {
@@ -83,7 +114,7 @@ fn before_value(prev: &str) -> bool {
 fn regex(bytes: &[u8], mut i: usize) -> Result<usize, &'static str> {
     let mut class = false;
     i += 1;
-    while i < bytes.len() && !line(bytes[i]) {
+    while i < bytes.len() && !line(bytes[i]) && !separator(bytes, i) {
         match bytes[i] {
             92 => i += 1,
             b'[' => class = true,
@@ -101,12 +132,9 @@ fn regex(bytes: &[u8], mut i: usize) -> Result<usize, &'static str> {
 }
 
 pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
-    if source.contains("\u{2028}") || source.contains("\u{2029}") {
-        return Err("Unicode line separators are not supported");
-    }
     let mut tokens = Vec::new();
     let end = walk(source, 0, false, 0, &mut tokens, &mut String::new())?;
-    tokens.push(Token {start: end, end, newline: false, hidden: false, semi: false, init: false, block: false, finish: false, unary: false});
+    tokens.push(token(end,end,false));
     Ok(tokens)
 }
 
@@ -134,6 +162,11 @@ pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
         let start = i;
         let c = bytes[i];
         let next = at(bytes, i + 1);
+        if separator(bytes, i) {
+            newline = true;
+            i += 3;
+            continue;
+        }
         if c.is_ascii_whitespace() || c == 11 {
             newline = newline || line(c);
             i += 1;
@@ -141,13 +174,13 @@ pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
         }
         if c == b'/' && next == b'/' {
             i += 2;
-            while i < bytes.len() && !line(bytes[i]) { i += 1; }
+            while i < bytes.len() && !line(bytes[i]) && !separator(bytes, i) { i += 1; }
             continue;
         }
         if c == b'/' && next == b'*' {
             i += 2;
             while i < bytes.len() && !(bytes[i] == b'*' && at(bytes, i + 1) == b'/') {
-                newline = newline || line(bytes[i]);
+                newline = newline || line(bytes[i]) || separator(bytes, i);
                 i += 1;
             }
             if i == bytes.len() { return Err("Unterminated block comment"); }
@@ -205,7 +238,7 @@ pub fn walk(source: &str, offset: usize, jsx: bool, depth: usize,
         let text = &source[start..i];
         prev = if (c == 96 || continuation) && text.ends_with("{") { "" } else { text };
         if !jsx {
-            tokens.push(Token { start, end: i, newline, hidden: false, semi: false, init: false, block: false, finish: false, unary: false });
+            tokens.push(token(start, i, newline));
         }
         newline = false;
     }

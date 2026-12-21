@@ -10,26 +10,29 @@ fn space(left: &str, right: &str) -> bool {
         (x == b'/' && (y == b'/' || y == b'*')) ||
         (x == b'<' && y == b'!') || (x == b'-' && y == b'>') ||
         (x == b'?' && y == b'.') ||
-        (left.as_bytes()[0].is_ascii_digit() && y == b'.') ||
+        (left.as_bytes()[0].is_ascii_digit() && y == b'.' && left.as_bytes().iter().all(|c| c.is_ascii_digit())) ||
         (x == b'.' && word(y) && left.as_bytes()[0].is_ascii_digit())
 }
 
 fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
     if space(left, right) { return true; }
+    if left == ";" && matches!(right, ";" | ")") { return true; }
+    if left == "," && right == "," { return true; }
+    if right == "[" && matches!(left, "var" | "let" | "const") { return true; }
     if matches!(left, "(" | "[" | "." | "?." | "...") ||
         matches!(right, ")" | "]" | "." | "?." | "," | ";" | ":") { return false; }
     if unary && !word(left.as_bytes()[0]) { return false; }
     if left == "{" && right == "}" { return false; }
     if left.ends_with("\x24{") || (right.starts_with("}") && right.len() > 1) { return false; }
     if matches!(right, "++" | "--") && (word(left.as_bytes()[0]) || matches!(left, ")" | "]")) { return false; }
-    if matches!(right, "(" | "[") && (word(left.as_bytes()[0]) || matches!(left, ")" | "]")) {
+    if matches!(right, "(" | "[") && (word(left.as_bytes()[0]) || left.ends_with("\x60") || matches!(left, ")" | "]")) {
         return matches!(left, "if" | "for" | "while" | "switch" | "catch" | "return" | "throw" |
             "typeof" | "void" | "in" | "of" | "default" | "await" | "new" | "delete");
     }
     true
 }
 
-pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str) -> String {
+pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String]) -> String {
     let compact = flags & 2 != 0;
     let preserve = flags & 128 != 0 && !compact;
     let pretty = !compact && !preserve;
@@ -37,12 +40,19 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str) -> Strin
     let mut map = crate::map::Map::new();
     let mut out = String::new();
     let mut previous = "";
+    let mut last_number = String::new();
     let mut unary = false;
     let mut newline = false;
     let mut indent = 0usize;
     let mut end = 0;
     for t in tokens {
-        let text = &src[t.start..t.end];
+        let raw = if t.replacement > 0 { pool[t.replacement-1].as_str() } else { &src[t.start..t.end] };
+        let mut number = None;
+        if !t.hidden && !preserve && !raw.is_empty() && (raw.as_bytes()[0].is_ascii_digit() ||
+            (raw.starts_with('.') && raw.len() > 1 && raw.as_bytes()[1].is_ascii_digit())) {
+            number = crate::number::spelling(raw, compact);
+        }
+        let text = number.as_deref().unwrap_or(raw);
         if t.init {
             if pretty && !out.is_empty() { out.push('\n'); }
             out.push_str("const ");
@@ -60,19 +70,25 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str) -> Strin
             } else if pretty && newline {
                 out.push('\n');
                 for _ in 0..indent { out.push_str("  "); }
-            } else if !previous.is_empty() && (if compact { space(previous, text) } else { pretty_space(previous, text, unary) }) {
+            } else if !previous.is_empty() && !t.tight && (if compact { space(previous, text) } else { t.pad || pretty_space(previous, text, unary) }) {
                 out.push(' ');
             }
             let first = text.as_bytes()[0];
             if mapped && (word(first) || matches!(first, 34 | 39 | 96 | 35)) {
                 map.mark(src, t.start, &out);
             }
+            if pretty && t.single_param { out.push('('); }
             if !preserve && first == 39 && !text.contains('"') && !text.contains('\\') {
                 out.push('"');
                 out.push_str(&text[1..text.len() - 1]);
                 out.push('"');
             } else { out.push_str(text); }
-            previous = text;
+            if pretty && t.single_param { out.push(')'); }
+            if number.is_some() {
+                last_number.clear();
+                last_number.push_str(text);
+                previous = last_number.as_str();
+            } else { previous = raw; }
             unary = t.unary;
             newline = t.block && text == "{";
             if newline { indent += 1; }

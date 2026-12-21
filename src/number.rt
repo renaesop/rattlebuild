@@ -1,0 +1,118 @@
+// Choose a short spelling by moving the decimal point without performing
+// floating-point arithmetic on the significand. Keep legacy leading zeros
+// intact since an integer literal may be octal in a non-strict script.
+fn decimal(text: &str, compact: bool) -> Option<String> {
+    let mut exponent = 0i32;
+    let mut digits = String::new();
+    let mut dot = false;
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c.is_ascii_digit() {
+            digits.push(c as char);
+            if dot { exponent -= 1; }
+        } else if c == b'.' && !dot { dot = true; }
+        else if c == b'e' || c == b'E' {
+            let n = text[i..].parse::<i32>().ok()?;
+            if !(-10000..=10000).contains(&n) { return None; }
+            exponent += n;
+            break;
+        } else { return None; }
+    }
+    if digits.is_empty() { return None; }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() { return Some(String::from("0")); }
+    let significant = trimmed.trim_end_matches('0');
+    exponent += (trimmed.len() - significant.len()) as i32;
+    if exponent == 0 { return Some(String::from(significant)); }
+    let point = significant.len() as i32 + exponent;
+    let mut scientific = String::from(significant);
+    scientific.push('e');
+    scientific.push_str(&exponent.to_string());
+    let mut plain = String::new();
+    if exponent > 0 {
+        if exponent > 6 { return Some(scientific); }
+        plain.push_str(significant);
+        for _ in 0..exponent { plain.push('0'); }
+    } else if point <= 0 {
+        if point < -6 { return Some(scientific); }
+        if !compact { plain.push('0'); }
+        plain.push('.');
+        for _ in point..0 { plain.push('0'); }
+        plain.push_str(significant);
+    } else {
+        plain.push_str(&significant[..point as usize]);
+        plain.push('.');
+        plain.push_str(&significant[point as usize..]);
+    }
+    Some(if plain.len() <= scientific.len() { plain } else { scientific })
+}
+
+// Power-of-two radix inputs may exceed a machine integer. Keep the
+// significant bits and round only once, including ties to even.
+fn radix_number(digits: &str, width: u32) -> Option<f64> {
+    if digits.is_empty() { return None; }
+    let mut mantissa = 0u64;
+    let mut extra = 0;
+    let mut half = false;
+    let mut sticky = false;
+    for c in digits.chars() {
+        let value = c.to_digit(1 << width)?;
+        for shift in (0..width).rev() {
+            let bit = (value >> shift) & 1;
+            if mantissa < (1u64 << 52) { mantissa = (mantissa << 1) | bit as u64; }
+            else {
+                if extra == 0 { half = bit == 1; }
+                else { sticky = sticky || bit == 1; }
+                extra += 1;
+            }
+        }
+    }
+    if half && (sticky || mantissa & 1 != 0) { mantissa += 1; }
+    let mut n = mantissa as f64;
+    for _ in 0..extra { n *= 2.0; }
+    Some(n)
+}
+
+pub fn value(raw: &str) -> Option<f64> {
+    if raw.len() > 128 || raw.is_empty() { return None; }
+    let text = raw.replace("_", "");
+    let b = text.as_bytes();
+    if b.len() >= 2 && b[0] == b'0' {
+        match b[1] {
+            b'x' | b'X' => return radix_number(&text[2..], 4),
+            b'b' | b'B' => return radix_number(&text[2..], 1),
+            b'o' | b'O' => return radix_number(&text[2..], 3),
+            b'0'..=b'9' => return None,
+            _ => {}
+        }
+    }
+    text.parse::<f64>().ok()
+}
+
+fn hexadecimal(mut n: u64) -> String {
+    let value = n;
+    let mut out = String::from("0x");
+    let mut width = 0;
+    while n >> 4 > 0 { width += 4; n >>= 4; }
+    loop {
+        out.push(b"0123456789abcdef"[((value >> width) & 15) as usize] as char);
+        if width == 0 { break; }
+        width -= 4;
+    }
+    out
+}
+
+pub fn spelling(raw: &str, compact: bool) -> Option<String> {
+    if raw.ends_with('n') { return None; }
+    let n = value(raw)?;
+    if !n.is_finite() { return None; }
+    let plain = decimal(&n.to_string(), compact)?;
+    if compact && n >= 1e12 && n < 18446744073709551616.0 && (n as u64) as f64 == n {
+        let hex = hexadecimal(n as u64);
+        if hex.len() < plain.len() { return Some(hex); }
+    }
+    Some(plain)
+}

@@ -6,9 +6,13 @@ mod lexer;
 mod jsx;
 mod parser;
 mod print;
+mod number;
+mod fold;
 mod shake;
 mod data;
 mod css;
+mod css_text;
+mod css_warn;
 mod map;
 
 // A one-byte header selects TS, compaction, bundling, JSX, pruning,
@@ -20,7 +24,12 @@ fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
         return match flags & 24 {
             0 => data::emit(source, true, bundle),
             8 => data::emit(source, false, bundle),
-            16 => css::emit(source, flags & 2 != 0),
+            16 => css::emit(source, flags),
+            24 => {
+                let mut out = String::new();
+                css_text::quote(source, false, flags & 1 != 0, &mut out);
+                Ok(out)
+            },
             _ => Err("Unknown data loader"),
         };
     }
@@ -49,8 +58,8 @@ fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
             }
         }
     }
-    let mut plan = parser::parse(source, &mut tokens, flags & 1 != 0, bundle, &default_name, shake, keep, imports)?;
-    let code = print::emit(source, &tokens, flags, &default_name);
+    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, bundle, &default_name, shake, keep, imports, flags & 128 == 0)?;
+    let code = print::emit(source, &tokens, flags, &default_name, &pool);
     if !bundle { return Ok(code); }
     // A blank line ends the record stream, including an empty one.
     if plan.is_empty() { plan.push('\n'); }

@@ -1,0 +1,222 @@
+use crate::css::Token;
+use crate::data::quote;
+
+// Each diagnostic is a JSON record on the diagnostic stream. Offsets are
+// bytes in the original input. Notes can refer to a preceding declaration.
+pub struct Log {
+    pub records: String,
+    count: usize,
+}
+
+impl Log {
+    pub fn new() -> Self { Self { records: String::new(), count: 0 } }
+
+    fn position(&mut self, token: Token) {
+        self.records.push_str(&token.offset.to_string());
+        self.records.push(',');
+        self.records.push_str(&token.raw.len().to_string());
+        self.records.push(',');
+    }
+
+    pub fn note(&mut self, token: Token, message: &str, prev: Option<Token>, note: &str) {
+        if self.count >= 128 { return; }
+        self.count += 1;
+        self.records.push('[');
+        self.position(token);
+        quote(message, &mut self.records);
+        if !note.is_empty() {
+            self.records.push(',');
+            if let Some(t) = prev { self.position(t); }
+            else { self.records.push_str("-1,0,"); }
+            quote(note, &mut self.records);
+        }
+        self.records.push_str("]\n");
+    }
+
+    pub fn warn(&mut self, token: Token, message: &str) {
+        self.note(token, message, None, "");
+    }
+
+    pub fn found(&mut self, token: Token, prefix: &str) {
+        let mut message = String::from(prefix);
+        if token.raw.is_empty() { message.push_str("end of file"); }
+        else { quote(token.raw, &mut message); }
+        self.warn(token, &message);
+    }
+
+    pub fn charset(&mut self, t: &[Token], begin: usize, end: usize, prior: Option<Token>) {
+        let arg = t[begin + 1];
+        if prior.is_some() {
+            self.note(t[begin], "\"@charset\" must be the first rule in the file", prior,
+                      "This rule cannot come before a \"@charset\" rule");
+        } else if !arg.space {
+            self.found(arg, "Expected whitespace but found ");
+        } else if !crate::css::string(arg.raw) {
+            if arg.raw.starts_with("url(\"") || arg.raw.starts_with("url('") {
+                self.warn(arg, "Expected string token but found \"url(\"");
+            } else { self.found(arg, "Expected string token but found "); }
+        } else if !arg.raw[1..arg.raw.len()-1].eq_ignore_ascii_case("utf-8") {
+            let mut msg = String::from("\"UTF-8\" will be used instead of unsupported charset ");
+            quote(&arg.raw[1..arg.raw.len()-1], &mut msg);
+            self.warn(arg, &msg);
+        } else if t[end].space {
+            self.warn(t[end], "Expected \";\" but found whitespace");
+        } else if t[end].raw != ";" { self.found(t[end], "Expected \";\" but found "); }
+    }
+
+    // A media condition permits one connective per level. A media type
+    // can only be followed by "and". Functions are opaque feature queries.
+    pub fn media(&mut self, t: &[Token], begin: usize, end: usize) {
+        let mut i = begin;
+        while i < end {
+            let modifier = t[i].raw;
+            let modified = matches!(modifier, "not" | "only");
+            if modified { i += 1; }
+            if i == end || t[i].raw == "&" {
+                self.found(t[i], "Expected identifier but found ");
+                return;
+            }
+            let mut connective = "";
+            let mut negated = false;
+            if t[i].raw == "(" { negated = modifier == "not"; }
+            else if t[i].raw != "(" && i+1 < end && t[i+1].raw == "(" && !t[i+1].space { i += 1; }
+            else {
+                if matches!(t[i].raw, "not" | "only" | "and" | "or" | "layer") {
+                    self.found(t[i], "Unexpected ");
+                    return;
+                }
+                connective = "and";
+            }
+            loop {
+                if t[i].raw == "(" && i+2 < t[i].pair && t[i+1].raw == "not" && t[i+2].raw == "(" {
+                    let after = t[i+2].pair+1;
+                    if after < t[i].pair { self.found(t[after], "Expected \")\" but found "); return; }
+                }
+                i = t[i].pair + 1;
+                if i >= end || t[i].raw == "," { break; }
+                let word = t[i].raw;
+                if i+1 < end && t[i+1].raw == "(" && !t[i+1].space {
+                    let mut msg = String::from("Expected \"{\" but found \"");
+                    msg.push_str(word);
+                    msg.push_str("(\"");
+                    self.warn(t[i], &msg);
+                    return;
+                }
+                if negated || !matches!(word, "and" | "or") || (!connective.is_empty() && word != connective) {
+                    self.found(t[i], "Expected \"{\" but found ");
+                    return;
+                }
+                connective = word;
+                i += 1;
+                if i < end && t[i].raw == "not" { i += 1; negated = true; }
+                if i >= end { self.found(t[end], "Expected \"(\" but found "); return; }
+                if t[i].raw != "(" && i+1 < end && t[i+1].raw == "(" && !t[i+1].space { i += 1; }
+            }
+            i += 1;
+        }
+        if t[end].raw == ";" { self.found(t[end], "Expected \"{\" but found "); }
+    }
+
+    pub fn layer(&mut self, t: &[Token], begin: usize, end: usize) {
+        let block = t[end].raw == "{";
+        let mut name = false;
+        let mut multiple = false;
+        for i in begin+1..end {
+            if matches!(t[i].raw, "." | ",") {
+                if !name { self.found(t[i], "Unexpected "); return; }
+                if t[i].raw == "," { multiple = true; }
+                name = false;
+            } else {
+                if name { self.found(t[i], "Unexpected "); return; }
+                name = true;
+            }
+        }
+        if (block && multiple) || (!block && t[end].raw != ";") { self.warn(t[end], "Expected \";\""); }
+        else if !block && !name { self.found(t[end], "Unexpected "); }
+    }
+
+    // Check the keyframe selectors first. On a malformed step, the printer
+    // can retain the original block as a generic at-rule.
+    pub fn keyframes(&mut self, t: &[Token], begin: usize, open: usize) -> bool {
+        if open == begin + 1 {
+            self.found(t[open], "Expected identifier but found ");
+            return false;
+        }
+        let name = t[begin+1].raw;
+        if matches!(name.to_ascii_lowercase().as_str(), "inherit" | "initial" | "none" | "unset" | "revert" | "revert-layer") {
+            let mut msg = String::from("Cannot use \"");
+            msg.push_str(name);
+            msg.push_str("\" as a name for \"@keyframes\" without quotes");
+            let mut note = String::from("You can put \"");
+            note.push_str(name);
+            note.push_str("\" in quotes to prevent it from becoming a CSS keyword.");
+            self.note(t[begin+1], &msg, None, &note);
+            return false;
+        }
+        let mut i = open + 1;
+        let end = t[open].pair;
+        while i < end {
+            loop {
+                let mut step = t[i];
+                if !step.raw.is_empty() && step.raw.as_bytes()[0].is_ascii_digit() {
+                    let mut j = i+1;
+                    if j+1 < end && t[j].raw == "." && t[j+1].raw.as_bytes()[0].is_ascii_digit() { j += 2; }
+                    if t[j].raw != "%" || t[j].space {
+                        self.found(step, "Expected percentage but found ");
+                        return false;
+                    }
+                    i = j+1;
+                } else {
+                    let decoded = crate::css_text::decode(step.raw);
+                    if !decoded.eq_ignore_ascii_case("from") && !decoded.eq_ignore_ascii_case("to") {
+                        self.found(step, "Expected percentage but found ");
+                        if !crate::css::plain_ident(step.raw) { return false; }
+                    }
+                    i += 1;
+                }
+                if t[i].raw == "{" { i = t[i].pair + 1; break; }
+                if i >= end { self.found(t[end], "Expected \"{\" but found "); return false; }
+                if t[i].raw != "," {
+                    step = t[i];
+                    if i+1 < end && t[i+1].raw == "%" {
+                        let mut value = String::from(step.raw);
+                        value.push('%');
+                        let mut msg = String::from("Expected \",\" but found ");
+                        quote(&value, &mut msg);
+                        self.warn(step, &msg);
+                    } else { self.found(step, "Expected \",\" but found "); }
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        true
+    }
+
+    pub fn calc(&mut self, t: &[Token], open: usize) {
+        let close = t[open].pair;
+        let mut i = open+1;
+        while i < close {
+            let mut op = t[i];
+            let short = matches!(op.raw, "+" | "-");
+            let negative = op.raw.starts_with('-') && op.raw.len() > 1 && op.raw.as_bytes()[1].is_ascii_digit();
+            let suffix = op.raw.ends_with('-') && op.raw.as_bytes()[0].is_ascii_digit();
+            let prefix = matches!(t[i-1].raw, "(" | "+" | "-" | "*" | "/" | ",");
+            if suffix || short || negative {
+                if suffix {
+                    op.offset += op.raw.len()-1;
+                    op.raw = "-";
+                }
+                if negative { op.raw = "-"; }
+                if prefix && short && t[i+1].raw == "(" {
+                    self.warn(op, if op.raw == "+" { "\"+\" can only be used as an infix operator, not a prefix operator" }
+                                  else { "\"-\" can only be used as an infix operator, not a prefix operator" });
+                } else if suffix || (!prefix && (negative || !op.space || !t[i+1].space)) {
+                    self.warn(op, if op.raw == "+" { "The \"+\" operator only works if there is whitespace on both sides" }
+                                  else { "The \"-\" operator only works if there is whitespace on both sides" });
+                }
+            }
+            i = t[i].pair + 1;
+        }
+    }
+}

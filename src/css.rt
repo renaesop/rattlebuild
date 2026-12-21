@@ -1,78 +1,470 @@
+use crate::css_text::{decode, escape, ident, name_byte, quote, whitespace};
 use crate::lexer::at;
+use crate::css_warn::Log;
 
-// Keep selector descendant combinators and whitespace around calc operators.
-// Strings, escapes and custom property values retain their original spelling.
-pub fn emit(src: &str, compact: bool) -> Result<String, &'static str> {
+type ResultOf<T> = Result<T, &'static str>;
+
+#[derive(Clone, Copy)]
+pub struct Token<'a> {
+    pub raw: &'a str,
+    pub offset: usize,
+    pub space: bool,
+    comment: bool,
+    pub pair: usize,
+}
+
+fn string_end(b: &[u8], start: usize) -> ResultOf<usize> {
+    let mut i = start + 1;
+    while i < b.len() {
+        if b[i] == b[start] { return Ok(i + 1); }
+        if matches!(b[i], 10 | 12 | 13) { return Err("Newline in CSS string"); }
+        if b[i] == 92 { i = escape(b, i); }
+        else { i += 1; }
+    }
+    Err("Unclosed CSS string")
+}
+
+// A URL is a single token. Comments, semicolons and braces in a data URL
+// must never reach the rule parser.
+fn url_end(b: &[u8], mut i: usize) -> ResultOf<usize> {
+    while whitespace(at(b, i)) { i += 1; }
+    if matches!(at(b, i), 34 | 39) { i = string_end(b, i)?; }
+    else {
+        while i < b.len() && b[i] != b')' && !whitespace(b[i]) {
+            if matches!(b[i], 34 | 39 | 40) { return Err("Invalid CSS URL"); }
+            if b[i] == 92 { i = escape(b, i); }
+            else { i += 1; }
+        }
+    }
+    while whitespace(at(b, i)) { i += 1; }
+    if at(b, i) != b')' { return Err("Unclosed CSS URL"); }
+    Ok(i + 1)
+}
+
+fn scan<'a>(src: &'a str, log: &mut Log) -> ResultOf<Vec<Token<'a>>> {
     let b = src.as_bytes();
+    let mut tokens: Vec<Token> = Vec::new();
     let mut stack = Vec::new();
-    let mut out = String::new();
-    let mut i = 0;
     let mut space = false;
     let mut comment = false;
-    let mut custom = false;
-    let mut start_property = false;
-    let mut prev = 0;
+    let mut line_comment = false;
+    let mut i = 0;
     while i < b.len() {
         let start = i;
         let c = b[i];
+        let index = tokens.len();
+        let mut pair = index;
+        if whitespace(c) {
+            if matches!(c, 10 | 12 | 13) { line_comment = false; }
+            i += 1;
+            space = true;
+            continue;
+        }
         if c == b'/' && at(b, i + 1) == b'*' {
             i += 2;
             while i < b.len() && !(b[i] == b'*' && at(b, i + 1) == b'/') { i += 1; }
             if i >= b.len() { return Err("Unclosed CSS comment"); }
             i += 2;
+            let raw = &src[start..i];
+            if (raw.starts_with("/*!") || raw.contains("@license") || raw.contains("@preserve")) &&
+                (index == 0 || matches!(tokens[index-1].raw, "{" | "}" | ";") ||
+                    tokens[index-1].raw.starts_with("/*")) {
+                tokens.push(Token { offset: start, raw, space, comment: false, pair: index });
+                space = false;
+            }
             comment = true;
             continue;
         }
-        if c.is_ascii_whitespace() {
-            i += 1;
-            if custom { out.push(c as char); }
-            else { space = true; }
-            continue;
-        }
-        if c == 34 || c == 39 {
-            i += 1;
-            while i < b.len() && b[i] != c {
-                if b[i] == 92 {
-                    i += 1;
-                    if at(b, i) == 13 && at(b, i + 1) == 10 { i += 1; }
-                } else if matches!(b[i], 10 | 13 | 12) { return Err("Newline in CSS string"); }
-                i += 1;
+        if c == 34 || c == 39 { i = string_end(b, i)?; }
+        else if name_byte(c) || matches!(c, 0 | 92 | b'@' | b'#') {
+            if c == b'@' || c == b'#' { i += 1; }
+            while i < b.len() {
+                if name_byte(b[i]) || b[i] == 0 { i += 1; }
+                else if b[i] == 92 { i = escape(b, i); }
+                else { break; }
             }
-            if i >= b.len() { return Err("Unclosed CSS string"); }
-            i += 1;
-        } else if c == 92 {
-            i += 1;
-            if i == b.len() { return Err("Incomplete CSS escape"); }
-            if b[i].is_ascii_hexdigit() {
-                while i < start + 7 && at(b, i).is_ascii_hexdigit() { i += 1; }
-                if at(b, i).is_ascii_whitespace() { i += 1; }
-            } else { i += 1; }
+            if at(b, i) == b'(' && src[start..i].eq_ignore_ascii_case("url") {
+                let mut j = i + 1;
+                while whitespace(at(b, j)) { j += 1; }
+                // Quoted URLs with additional modifiers are functions.
+                if matches!(at(b, j), 34 | 39) {
+                    j = string_end(b, j)?;
+                    while whitespace(at(b, j)) { j += 1; }
+                    if at(b, j) == b')' { i = j + 1; }
+                } else { i = url_end(b, i + 1)?; }
+            }
         } else {
-            match c {
-                b'(' => stack.push(b')'),
-                b'[' => stack.push(b']'),
-                b'{' => stack.push(b'}'),
-                b')' | b']' | b'}' => {
-                    if stack.pop() != Some(c) { return Err("Mismatched CSS delimiter"); }
-                }
-                _ => {}
+            if matches!(c, b'(' | b'[' | b'{') {
+                if stack.len() >= 96 { return Err("CSS nesting limit exceeded"); }
+                stack.push((if c == b'(' { b')' } else { c + 2 }, index));
+            } else if matches!(c, b')' | b']' | b'}') {
+                let (close, open) = stack.pop().ok_or("Unmatched CSS delimiter")?;
+                if close != c { return Err("Mismatched CSS delimiter"); }
+                tokens[open].pair = index;
+                pair = open;
             }
+            if matches!(c, b'<' | b'>') && at(b, i + 1) == b'=' { i += 1; }
             i += 1;
         }
-        while i < b.len() && (b[i] & 192) == 128 { i += 1; }
-        if c == b'}' && out.ends_with(';') && prev == b';' { out.pop(); }
-        if prev != 0 && !b"{(,:;".contains(&prev) && !b"{},;)".contains(&c) {
-            if space { out.push(' '); }
-            else if comment { out.push_str("/**/"); }
+        tokens.push(Token { offset: start, raw: &src[start..i], space, comment, pair });
+        if c == b'/' && at(b, start + 1) == b'/' && !line_comment {
+            log.warn(tokens[index], "Comments in CSS use \"/* ... */\" instead of \"//\"");
+            line_comment = true;
         }
-        if start_property && c == b'-' && at(b, i) == b'-' { custom = true; }
-        start_property = c == b'{' || c == b';';
-        if start_property || c == b'}' { custom = false; }
-        out.push_str(&src[start..i]);
-        prev = c;
         space = false;
         comment = false;
     }
     if !stack.is_empty() { return Err("Unclosed CSS delimiter"); }
-    Ok(if compact { out } else { String::from(src) })
+    tokens.push(Token { offset: src.len(), raw: "", space, comment, pair: tokens.len() });
+    Ok(tokens)
+}
+
+pub fn string(raw: &str) -> bool {
+    raw.starts_with('"') || raw.starts_with('\'')
+}
+
+fn url(raw: &str) -> bool {
+    raw.len() >= 5 && raw.as_bytes()[..4].eq_ignore_ascii_case(b"url(")
+}
+
+fn url_value(raw: &str) -> String {
+    let body = raw[4..raw.len() - 1].trim_start_matches(|c: char| c.is_ascii() && whitespace(c as u8));
+    if string(body) {
+        let end = body.trim_end().len();
+        return decode(&body[1..end - 1]);
+    }
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() && !whitespace(b[i]) {
+        if b[i] == 92 { i = escape(b, i); }
+        else { i += 1; }
+    }
+    decode(&body[..i])
+}
+
+fn combinator(s: &str) -> bool { matches!(s, ">" | "+" | "~") }
+fn comparison(s: &str) -> bool { matches!(s, "<" | ">" | "=" | "<=" | ">=") }
+
+pub fn plain_ident(s: &str) -> bool {
+    !s.is_empty() && !s.as_bytes()[0].is_ascii_digit() && s != "-" &&
+        !(s.starts_with("-") && at(s.as_bytes(), 1).is_ascii_digit()) &&
+        s.as_bytes().iter().all(|&c| name_byte(c))
+}
+
+fn keyframes(rule: &str) -> bool {
+    matches!(rule, "@keyframes" | "@-webkit-keyframes" | "@-moz-keyframes" | "@-o-keyframes" | "@-ms-keyframes")
+}
+
+fn animation_keyword(s: &str) -> bool {
+    matches!(s.to_ascii_lowercase().as_str(), "none" | "unset" | "inherit" | "initial" | "revert" | "revert-layer" |
+        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "infinite" | "reverse" | "normal" |
+        "alternate" | "alternate-reverse" | "forwards" | "backwards" | "both" | "running" | "paused")
+}
+
+fn known_rule(s: &str) -> bool {
+    keyframes(s) || matches!(s, "@media" | "@layer" | "@page" | "@keyframes" | "@-webkit-keyframes" |
+        "@supports" | "@scope" | "@font-face" | "@container" | "@starting-style" |
+        "@property" | "@counter-style" | "@font-feature-values" | "@font-palette-values" |
+        "@viewport" | "@-ms-viewport" | "@view-transition" | "@position-try" | "@document" | "@-moz-document" |
+        "@swash" | "@annotation" | "@ornaments" | "@stylistic" | "@styleset" | "@character-variant" |
+        "@top-left-corner" | "@top-left" | "@top-center" | "@top-right" | "@top-right-corner" |
+        "@right-top" | "@right-middle" | "@right-bottom" | "@bottom-right-corner" | "@bottom-right" |
+        "@bottom-center" | "@bottom-left" | "@bottom-left-corner" | "@left-bottom" | "@left-middle" | "@left-top")
+}
+
+struct Printer {
+    out: String,
+    log: Log,
+    compact: bool,
+    ascii: bool,
+}
+
+impl Printer {
+    fn indent(&mut self, depth: usize) {
+        if !self.compact {
+            for _ in 0..depth { self.out.push_str("  "); }
+        }
+    }
+
+    fn newline(&mut self) {
+        if !self.compact { self.out.push('\n'); }
+    }
+
+    fn token(&mut self, raw: &str, selector: bool, import: bool) -> bool {
+        let c = raw.as_bytes()[0];
+        if string(raw) {
+            quote(&decode(&raw[1..raw.len()-1]), false, self.ascii, &mut self.out);
+        } else if url(raw) {
+            if !import { self.out.push_str("url("); }
+            quote(&url_value(raw), !import, self.ascii, &mut self.out);
+            if !import { self.out.push(')'); }
+        } else if raw.contains('\\') || raw.contains('\0') || !raw.is_ascii() {
+            return ident(raw, selector, self.ascii, &mut self.out);
+        } else if c == b'@' && raw.eq_ignore_ascii_case("@charset") { self.out.push_str("@charset"); }
+        else { self.out.push_str(raw); }
+        false
+    }
+
+    fn attribute(&mut self, tokens: &[Token], start: usize, close: usize) {
+        self.out.push('[');
+        let mut value = false;
+        let mut flag = false;
+        for i in start..close {
+            let raw = tokens[i].raw;
+            if i == start && raw == "|" { continue; }
+            if flag { self.out.push(' '); }
+            if value {
+                let decoded = if string(raw) { decode(&raw[1..raw.len()-1]) } else { decode(raw) };
+                if plain_ident(&decoded) { ident(&decoded, true, self.ascii, &mut self.out); }
+                else { quote(&decoded, false, self.ascii, &mut self.out); }
+                flag = true;
+            } else { self.token(raw, true, false); }
+            value = raw == "=";
+        }
+        self.out.push(']');
+    }
+
+    // Print a sequence of component values. Only top-level commas separate
+    // selector lists or declaration items. Commas inside functions do not.
+    fn values(&mut self, tokens: &[Token], begin: usize, end: usize, selector: bool,
+              rule: &str, verbatim: bool, wrap: usize) {
+        let mut prev = "";
+        let mut hex = false;
+        let mut i = begin;
+        let mut nesting = 0;
+        let mut exact = verbatim;
+        let mut exact_end = end;
+        let media = matches!(rule, "@media" | "@import" | "@scope");
+        let mut opaque = 0;
+        let mut moved = end;
+        let mut extra_parens = 0;
+        while i < end {
+            let t = tokens[i];
+            let s = t.raw;
+            if i == moved { i += 1; continue; }
+            if media && s == "(" && !t.space && !prev.is_empty() && !prev.starts_with('@') &&
+                prev.as_bytes()[0].is_ascii_alphabetic() && opaque == 0 { opaque = t.pair; }
+            if media && s == "(" && opaque == 0 {
+                let mut j = i + 1;
+                let mut direction = 0;
+                while j < t.pair {
+                    let op = tokens[j].raw;
+                    if comparison(op) {
+                        let c = op.as_bytes()[0];
+                        if direction != 0 && (c != direction || c == b'=' || comparison(tokens[j-1].raw)) {
+                            opaque = t.pair;
+                            break;
+                        }
+                        direction = c;
+                    }
+                    j = tokens[j].pair + 1;
+                }
+            }
+            if media && opaque == 0 && s == "(" && i + 1 < end && tokens[i+1].raw == "(" &&
+                tokens[i+1].pair + 1 == t.pair {
+                extra_parens += 1;
+                i += 1;
+                continue;
+            }
+            if media && s == ")" && extra_parens > 0 && tokens[t.pair+1].raw == "(" &&
+                tokens[t.pair+1].pair + 1 == i { extra_parens -= 1; i += 1; continue; }
+            let import = rule == "@import" && i == begin + 1 && (url(s) || string(s));
+            let after_import = rule == "@import" && i == begin + 2 &&
+                (url(tokens[i-1].raw) || string(tokens[i-1].raw));
+            let combines = (selector && nesting == 0) || (rule == "@scope" && nesting == 1);
+            let mut space = t.space;
+            let mut newline = false;
+            if !exact {
+                if i == begin { space = false; }
+                else if (prev == "@charset" && string(s)) || (prev == "@layer" && s == ",") { space = true; }
+                else if prev == "," && s != "," {
+                    newline = !self.compact && (selector || wrap != 0) && nesting == 0 &&
+                        !(s == "/" && i+1 < end && tokens[i+1].raw == "/");
+                    space = !self.compact && !newline;
+                } else if matches!(prev, "(" | "[") || matches!(s, ")" | "]" | ",") { space = false; }
+                else if import || after_import { space = !self.compact; }
+                else if combines && (combinator(prev) || combinator(s)) { space = !self.compact; }
+                else if media && opaque == 0 && (comparison(prev) || comparison(s) ||
+                    (prev == ")" && s != "(" && (t.space || !matches!(s, "and" | "or") || i+1 >= end || tokens[i+1].space)) || (prev.starts_with('@') && s == "(")) { space = !self.compact; }
+                else if media && s == ":" { space = false; }
+                else if media && prev == ":" { space = !self.compact; }
+            }
+            if newline { self.newline(); self.indent(wrap); }
+            else if space {
+                if hex { self.out.push(' '); }
+                self.out.push(' ');
+            } else if t.comment && !t.space && i > begin &&
+                (name_byte(at(prev.as_bytes(), prev.len().saturating_sub(1))) && (name_byte(s.as_bytes()[0]) || s == "(")) {
+                self.out.push_str("/**/");
+            }
+            if s == "(" && prev.eq_ignore_ascii_case("calc") && !t.space { self.log.calc(tokens, i); }
+            if selector && s.starts_with('#') && at(s.as_bytes(), 1).is_ascii_digit() {
+                self.log.found(t, "Unexpected ");
+            }
+            if selector && nesting == 0 && (i == begin || t.space || combinator(prev) || prev == ",") {
+                let next = if s == "[" { t.pair + 1 } else if s == "." { i + 2 } else { end };
+                if next < end && tokens[next].raw == "&" && !tokens[next].space {
+                    self.out.push('&');
+                    moved = next;
+                }
+            }
+            if selector && s == "[" {
+                self.attribute(tokens, i+1, t.pair);
+                prev = "]";
+                hex = false;
+                i = t.pair + 1;
+                continue;
+            }
+            if string(s) && (keyframes(rule) || rule == "animation" || rule == "animation-name") && nesting == 0 {
+                let raw = &s[1..s.len()-1];
+                let decoded = decode(raw);
+                if !decoded.is_empty() && !animation_keyword(&decoded) && !decoded.starts_with('@') && !decoded.starts_with('#')
+                    && !decoded.as_bytes()[0].is_ascii_digit() {
+                    hex = ident(raw, false, self.ascii, &mut self.out);
+                } else { hex = self.token(s, false, false); }
+            } else { hex = self.token(s, selector, import); }
+            if i == opaque { opaque = 0; }
+            if matches!(s, "(" | "[" | "{") {
+                nesting += 1;
+                if !exact && rule == "@supports" && s == "(" && i + 2 < end &&
+                    tokens[i+1].raw.starts_with("--") && tokens[i+2].raw == ":" {
+                    exact = true;
+                    exact_end = t.pair;
+                }
+            } else if matches!(s, ")" | "]" | "}") { nesting -= 1; }
+            if i == exact_end { exact = false; }
+            prev = s;
+            i += 1;
+        }
+        if verbatim && tokens[end].space {
+            if hex { self.out.push(' '); }
+            self.out.push(' ');
+        }
+    }
+
+    fn declaration(&mut self, tokens: &[Token], begin: usize, end: usize, depth: usize) {
+        let custom = tokens[begin].raw.starts_with("--");
+        if begin + 1 >= end || tokens[begin+1].raw != ":" {
+            self.values(tokens, begin, end, false, "", false, 0);
+            return;
+        }
+        self.token(tokens[begin].raw, false, false);
+        self.out.push(':');
+        let start = begin + 2;
+        let important = end >= start + 2 && tokens[end-2].raw == "!" &&
+            tokens[end-1].raw.eq_ignore_ascii_case("important");
+        let stop = if important { end - 2 } else { end };
+        let mut commas = 0;
+        let mut i = start;
+        while i < stop {
+            if tokens[i].raw == "," { commas += 1; }
+            i = tokens[i].pair + 1;
+        }
+        let wrap = if !self.compact && !custom && commas > 1 { depth + 1 } else { 0 };
+        if wrap > 0 { self.newline(); self.indent(wrap); }
+        else if !custom && !self.compact && start < stop { self.out.push(' '); }
+        self.values(tokens, start, stop, false, tokens[begin].raw, custom, wrap);
+        if important {
+            if !custom && !self.compact { self.out.push(' '); }
+            self.out.push_str("!important");
+        }
+    }
+
+    fn rules(&mut self, tokens: &[Token], mut begin: usize, end: usize, depth: usize, list: bool, steps: bool) {
+        let mut prior = None;
+        let mut before_import = None;
+        let mut seen_import = false;
+        while begin < end {
+            let first = tokens[begin].raw;
+            if first.starts_with("/*") {
+                self.indent(depth);
+                self.out.push_str(first);
+                self.newline();
+                begin += 1;
+                continue;
+            }
+            if first == ";" && !list { begin += 1; continue; }
+            if first == "@" { self.log.warn(tokens[begin], "Unexpected \"@\""); }
+            let at_rule = first.starts_with('@') && first.len() > 1;
+            let custom = first.starts_with("--") && begin + 1 < end && tokens[begin+1].raw == ":";
+            let mut i = begin;
+            while i < end {
+                let s = tokens[i].raw;
+                if s == "{" && !custom { break; }
+                if s == ";" && (!list || at_rule || depth > 0) { break; }
+                i = tokens[i].pair + 1;
+            }
+            let block = i < end && tokens[i].raw == "{";
+            let name = if at_rule { decode(first).to_ascii_lowercase() } else { String::new() };
+            let mut rule = name.as_str();
+            if rule == "@charset" { self.log.charset(tokens, begin, i, prior); }
+            if rule == "@import" {
+                seen_import = true;
+                if depth > 0 {
+                    self.log.warn(tokens[begin], "\"@import\" is only valid at the top level");
+                    rule = "";
+                } else if before_import.is_some() {
+                    self.log.note(tokens[begin], "All \"@import\" rules must come first", before_import,
+                        "This rule cannot come before an \"@import\" rule");
+                    rule = "";
+                }
+                let arg = tokens[begin+1];
+                if !url(arg.raw) && !string(arg.raw) {
+                    if begin+2 < i && tokens[begin+2].raw == "(" {
+                        let mut msg = String::from("Expected URL token but found \"");
+                        msg.push_str(arg.raw);
+                        msg.push_str("(\"");
+                        self.log.warn(arg, &msg);
+                    } else { self.log.found(arg, "Expected URL token but found "); }
+                } else if tokens[i].raw != ";" { self.log.warn(tokens[i], "Expected \";\""); }
+            } else if rule != "@charset" && (rule != "@layer" || block || seen_import) && before_import.is_none() {
+                before_import = Some(tokens[begin]);
+            }
+            if rule == "@media" { self.log.media(tokens, begin + 1, i); }
+            if rule == "@layer" { self.log.layer(tokens, begin, i); }
+            if prior.is_none() { prior = Some(tokens[begin]); }
+            self.indent(depth);
+            if block || at_rule || (list && depth == 0) {
+                self.values(tokens, begin, i, !at_rule && !steps, rule, false, if at_rule || steps { 0 } else { depth });
+                if block || !at_rule {
+                    if !self.compact { self.out.push(' '); }
+                    self.out.push('{');
+                    let close = if block { tokens[i].pair } else { end };
+                    let reserved = keyframes(rule) && begin + 1 < i && string(tokens[begin+1].raw) &&
+                        animation_keyword(&tokens[begin+1].raw[1..tokens[begin+1].raw.len()-1]);
+                    let invalid = keyframes(rule) && !self.log.keyframes(tokens, begin, i);
+                    if at_rule && (!known_rule(rule) || reserved || invalid) {
+                        if i + 1 < close {
+                            if !self.compact { self.out.push(' '); }
+                            self.values(tokens, i+1, close, false, "", false, 0);
+                            if !self.compact { self.out.push(' '); }
+                        }
+                    } else {
+                        self.newline();
+                        let nested = keyframes(rule) ||
+                            (at_rule && list && matches!(first, "@media" | "@layer" | "@scope" | "@supports" | "@container" | "@starting-style"));
+                        if i + 1 < close { self.rules(tokens, i+1, close, depth + 1, nested, keyframes(rule)); }
+                        self.indent(depth);
+                    }
+                    self.out.push('}');
+                    i = close;
+                } else { self.out.push(';'); }
+            } else {
+                self.declaration(tokens, begin, i, depth);
+                if !self.compact || i + 1 < end { self.out.push(';'); }
+            }
+            self.newline();
+            begin = i + 1;
+        }
+    }
+}
+
+pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
+    let mut log = Log::new();
+    let tokens = scan(src, &mut log)?;
+    let mut p = Printer { out: String::new(), log, compact: flags & 2 != 0, ascii: flags & 1 != 0 };
+    if flags & 128 != 0 && !p.compact { return Ok(String::from(src)); }
+    p.rules(&tokens, 0, tokens.len()-1, 0, true, false);
+    if !crate::write_all(2, p.log.records.as_bytes()) { return Err("Could not write CSS diagnostics"); }
+    Ok(p.out)
 }

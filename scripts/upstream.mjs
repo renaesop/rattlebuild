@@ -96,17 +96,29 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,3176)
+  assert.equal(Checks.length,3938)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
-  for (const {ID,Helper,Input,Expected} of Checks) {
+  for (const {ID,Helper,Input,Expected,Log} of Checks) {
     const loader = Helper === 'expectPrintedTS' ? 'ts' : Helper === 'expectPrintedTSX' ? 'tsx'
       : ID.startsWith('internal/css_') ? 'css' : 'js'
     const minify = Helper === 'expectPrintedMinify'
-    const group = loader + (minify ? '-compact' : '-print')
+    const cssQuote = Helper === 'expectPrintedString'
+    const ascii = Helper === 'expectPrintedASCII'
+    const parser = ID.startsWith('internal/css_parser/')
+    const group = cssQuote ? 'css-quote' : ascii ? 'css-ascii' : parser ? 'css-parser'
+      : loader + (minify ? '-compact' : '-print')
     try {
-      const result = await compiler.transform(Input,{loader,minify})
-      if (result.code !== Expected) record(group,ID,'Output differs')
+      const options = ascii ? {loader,charset:'ascii'} : {loader,minifyWhitespace:minify}
+      const result = cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
+        : await compiler.transform(Input,options)
+      const log = result.warnings.map(warning => {
+        const prefix = location => location ? location.file + ': ' : ''
+        return prefix(warning.location) + 'WARNING: ' + warning.text + '\n' +
+          warning.notes.map(note => prefix(note.location) + 'NOTE: ' + note.text + '\n').join('')
+      }).join('')
+      if (parser && log !== Log) record(group,ID,'Diagnostic log differs')
+      else if (result.code !== Expected) record(group,ID,'Output differs')
       else record(group,ID)
     } catch (error) { record(group,ID,String(error)) }
   }

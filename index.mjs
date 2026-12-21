@@ -1,4 +1,4 @@
-export const version = '0.2.0'
+export const version = '0.3.0-dev.0'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -38,8 +38,39 @@ export function stop() {
   pending = cached = undefined
 }
 
+function readWarnings(text, input, file, warnings) {
+  const bytes = input.subarray(1)
+  const starts = [0]
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 13 && bytes[i+1] === 10) i++
+    if (bytes[i] === 10 || bytes[i] === 13 || bytes[i] === 12) starts.push(i+1)
+  }
+  const lines = new Map()
+  function location(offset, length) {
+    if (offset < 0) return null
+    let lo = 0, hi = starts.length
+    while (lo+1 < hi) {
+      const mid = (lo+hi) >>> 1
+      if (starts[mid] > offset) hi = mid
+      else lo = mid
+    }
+    if (!lines.has(lo)) {
+      const line = bytes.subarray(starts[lo], starts[hi] ?? bytes.length)
+      lines.set(lo, new TextDecoder('utf-8',{ignoreBOM:true}).decode(line).replace(/(?:\r\n?|\f|\n)$/,''))
+    }
+    return {file, namespace:'file', line:lo+1, column:offset-starts[lo], length,
+      lineText:lines.get(lo), suggestion:''}
+  }
+  for (const record of text.split('\n')) {
+    if (!record) continue
+    const [offset,length,message,prev,size,note] = JSON.parse(record)
+    warnings.push({id:'css-syntax-error',pluginName:'',text:message,location:location(offset,length),
+      notes:note ? [{text:note,location:location(prev,size)}] : [],detail:undefined})
+  }
+}
+
 // Each call owns its memory, input cursor, and output. Only compiled code is shared.
-function run(module, input) {
+function run(module, input, warnings, sourcefile) {
   let cursor = 0
   const stdout = []
   const stderr = []
@@ -73,6 +104,10 @@ function run(module, input) {
   const text = (status ? stderr : stdout)
     .map(chunk => decoder.decode(chunk, { stream: true })).join('') + decoder.decode()
   if (status) throw new SyntaxError(text || 'Invalid source')
+  if (warnings && stderr.length) {
+    const log = stderr.map(chunk => decoder.decode(chunk,{stream:true})).join('') + decoder.decode()
+    readWarnings(log,input,sourcefile,warnings)
+  }
   return text
 }
 
@@ -122,6 +157,13 @@ function modernTarget(value) {
   }
 }
 
+// Quote raw values using the same string printer used for CSS declarations.
+export async function quoteCSSString(value) {
+  const input = inputFor(value, 'css', false, false)
+  input[0] = 56
+  return run(await compile(),input)
+}
+
 function transformWith(module, source, options) {
   modernTarget(options.target)
   const { loader = 'js', minify = false, treeShaking = false, preserveFormatting = false,
@@ -130,7 +172,7 @@ function transformWith(module, source, options) {
   if (typeof source !== 'string') fail('Transform','The input to "transform" must be a string or a Uint8Array')
   for (const name of Object.keys(options)) {
     if (options[name] === undefined) continue
-    if (!['loader','target','minify','minifyWhitespace','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+    if (!['loader','charset','target','minify','minifyWhitespace','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
@@ -140,10 +182,15 @@ function transformWith(module, source, options) {
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
   const input = inputFor(source, loader, options.minifyWhitespace ?? minify, false, treeShaking)
+  if (options.charset !== undefined && options.charset !== 'utf8') {
+    if (options.charset !== 'ascii' || loader !== 'css') throw new TypeError('Unsupported charset for ' + loader)
+    input[0] |= 1
+  }
   if (sourcemap) input[0] |= 64
   if (preserveFormatting) input[0] |= 128
-  const result = run(module, input)
-  if (!sourcemap) return {code:result, warnings:[]}
+  const warnings = []
+  const result = run(module, input, warnings, sourcefile)
+  if (!sourcemap) return {code:result, warnings}
   const boundary = result.indexOf('\n')
   if (boundary < 0) throw new Error('Missing source map')
   let code = result.slice(boundary + 1)
@@ -222,7 +269,7 @@ function origin(binding) {
 // The Rattle parser emits import and export records separately from the code.
 // Link the acyclic graph in dependency order and resolve stars after explicit
 // exports so an explicit alias always wins, independent of source order.
-function link(module, sources, entry, minify, treeShaking, format, globalName) {
+function link(module, sources, entry, minify, treeShaking, format, globalName, warnings) {
   const done = new Map()
   const visiting = new Set()
   const styles = new Map()
@@ -235,7 +282,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName) {
     const loader = ext === '.txt' ? 'text' : ext.replace(/^\.m?/, '')
     const source = sources.get(path)
     if (loader === 'css') {
-      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false)))
+      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false),warnings,path))
       return {css:true}
     }
     const result = run(module, inputFor(source, loader, minify, true))
@@ -366,11 +413,11 @@ function buildWith(module, options) {
       if (Object.hasOwn(rest.files ?? {},name)) throw new Error('Duplicate stdin module')
       return buildWith(module,{format:'iife',...rest,files:{...rest.files,[name]:contents},entryPoints:[name],outfile,bundle:true})
     }
-    const {code,map} = transformWith(module,contents,{...rest,loader,sourcefile})
+    const {code,map,warnings} = transformWith(module,contents,{...rest,loader,sourcefile})
     const path = outfile === undefined ? '<stdout>' : normalize(outfile)
     const outputFiles = [{path,text:code,contents:encoder.encode(code)}]
     if (map) outputFiles.unshift({path:path + '.map',text:map,contents:encoder.encode(map)})
-    return {outputFiles,warnings:[],errors:[]}
+    return {outputFiles,warnings,errors:[]}
   }
   if (typeof options.entryPoints === 'string') fail('Build','"entryPoints" must be an array or an object')
   const { files, entryPoints, minify = false, write = false, bundle = true,
@@ -419,6 +466,7 @@ function buildWith(module, options) {
     return {entry, path}
   })
   const outputFiles = []
+  const warnings = []
   const emitted = new Set()
   function emit(path, text) {
     if (emitted.has(path)) throw new Error('Duplicate output path ' + path)
@@ -426,7 +474,7 @@ function buildWith(module, options) {
     outputFiles.push({path, text, contents:encoder.encode(text)})
   }
   for (const {entry, path} of entries) {
-    const {js, css} = link(module, sources, entry, minify, treeShaking, format, globalName)
+    const {js, css} = link(module, sources, entry, minify, treeShaking, format, globalName, warnings)
     if (js !== undefined) emit(path, js)
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path
@@ -434,7 +482,7 @@ function buildWith(module, options) {
       emit(stylePath, css)
     }
   }
-  return { outputFiles, warnings: [] }
+  return { outputFiles, warnings }
 }
 
 export async function build(options = {}) {

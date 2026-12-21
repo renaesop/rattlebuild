@@ -43,7 +43,7 @@ test('text loader quotes literal content, JSON and text can be bundled',async ()
 
 test('CSS keeps strings, descendant selectors, math spaces and escaped characters',async () => {
   const source = '/* head */ .a :hover, .a .b { color: red; width: calc(100% - 2px); content: "/* x */"; }'
-  assert.equal((await transform(source,{loader:'css'})).code, source)
+  assert.equal((await transform(source,{loader:'css',preserveFormatting:true})).code, source)
   assert.equal((await transform(source,{loader:'css',minify:true})).code,
     '.a :hover,.a .b{color:red;width:calc(100% - 2px);content:"/* x */"}')
   for (const invalid of ['a{', '}', 'b{content:"x}', 'a{width:calc(1px}', '/*']) {

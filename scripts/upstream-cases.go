@@ -19,6 +19,7 @@ type check struct {
 	Helper   string
 	Input    string
 	Expected string
+	Log      string
 }
 
 type inventory struct {
@@ -87,15 +88,33 @@ func main() {
 				pos := files.Position(call.Pos())
 				id := test + ":" + strconv.Itoa(pos.Line) + ":" + strconv.Itoa(pos.Column)
 				group := filepath.Base(filepath.Dir(name))
-				if (group == "js_parser" || group == "js_printer" || group == "css_printer") && len(call.Args) == 3 {
+				// A parser assertion includes the exact diagnostic log in
+				// addition to the emitted CSS. Keep even non-empty logs.
+				take := false
+				switch group {
+				case "js_parser", "js_printer":
 					switch ident.Name {
 					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedTSX":
-						input, ok := literal(call.Args[1])
-						expected, ok2 := literal(call.Args[2])
-						if ok && ok2 {
-							result.Checks = append(result.Checks, check{id, ident.Name, input, expected})
-							return true
-						}
+						take = len(call.Args) == 3
+					}
+				case "css_printer":
+					switch ident.Name {
+					case "expectPrinted", "expectPrintedMinify", "expectPrintedASCII", "expectPrintedString":
+						take = len(call.Args) == 3
+					}
+				case "css_parser":
+					take = (ident.Name == "expectPrinted" || ident.Name == "expectPrintedMinify") && len(call.Args) == 4
+				}
+				if take {
+					input, ok := literal(call.Args[1])
+					expected, ok2 := literal(call.Args[2])
+					log, ok3 := "", true
+					if len(call.Args) == 4 {
+						log, ok3 = literal(call.Args[3])
+					}
+					if ok && ok2 && ok3 {
+						result.Checks = append(result.Checks, check{id, ident.Name, input, expected, log})
+						return true
 					}
 				}
 				result.UnmappedCalls = append(result.UnmappedCalls, id)

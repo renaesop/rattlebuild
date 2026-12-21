@@ -1,0 +1,143 @@
+use crate::lexer::at;
+
+pub fn whitespace(c: u8) -> bool {
+    matches!(c, 9 | 10 | 12 | 13 | 32)
+}
+
+pub fn name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_') || c >= 128
+}
+
+// Consume one escaped scalar or a hexadecimal escape and its optional
+// terminator. CRLF counts as one CSS newline.
+pub fn escape(b: &[u8], mut i: usize) -> usize {
+    i += 1;
+    if i >= b.len() { return i; }
+    if b[i].is_ascii_hexdigit() {
+        let end = i + 6;
+        while i < end && at(b, i).is_ascii_hexdigit() { i += 1; }
+        if !whitespace(at(b, i)) { return i; }
+    }
+    if b[i] == 13 && at(b, i + 1) == 10 { return i + 2; }
+    i += 1;
+    while i < b.len() && b[i] & 192 == 128 { i += 1; }
+    i
+}
+
+pub fn decode(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut start = 0;
+    while i < b.len() {
+        if b[i] == 0 {
+            out.push_str(&text[start..i]);
+            out.push('\u{fffd}');
+            i += 1;
+        } else if b[i] == 92 {
+            out.push_str(&text[start..i]);
+            let end = escape(b, i);
+            i += 1;
+            if i >= b.len() { out.push('\u{fffd}'); }
+            else if b[i].is_ascii_hexdigit() {
+                let mut value = 0u32;
+                while i < end && b[i].is_ascii_hexdigit() {
+                    let c = b[i];
+                    value = value * 16 + (if c <= b'9' { c - b'0' } else { (c | 32) - b'a' + 10 }) as u32;
+                    i += 1;
+                }
+                out.push(if value == 0 { '\u{fffd}' } else { char::from_u32(value).unwrap_or('\u{fffd}') });
+            } else if !matches!(b[i], 10 | 12 | 13) { out.push_str(&text[i..end]); }
+            i = end;
+        } else { i += 1; continue; }
+        start = i;
+    }
+    out.push_str(&text[start..]);
+    out
+}
+
+fn hex(out: &mut String, scalar: char, next: u8) {
+    let mut shift = 20;
+    let n = scalar as u32;
+    while shift > 0 && n >> shift == 0 { shift -= 4; }
+    out.push('\\');
+    loop {
+        out.push(b"0123456789abcdef"[((n >> shift) & 15) as usize] as char);
+        if shift == 0 { break; }
+        shift -= 4;
+    }
+    if matches!(next, 9 | 32) || (n < 0x100000 && next.is_ascii_hexdigit()) { out.push(' '); }
+}
+
+fn end_style(text: &str, i: usize) -> bool {
+    let b = text.as_bytes();
+    i > 0 && b[i - 1] == b'<' && i + 6 <= b.len() && b[i..i + 6].eq_ignore_ascii_case(b"/style")
+}
+
+// Choose between single quotes, double quotes and an unquoted URL by the
+// number of escapes needed. The value is already decoded CSS text.
+pub fn quote(text: &str, url: bool, ascii: bool, out: &mut String) {
+    let mut single = 2;
+    let mut double = 2;
+    let mut bare = 0;
+    for &c in text.as_bytes() {
+        if c == 34 { double += 1; }
+        if c == 39 { single += 1; }
+        if matches!(c, 9 | 32 | 34 | 39 | 40 | 41) { bare += 1; }
+        if c < 9 || c == 11 || (c > 13 && c < 32) || c == 127 { bare += 2; }
+    }
+    let delim = if url && bare < single && bare < double { '\0' }
+                else if single < double { '\'' } else { '"' };
+    if delim != '\0' { out.push(delim); }
+    for (i, c) in text.char_indices() {
+        if matches!(c, '\n' | '\r' | '\u{c}' | '\u{feff}') || (ascii && !c.is_ascii()) {
+            hex(out, c, at(text.as_bytes(), i + c.len_utf8()));
+        } else {
+            if c == '\\' || c == delim || (c == '/' && end_style(text, i)) ||
+                (delim == '\0' && matches!(c, '\t' | ' ' | '(' | ')' | '"' | '\'')) { out.push('\\'); }
+            out.push(c);
+        }
+    }
+    if delim != '\0' { out.push(delim); }
+}
+
+// Return whether a following significant space needs another space to
+// terminate the final hexadecimal escape.
+pub fn ident(raw: &str, selector: bool, ascii: bool, out: &mut String) -> bool {
+    let prefix = raw.starts_with('#') || raw.starts_with('@');
+    if prefix { out.push(raw.as_bytes()[0] as char); }
+    let name = if prefix { &raw[1..] } else { raw };
+    let escaped_start = name.starts_with('\\') && (selector || !raw.starts_with('#'));
+    let value = decode(name);
+    // A dimension's unit may start with a digit or an apparent exponent.
+    // Keep it separate from the number when decoding input escapes.
+    let mut boundary = 0;
+    while at(name.as_bytes(), boundary).is_ascii_digit() { boundary += 1; }
+    let mut exponent_digits = boundary + 1;
+    if at(name.as_bytes(), exponent_digits) == b'-' { exponent_digits += 1; }
+    let number_exponent = matches!(at(name.as_bytes(), boundary), b'e' | b'E') &&
+        at(name.as_bytes(), exponent_digits).is_ascii_digit();
+    let unit = boundary > 0 && !prefix && !number_exponent && name[boundary..].contains('\\');
+    let mut ended_hex = false;
+    for (i, c) in value.char_indices() {
+        let next = at(value.as_bytes(), i + c.len_utf8());
+        let exponent = matches!(c, 'e' | 'E') && (next.is_ascii_digit() ||
+            (next == b'-' && at(value.as_bytes(), i + 2).is_ascii_digit()));
+        ended_hex = (unit && i == boundary && (exponent || c.is_ascii_digit())) || c == '\u{feff}' || (ascii && !c.is_ascii()) ||
+            (i == 0 && escaped_start && c.is_ascii_digit()) || matches!(c, '\n' | '\r' | '\u{c}');
+        if ended_hex { hex(out, c, next); }
+        else {
+            if (c.is_ascii() && !name_byte(c as u8)) ||
+                (i == 0 && c == '-' && (value.len() == 1 || next.is_ascii_digit()) &&
+                    (escaped_start || name.starts_with("-\\"))) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    if escaped_start && ended_hex && value.len() == 1 && value.as_bytes()[0].is_ascii_digit() {
+        out.push(' ');
+        return false;
+    }
+    ended_hex
+}

@@ -2,7 +2,7 @@ use crate::lexer::at;
 
 type Check = Result<(), &'static str>;
 
-fn quote(value: &str, out: &mut String) {
+pub fn quote(value: &str, out: &mut String) {
     let hex = b"0123456789abcdef";
     out.push('"');
     for c in value.chars() {

@@ -32,3 +32,7 @@ jobs:
           npm run test:upstream > .tools/upstream.log 2>&1 || status=$?
           node scripts/compat-summary.mjs | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: Check for disappeared tests and regressions
+        if: ${{ !cancelled() && hashFiles('.tools/upstream.json') != '' }}
+        run: node scripts/compat-coverage.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
