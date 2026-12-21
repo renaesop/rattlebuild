@@ -70,7 +70,7 @@ async function main(args, opts) {
   let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--abs-paths=code,log,metafile] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace|identifiers))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : minify[1]==='identifiers'?'minifyIdentifiers':'minify'
@@ -115,6 +115,7 @@ async function main(args, opts) {
     }
     else if (arg === '--tree-shaking=true' || arg === '--tree-shaking=false') opts.treeShaking = arg.endsWith('true')
     else if (arg.startsWith('--outfile=')) outfile = resolve(arg.slice(10))
+    else if (arg.startsWith('--abs-paths=')) opts.absPaths=arg.length===12?[]:arg.slice(12).split(',')
     else if (arg.startsWith('--metafile=')) metafile = resolve(arg.slice(11))
     else if (arg === '--keep-names' || arg === '--keep-names=true') opts.keepNames = true
     else if (arg === '--keep-names=false') opts.keepNames = false
@@ -194,6 +195,10 @@ async function main(args, opts) {
 
   if (entries.length>1 && !outdir) throw new Error('Multiple entry points require --outdir')
   if (outfile && outdir) throw new Error('Cannot combine --outfile and --outdir')
+  if (metafile && !outfile && !outdir) {
+    if (!entries.length && !bundle) throw new Error('Invalid transform flag: '+JSON.stringify(args.find(a=>a.startsWith('--metafile='))))
+    throw new Error('Cannot use "metafile" without an output path')
+  }
   if (loader && entries.length>1) throw new Error('Use extension loaders with multiple entry points')
   const entryPoints=entries.map(name=>{
     const equals=name.indexOf('=')
@@ -222,7 +227,7 @@ async function main(args, opts) {
   const outputs=result.outputFiles.map(file=>{
     const path=file.path==='<stdout>'?undefined:file.path
     let data=file.contents
-    const key=path?relative(root,path).split(sep).join('/'):'<stdout>'
+    const key=path?(opts.absPaths?.includes('metafile')?path:relative(root,path).split(sep).join('/')):'<stdout>'
     // Only append the final line break for generated code, never for an asset.
     const generated=!file.isAsset && Object.hasOwn(result.metafile.outputs,key)
     if(generated && data.length && data.at(-1)!==10) data=Buffer.concat([data,Buffer.from('\n')])

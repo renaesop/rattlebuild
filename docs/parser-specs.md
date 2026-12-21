@@ -57,7 +57,9 @@ The compatibility runner preserves upstream expected output verbatim. A helper i
 
 ## CSS
 
-[CSS request tests](../test/plugin-css.test.mjs) cover quoted and unquoted [URL tokens](https://www.w3.org/TR/css-syntax-3/#consume-a-url-token), escapes and the separate [CSS Modules composition convention](https://github.com/css-modules/css-modules/blob/master/docs/composition.md). [Stylesheet build tests](../test/css-build.test.mjs) check how [conditional imports](https://www.w3.org/TR/css-cascade-5/#at-import) combine media, feature queries and layer ordering. The parser reports UTF-8 byte ranges. The host rewrites only those ranges, rejects internal composition it cannot preserve and hoists external imports.
+[CSS request tests](../test/plugin-css.test.mjs) cover quoted and unquoted [URL tokens](https://www.w3.org/TR/css-syntax-3/#consume-a-url-token), escapes and the separate [CSS Modules composition convention](https://github.com/css-modules/css-modules/blob/master/docs/composition.md). [Stylesheet build tests](../test/css-build.test.mjs) check how [conditional imports](https://www.w3.org/TR/css-cascade-5/#at-import) combine media, feature queries and layer ordering. The parser reports UTF-8 byte ranges. The host rewrites only those ranges and hoists external imports.
+
+[Composition tests](../test/composition35.test.mjs) check that the [esbuild class export](https://esbuild.github.io/content-types/#the-composes-directive) lists each dependency before the requesting class. CSS Modules does not specify a cascade order for conflicting properties in separate files. The linker warns about these conflicts. For cycles, the compatibility target is the pinned esbuild implementation. The Rattle traversal marks each symbol on entry and appends it on exit. The stylesheet traversal tracks active imports separately so a back edge cannot emit a second copy of the importer.
 
 | Module | What to check | Implementation |
 | --- | --- | --- |

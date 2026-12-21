@@ -291,7 +291,7 @@ fn value_requests(t: &[Token], mut i: usize, end: usize, out: &mut String) {
     }
 }
 
-pub fn composition(t: &[Token], begin: usize, mut end: usize) -> Option<String> {
+pub fn composition(t: &[Token], begin: usize, mut end: usize) -> Option<(String,usize)> {
     if end >= begin+2 && t[end-2].raw == "!" && decode(t[end-1].raw).eq_ignore_ascii_case("important") {
         end -= 2;
     }
@@ -299,7 +299,7 @@ pub fn composition(t: &[Token], begin: usize, mut end: usize) -> Option<String> 
     while i < end && ident_token(t[i].raw) && !url(t[i].raw) {
         if i > begin && decode(t[i].raw).eq_ignore_ascii_case("from") {
             if let Some((path,next)) = request_path(t,i+1,end,true) {
-                if next == end { return Some(path); }
+                if next == end { return Some((path,i)); }
             }
         }
         i += 1;
@@ -334,6 +334,10 @@ pub fn module_scope(t: &[Token], mut i: usize, end: usize, parent: ModuleScope, 
         if close < end {
             if i != close { return ModuleScope::Other; }
             i += 1;
+        }
+        // A trailing scope switch changes the declaration context only.
+        if i+1 < end && t[i].raw == ":" && !t[i+1].space && matches!(t[i+1].raw,"local"|"global") {
+            i += 2;
         }
         if i == end { return ModuleScope::Class; }
         if t[i].raw != "," { return ModuleScope::Other; }
@@ -376,7 +380,7 @@ fn rule_requests(src: &str, t: &[Token], mut begin: usize, end: usize, root: boo
                 }
             } else if declaration {
                 if scope == ModuleScope::Class && decode(first).eq_ignore_ascii_case("composes") {
-                    if let Some(path) = composition(t,begin+2,i) {
+                    if let Some((path,_)) = composition(t,begin+2,i) {
                         request_record(out,"composes-from",&path,t[begin].offset,token_end(t,next));
                         out.push_str("}\n");
                     } else { value_requests(t,begin+2,i,out); }

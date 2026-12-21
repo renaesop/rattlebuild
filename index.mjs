@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.34'
+export const version = '0.3.0-dev.35'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
@@ -649,11 +649,17 @@ function targetFeatures({target, supported},css=false,frame={}) {
   return mask
 }
 
+function checkAbsPaths(value,scope) {
+  if(value!==undefined && (!Array.isArray(value) || value.some(key=>!['code','log','metafile'].includes(key))))
+    fail(scope,'Invalid absPaths option. Expected an array containing "code", "log" or "metafile"')
+}
+
 function snapshotOptions(options) {
   const copy = {...options}
   if (pluginObject(copy.define)) copy.define={...copy.define}
   if (pluginObject(copy.mangleCache)) copy.mangleCache={...copy.mangleCache}
   for(const key of ['mangleProps','reserveProps']) if(copy[key] instanceof RegExp) copy[key]=new RegExp(copy[key])
+  if (Array.isArray(copy.absPaths)) copy.absPaths=[...copy.absPaths]
   if (Array.isArray(copy.pure)) copy.pure=[...copy.pure]
   if (Array.isArray(copy.drop)) copy.drop=[...copy.drop]
   if (copy.logOverride && typeof copy.logOverride === 'object' && !Array.isArray(copy.logOverride)) copy.logOverride = {...copy.logOverride}
@@ -778,6 +784,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
   if (typeof source !== 'string' && !(source instanceof Uint8Array)) fail('Transform','The input to "transform" must be a string or a Uint8Array')
   for (const name of Object.keys(options)) {
+    if (name==='absPaths') {checkAbsPaths(options.absPaths,scope);continue}
     if (name==='legalComments' && !dataModule) {
       if(![undefined,'inline','none','external','eof'].includes(options.legalComments)) fail(scope,'Invalid legalComments option')
       continue
@@ -1608,7 +1615,7 @@ function projectSnapshot(options) {
 const configName=name=>/(?:^|[\\/])[tj]sconfig\.json$/.test(name)
 
 function projectRequired(o) {
-  if(o.tsconfig!==undefined) return true
+  if(o.tsconfig!==undefined || o.absPaths!==undefined) return true
   if(o.files && o.tsconfigRaw!==undefined) {
     const config=rawConfig(o.tsconfigRaw,'Build')
     if(config.paths!==undefined || config.baseUrl!==undefined) return true
@@ -1826,7 +1833,8 @@ function projectSystem(o) {
 }
 
 function projectOptions(o) {
-  const keys = [...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
+  checkAbsPaths(o.absPaths,'Build')
+  const keys = ['absPaths',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
     'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','preserveSymlinks','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
     'logLevel','logOverride','target','supported','keepNames','charset','tsconfig','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveFormatting']
@@ -2514,6 +2522,17 @@ function projectLabel(sys,node) {
     (node.namespace ? node.namespace+':' : '')+node.path) + node.suffix
 }
 
+// Path style affects presentation only. Keep module identity, URL bases,
+// source map paths and non-file namespaces independent of these choices.
+function displayPath(node,channel) {
+  if(!node.absPaths?.includes(channel)) return node.label
+  return node.path+node.suffix+(node.disambiguated?' with '+projectAttributeText(node.with):'')
+}
+
+function metaPath(env,path) {
+  return path==='<stdout>' || env.options.absPaths?.includes('metafile')?path:env.sys.relative(path)
+}
+
 function projectAttrKey(item) {
   const entries=attrs=>Object.entries(attrs??{}).sort(([a],[b])=>a<b?-1:a>b?1:0)
   return [entries(item.with),item.assert && entries(item.assert)]
@@ -2537,17 +2556,128 @@ function projectLocalCSS(env,node) {
   input.set(bytes.subarray(1),prefix.length+1)
   input.flagIndex=0
   input.sourceOffset=prefix.length+1
-  const output=run(env.module,input,env.warnings??env.result?.warnings,node.label??node.path,env.policy)
+  const output=run(env.module,input,env.warnings??env.result?.warnings,displayPath(node,'log')??node.path,env.policy)
   const end=output.indexOf('\n')
   if(end<0) throw new Error('Invalid CSS module record')
-  node.classes=JSON.parse(output.slice(0,end)).exports
+  const {prefix:stemName,symbols,properties,imports}=JSON.parse(output.slice(0,end))
   node.source=output.slice(end+1)
+  if(env.standalone) return
+  node.classes=Object.create(null)
   node.exports.set('default',{local:'__rb_styles'})
-  for(const key of Object.keys(node.classes)) {
-    if(key!=='default') node.exports.set(key,{local:'__rb_styles['+JSON.stringify(key)+']'})
+  const locals=new Map(),globals=new Map()
+  const names=symbols.map(([key,local,at,len,refs])=>{
+    const name={node,key,at,len,value:local?stemName+key:key,refs,foreign:[],properties:[]}
+    if(local) {
+      node.classes[key]=name.value
+      if(key!=='default') node.exports.set(key,{local:'__rb_styles['+jsQuoted(key)+']'})
+    }
+    const scope=local?locals:globals
+    scope.set(key,name)
+    return name
+  })
+  for(const [key,at,len,owners] of properties) {
+    const item={key,at,len,node}
+    for(const id of owners) names[id].properties.push(item)
   }
-  const entries=Object.entries(node.classes).map(([k,v])=>'['+JSON.stringify(k)+']:'+JSON.stringify(v))
-  node.classCode=(env.features&134217728 || env.frame.extra&8?'var ':'const ')+'__rb_styles={'+entries.join(',')+'};'
+  node.sheet={names,locals,globals,imports,bytes:bytes.subarray(1)}
+}
+
+function cssLocation({node,at,len}) {
+  const sheet=node.sheet
+  sheet.location??=sourceLocations(sheet.bytes,displayPath(node,'log'),true)
+  return sheet.location(at,len,'',node.namespace)
+}
+
+// Path lookup and plugin identity belong to the project graph. Keep class
+// identity separate from the generated text, including global names.
+function projectLinkCSS(env) {
+  const sheets=[]
+  for(const node of env.graph.values()) if(node.sheet) {
+    sheets.push(node)
+    const {imports,names}=node.sheet
+    if(!imports.length) continue
+    const edges=new Map(node.requests.filter(e=>e.kind==='composes-from').map(e=>[e.start,e]))
+    for(const [start,owners,refs] of imports) {
+      const dep=edges.get(start)?.dep
+      if(!dep) throw new Error('Missing CSS composition request')
+      if(dep.external) continue
+      for(const [key,at,len] of refs) {
+        const target=dep.sheet?.locals.get(key)
+        if(!target) {
+          const global=dep.sheet?.globals.get(key)
+          const quoted=JSON.stringify(key)
+          const error=projectMessage(!dep.sheet && !dep.css?'Expected a CSS module for "composes"':
+            global || !dep.sheet?'Cannot use global name '+quoted+' with "composes"':
+            'The name '+quoted+' never appears in '+JSON.stringify(displayPath(dep,'log')))
+          error.location=cssLocation({node,at,len})
+          if(global) error.notes.push({text:'The global name '+quoted+' is defined here:',location:cssLocation(global)})
+          if(global || dep.css && !dep.sheet) error.notes.push({text:global?
+            'Use the ":local" selector to change '+quoted+' into a local name.':
+            'Use the "local-css" loader for '+JSON.stringify(displayPath(dep,'log'))+' to enable local names.',location:null})
+          env.result.errors.push(error)
+          continue
+        }
+        for(const id of owners) names[id].foreign.push(target)
+      }
+    }
+  }
+  if(env.result.errors.length) return
+  // Only symbols participating in compositions need graph indices.
+  const symbols=[]
+  function index(name) {
+    if(name.id===undefined) {
+      name.id=symbols.length
+      symbols.push(name)
+    }
+    return name.id
+  }
+  for(const {sheet} of sheets) for(const name of sheet.locals.values()) {
+    if(!name.foreign.length && !name.refs.length) continue
+    index(name)
+    name.links=name.foreign.map(index).concat(name.refs.map(i=>index(sheet.names[i])))
+  }
+  if(symbols.length) {
+    const input=encoder.encode(' '+symbols.length+'\n'+symbols.map(n=>n.links?.join(' ')??'').join('\n')+'\n')
+    input[0]=118
+    const rows=run(env.module,input).split('\n')
+    if(rows.length!==symbols.length+1) throw new Error('Invalid CSS module graph')
+    const id='undefined-composes-from',level=env.policy?.overrides.get(id)??'warning'
+    let work=0
+    for(const root of symbols) {
+      if(!root.links) continue
+      const properties=new Map(),parts=[]
+      for(const part of rows[root.id].split(' ')) {
+        const name=part===''?root:symbols[Number(part)]
+        parts.push(name.value)
+        root.node.sheet.size=(root.node.sheet.size??0)+name.value.length+1
+        if(root.node.sheet.size>1048576) throw new Error('CSS module exports are too large')
+        if(level!=='warning' && level!=='error') continue
+        for(const item of name.properties) {
+          if(++work>4194304) throw new Error('CSS module graph is too large')
+          const prior=properties.get(item.key)
+          if(prior===undefined) properties.set(item.key,item)
+          else if(prior && prior.node!==item.node) {
+            properties.set(item.key,null)
+            const key=JSON.stringify(item.key)
+            const message=projectMessage('The value of '+key+' in the '+JSON.stringify(root.key)+' class is undefined')
+            message.id=id
+            message.location=cssLocation(root)
+            message.notes=[
+              {text:'The first definition of '+key+' is here:',location:cssLocation(prior)},
+              {text:'The second definition of '+key+' is here:',location:cssLocation(item)},
+              {text:'CSS Modules does not define an order for classes composed from different files. Define '+key+' for this class in a single file.',location:null},
+            ]
+            env.result[level==='error'?'errors':'warnings'].push(message)
+          }
+        }
+      }
+      root.node.classes[root.key]=parts.join(' ')
+    }
+  }
+  for(const node of sheets) {
+    const entries=Object.entries(node.classes).map(([k,v])=>'['+jsQuoted(k)+']:'+jsQuoted(v))
+    node.classCode=(env.features&134217728 || env.frame.extra&8?'var ':'const ')+'__rb_styles={'+entries.join(',')+'};'
+  }
 }
 
 function projectInlineData(url,loader) {
@@ -2659,7 +2789,7 @@ function projectCSS(env,roots,output) {
   function print(text,node) {
     if (!text) return ''
     const result=transformWith(env.module,text,{loader:'css',charset:env.options.charset,
-      minifyWhitespace:env.compact,minifySyntax:env.syntax,sourcefile:node.label,logOverride:env.options.logOverride,
+      minifyWhitespace:env.compact,minifySyntax:env.syntax,sourcefile:displayPath(node,'log'),logOverride:env.options.logOverride,
       target:env.options.target,supported:env.options.supported},false,'Build')
     env.result.warnings.push(...result.warnings)
     // Resolve byte ranges again after syntax lowering. Do not replace
@@ -2761,12 +2891,12 @@ function projectCSS(env,roots,output) {
       else body+=add(before)
       offset=end
       const suffix=dep.suffix ?? ''
-      if (kind==='composes-from') {
-        if (!dep.external || dep.path+suffix!==path) throw new Error('Bundling CSS modules with composes is not supported')
+      if (kind==='composes-from' && dep.external) {
+        if (dep.path+suffix!==path) throw new Error('Cannot rewrite an external composes path')
         body+=add(slice(start,end))
       } else if (kind==='url-token') {
         body+=add('url('+quote(url(dep,path))+')')
-      } else if (kind!=='import-rule') {
+      } else if (kind!=='import-rule' && kind!=='composes-from') {
         throw new Error('Unknown CSS dependency kind')
       } else if (dep.external) {
         hoist(imports,{url:dep.path+suffix,conditions:edge.conditions})
@@ -2815,7 +2945,7 @@ function projectCSS(env,roots,output) {
     if(c.plain && last.has(c.node) && last.get(c.node)!==c) continue
     let text=print(c.text,c.node??roots[0])
     if(c.node && !env.compact) {
-      const label=c.node.label.replace(/\*\//g,'*\\/').replace(/<\/style/gi,'<\\/style').replace(/[\r\n\f]/g,' ')
+      const label=displayPath(c.node,'code').replace(/\*\//g,'*\\/').replace(/<\/style/gi,'<\\/style').replace(/[\r\n\f]/g,' ')
       text='/* '+label+' */\n'+text
     }
     if(text) outputParts.push(text)
@@ -2836,7 +2966,7 @@ function projectRecords(env,node,roots='',live=true) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
     input[input.flagIndex]|=64
   }
-  const result=run(env.module,input,roots||!live?undefined:env.result.warnings,node.label,env.policy)
+  const result=run(env.module,input,roots||!live?undefined:env.result.warnings,displayPath(node,'log'),env.policy)
   const split=result.indexOf('\n\n')
   if (split<0) throw new Error('Missing module header')
   const lines=result.slice(0,split).split('\n').filter(Boolean)
@@ -2979,7 +3109,7 @@ function projectGlob(env,node,request) {
       const message=projectMessage('The glob pattern '+call+'('+JSON.stringify(pattern)+') did not match any files')
       message.id=id
       if(request.offset!==undefined) {
-        node.locations??=sourceLocations(encoder.encode(node.source),node.label)
+        node.locations??=sourceLocations(encoder.encode(node.source),displayPath(node,'log'))
         message.location=node.locations(request.offset,request.length)
       }
       env.result[level==='error'?'errors':'warnings'].push(message)
@@ -3059,12 +3189,13 @@ function* projectVisit(env,ref,depth=0,kind) {
   const id=projectId(ref)
   if (env.graph.has(id)) {
     const existing=env.graph.get(id)
-    if(existing.loading && existing.css && kind!=='import-rule') throw new Error('Circular CSS import at '+ref.path)
+    if(existing.loading && existing.css && kind!=='import-rule' && kind!=='composes-from') throw new Error('Circular CSS import at '+ref.path)
     return existing
   }
   if (depth>=64 || env.graph.size>=4096) throw new Error('Module graph limit exceeded')
   const node={...ref,id,requests:[],imports:new Map(),exports:new Map(),loading:true,code:''}
   node.label=projectLabel(sys,node)
+  if(node.namespace==='file' && !node.stdin && !node.inline) node.absPaths=o.absPaths
   if(ref.inline) {
     const label=ref.path.replace(/\n/g,'\\n')
     node.label='<'+(label.length>64?label.slice(0,64)+'...':label)+'>'
@@ -3090,8 +3221,8 @@ function* projectVisit(env,ref,depth=0,kind) {
   let contents=custom?.contents
   const fromFile=contents===undefined && ref.namespace==='file' && !ref.stdin
   if (fromFile) contents=sys.read(ref.path)
-  if (contents===undefined) throw new Error('No loader is configured for "'+node.label+'"')
-  if (typeof contents!=='string' && !(contents instanceof Uint8Array)) throw new Error('Expected text or bytes for '+node.label)
+  if (contents===undefined) throw new Error('No loader is configured for "'+displayPath(node,'log')+'"')
+  if (typeof contents!=='string' && !(contents instanceof Uint8Array)) throw new Error('Expected text or bytes for '+displayPath(node,'log'))
   node.loader=custom?.loader ?? (fromFile ? projectLoader(o,ref.path) : 'js')
   if(node.loader==='default') node.loader=projectLoader(o,ref.path)
   // Attributes apply only to the built-in file loader. Plugins interpret
@@ -3104,7 +3235,7 @@ function* projectVisit(env,ref,depth=0,kind) {
     else throw new Error('Importing with a type attribute of '+JSON.stringify(value)+' is not supported')
   }
   if(node.loader===tsModuleLoader) {node.tsModule=true;node.loader='ts'}
-  if(!node.loader) throw new Error('Do not know how to load path: '+node.label)
+  if(!node.loader) throw new Error('Do not know how to load path: '+displayPath(node,'log'))
   node.resolveDir=custom?.resolveDir ? sys.absolute(custom.resolveDir) :
     ref.namespace==='file' && !ref.stdin ? sys.dirname(ref.path) : ''
   node.pluginData=custom?.pluginData
@@ -3125,12 +3256,12 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (node.css && o.sourcemap) throw new Error('CSS source maps are unsupported')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
-    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label,node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode)
+    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode)
     node.code=transformed.code
     node.map=transformed.map
     result.warnings.push(...transformed.warnings)
   } else {
-    if(node.css) node.requests=projectCSSRequests(env.module,node.source,node.loader==='local-css')
+    if(node.css) node.requests=projectCSSRequests(env.module,node.source,!!node.sheet)
     else {
       projectBindings(node,projectRecords(env,node))
       if(node.requests.some(e=>e.segments)) node.requests=node.requests.flatMap(e=>e.segments?projectGlob(env,node,e):[e])
@@ -3365,7 +3496,9 @@ function projectReachable(root,shake,ignoreAnnotations) {
   for (const node of queue) {
     for (const {edge,key,unread} of node.imports.values()) if(!shake || !unread) follow(edge,key)
     for (const edge of node.requests) {
-      if (node.css || edge.local || !shake) follow(edge,null)
+      // CSS edges load stylesheets without reading their JS namespaces.
+      if (node.css) follow(edge)
+      else if (edge.local || !shake) follow(edge,null)
       else if (edge.kind!=='import-statement' || edge.dep.loader==='copy' || !edge.dep.data && (ignoreAnnotations || edge.dep.sideEffects!==false)) follow(edge)
     }
   }
@@ -3382,7 +3515,7 @@ function projectExternalName(env,dep,out) {
 }
 
 function projectComment(node) {
-  return '// '+node.label.replace(/[\n\r\u2028\u2029]/g,' ')+'\n'
+  return '// '+displayPath(node,'code').replace(/[\n\r\u2028\u2029]/g,' ')+'\n'
 }
 
 // Form an ASCII symbol stem from the filename, ignoring the URL suffix.
@@ -3392,6 +3525,7 @@ function projectDefaultName(env,node) {
   const path=node.namespace==='file'?env.sys.relative(node.path,env.outputBase):node.path
   const parts=path.replaceAll('\\','/').split('/')
   let base=parts.pop().replace(/\.[^.]*$/,'')
+  if(node.sheet) base=base.replace(/\.module$/,'')
   if(base==='index' && parts.at(-1) && parts.at(-1)!=='..') base=parts.at(-1).replace(/\.[^.]*$/,'')||base
   const words=base.replace(/^[^a-zA-Z]+/,'').match(/[a-zA-Z0-9]+/g)
   return (words?words.join('_'):'_')+'_default'
@@ -3401,6 +3535,11 @@ function projectDefaultName(env,node) {
 // reads and captures still go through the native scope linker. Keep the
 // namespace, file suffix and import attribute identity on the graph node.
 function projectStaticValue(env,node,out,needed) {
+  if(node.sheet && needed.size===1 && needed.has('default')) {
+    const fields=Object.entries(node.classes).map(([k,v])=>
+      (k==='__proto__'?'["__proto__"]':exportName(k))+':'+jsQuoted(v))
+    return fields.length>1?'{\n'+fields.join(',\n')+'\n}':'{'+fields.join('')+'}'
+  }
   if(node.requests.length || node.common || node.injected || node.globs ||
       !node.exports.has('default') || node.exports.size!==1 &&
       !(node.jsonMembers && needed.size===1 && needed.has('default'))) return
@@ -3711,7 +3850,7 @@ function projectJS(env,root,out,graph) {
       !o.sourcemap && root.requests.length && root.source && !root.source.startsWith('#!') &&
       root.requests.every(e=>(e.kind==='require-call' || e.kind==='require-resolve') &&
         e.dep.external && spec(e.dep)===JSON.stringify(e.path))) {
-    const options=projectTransformOptions(o,root.loader,root.label,root.config)
+    const options=projectTransformOptions(o,root.loader,displayPath(root,'log'),root.config)
     delete options.format
     const code=transformWith(env.module,root.source,options,false,'Build',undefined,root.tsModule).code
     return (compact?'':projectComment(root))+code+(compact && code && !code.endsWith('\n')?'\n':'')
@@ -3725,7 +3864,7 @@ function projectJS(env,root,out,graph) {
       if(edges.has(edge)) order(edge.dep)
       else if(!edge.bound && !edge.star && !edge.dep.external && edge.dep.sideEffects===false && edge.dep.pluginName && !edge.warned) {
         edge.warned=true
-        const warning=projectMessage('Ignoring this import because '+JSON.stringify(edge.dep.label)+
+        const warning=projectMessage('Ignoring this import because '+JSON.stringify(displayPath(edge.dep,'log'))+
           ' was marked as having no side effects by plugin '+JSON.stringify(edge.dep.pluginName))
         warning.id='ignored-bare-import'
         env.result.warnings.push(warning)
@@ -4262,7 +4401,7 @@ function projectMetadata(env,root,graph,file) {
   const meta=env.result.metafile
   if(!meta) return
   const imports=[], inputs=[]
-  const outputName=part=>env.sys.relative(part.path)
+  const outputName=part=>metaPath(env,part.path)
   if(graph.owner) {
     for(const dep of graph.imports.keys()) imports.push({path:outputName(dep),kind:'import-statement'})
     for(const dep of graph.dynamic) imports.push({path:outputName(dep),kind:'dynamic-import'})
@@ -4275,7 +4414,7 @@ function projectMetadata(env,root,graph,file) {
     if(node.external) continue
     const dependencies=[]
     for(const edge of node.requests) {
-      const item={path:edge.dep.external?edge.dep.path+edge.dep.suffix:edge.dep.label,kind:edge.kind}
+      const item={path:edge.dep.external?edge.dep.path+edge.dep.suffix:displayPath(edge.dep,'metafile'),kind:edge.kind}
       if(edge.dep.external) {
         item.external=true
         if(reachable.has(node) && (!graph.edges || graph.edges.has(edge))) imports.push(item)
@@ -4283,7 +4422,7 @@ function projectMetadata(env,root,graph,file) {
         item.original=edge.path
         if(graph.edges && !graph.edges.has(edge)) scanned.add(edge.dep)
         else if(reachable.has(node) && edge.dep.loader==='copy' && edge.dep.assetOutput) {
-          imports.push({path:env.sys.relative(edge.dep.assetOutput),kind:edge.kind})
+          imports.push({path:metaPath(env,edge.dep.assetOutput),kind:edge.kind})
         }
       }
       if(edge.with && Object.keys(edge.with).length) item.with=edge.with
@@ -4293,15 +4432,16 @@ function projectMetadata(env,root,graph,file) {
     if(Object.keys(node.with??{}).length) info.with={...node.with}
     if(node.common) info.format='cjs'
     else if(!node.asset && (node.exports.size||node.imports.size)) info.format='esm'
-    Object.defineProperty(meta.inputs,node.label,{value:info,enumerable:true,configurable:true})
+    const label=displayPath(node,'metafile')
+    Object.defineProperty(meta.inputs,label,{value:info,enumerable:true,configurable:true})
     if(reachable.has(node) && (root===node || node.loader!=='copy')) {
-      inputs.push([node.label,{bytesInOutput:node.loader==='copy'?node.bytes:encoder.encode(node.code).length}])
+      inputs.push([label,{bytesInOutput:node.loader==='copy'?node.bytes:encoder.encode(node.code).length}])
     }
   }
-  const name=file.path==='<stdout>'?file.path:env.sys.relative(file.path)
+  const name=metaPath(env,file.path)
   Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,
     exports:env.format==='esm'?(root?root.common?['default']:[...root.exports.keys(),...(graph.live?[graph.live]:[])].sort():[...graph.symbols].sort()):[],
-    ...(root?{entryPoint:root.label}:{}),inputs:Object.fromEntries(inputs),bytes:file.contents.length}})
+    ...(root?{entryPoint:displayPath(root,'metafile')}:{}),inputs:Object.fromEntries(inputs),bytes:file.contents.length}})
 }
 
 // Styles are attached to each entry that statically imports them, including
@@ -4351,6 +4491,8 @@ function* projectBuild(env) {
     if(result.errors.length) return
     entries.push({entry,node})
   }
+  if(env.bundle) projectLinkCSS(env)
+  if(result.errors.length) return
   const renamer=env.renamer
   if((renamer.filter || renamer.identifiers) && (o.sourcemap || o.preserveFormatting || o.jsx==='preserve')) {
     throw new Error('Cannot rename while preserving source positions or JSX')
@@ -4381,8 +4523,8 @@ function* projectBuild(env) {
         const prior=paths.has(dep.assetOutput)
         const file=add(dep.assetOutput,dep.asset.contents)
         if(result.metafile && !prior) {
-          const info={imports:[],exports:[],inputs:{[dep.label]:{bytesInOutput:dep.bytes}},bytes:file.contents.length}
-          Object.defineProperty(result.metafile.outputs,sys.relative(file.path),{value:info,configurable:true,enumerable:true})
+          const info={imports:[],exports:[],inputs:{[displayPath(dep,'metafile')]:{bytesInOutput:dep.bytes}},bytes:file.contents.length}
+          Object.defineProperty(result.metafile.outputs,metaPath(env,file.path),{value:info,configurable:true,enumerable:true})
         }
       }
     }
@@ -4412,8 +4554,7 @@ function* projectBuild(env) {
       const file=add(path.replace(/(\.[^./]*)?$/,o.outExtension?.['.css']??'.css'),
         projectDecorate(css,o.banner?.css,o.footer?.css))
       if(result.metafile) {
-        const cssName=sys.relative(file.path)
-        result.metafile.outputs[sys.relative(path)].cssBundle=cssName
+        result.metafile.outputs[metaPath(env,path)].cssBundle=metaPath(env,file.path)
         projectMetadata(env,null,{queue:styles,symbols:new Set()},file)
       }
     }
@@ -4428,7 +4569,8 @@ function* projectBuild(env) {
       if(node.external || seen.has(node)) return
       seen.add(node)
       for(const {dep} of node.requests) visit(dep)
-      if(Object.hasOwn(inputs,node.label)) ordered.set(node.label,inputs[node.label])
+      const label=displayPath(node,'metafile')
+      if(Object.hasOwn(inputs,label)) ordered.set(label,inputs[label])
     }
     for(const {node} of entries) visit(node)
     result.metafile.inputs=Object.fromEntries(ordered)
@@ -4611,7 +4753,7 @@ export function buildSync(options = {}) {
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
 const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
-  'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
+  'undefined-composes-from':40,'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {
   if (!loc) return ''

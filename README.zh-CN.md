@@ -100,7 +100,9 @@ const { outputFiles } = await build({
 console.log(outputFiles.map(file => file.path))
 ```
 
-`local-css` 和 `global-css` 分别指定默认作用域。文件名以 `.module.css` 结尾时自动采用局部作用域。支持在一个文件中组合类名和引用全局类名。局部 `@keyframes` 的名称会与 `animation-name` 和 `animation` 中的引用一起改写。`var()` 和 `env()` 内的名称保持原样。跨文件组合和局部容器名仍待实现。
+`local-css` 和 `global-css` 分别指定默认作用域。文件名以 `.module.css` 结尾时自动采用局部作用域。同文件的局部类可以互相组合，也可以通过 `from global` 引用全局类名。局部 `@keyframes` 的名称会与 `animation-name` 和 `animation` 中的引用一起改写。`var()` 和 `env()` 内的名称保持原样。局部容器名仍待实现。
+
+要试用跨文件组合，可以在上例的文件列表中加入 `'base.module.css': '.base { display: grid }'`，并将卡片样式表换成 `.title { composes: base from "./base.module.css"; color: red }`。导出的 `name` 变为 `"base_base card_title"`，样式包包含两个规则。[组合测试](test/composition35.test.mjs)覆盖共享依赖、循环、缺失类名和插件重建。
 
 ## 拆分 ES 模块
 
@@ -162,6 +164,8 @@ console.log(code)
 
 每个替换值用字符串表示，可写 JSON 或 `config.mode` 这类引用。原生解析器根据作用域识别全局读取，同一模块内共享对象和数组常量。启用替换时不支持 `with` 语句或保留 JSX。`drop: ['debugger', 'console']` 会移除调试语句和常见的直接控制台方法调用，也会移除参数中的副作用。间接调用和动态属性访问仍有限制。
 
+构建时设置 `absPaths: ['log']` 可以让编译诊断显示绝对路径。加入 `'code'` 可以让生成代码的文件注释显示绝对路径，加入 `'metafile'` 可以让 JSON 构建元数据使用绝对路径。命令行示例 `--abs-paths=log,metafile` 只影响日志和元数据。绝对路径可能暴露本地目录名，分享前请检查输出。命令行写入元数据文件时需要指定 `--outfile` 或 `--outdir`。
+
 `formatMessages(messages, { kind: 'warning' })` 可格式化诊断和源码位置，加上 `logStyle: 'visualstudio'` 可生成 Visual Studio 格式。在构建时启用 `metafile: true`，再调用 `analyzeMetafile(result.metafile, { verbose: true })` 查看字节数和导入路径。两个接口都提供以 `Sync` 结尾的同步版本。各输入文件的体积贡献为估算值，部分终端排版和诊断编号仍有差异。
 
 ## 支持范围
@@ -192,14 +196,14 @@ console.log(code)
 - 设置 `bundle: true` 和 `format: 'esm'` 后，项目打包器可以保留入口模块的顶层 `await` 和 `for await`，也支持能够安全合并到同一作用域的单链静态依赖。暂不支持多个独立异步依赖、需要包装函数的循环依赖或异步分块打包。同步格式遇到可执行的顶层 `await` 会报错，见[模块测试](test/module-await33.test.mjs)。
 - `try` 块内的字面量 `require` 未找到模块时可以保留到运行时。同一文件的其他位置如果必须加载这个模块，构建仍需解析成功。插件和已找到的依赖内部报错时构建会失败，见[可选依赖测试](test/optional-require33.test.mjs)。
 - JS 和 TS 转换可用 `charset: "ascii"` 转义标识符和字符串。带标签模板的原始文本中可能保留 `</script>`，在 HTML 中请使用独立脚本文件。
-- 浏览器目标可为 33 个 CSS 属性选择厂商前缀。例如 `target: 'safari16'` 会在 `user-select` 前插入 `-webkit-user-select`。`local-css` 加载器会标出不合法的 `composes` 选择器在源码中的位置。跨文件组合仍有限制。
+- 浏览器目标可为 33 个 CSS 属性选择厂商前缀。例如 `target: 'safari16'` 会在 `user-select` 前插入 `-webkit-user-select`。`local-css` 加载器会标出不合法的 `composes` 选择器在源码中的位置。如果来自不同文件的组合类设置了同一属性，`undefined-composes-from` 警告会标出两处声明。
 - 设置 `supported: { "color-functions": false }` 可将静态的 `lab()`、`lch()`、`oklab()`、`oklch()` 和部分 `color()` 转为 sRGB。超出色域时可在原声明前生成回退颜色，变量通道和自定义属性保持原样。
 - 设置 `supported: { "gradient-interpolation": false }` 后，编译器会用多个 sRGB 色标近似支持的静态渐变，处理部分色相路径和过渡提示。动态颜色或依赖实际布局的位置可能保留原始渐变。
 - `:has()` 内的嵌套选择器可引用复杂的父选择器。如果目标环境无法等价表达某个 Shadow DOM 选择器，编译器会保留受影响的嵌套规则，并报告 `unsupported-css-nesting`。面向不支持嵌套的浏览器时请检查这条警告。
 - 在 **CSS nesting** 示例中切换 Chrome 55、100 和 120，可比较嵌套选择器、带透明度的十六进制颜色、媒体查询和 `inset` 的输出。设置 `supported: { nesting: false }` 可以单独降级嵌套规则。部分渐变和广色域转换尚未实现，若展开父选择器列表会改变优先级，编译器可能保留 `:is()`，并对旧目标报告 `unsupported-css-nesting`。
 - CSS 支持 `@scope`、嵌套规则、关键帧、自定义属性、媒体查询、数学表达式和 URL。语法压缩会化简部分 `calc()`，保留依赖变量、取值范围或单位换算的表达式。使用 `charset: "ascii"` 转义非 ASCII 字符，使用 `preserveFormatting: true` 保留原文。文件结束时遇到未闭合的块或函数会保留内容并警告，未闭合的注释会抛出语法错误，可从 `partialCode` 查看已恢复的 CSS。部分括号不匹配仍会中断转换。
 - `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，独立 ESM 入口和部分懒加载模块可读取更新后的导出值。复杂入口的再导出、部分导入和导出 `then` 的模块仍有限制。
-- 无循环依赖且能确定绑定归属的静态 ES 模块可以共享作用域，转导出会追溯到原始声明。其他模块图仍可能需要包装函数。CSS 打包按输出文件计算资源相对路径，并处理循环导入。复杂条件下的层合并及 CSS Modules 跨文件 `composes` 尚未完整支持。
+- 无循环依赖且能确定绑定归属的静态 ES 模块可以共享作用域，转导出会追溯到原始声明。其他模块图仍可能需要包装函数。CSS 打包按输出文件计算资源相对路径，并处理循环导入。复杂条件下的层合并和外部 `composes` 的路径改写仍有限制。
 - 项目打包时，`import { item } from "./data.json"` 可以移除未使用的顶层属性。同时导入默认对象时，具名导出与默认对象的同名属性初始值共享引用。带 `with { type: "json" }` 的文件只提供默认导出。内置文件加载器也支持 `type: "text"` 和 `type: "bytes"`，插件可以自行处理其他属性。关闭打包时，JSON 和文本入口默认输出 CommonJS。
 - 在 `node_modules` 中省略扩展名时优先查找 JavaScript，再查找 TypeScript。以斜杠、`.` 或 `..` 结尾的路径按目录解析。重复入口或资源写入同一路径时，只有输出字节完全相同才能共用该文件。
 - 项目打包会读取包内的 `sideEffects: false` 和相对路径数组。JavaScript 导入先校验再删除未读取的绑定，TypeScript 可以在解析模块路径前省略未使用的导入。`file` 导入提供资源 URL，`copy` 导入保留对复制文件的运行时引用。未指定公开路径时，每个入口按自身所在目录引用资源。
@@ -239,10 +243,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.34 的 Wasm 为 1,659,199 字节，gzip 后为 621,663 字节。加上单独压缩的 JavaScript 接口共 691,331 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.35 的 Wasm 为 1,664,500 字节，gzip 后为 623,405 字节。加上单独压缩的 JavaScript 接口共 695,123 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev34-linux-test-run)中 15,494 项通过，841 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev35-linux-test-run)中 15,501 项通过，834 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

@@ -65,6 +65,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let bundle = flags & 4 != 0;
     if flags == 249 { return js_output::finish(source); }
     if flags == 248 { return rename::run(source); }
+    if flags == 118 { return css_modules::order(source); }
     if flags == 119 { return scope_link::prepare(source); }
     if flags == 126 { return chunks::partition(source); }
     if flags == 127 { return data::expression(source); }
