@@ -1643,6 +1643,12 @@ impl<'a> Flow<'a> {
         let statement = self.tokens[start].expr_stmt;
         let limit = if statement { self.tokens[start].statement_end }
             else if start > 0 { self.tokens[start-1].paren_end } else { 0 };
+        if statement && self.text(start)=="new" && self.tokens[start].right==start+2 &&
+            self.tokens[start+1].atom && (limit==start+2 || limit==start+3 && self.text(start+2)==";") {
+            self.out.clear();
+            self.remove(start,limit);
+            return;
+        }
         if limit < start+3 || limit-start > 256 || limit >= self.tokens.len() { return; }
         let mut open = start;
         if self.text(open) == "new" { open += 1; }
@@ -1730,12 +1736,62 @@ impl<'a> Flow<'a> {
         }
     }
 
+    // A dead statement can separate an initialized literal from its
+    // sole read. Only forward it if these are the only visible statements
+    // in this function and both are direct children of its body.
+    fn final_local(&mut self,open:usize,close:usize) {
+        let decl=open+1;
+        if decl+5>=close || !self.tokens[decl].in_list || !matches!(self.text(decl),"let"|"const") ||
+            self.text(decl+2)!="=" || self.tokens[decl..decl+4].iter().any(|t|t.hidden || t.escaped || t.replacement!=0) ||
+            crate::fold::literal_truth(self.text(decl+3)).is_none() {return;}
+        let next=self.tokens[decl].statement_end;
+        if next!=decl+4 && !(next==decl+5 && self.text(decl+4)==";") {return;}
+        let ret=self.next(next,close);
+        if ret==next || ret+2>close || !self.tokens[ret].in_list || self.tokens[ret].statement_end!=close ||
+            self.text(ret)!="return" || self.text(ret+1)!=self.text(decl+1) || !self.tokens[ret+1].atom ||
+            self.tokens[ret+1].hidden || self.tokens[ret+1].replacement!=0 ||
+            !(ret+2==close || ret+3==close && self.text(ret+2)==";") {return;}
+        let mut value=self.tokens[decl+3];
+        value.finish=self.tokens[ret+1].finish;
+        value.semi=self.tokens[ret+1].semi;
+        self.tokens[ret+1]=value;
+        hide(&mut self.tokens[decl..next]);
+    }
+
+    // A concise arrow requires an AssignmentExpression. Parenthesize a
+    // sequence created by joining statements, and exclude blocks, directive
+    // prologues and expressions that could change a surrounding for head.
+    fn concise(&mut self,open:usize,close:usize) {
+        if open==0 || !self.tokens[close].arrow_close || self.text(open-1)!="=>" ||
+            !matches!(self.text(close+1),""|";"|","|")"|"]"|"}") {return;}
+        let ret=open+1;
+        if ret+1>=close || self.tokens[ret].hidden || self.tokens[ret].statement_end!=close ||
+            self.text(ret)!="return" || !self.tokens[ret].in_list {return;}
+        let a=self.next(ret+1,close);
+        let mut b=close;
+        while b>a && self.tokens[b-1].hidden {b-=1;}
+        if b>a && self.text(b-1)==";" {b-=1;}
+        if a>=b || self.text(a)=="{" || (a..b).any(|j|self.tokens[j].module_marker ||
+            self.tokens[j].resource || self.tokens[j].block || self.text(j)=="in") {return;}
+        if !(b==a+1 && self.tokens[a].atom) && self.precedence(a,b)!=0 {return;}
+        self.out.clear();
+        if self.value(a,b,1) {self.replace(open,close+1);}
+    }
+
     fn statement(&mut self, start: usize) {
         let head = self.tokens[start];
         let end = head.statement_end;
         if head.hidden || end <= start || end >= self.tokens.len() { return; }
         self.out.clear();
-        if head.if_body != 0 { self.conditional(start,end); return; }
+        if head.if_body != 0 {
+            self.conditional(start,end);
+            // Selecting a constant arm can expose an expression just
+            // before a return. Reuse the usual comma and precedence rules.
+            let chosen=self.tokens[start];
+            if !chosen.hidden && chosen.in_list && chosen.expr_stmt && chosen.if_body==0 &&
+                chosen.statement_end==end && self.text(end)=="return" {self.statement(start);}
+            return;
+        }
         if self.text(start) == "try" { self.simplify_try(start,end); return; }
         if self.text(start) == "switch" { self.selection(start,end); return; }
         if matches!(self.text(start),"while" | "for") { self.iteration(start,end); return; }
@@ -1838,5 +1894,12 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
     // visited. A labelled statement is still their original body token.
     for j in 0..flow.tokens.len() {
         if flow.tokens[j].statement_end>j+2 {flow.loop_label(j);}
+        let body=flow.tokens[j];
+        let end=body.function_end;
+        if body.block && !body.hidden && end>j+2 && end<flow.tokens.len() && end-j<=128 &&
+            flow.tokens[end-1].function_close && flow.text(j)=="{" && flow.text(end-1)=="}" {
+            flow.final_local(j,end-1);
+            flow.concise(j,end-1);
+        }
     }
 }

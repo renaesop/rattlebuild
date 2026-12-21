@@ -16,6 +16,7 @@ mod bindings;
 mod properties;
 mod requests;
 mod chunks;
+mod scope_link;
 mod defines;
 mod type_warnings;
 mod comparison_warnings;
@@ -24,6 +25,7 @@ mod es5;
 mod resources;
 mod lower_class;
 mod lower_async;
+mod lower_import;
 mod lower_expr;
 mod lower_object;
 mod types;
@@ -58,6 +60,7 @@ mod module_format;
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 119 { return scope_link::prepare(source); }
     if flags == 126 { return chunks::partition(source); }
     if flags == 127 { return data::expression(source); }
     if flags == 121 { return global_name::emit(source,features); }
@@ -85,7 +88,10 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let restricted=flags & 9==1 && targets & (1<<22)!=0;
     let phases=if targets & (1<<24)!=0 {parser::NO_DEFER}else{0} |
         if targets & (1<<25)!=0 {parser::NO_SOURCE}else{0};
+    // The graph linker owns bundled imports. Only transform and
+    // standalone format conversion lower them to host require calls.
     let targets=targets & !(1<<22 | 1<<24 | 1<<25);
+    let targets=if bundle {targets & !(lower_import::TARGET | lower_import::NODE_MODE)} else {targets};
     let extra=targets as u8;
     let features=features & !65536;
     let mut definitions = if features & 1073741824 != 0 {
@@ -232,6 +238,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         tokens = lexer::scan(js)?;
         js.as_str()
     } else { source };
+    let ts_options = ts_options |
+        (if format!=0 {parser::FORMAT_IMPORT} else {0}) |
+        (if targets & lower_import::TARGET!=0 {parser::CHECK_IMPORT} else {0});
     let ts_options = ts_options | phases | (if extra & 8 != 0 { 1048576 } else { 0 });
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
@@ -279,8 +288,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let jsx_positions=!jsx.spans.is_empty() && runtime.is_none() && decorated.is_none() &&
         (es5 || targets & es5::CHECKS!=0 || extra & 15!=0 || features & 4096!=0);
     if jsx_positions {jsx::positions(&jsx.spans,jsx_imports,&mut tokens);}
-    if extra & 3 != 0 && !records {
-        module_features::lower(source,&mut tokens,extra & 3,&mut jsx.log.records)?;
+    let dynamic=targets & lower_import::TARGET!=0 && tokens.iter().enumerate().any(|(i,t)|
+        t.atom && !t.key && !t.hidden && t.right>i+2 && &source[t.start..t.end]=="import");
+    let targets=if dynamic {targets} else {targets & !lower_import::TARGET};
+    if extra & 3 != 0 && !records || dynamic {
+        let mask=(extra & 3) | if dynamic {4} else {0};
+        module_features::lower(source,&mut tokens,mask,&mut jsx.log.records)?;
     }
     if !es5 && extra & 12 != 0 { feature_checks::check(source,&mut tokens,extra,features)?; }
     if es5 || targets & es5::CHECKS!=0 {
@@ -322,7 +335,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
     let features = features | (if ts_options & 2147483648u32 != 0 && source.contains("accessor") && tokens.iter().any(|t| t.class_body!=0) {65536} else {0});
-    let lowered = if !split && features == 0 && targets & es5::REWRITE==0 && !(extra & 8 != 0 && records) { None } else {
+    let lowered = if !split && features == 0 && targets & (es5::REWRITE | lower_import::TARGET)==0 && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         let default_var=(es5 || extra & 8 != 0) && records && tokens.iter().any(|t| t.init);

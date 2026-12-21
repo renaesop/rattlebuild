@@ -1,0 +1,109 @@
+// Prepare a static ES module for sharing a scope with its dependencies.
+// The host resolves each import to its defining local. The parser owns
+// reference classification, shadowing, writes and module declarations.
+use crate::{lexer,parser,requests,unicode};
+
+fn name(s:&str)->bool {
+    parser::binding_name(s) && unicode::name_end(s,0)==s.len()
+}
+
+// Two ASCII-space-separated header lines carry declared names and all
+// names which might be captured. A blank result means keep this module
+// isolated. Never apply a partial rewrite on a rejected graph.
+pub fn prepare(input:&str)->Result<String,&'static str> {
+    let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
+    if src.starts_with("#!") || src.contains("\\u") {return Ok(String::new());}
+    let mut graph=requests::Graph::new(true);
+    let mut aliases=Vec::new();
+    for pair in header.split_ascii_whitespace() {
+        let (local,target)=pair.split_once('=').ok_or("Missing import target")?;
+        if !name(local) || !name(target) {return Ok(String::new());}
+        aliases.push((String::from(local),String::from(target)));
+    }
+    aliases.sort_unstable();
+    for (local,_) in &aliases {graph.names.push(local.clone());}
+    let mut t=lexer::scan(src)?;
+    let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut out=String::from("D");
+    for (s,_) in &bindings {
+        if !name(s) || graph.names.binary_search(s).is_ok() {return Ok(String::new());}
+        out.push(' ');
+        out.push_str(s);
+    }
+    out.push_str("\nR");
+    let mut used=Vec::new();
+    for i in 0..t.len()-1 {
+        let raw=word(i);
+        if t[i].escaped || t[i].module_marker || t[i].with_stmt ||
+            matches!(raw,"eval"|"import"|"export") {return Ok(String::new());}
+        if unicode::identifier(raw,0,true)!=0 {
+            if unicode::name_end(raw,0)!=raw.len() {return Ok(String::new());}
+            used.push((raw,i));
+        }
+    }
+    used.sort_unstable();
+    let mut previous="";
+    for &(s,_) in &used {
+        if s!=previous {out.push(' ');out.push_str(s);previous=s;}
+    }
+    out.push('\n');
+    // A lexical declaration can use var for an acyclic bundle when its
+    // name has no earlier read, its initializer cannot run code before
+    // initialization, and no later write relies on constant semantics.
+    // Stop at the first statement that could invoke a function. A call
+    // before a declaration may read the binding from a later function body.
+    let mut widen=Vec::new();
+    for &(a,stop) in &ranges {
+        let kind=word(a);
+        if !matches!(kind,"let"|"const") || stop<a+4 || !name(word(a+1)) || word(a+2)!="=" {break;}
+        let end=if word(stop-1)==";" {stop-1}else{stop};
+        let key=word(a+1);
+        let mut pos=used.binary_search(&(key,a+1)).unwrap_or(used.len());
+        if pos==used.len() || pos>0 && used[pos-1].0==key {break;}
+        let value=word(a+3);
+        let simple=end==a+4 && (matches!(value,"true"|"false"|"null") ||
+            value.starts_with('"') || value.starts_with('\'') || value.as_bytes()[0].is_ascii_digit());
+        if !simple {break;}
+        pos+=1;
+        let mut safe=true;
+        if kind=="const" {
+            while pos<used.len() && used[pos].0==key {
+                let i=used[pos].1;
+                if !t[i].atom || graph.writes.binary_search(&i).is_ok() {safe=false;break;}
+                pos+=1;
+            }
+        }
+        if safe {widen.push(a);}
+    }
+    let mut next=0;
+    let mut offset=0;
+    let mut shadow=vec![0usize;aliases.len()];
+    for i in 0..t.len()-1 {
+        graph.advance(&mut next,i,&mut shadow);
+        if widen.binary_search(&i).is_ok() {
+            out.push_str(&src[offset..t[i].start]);
+            out.push_str("var");
+            offset=t[i].end;
+            continue;
+        }
+        if aliases.is_empty() || t[i].hidden || t[i].single_param {continue;}
+        let raw=word(i);
+        if unicode::identifier(raw,0,true)==0 {continue;}
+        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        if i<shadow[slot] {continue;}
+        if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
+        let target=&aliases[slot].1;
+        if !t[i].atom || target==raw {continue;}
+        out.push_str(&src[offset..t[i].start]);
+        if t[i].key {
+            if raw=="__proto__" {out.push_str("[\"__proto__\"]");}
+            else {out.push_str(raw);}
+            out.push(':');
+        }
+        out.push_str(target);
+        offset=t[i].end;
+    }
+    out.push_str(&src[offset..]);
+    Ok(out)
+}

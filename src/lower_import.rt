@@ -1,0 +1,97 @@
+use crate::lexer::{Token,hashbang};
+
+pub const TARGET:u32=1<<26;
+pub const NODE_MODE:u32=1<<27;
+
+fn free(names:&[&str],base:&str)->String {
+    let mut name=String::from(base);
+    let mut n=0;
+    while names.binary_search(&name.as_str()).is_ok() {
+        name=String::from(base);
+        n+=1;
+        name.push_str(&n.to_string());
+    }
+    name
+}
+
+// The host's require may return a primitive, a CommonJS object or an
+// ES module facade. Copy property descriptors as live reads, without
+// invoking any getters during enumeration or assigning to __proto__.
+fn bridge(out:&mut String,helper:&str,node:bool) {
+    out.push_str("var ");
+    out.push_str(helper);
+    out.push_str("=function(m){var O=({}).constructor,t=m!=null?O.create(O.getPrototypeOf(O(m))):{};");
+    if !node {out.push_str("if(!m||!m.__esModule)");}
+    out.push_str("O.defineProperty(t,'default',{value:m,enumerable:true});");
+    out.push_str("if(m&&(typeof m==='object'||typeof m==='function'))O.getOwnPropertyNames(m).forEach(function(k){");
+    out.push_str("if(!O.prototype.hasOwnProperty.call(t,k))O.defineProperty(t,k,{get:function(){return m[k]},enumerable:O.getOwnPropertyDescriptor(m,k).enumerable})});return t};\n");
+}
+
+fn load(out:&mut String,helper:&str,specifier:&str,legacy:bool) {
+    out.push_str("Promise.resolve().then(");
+    out.push_str(if legacy {"function(){return "} else {"()=>"});
+    out.push_str(helper);
+    out.push_str("(require(");
+    out.push_str(specifier);
+    out.push_str(if legacy {"))})"} else {")))"});
+}
+
+// ECMA-262 EvaluateImportCall first evaluates GetValue in the caller,
+// before creating a promise. A failing ToString instead rejects it.
+// String.prototype.concat has the correct string hint and rejects symbols.
+// Only loading the module and creating its namespace run in a microtask.
+pub fn lower(src:&str,t:&[Token],legacy:bool,targets:u32)->Result<Option<String>,&'static str> {
+    let text=|i:usize| &src[t[i].start..t[i].end];
+    let dynamic=|i:usize| t[i].atom && !t[i].key && t[i].right>i+2 && text(i)=="import" && text(i+1)=="(";
+    if !(0..t.len()).any(dynamic) {return Ok(None);}
+    let mut names=Vec::new();
+    let mut indirect=false;
+    let mut with_end=0;
+    for i in 0..t.len() {
+        let name=text(i);
+        if name.starts_with("__") {names.push(name);}
+        if matches!(name,"require"|"Promise") {indirect=true;}
+        if t[i].with_stmt && t[i].statement_end>with_end {with_end=t[i].statement_end;}
+        if i<with_end && dynamic(i) {return Err("Cannot lower dynamic import inside a with scope");}
+    }
+    names.sort_unstable();
+    let helper=free(&names,"__toESM");
+    let getter=free(&names,"__rbImport");
+    let mut i=0;
+    while i+1<t.len() && (text(i).starts_with('"') || text(i).starts_with('\'')) && text(i+1)==";" {i+=2;}
+    let at=if i==0 {hashbang(src)} else {t[i-1].end};
+    let mut out=String::from(&src[..at]);
+    if at>0 && !out.ends_with('\n') {out.push('\n');}
+    bridge(&mut out,&helper,targets & NODE_MODE!=0);
+    let mut body=String::new();
+    let mut from=at;
+    let mut capture=false;
+    for i in 0..t.len() {
+        if !dynamic(i) {continue;}
+        if t[i].left>i {return Err("Cannot lower dynamic import with a second argument");}
+        let close=t[i].right-1;
+        let arg=text(i+2);
+        body.push_str(&src[from..t[i].start]);
+        if !indirect && (close==i+3 || close==i+4 && text(i+3)==",") &&
+            (arg.starts_with('"') || arg.starts_with('\'')) {
+            load(&mut body,&helper,arg,legacy);
+            from=t[close].end;
+        } else {
+            // Leave arguments in place. Nested imports, await, yield,
+            // this and arguments all retain the original environment.
+            body.push_str(&getter);
+            from=t[i].end;
+            capture=true;
+        }
+    }
+    if capture {
+        out.push_str("function ");
+        out.push_str(&getter);
+        out.push_str("(x){var p;try{p=''.concat(x)}catch(e){return Promise.reject(e)}return ");
+        load(&mut out,&helper,"p",legacy);
+        out.push_str("}\n");
+    }
+    out.push_str(&body);
+    out.push_str(&src[from..]);
+    Ok(Some(out))
+}

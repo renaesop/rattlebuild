@@ -291,6 +291,8 @@ pub const NO_AMBIGUOUS:u32=4;
 pub const WARN_REQUIRE:u32=1024;
 pub const NO_DEFER:u32=2048;
 pub const NO_SOURCE:u32=4096;
+pub const FORMAT_IMPORT:u32=8192;
+pub const CHECK_IMPORT:u32=16384;
 const INCOMPLETE_REGEX:u32=8;
 
 // An eager scanner may hit a malformed regexp after a TS syntax
@@ -362,6 +364,22 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
     Ok(ranges)
 }
 
+// The linker analyzes the emitted JS, so generated helpers and lowered
+// declarations participate in capture checks along with authored names.
+pub(crate) fn link_scope(src:&str,t:&mut [Token],mut graph:crate::requests::Graph)
+    -> Result<(crate::requests::Graph,Vec<(String,usize)>,Vec<(usize,usize)>),&'static str> {
+    let fold=crate::fold::Fold::new(src,t,false,false);
+    graph.defining=true;
+    let mut p=Parser::new(src,t,fold,false,0,graph);
+    p.module=true;
+    let ranges=program(&mut p,true)?;
+    p.requests.leave(p.tokens.len());
+    p.requests.writes.sort_unstable();
+    let mut names=Vec::new();
+    for (name,index) in p.declarations.module_declarations() {names.push((String::from(name),index));}
+    Ok((p.requests,names,ranges))
+}
+
 // Parse the unmodified program first. The caller reparses substitutions
 // before folding, lowering and collecting dependencies.
 pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
@@ -396,6 +414,14 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     p.bundle=bundle;
     p.default_name=default_name;
     let ranges = program(&mut p,shake)?;
+    if ts_options & CHECK_IMPORT!=0 && p.tokens.iter().enumerate().any(|(i,t)|
+        t.atom && !t.hidden && !t.key && t.right>i+2 && token_text(src,p.tokens,i)=="import" && token_text(src,p.tokens,i+1)=="(") {
+        for (name,i) in p.declarations.module_declarations() {
+            if !p.tokens[i].hidden && matches!(name,"require"|"Promise") {
+                p.fail_at(i,"Cannot lower dynamic import with a top-level binding named ",name,"")?;
+            }
+        }
+    }
     if ts_options & 134217728!=0 {
         p.declarations.warn(p.tokens,warnings);
         // Only adjacent list items form a suspicious return. A return in
@@ -429,6 +455,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         t.module_marker && !t.hidden && &src[t.start..t.end]=="import") {
         p.plan.push_str("M\n");
     }
+    if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold); }
     if shake {
         let mut roots = String::new();
         if keep == "*" {
@@ -3499,7 +3526,8 @@ impl<'a> Parser<'a> {
             // is not assignable, but a following member expression can be.
             if self.tokens[start+2].escaped { return Err("Unexpected escaped import.meta"); }
             self.pos+=3;
-        } else if self.bundle && first == "import" && !(self.requests.active && self.text(1)=="(") {
+        } else if self.bundle && first == "import" &&
+            !((self.requests.active || self.ts_options & FORMAT_IMPORT!=0) && self.text(1)=="(") {
             return Err("Dynamic imports and asynchronous modules are not supported");
         } else if identifier(first) || literal(first) {
             self.tokens[start].atom = true;

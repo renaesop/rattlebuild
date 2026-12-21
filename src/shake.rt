@@ -4,6 +4,28 @@ fn text<'a>(src: &'a str, t: Token) -> &'a str {
     &src[t.start..t.end]
 }
 
+// The annotation is about the allocation, not argument evaluation.
+// For a dead binding discard the initializer only if every argument
+// is inert. Retain reads (even undefined), coercions and computed keys.
+fn inert_call(src:&str,t:&[Token])->bool {
+    if t.is_empty() || !t[0].pure || t.iter().any(|v|v.hidden || v.jsx || v.replacement!=0) {return false;}
+    let word=|i:usize|text(src,t[i]);
+    let end=if word(t.len()-1)==";" {t.len()-1} else {t.len()};
+    let ctor=word(0)=="new";
+    let open=if ctor {2} else {3};
+    if end<open || ctor && !t[1].atom || !ctor && (!t[0].atom || word(1)!=".") {return false;}
+    if ctor && end==open {return true;}
+    if end<open+2 || word(open)!="(" || word(end-1)!=")" {return false;}
+    let arg=open+1;
+    if arg==end-1 {return true;}
+    let s=word(arg);
+    if arg+1==end-1 {
+        return s.as_bytes()[0].is_ascii_digit() || s.starts_with("'") || s.starts_with('"') ||
+            matches!(s,"true"|"false"|"null");
+    }
+    arg+2==end-1 && (s=="[" && word(arg+1)=="]" || s=="{" && word(arg+1)=="}")
+}
+
 // Only discard declarations whose evaluation cannot invoke user code. In
 // particular a class may run static blocks, and a property read may call a
 // getter. A name found even in a nested scope conservatively retains its
@@ -43,7 +65,7 @@ fn candidate<'a>(src: &'a str, tokens: &[Token]) -> &'a str {
             return head[1];
         }
     }
-    if arrow { return head[1]; }
+    if arrow || tokens.len()>3 && inert_call(src,&tokens[3..]) { return head[1]; }
     ""
 }
 
@@ -69,7 +91,13 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
     let mut queue = Vec::new();
     for &(start, end) in ranges {
         let name = candidate(src, &tokens[start..end]);
-        let used = name.is_empty() || keep.split_ascii_whitespace().any(|s| s == name);
+        // A following string may become a Directive Prologue if all
+        // preceding statements are removed. Keep its nearest boundary.
+        let mut after=end;
+        while after<tokens.len() && tokens[after].hidden {after+=1;}
+        let directive=after<tokens.len() && tokens[after].expr_stmt &&
+            matches!(text(src,tokens[after]).as_bytes().first(),Some(34|39));
+        let used = name.is_empty() || directive || keep.split_ascii_whitespace().any(|s| s == name);
         if used { queue.push(names.len()); }
         names.push(name);
         live.push(used);

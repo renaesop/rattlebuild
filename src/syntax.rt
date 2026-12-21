@@ -1460,6 +1460,128 @@ fn negate_sequence(src:&str,t:&mut [Token],i:usize) {
     if outer {t[i].hidden=true; t[end-1].hidden=true;}
 }
 
+// An untagged template always produces a string on normal completion.
+// Neither Date nor RegExp.escape needs a user conversion for a string.
+// The latter throws on every other type. Keep the operand itself so
+// its GetValue, substitutions, coercions and exceptions are observable.
+fn scalar_argument(src:&str,t:&[Token],fold:&Fold,mut a:usize,mut b:usize,string:bool,depth:usize)->bool {
+    if depth>8 {return false;}
+    while a<b && t[a].group_end==b {a+=1;b-=1;}
+    if a>=b {return false;}
+    let text=|j:usize|raw(src,t[j],&fold.pool);
+    let s=text(a);
+    if t[a].template_end==b && !t[a].tight {return true;}
+    if a+1==b {
+        if quoted(s) {return true;}
+        return !string && (matches!(s,"null"|"false"|"true") || s=="undefined" && fold.unbound(s) ||
+            !s.ends_with('n') && (s.as_bytes()[0].is_ascii_digit() || s.starts_with('.')));
+    }
+    if t[a].unary && t[a].right==b {
+        return s=="typeof" || !string && matches!(s,"!"|"void"|"delete"|"+");
+    }
+    for q in a+1..b {
+        if text(q)!="?" || t[q].left!=a || t[q].right!=b {continue;}
+        let mut colon=0;
+        for j in q+1..b {
+            if text(j)==":" && t[j].pad {
+                if colon!=0 {return false;}
+                colon=j;
+            }
+        }
+        return colon>q+1 && scalar_argument(src,t,fold,q+1,colon,string,depth+1) &&
+            scalar_argument(src,t,fold,colon+1,b,string,depth+1);
+    }
+    false
+}
+
+// Match a single array literal, never a computed access or a second
+// argument. Map reads "0" and "1" on each entry. Only fresh array
+// entries are safe here. Weak collections additionally validate keys.
+fn array_end(src:&str,t:&[Token],a:usize,b:usize)->usize {
+    let text=|j:usize|&src[t[j].start..t[j].end];
+    if a>=b || text(a)!="[" || t[a].right>a {return 0;}
+    let mut depth=1;
+    for j in a+1..b {
+        match text(j) {
+            "["=>depth+=1,
+            "]"=>{depth-=1;if depth==0 {return j+1;}}
+            _=>{}
+        }
+    }
+    0
+}
+
+fn collection_argument(src:&str,t:&[Token],fold:&Fold,a:usize,b:usize,name:&str)->bool {
+    if b==a+1 {
+        let s=raw(src,t[a],&fold.pool);
+        return s=="null" || s=="undefined" && fold.unbound(s);
+    }
+    if array_end(src,t,a,b)!=b {return false;}
+    if b==a+2 || name=="Set" {return true;}
+    if name!="Map" {return false;}
+    let mut j=a+1;
+    while j<b-1 {
+        let end=array_end(src,t,j,b-1);
+        if end==0 {return false;}
+        if end==b-1 {return true;}
+        if &src[t[end].start..t[end].end]!="," {return false;}
+        j=end+1;
+    }
+    true
+}
+
+fn allocation(src:&str,t:&[Token],fold:&Fold,i:usize,method:&str)->bool {
+    let text=|j:usize|&src[t[j].start..t[j].end];
+    if !t[i].atom || t[i].key || t[i].escaped || t[i].hidden || t[i].replacement!=0 {return false;}
+    if method.is_empty() {
+        return i>0 && text(i-1)=="new" && t[i-1].unary && !t[i-1].hidden;
+    }
+    i+3<t.len() && text(i+1)=="." && t[i+1].left==i && t[i+1].right==i+3 &&
+        text(i+2)==method && text(i+3)=="(" && t[i+3].left==i && t[i+3].right>i+3 &&
+        (i==0 || raw(src,t[i-1],&fold.pool)!="new")
+}
+
+// ECMA-262 20.1.2.2, 21.4.2, 22.2.5.1 and 24. These annotations
+// describe the operation after its arguments have been evaluated. Under
+// the standard intrinsic assumption, require every occurrence to be a
+// direct use. Any potential declaration, write or alias disables that
+// name for the whole source, including uses before a lexical declaration.
+pub fn mark_pure(src:&str,t:&mut [Token],fold:&Fold) {
+    if !fold.intrinsics || src.contains("global") || src.contains("window") || src.contains("self") ||
+        src.contains("this") || src.contains("Function") || t.iter().any(|x|x.with_stmt) {return;}
+    for (name,method) in [("Object","create"),("RegExp","escape"),("Map",""),("Set",""),
+        ("Date",""),("WeakMap",""),("WeakSet","")] {
+        if !src.contains(name) {continue;}
+        let mut uses=Vec::new();
+        for i in 0..t.len()-1 {
+            if &src[t[i].start..t[i].end]!=name {continue;}
+            if !allocation(src,t,fold,i,method) {uses.clear();break;}
+            uses.push(i);
+        }
+        for i in uses {
+            let ctor=method.is_empty();
+            let first=if ctor {i-1} else {i};
+            let open=if ctor {i+1} else {i+3};
+            if ctor && t[first].right==open {t[first].pure=true;continue;}
+            let end=t[open].right;
+            if end<open+2 || end>=t.len() || end-first>128 || t[open].left!=i ||
+                raw(src,t[open],&fold.pool)!="(" || ctor && t[first].right!=end ||
+                t[first..end].iter().any(|x|x.hidden || x.jsx || x.module_marker || x.replacement!=0 || x.block) {continue;}
+            let next=raw(src,t[end],&fold.pool);
+            if matches!(next,"."|"?."|"["|"(") || next.starts_with('`') {continue;}
+            let a=open+1;
+            let b=end-1;
+            let pure=if a==b {ctor}
+                else if name=="Object" {
+                    t[a].object_end==b || b==a+1 && raw(src,t[a],&fold.pool)=="null"
+                } else if name=="RegExp" || name=="Date" {
+                    scalar_argument(src,t,fold,a,b,name=="RegExp",0)
+                } else {collection_argument(src,t,fold,a,b,name)};
+            if pure {t[first].pure=true;}
+        }
+    }
+}
+
 // Calls through a local, a member, a constructor or a dynamic binding
 // are not intrinsic calls. Require every occurrence of this name to be
 // a direct call. Even a later declaration could be in the current scope.

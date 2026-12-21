@@ -96,6 +96,22 @@ impl<'a> Table<'a> {
         }
     }
 
+    // Only the declarations that can capture a free name in another
+    // module matter for scope merging. A var nested in an ordinary
+    // block still belongs to the enclosing function or module.
+    pub fn module_declarations(&self) -> Vec<(&'a str,usize)> {
+        let mut names=Vec::new();
+        for &(scope,name,index,_) in &self.lexical {
+            if scope==0 {names.push((name,index));}
+        }
+        for &(mut scope,name,index) in &self.variables {
+            while scope!=0 && !self.scopes[scope].2 { scope=self.scopes[scope].1; }
+            if scope==0 {names.push((name,index));}
+        }
+        names.sort_unstable();
+        names
+    }
+
     pub fn validate(&mut self,tokens:&[Token],module:bool) -> Result<(),&'static str> {
         if self.lexical.is_empty() { return Ok(()); }
         self.lexical.sort_unstable();

@@ -50,7 +50,9 @@ pub fn lower(src:&str,t:&mut [Token],unsupported:u8,records:&mut String)->Result
             let arg=keyword.left+1;
             let mut end=after-1;
             if text(src,t,end-1)=="," {end-=1;}
-            if unsupported==3 {
+            // Dynamic import lowering also removes literal options when
+            // the target supports attributes on static imports.
+            if unsupported & 3==3 || unsupported & 4!=0 {
                 if !literal_record(src,t,arg,end) {
                     return Err("Using an arbitrary value as the second argument to \"import()\" is not possible in the configured target environment");
                 }
@@ -64,7 +66,7 @@ pub fn lower(src:&str,t:&mut [Token],unsupported:u8,records:&mut String)->Result
             // The parser marked the clause range after checking keys,
             // values and duplicates. Hidden tokens retain the ASI boundary.
             if (word=="assert" && unsupported&1!=0) || (word=="with" && unsupported&2!=0) {
-                if word=="assert" && unsupported==1 {migration(&mut log,keyword);}
+                if word=="assert" && unsupported & 3==1 {migration(&mut log,keyword);}
                 for tok in &mut t[i..after] {tok.hidden=true;}
                 i=after;
                 continue;

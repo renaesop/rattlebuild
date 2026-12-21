@@ -8,6 +8,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
     let mut bigint = false;
     let mut pass = 0;
     let mut lowered_resources=false;
+    let mut imported=false;
     let mut check_await=features & 8192 != 0;
     let mut groups = 0;
     loop {
@@ -61,7 +62,9 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 }
                 7 if features & crate::es5::TARGET!=0 || targets & crate::es5::REWRITE!=0 =>
                     crate::es5::lower(&code,&tokens,flags & 2!=0,features,targets)?,
-                2 | 3 | 4 | 5 | 6 => None,
+                8 if targets & crate::lower_import::TARGET!=0 =>
+                    crate::lower_import::lower(&code,&tokens,features & crate::es5::TARGET!=0,targets)?,
+                2 | 3 | 4 | 5 | 6 | 7 => None,
                 _ => {
                     if features & crate::es5::TARGET!=0 || targets & crate::es5::CHECKS!=0 {
                         crate::es5::check(&code,&tokens,ascii,features,targets)?;
@@ -69,10 +72,13 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                     if !changed { return Ok(None); }
                     if flags & 64 != 0 { return Err("Source maps for target lowering are unsupported"); }
                     if flags & 128 != 0 { return Err("Cannot preserve formatting during target lowering"); }
-                    return Ok(Some(print::emit_lowered(&code,&tokens,flags,"",&pool,&code,ascii,syntax,bigint)));
+                    let mut result=print::emit_lowered(&code,&tokens,flags,"",&pool,&code,ascii,syntax,bigint);
+                    if imported && !result.ends_with('\n') {result.push('\n');}
+                    return Ok(Some(result));
                 }
             };
             if let Some(next) = result {
+                if pass==8 {imported=true;}
                 code = next;
                 changed = true;
                 break;
