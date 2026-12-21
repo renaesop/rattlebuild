@@ -1,0 +1,382 @@
+use crate::lexer::{token, Token};
+
+// A branch occupies [start,end); [value,stop) excludes braces, the
+// return/throw keyword and any explicit statement terminator.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Empty, Expr, Return, Throw, Other }
+
+#[derive(Clone, Copy)]
+struct Arm {
+    start: usize,
+    end: usize,
+    value: usize,
+    stop: usize,
+    kind: Kind,
+}
+
+struct Flow<'a> {
+    src: &'a str,
+    tokens: &'a mut [Token],
+    pool: &'a mut Vec<String>,
+    out: Vec<Token>,
+}
+
+fn hide(tokens: &mut [Token]) {
+    for t in tokens {
+        t.hidden = true;
+        t.finish = false;
+        t.semi = false;
+        t.init = false;
+    }
+}
+
+impl<'a> Flow<'a> {
+    fn text(&self, i: usize) -> &str {
+        let t = self.tokens[i];
+        if t.replacement > 0 { self.pool[t.replacement-1].as_str() }
+        else { &self.src[t.start..t.end] }
+    }
+
+    fn next(&self, mut i: usize, end: usize) -> usize {
+        while i < end && self.tokens[i].hidden { i += 1; }
+        i
+    }
+
+    // Look through a block only when it is empty or contains exactly
+    // one eligible statement. Never unwrap declarations into another scope.
+    fn arm(&self, start: usize, end: usize) -> Arm {
+        let mut a = self.next(start,end);
+        let mut b = end;
+        let mut kind = Kind::Other;
+        if a < b && self.tokens[a].block && self.text(a) == "{" &&
+            self.tokens[b-1].block && self.text(b-1) == "}" {
+            b -= 1;
+            a = self.next(a+1,b);
+        }
+        if a == b { kind = Kind::Empty; }
+        else if self.tokens[a].statement_end == b {
+            let head = self.text(a);
+            if self.tokens[a].expr_stmt { kind = Kind::Expr; }
+            else if head == "return" { kind = Kind::Return; a += 1; }
+            else if head == "throw" { kind = Kind::Throw; a += 1; }
+            else if head == ";" { kind = Kind::Empty; }
+            if self.text(b-1) == ";" { b -= 1; }
+            a = self.next(a,b);
+        }
+        Arm { start, end, value:a, stop:b, kind }
+    }
+
+    // Precedence at the outermost expression level. Keep ?? separate
+    // from &&/|| as required by the ShortCircuitExpression production.
+    fn precedence(&self, a: usize, b: usize) -> u8 {
+        let mut depth = 0;
+        let mut level = 6;
+        for i in a..b {
+            let t = self.tokens[i];
+            if t.hidden { continue; }
+            let s = self.text(i);
+            if t.jsx || t.block || t.properties != 0 || s.ends_with("\x24{") { return 255; }
+            if matches!(s,"(" | "[" | "{") { depth += 1; continue; }
+            if matches!(s,")" | "]" | "}") {
+                if depth == 0 { return 255; }
+                depth -= 1;
+                continue;
+            }
+            if depth != 0 { continue; }
+            let p = match s {
+                "," => 0,
+                "?" | "=>" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" |
+                "<<=" | ">>=" | ">>>=" | "&=" | "|=" | "^=" | "&&=" | "||=" | "??=" | "yield" => 1,
+                "??" => 2,
+                "||" => 3,
+                "&&" => 4,
+                "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "in" | "instanceof" |
+                "<<" | ">>" | ">>>" | "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" => 5,
+                _ => 6,
+            };
+            if p < level { level = p; }
+        }
+        if depth == 0 { level } else { 255 }
+    }
+
+    fn constant(&self, i: usize, end: usize) -> Option<bool> {
+        if i >= end || self.next(i+1,end) < end { return None; }
+        let raw = self.text(i);
+        match raw {
+            "true" | "!0" => Some(true),
+            "false" | "!1" | "null" | "''" | "\"\"" => Some(false),
+            _ => {
+                if raw.as_bytes()[0].is_ascii_digit() {
+                    if let Some(n) = crate::number::value(raw) { return Some(n != 0.0); }
+                }
+                None
+            }
+        }
+    }
+
+    fn put(&mut self, at: usize, spelling: &str) {
+        let old = self.tokens[at];
+        let mut t = token(old.start,old.end,false);
+        t.original = old.original;
+        self.pool.push(String::from(spelling));
+        t.replacement = self.pool.len();
+        t.pad = spelling == ":" || spelling == ";";
+        t.unary = spelling == "!";
+        self.out.push(t);
+    }
+
+    fn value(&mut self, a: usize, b: usize, level: u8) -> bool {
+        if a >= b { return false; }
+        let prec = self.precedence(a,b);
+        if prec == 255 { return false; }
+        let wrap = prec < level || (self.out.is_empty() &&
+            matches!(self.text(a), "function" | "class" | "{" | "let" | "async"));
+        if wrap { self.put(a,"("); }
+        for i in a..b {
+            let mut t = self.tokens[i];
+            if t.hidden { continue; }
+            t.semi = false;
+            t.finish = false;
+            t.statement_end = 0;
+            t.if_body = 0;
+            t.expr_stmt = false;
+            t.in_list = false;
+            self.out.push(t);
+        }
+        if wrap { self.put(b-1,")"); }
+        true
+    }
+
+    // The scratch vector is committed only after every operand has
+    // passed the checks above. Do not consume slots from another statement.
+    fn commit(&mut self, start: usize, end: usize, expr: bool) {
+        let n = self.out.len();
+        if n == 0 || n > end-start { return; }
+        let list = self.tokens[start].in_list;
+        for i in 0..n { self.tokens[start+i] = self.out[i]; }
+        hide(&mut self.tokens[start+n..end]);
+        self.tokens[start].in_list = list;
+        self.tokens[start].statement_end = end;
+        self.tokens[start].expr_stmt = expr;
+        let last = start+n-1;
+        self.tokens[last].finish = true;
+        self.tokens[last].semi = self.text(last) != ";" &&
+            (end == self.tokens.len() || self.tokens[end].hidden || self.text(end) != "}");
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        // Preserve a required loop/if body, and never turn a subsequent
+        // string expression into a new directive prologue.
+        let next = self.next(end,self.tokens.len());
+        if !self.tokens[start].in_list || (next < self.tokens.len() &&
+            (self.text(next).starts_with("'") || self.text(next).starts_with('"'))) {
+            self.put(start,";");
+            self.commit(start,end,false);
+        } else { hide(&mut self.tokens[start..end]); }
+    }
+
+    fn choose(&mut self, start: usize, end: usize, selected: Arm, dead: Arm) {
+        // Bindings can outlive an unexecuted branch. A syntactic await or
+        // import.meta may also determine the surrounding module kind.
+        for i in dead.start..dead.end {
+            if matches!(self.text(i),"var" | "function" | "await") ||
+                (self.text(i) == "import" && i+1 < dead.end && self.text(i+1) == ".") { return; }
+        }
+        if selected.kind == Kind::Empty { self.remove(start,end); return; }
+        if selected.kind == Kind::Other {
+            if !self.tokens[selected.start].block && (!self.tokens[start].in_list ||
+                matches!(self.text(selected.start),"function" | "class" | "let" | "const" | "async")) { return; }
+            hide(&mut self.tokens[start..selected.start]);
+            hide(&mut self.tokens[selected.end..end]);
+            return;
+        }
+        let expr = selected.kind == Kind::Expr;
+        if expr {
+            let head = self.text(selected.value);
+            if head.starts_with("'") || head.starts_with('"') { return; }
+        } else { self.put(start,if selected.kind == Kind::Return { "return" } else { "throw" }); }
+        if selected.value < selected.stop && !self.value(selected.value,selected.stop,0) { return; }
+        self.commit(start,end,expr);
+    }
+
+    // Two nested tests with no else each guard the same consequent.
+    // Two adjacent tests can share an identical abrupt completion. Only
+    // compare a single literal/name, never calls, templates or allocations.
+    fn join_tests(&mut self, start: usize, then: Arm, end: usize) -> bool {
+        let nested = self.tokens[then.start].if_body != 0;
+        let other = if nested { then.start } else { end };
+        let next = self.tokens[other];
+        let body = next.if_body;
+        let after = next.statement_end;
+        if next.hidden || body <= other+2 || body >= after || after-start > 2048 ||
+            self.tokens[body].statement_end != after { return false; }
+        if !nested {
+            if !self.tokens[start].in_list || !next.in_list || !matches!(then.kind,Kind::Return | Kind::Throw) {
+                return false;
+            }
+            let alt = self.arm(body,after);
+            if then.kind != alt.kind || then.stop-then.value != alt.stop-alt.value { return false; }
+            if then.value != then.stop {
+                let name = self.text(then.value);
+                if then.stop != then.value+1 || self.text(alt.value) != name ||
+                    !name.as_bytes().iter().all(|&c| crate::lexer::word(c)) { return false; }
+            }
+        }
+        let level = if nested { 4 } else { 3 };
+        let left = self.precedence(start+2,then.start-1);
+        let right = self.precedence(other+2,body-1);
+        if left < level || right < level || left == 255 || right == 255 { return false; }
+        self.put(then.start-1,if nested { "&&" } else { "||" });
+        self.tokens[then.start-1] = self.out[0];
+        hide(&mut self.tokens[then.start..other+2]);
+        self.tokens[start].if_body = body;
+        self.tokens[start].statement_end = after;
+        true
+    }
+
+    // At a function tail, falling through is equivalent to a bare return.
+    // Never apply this rule at an arbitrary block end, including finally.
+    fn early_return(&mut self, start: usize, test: usize, close: usize, end: usize, yes: Arm, no: Arm) -> bool {
+        let invert = yes.kind == Kind::Return;
+        let exit = if invert { yes } else { no };
+        let branch = if invert { no } else { yes };
+        if exit.kind != Kind::Return || exit.value != exit.stop ||
+            !matches!(branch.kind,Kind::Expr | Kind::Empty) { return false; }
+        let next = self.tokens[end];
+        let mut tail = self.arm(end,end);
+        if next.in_list && next.expr_stmt && !next.hidden && next.statement_end > end {
+            tail = self.arm(end,next.statement_end);
+        }
+        if !self.tokens[tail.end].function_close || (branch.kind == Kind::Empty && tail.kind == Kind::Empty) {
+            return false;
+        }
+        let level = if invert { 3 } else { 4 };
+        if !self.value(test,close,level) { return true; }
+        self.put(close,if invert { "||" } else { "&&" });
+        if branch.kind == Kind::Expr && tail.kind == Kind::Expr {
+            self.put(close,"(");
+            if !self.value(branch.value,branch.stop,0) { return true; }
+            self.put(end,",");
+            if !self.value(tail.value,tail.stop,0) { return true; }
+            self.put(tail.stop-1,")");
+        } else {
+            let action = if branch.kind == Kind::Expr { branch } else { tail };
+            if !self.value(action.value,action.stop,level) { return true; }
+        }
+        self.commit(start,tail.end,true);
+        true
+    }
+
+    fn conditional(&mut self, start: usize, mut end: usize) {
+        let body = self.tokens[start].if_body;
+        if body <= start+2 || body >= end { return; }
+        let split = self.tokens[body].statement_end;
+        if split <= body || split > end { return; }
+        let mut yes = self.arm(body,split);
+        let mut no = if split < end && self.text(split) == "else" {
+            self.arm(split+1,end)
+        } else { self.arm(end,end) };
+        // Only siblings in a statement list can form an implicit else.
+        if split == end && self.tokens[start].in_list && matches!(yes.kind,Kind::Return | Kind::Throw) &&
+            end < self.tokens.len() && self.tokens[end].in_list && !self.tokens[end].hidden {
+            let after = self.tokens[end].statement_end;
+            if after > end && after-start < 2048 {
+                let next = self.arm(end,after);
+                if next.kind == yes.kind { no = next; end = after; }
+            }
+        }
+        let close = body-1;
+        let mut test = self.next(start+2,close);
+        let mut negated = false;
+        let prec = self.precedence(test,close);
+        if prec == 255 { return; }
+        // A leading ! only negates the whole test if it doesn't precede
+        // a lower-precedence operator such as !a && b.
+        if prec == 6 {
+            while test < close && self.text(test) == "!" {
+                negated = !negated;
+                test = self.next(test+1,close);
+            }
+        }
+        if test >= close { return; }
+        if negated { let tmp = yes; yes = no; no = tmp; }
+        if let Some(truth) = self.constant(test,close) {
+            if truth { self.choose(start,end,yes,no); }
+            else { self.choose(start,end,no,yes); }
+            return;
+        }
+        if split == end && self.join_tests(start,if negated { no } else { yes },end) { return; }
+        if self.tokens[start].in_list && self.early_return(start,test,close,end,yes,no) { return; }
+        if yes.kind == Kind::Empty || no.kind == Kind::Empty {
+            let invert = yes.kind == Kind::Empty;
+            let branch = if invert { no } else { yes };
+            if branch.kind != Kind::Expr { return; }
+            let level = if invert { 3 } else { 4 };
+            if !self.value(test,close,level) { return; }
+            self.put(close,if invert { "||" } else { "&&" });
+            if !self.value(branch.value,branch.stop,level) { return; }
+            self.commit(start,end,true);
+            return;
+        }
+        if yes.kind != no.kind || yes.kind == Kind::Other { return; }
+        if yes.kind == Kind::Return { self.put(start,"return"); }
+        if yes.kind == Kind::Throw { self.put(start,"throw"); }
+        if !self.value(test,close,2) { return; }
+        self.put(close,"?");
+        if !self.value(yes.value,yes.stop,1) { return; }
+        self.put(split,":");
+        if !self.value(no.value,no.stop,1) { return; }
+        self.commit(start,end,yes.kind == Kind::Expr);
+    }
+
+    fn statement(&mut self, start: usize) {
+        let head = self.tokens[start];
+        let end = head.statement_end;
+        if head.hidden || end <= start || end >= self.tokens.len() { return; }
+        self.out.clear();
+        if head.if_body != 0 { self.conditional(start,end); return; }
+        if !head.in_list { return; }
+        let first = self.arm(start,end);
+        let next = self.tokens[end];
+        if first.kind == Kind::Return && first.value == first.stop && next.function_close {
+            self.remove(start,end);
+            return;
+        }
+        if !head.expr_stmt || next.hidden || !next.in_list || next.statement_end <= end ||
+            next.statement_end-start > 2048 || self.text(start).starts_with("'") ||
+            self.text(start).starts_with('"') { return; }
+        // Keep directives, declarations, module boundaries and control-flow
+        // targets intact. Combining with a bare return would change its value.
+        // An explicit semicolon already occupies the slot needed for a
+        // comma. Reuse it without recopying the growing suffix of calls.
+        if next.expr_stmt && !self.tokens[end-1].hidden && self.text(end-1) == ";" &&
+            self.precedence(start,end-1) != 255 {
+            self.put(end-1,",");
+            self.tokens[end-1] = self.out[0];
+            self.tokens[start].statement_end = next.statement_end;
+            return;
+        }
+        if next.statement_end-start > 256 { return; }
+        let second = self.arm(end,next.statement_end);
+        if second.value >= second.stop || self.tokens[end].block { return; }
+        if second.kind == Kind::Return { self.put(start,"return"); }
+        else if second.kind == Kind::Throw { self.put(start,"throw"); }
+        else if second.kind != Kind::Expr { return; }
+        if !self.value(first.value,first.stop,0) { return; }
+        self.put(end,",");
+        if !self.value(second.value,second.stop,0) { return; }
+        self.commit(start,second.end,second.kind == Kind::Expr);
+    }
+}
+
+// Visit children and following siblings before their parent. All ranges
+// originate in the parser; punctuation inside strings cannot change them.
+pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
+    if src.contains("eval") || tokens.iter().any(|t| t.with_stmt) { return; }
+    let mut flow = Flow { src, tokens, pool, out: Vec::new() };
+    let mut i = flow.tokens.len();
+    while i > 0 {
+        i -= 1;
+        if flow.tokens[i].statement_end != 0 { flow.statement(i); }
+    }
+}

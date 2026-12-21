@@ -278,6 +278,7 @@ struct Printer {
     out: String,
     log: Log,
     compact: bool,
+    syntax: bool,
     ascii: bool,
 }
 
@@ -460,6 +461,15 @@ impl Printer {
                 i = t.pair + 1;
                 continue;
             }
+            if self.syntax && !exact && !in_selector && nesting == 0 && !rule.starts_with('@') {
+                if let Some((next,value)) = crate::css_min::item(tokens,begin,i,end,rule,self.compact) {
+                    self.out.push_str(&value);
+                    prev = tokens[next-1].raw;
+                    i = next;
+                    hex = false;
+                    continue;
+                }
+            }
             if t.bad_url {
                 self.out.push_str(s);
                 hex = false;
@@ -501,7 +511,7 @@ impl Printer {
         self.log.property(tokens[begin]);
         self.token(tokens[begin].raw, false, false);
         self.out.push(':');
-        let start = begin + 2;
+        let mut start = begin + 2;
         let important = end >= start + 2 && tokens[end-2].raw == "!" &&
             tokens[end-1].raw.eq_ignore_ascii_case("important");
         let stop = if important { end - 2 } else { end };
@@ -516,7 +526,17 @@ impl Printer {
         let wrap = if !self.compact && !custom && commas > 1 { depth + 1 } else { 0 };
         if wrap > 0 { self.newline(); self.indent(wrap); }
         else if !custom && !self.compact && start < stop { self.out.push(' '); }
-        self.values(tokens, start, stop, false, tokens[begin].raw, custom, if broken { depth } else { wrap });
+        let property = if self.syntax && !custom { decode(tokens[begin].raw).to_ascii_lowercase() } else { String::new() };
+        let mut rule = if self.syntax { property.as_str() } else { tokens[begin].raw };
+        if self.syntax && rule == "font-family" && !crate::css_min::family(tokens,start,stop) { rule = ""; }
+        if self.syntax && rule == "font" {
+            if let Some((next,prefix)) = crate::css_min::font(tokens,start,stop) {
+                self.out.push_str(&prefix);
+                rule = "font-family";
+                start = next;
+            }
+        }
+        self.values(tokens, start, stop, false, rule, custom, if broken { depth } else { wrap });
         if broken && stop > start && starts_string(tokens[stop-1].raw) && !string(tokens[stop-1].raw) {
             self.indent(depth);
         }
@@ -597,7 +617,14 @@ impl Printer {
                     self.log.warn(tokens[begin], &msg);
                     selector = false;
                 }
-                self.values(tokens, begin, i, selector, rule, false, if selector { depth } else { 0 });
+                if self.syntax && steps && begin+1 == i && first.eq_ignore_ascii_case("from") {
+                    self.out.push_str("0%");
+                } else if self.syntax && steps && begin+2 == i && first == "100" &&
+                    tokens[begin+1].raw == "%" && !tokens[begin+1].space && !tokens[begin+1].comment {
+                    self.out.push_str("to");
+                } else {
+                    self.values(tokens, begin, i, selector, rule, false, if selector { depth } else { 0 });
+                }
                 let unfinished = i > begin && synthetic(tokens,i-1);
                 if selector && i > begin && tokens[i-1].raw == "," {
                     self.log.found(tokens[i], "Unexpected ");
@@ -649,7 +676,7 @@ impl Printer {
 pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
     let mut log = Log::new();
     let tokens = scan(src, &mut log)?;
-    let mut p = Printer { out: String::new(), log, compact: flags & 2 != 0, ascii: flags & 1 != 0 };
+    let mut p = Printer { out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0 };
     p.rules(&tokens, 0, tokens.len()-1, 0, true, false);
     let mut end = tokens.len()-1;
     while end > 0 && synthetic(&tokens,end-1) { end -= 1; }

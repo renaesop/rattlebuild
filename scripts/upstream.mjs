@@ -96,8 +96,8 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,5963)
-  assert.equal(UnmappedCalls.length,4202)
+  assert.equal(Checks.length,8889)
+  assert.equal(UnmappedCalls.length,2168)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
   for (const {ID,Helper,Input,Expected,Log,JSX} of Checks) {
@@ -108,15 +108,17 @@ async function runGo() {
     const preserve = jsx && !JSX && !effects && !ID.endsWith(':transform')
     const loader = Helper.endsWith('TS') ? 'ts' : Helper.endsWith('TSX') ? 'tsx' : JSX || jsx || Helper.endsWith('JSX') ? 'jsx'
       : ID.startsWith('internal/css_') ? 'css' : 'js'
+    const mangle = Helper.includes('Mangle')
     const minify = Helper.endsWith('Minify')
     const cssQuote = Helper === 'expectPrintedString'
     const ascii = Helper.endsWith('ASCII')
     const parser = ID.startsWith('internal/css_parser/')
-    const group = first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
+    const group = mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
       : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? 'css-ascii' : parser ? 'css-parser'
       : loader + (minify ? '-compact' : '-print')
     try {
       const options = ascii ? {loader,charset:'ascii'} : {loader,minifyWhitespace:minify}
+      if (mangle) options.minifySyntax = true
       if (JSX) Object.assign(options,{jsx:'automatic',jsxDev:JSX.Development,jsxSideEffects:JSX.SideEffects,
         jsxImportSource:JSX.ImportSource || undefined,jsxRuntimeImports:!JSX.OmitJSXRuntimeForTests})
       if (preserve) options.jsx = 'preserve'
@@ -124,6 +126,7 @@ async function runGo() {
       let result
       try {
         result = first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
+          : mangle && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
           : await compiler.transform(Input,options)
       } catch (error) {
         // expectParseErrorCommon compares the entire diagnostic stream.

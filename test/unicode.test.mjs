@@ -11,7 +11,7 @@ test('Unicode identifiers keep lexical boundaries in both printing modes', async
     if (minify) assert.equal(code,'const π=84;function 半(𠀀){return 𠀀/2}export const 结果=半(π);')
     assert.equal((await evaluate(code)).结果,42)
   }
-  assert.equal((await transform('/a/ in obj; π / /a/.test(x)',{minify:true})).code,
+  assert.equal((await transform('/a/ in obj; π / /a/.test(x)',{minifyWhitespace:true})).code,
     '/a/ in obj;π/ /a/.test(x);')
   assert.equal((await transform('const π=2; π(3); π[0]; π++')).code,
     'const π = 2;\nπ(3);\nπ[0];\nπ++;\n')

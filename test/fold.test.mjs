@@ -6,14 +6,14 @@ const load = text => import('data:text/javascript,'+encodeURIComponent(text))
 
 test('folds primitive comparisons without confusing coercion, signed zero and NaN', async()=>{
   const source = 'export const v=[-0===0,NaN===NaN, true===1, true==1, null==undefined, undefined!==null, null==false, 0n===0, 12n===1_2n];'
-  const {code} = await transform(source,{minify:true})
+  const {code} = await transform(source,{minifyWhitespace:true})
   assert.equal(code,'export const v=[true,false,false,true,true,true,false,false,true];')
   assert.deepEqual((await load(code)).v,[true,false,false,true,true,true,false,false,true])
 })
 
 test('folds constant string and unary expressions and leaves tagged template raw text intact',async()=>{
   const input = 'export const values=[typeof null, typeof (x=>x), !!"x", !false, null??42, "a"+"b"+3, "x"==="\\x78"];'
-  const {code}=await transform(input,{minify:true})
+  const {code}=await transform(input,{minifyWhitespace:true})
   assert.equal(code,'export const values=["object","function",true,true,42,"ab3",true];')
   assert.deepEqual((await load(code)).values,['object','function',true,true,42,'ab3',true])
   const tick=String.fromCharCode(96)

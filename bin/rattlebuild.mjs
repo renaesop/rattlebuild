@@ -23,9 +23,12 @@ async function main(args) {
   const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--minify] [--loader=ts] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
-    if (arg === '--minify' || arg === '--minify-whitespace') opts.minify = true
-    else if (arg === '--bundle') bundle = true
+    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
+    if (minify) {
+      const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
+      opts[key] = minify[2] !== 'false'
+    } else if (arg === '--bundle') bundle = true
     else if (arg === '--tree-shaking=true' || arg === '--tree-shaking=false') opts.treeShaking = arg.endsWith('true')
     else if (arg.startsWith('--outfile=')) outfile = resolve(arg.slice(10))
     else if (arg.startsWith('--metafile=')) metafile = resolve(arg.slice(11))

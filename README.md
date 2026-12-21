@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. A small JavaScript host loads the module and links virtual files.
 
-**155,436 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**181,301 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -30,6 +30,12 @@ const { code } = await transform('const greet = (name: string) => "Hello, " + na
 console.log(code)
 // const greet=(name)=>"Hello, "+name;
 ```
+
+### Try syntax minification
+
+Enable `minifySyntax` to simplify expressions and control flow while retaining formatted output. For example, `if (ready) run(6 * 7);` becomes `ready && run(42);`. CSS examples include converting `#ff0000` to `red` and reducing repeated margin or padding values. Choose **Conditional calls** or **Style sheet** in the playground to compare the options.
+
+`minifyWhitespace` controls compact printing independently. `minify: true` enables both passes. Set either individual option to `false` to opt out. The CLI accepts `--minify-syntax`, `--minify-whitespace` and explicit overrides such as `--minify --minify-syntax=false`. Identifier renaming and many syntax rewrites remain unimplemented.
 
 ### Try TSX
 
@@ -65,12 +71,12 @@ console.log(outputFiles[0].text) // ES module exporting answer = 42
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.2 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.3 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 356,591 | 13,978,850 |
-| Wasm, gzip | 147,673 | 3,726,180 |
-| Wasm + JS | 381,512 | 14,032,885 |
-| Wasm + JS, gzip | 155,436 | 3,741,507 |
+| Wasm | 427,289 | 13,978,850 |
+| Wasm, gzip | 173,229 | 3,726,180 |
+| Wasm + JS | 453,273 | 14,032,885 |
+| Wasm + JS, gzip | 181,301 | 3,741,507 |
 
 Run `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -81,7 +87,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. Type annotations are erased without type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Type-only imports and exports are erased. Implicit import elision is conservative around shadowed names and preserved JSX. Derived parameter properties currently require a direct `super()` statement. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
 - `jsx` defaults to `"transform"` with configurable `jsxFactory` and `jsxFragment`. Use `"preserve"` for a later JSX pass, or `"automatic"` to import runtime helpers. `jsxDev` emits development locations and `jsxImportSource` selects the runtime package. Set `jsxSideEffects: true` to omit pure annotations. The Rattlebuild option `jsxRuntimeImports: false` uses helpers provided by the caller. The virtual bundler only resolves relative imports, so use a relative runtime path and supply its modules when bundling automatic JSX.
 - The CSS loader handles scope preludes, nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Use `charset: "ascii"` to escape non-ASCII CSS text. At EOF, unfinished CSS blocks and functions retain their values and produce a warning with source locations. An unterminated comment raises a syntax error with the recovered CSS in `partialCode`. Some mismatched delimiters still stop compilation.
-- Formatted output is the default. `minify: true` removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
+- Formatted output is the default. Compact printing removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
 - `build` accepts `stdin` or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. Each entry has its own bundle. Choose `esm`, `cjs` or `iife` via `format`. Exports are snapshots.
 - `treeShaking` defaults to true for bundles and false for transforms. The Rattle pass follows references to selected exports. It conservatively keeps calls, property reads and classes. Direct eval, preserved JSX and large inputs can disable pruning.
 - `transformSync` and `buildSync` use the same module. Use Node.js 22.22 or initialize with an async call first. `stop()` drops the shared compiled module. Each request has isolated Wasm memory.
@@ -91,6 +97,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 
 ```sh
 printf 'const n: number = 42' | node bin/rattlebuild.mjs --loader=ts --minify
+printf 'if (ready) run(6 * 7);' | node bin/rattlebuild.mjs --minify-syntax
 printf '<div>Hello</div>' | node bin/rattlebuild.mjs --loader=jsx --jsx=automatic
 node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js
 ```
@@ -99,7 +106,7 @@ The CLI reads stdin or one entry file. Relative imports are restricted to the wo
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev2-linux-test-run) records 5,090 passing and 3,726 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev3-linux-test-run) records 6,870 passing and 4,872 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

@@ -1,0 +1,472 @@
+// Native CSS value reductions. A failed match leaves the original component
+// values with the ordinary printer. No substitutions are made inside var().
+use crate::css::{plain_ident, string, Token};
+use crate::lexer::at;
+
+// Move the decimal point as text. Avoid rounding magnitudes such as .0012s
+// through machine floating point. The input has already been validated.
+fn shifted(raw: &str, places: i32) -> String {
+    let mut digits = String::new();
+    let mut point = places;
+    let mut dot = false;
+    for &b in raw.as_bytes() {
+        if b == b'.' { dot = true; }
+        else if b.is_ascii_digit() {
+            digits.push(b as char);
+            if !dot { point += 1; }
+        }
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() { return String::from("0"); }
+    point -= (digits.len()-trimmed.len()) as i32;
+    let part = trimmed.trim_end_matches('0');
+    let mut out = String::new();
+    if raw.starts_with('-') { out.push('-'); }
+    if point <= 0 {
+        out.push('.');
+        for _ in point..0 { out.push('0'); }
+        out.push_str(part);
+    } else if point as usize >= part.len() {
+        out.push_str(part);
+        for _ in part.len()..point as usize { out.push('0'); }
+    } else {
+        out.push_str(&part[..point as usize]);
+        out.push('.');
+        out.push_str(&part[point as usize..]);
+    }
+    out
+}
+
+struct Scalar {
+    number: String,
+    unit: String,
+    end: usize,
+}
+
+// The lexer retains '.' and '%' delimiters for selector parsing. Only
+// join adjacent tokens. A comment, even without spaces, stops a number.
+fn scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
+    if start >= end { return None; }
+    let mut i = start;
+    let mut raw = String::new();
+    while i < end && !matches!(t[i].raw, "," | "/" | ")" | "(") {
+        if i > start && (t[i].offset != t[i-1].offset + t[i-1].raw.len() || string(t[i].raw)) { break; }
+        if raw.len() + t[i].raw.len() > 64 { return None; }
+        raw.push_str(t[i].raw);
+        i += 1;
+    }
+    let b = raw.as_bytes();
+    let mut j = if matches!(at(b,0), b'-' | b'+') { 1 } else { 0 };
+    if !at(b,j).is_ascii_digit() && at(b,j) != b'.' { return None; }
+    while at(b,j).is_ascii_digit() { j += 1; }
+    if at(b,j) == b'.' {
+        j += 1;
+        if !at(b,j).is_ascii_digit() { return None; }
+        while at(b,j).is_ascii_digit() { j += 1; }
+    }
+    let unit = &raw[j..];
+    if unit != "%" && !unit.as_bytes().iter().all(|&b| b.is_ascii_alphabetic()) { return None; }
+    Some(Scalar { number:shifted(&raw[..j],0), unit:String::from(unit), end:i })
+}
+
+fn length(unit: &str) -> bool {
+    matches!(unit, "px" | "pt" | "pc" | "in" | "mm" | "cm" | "q" | "em" | "rem" |
+        "ch" | "ex" | "lh" | "rlh" | "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax")
+}
+
+fn dimension(mut value: Scalar, percent: bool, angle: bool) -> Option<String> {
+    let unit = value.unit.to_ascii_lowercase();
+    if value.number == "0" && unit.is_empty() { return Some(value.number); }
+    if angle {
+        if !matches!(unit.as_str(), "deg" | "grad" | "turn" | "rad") { return None; }
+    } else if !length(&unit) && !(percent && unit == "%") { return None; }
+    if value.number != "0" { value.number.push_str(&value.unit); }
+    Some(value.number)
+}
+
+fn time(mut value: Scalar) -> Option<String> {
+    let ms = value.unit.eq_ignore_ascii_case("ms");
+    if !ms && !value.unit.eq_ignore_ascii_case("s") { return None; }
+    let mut alternative = shifted(&value.number, if ms { -3 } else { 3 });
+    alternative.push_str(if ms { "s" } else { "ms" });
+    value.number.push_str(&value.unit);
+    Some(if alternative.len() < value.number.len() { alternative } else { value.number })
+}
+
+// CSS Transforms 1 and 2. Work on one comma-separated function at a
+// time. In particular, never reorder or multiply neighboring matrices.
+fn transform(t: &[Token], start: usize, close: usize, compact: bool) -> Option<String> {
+    let name = t[start].raw.to_ascii_lowercase();
+    let f = name.as_str();
+    let count = match f {
+        "matrix" => 6, "matrix3d" => 16,
+        "scale3d" | "translate3d" => 3, "rotate3d" => 4,
+        "scale" | "skew" | "translate" => 2,
+        "scalex" | "scaley" | "scalez" | "translatex" | "translatey" | "translatez" |
+        "rotate" | "rotatex" | "rotatey" | "rotatez" | "skewx" | "skewy" | "perspective" => 1,
+        _ => return None,
+    };
+    let mut args = Vec::new();
+    let mut i = start+2;
+    while i < close {
+        let index = args.len();
+        if index >= count { return None; }
+        if index != 0 {
+            if t[i].raw != "," { return None; }
+            i += 1;
+        }
+        let mut n = scalar(t,i,close)?;
+        i = n.end;
+        let arg = if f.starts_with("matrix") || (f == "rotate3d" && index < 3) {
+            if !n.unit.is_empty() { return None; }
+            n.number
+        } else if f.starts_with("scale") {
+            if n.unit == "%" {
+                let ratio = shifted(&n.number,-2);
+                n.number.push('%');
+                if ratio.len() < n.number.len() { n.number = ratio; }
+            } else if !n.unit.is_empty() { return None; }
+            n.number
+        } else {
+            let relative = f.starts_with("translate") && f != "translatez" && index < 2;
+            dimension(n,relative,f.starts_with("rotate") || f.starts_with("skew"))?
+        };
+        args.push(arg);
+    }
+    if args.len() != count && !(count == 2 && args.len() == 1) { return None; }
+    let mut label = t[start].raw;
+    let mut indices = [0usize,1,2,3];
+    let mut size = args.len();
+    if f == "matrix" || f == "matrix3d" {
+        let stride = if f == "matrix" { 3 } else { 5 };
+        for j in 0..size {
+            if stride == 5 && j == 15 {
+                if args[j] != "1" { return None; }
+            } else if j % stride != 0 && args[j] != "0" { return None; }
+        }
+        // Only pure diagonal matrices qualify. Keep 3D scaling in 3D.
+        size = if stride == 3 { 2 } else { 3 };
+        indices[1] = stride;
+        indices[2] = stride * 2;
+        label = if size == 2 { "scale" } else { "scale3d" };
+    }
+    let first = args[0].as_str();
+    if size == 2 {
+        let second = args[indices[1]].as_str();
+        if matches!(f,"matrix" | "scale") {
+            if first == second { size = 1; }
+            else if second == "1" { label = "scaleX"; size = 1; }
+            else if first == "1" { label = "scaleY"; indices[0] = indices[1]; size = 1; }
+        } else if second == "0" { size = 1; }
+        else if f == "translate" && first == "0" { label = "translateY"; indices[0] = 1; size = 1; }
+    } else if size == 3 {
+        let translate = f == "translate3d";
+        let neutral = if translate { "0" } else { "1" };
+        if first == neutral && args[indices[1]] == neutral {
+            label = if translate { "translateZ" } else { "scaleZ" };
+            indices[0] = indices[2];
+            size = 1;
+        }
+    } else if size == 4 && args[2] == "0" {
+        if first == "1" && args[1] == "0" { label = "rotateX"; indices[0] = 3; size = 1; }
+        if first == "0" && args[1] == "1" { label = "rotateY"; indices[0] = 3; size = 1; }
+    } else if size == 1 {
+        label = match f {
+            "translatex" => "translate", "skewx" => "skew", "rotatez" => "rotate", _ => label,
+        };
+    }
+    let mut out = String::from(label);
+    out.push('(');
+    for j in 0..size {
+        if j != 0 { out.push_str(if compact { "," } else { ", " }); }
+        out.push_str(&args[indices[j]]);
+    }
+    out.push(')');
+    Some(out)
+}
+
+// CSS Color 4 named colors, https://www.w3.org/TR/css-color-4/#named-colors
+// Use the shorter spelling only where the grammar expects a color.
+fn color(raw: &str) -> Option<String> {
+    if raw.len() > 21 || !raw.is_ascii() { return None; }
+    let names = "aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc
+        bisque:ffe4c4 black:000000 blanchedalmond:ffebcd blue:0000ff blueviolet:8a2be2 brown:a52a2a
+        burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 chocolate:d2691e coral:ff7f50
+        cornflowerblue:6495ed cornsilk:fff8dc crimson:dc143c cyan:00ffff darkblue:00008b darkcyan:008b8b
+        darkgoldenrod:b8860b darkgray:a9a9a9 darkgreen:006400 darkgrey:a9a9a9 darkkhaki:bdb76b
+        darkmagenta:8b008b darkolivegreen:556b2f darkorange:ff8c00 darkorchid:9932cc darkred:8b0000
+        darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b darkslategray:2f4f4f
+        darkslategrey:2f4f4f darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 deepskyblue:00bfff
+        dimgray:696969 dimgrey:696969 dodgerblue:1e90ff firebrick:b22222 floralwhite:fffaf0
+        forestgreen:228b22 fuchsia:ff00ff gainsboro:dcdcdc ghostwhite:f8f8ff gold:ffd700
+        goldenrod:daa520 gray:808080 green:008000 greenyellow:adff2f grey:808080 honeydew:f0fff0
+        hotpink:ff69b4 indianred:cd5c5c indigo:4b0082 ivory:fffff0 khaki:f0e68c lavender:e6e6fa
+        lavenderblush:fff0f5 lawngreen:7cfc00 lemonchiffon:fffacd lightblue:add8e6 lightcoral:f08080
+        lightcyan:e0ffff lightgoldenrodyellow:fafad2 lightgray:d3d3d3 lightgreen:90ee90 lightgrey:d3d3d3
+        lightpink:ffb6c1 lightsalmon:ffa07a lightseagreen:20b2aa lightskyblue:87cefa
+        lightslategray:778899 lightslategrey:778899 lightsteelblue:b0c4de lightyellow:ffffe0 lime:00ff00
+        limegreen:32cd32 linen:faf0e6 magenta:ff00ff maroon:800000 mediumaquamarine:66cdaa
+        mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db mediumseagreen:3cb371
+        mediumslateblue:7b68ee mediumspringgreen:00fa9a mediumturquoise:48d1cc mediumvioletred:c71585
+        midnightblue:191970 mintcream:f5fffa mistyrose:ffe4e1 moccasin:ffe4b5 navajowhite:ffdead
+        navy:000080 oldlace:fdf5e6 olive:808000 olivedrab:6b8e23 orange:ffa500 orangered:ff4500
+        orchid:da70d6 palegoldenrod:eee8aa palegreen:98fb98 paleturquoise:afeeee palevioletred:db7093
+        papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f pink:ffc0cb plum:dda0dd powderblue:b0e0e6
+        purple:800080 rebeccapurple:663399 red:ff0000 rosybrown:bc8f8f royalblue:4169e1
+        saddlebrown:8b4513 salmon:fa8072 sandybrown:f4a460 seagreen:2e8b57 seashell:fff5ee sienna:a0522d
+        silver:c0c0c0 skyblue:87ceeb slateblue:6a5acd slategray:708090 slategrey:708090 snow:fffafa
+        springgreen:00ff7f steelblue:4682b4 tan:d2b48c teal:008080 thistle:d8bfd8 tomato:ff6347
+        turquoise:40e0d0 violet:ee82ee wheat:f5deb3 white:ffffff whitesmoke:f5f5f5 yellow:ffff00
+        yellowgreen:9acd32";
+    let lower = raw.to_ascii_lowercase();
+    let mut hex = lower.as_str();
+    if hex.starts_with('#') {
+        let value = &hex[1..];
+        if !matches!(value.len(),3 | 4 | 6 | 8) || !value.as_bytes().iter().all(|&c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        hex = value;
+    } else {
+        let mut found = false;
+        for pair in names.split_ascii_whitespace() {
+            let (name,rgb) = pair.split_once(':')?;
+            if name == hex { hex = rgb; found = true; break; }
+        }
+        if !found { return None; }
+    }
+    if (hex.len() == 8 && hex.ends_with("ff")) || (hex.len() == 4 && hex.ends_with('f')) {
+        hex = &hex[..hex.len()*3/4];
+    }
+    let b = hex.as_bytes();
+    let short = b.len() > 4 && b[0] == b[1] && b[2] == b[3] && b[4] == b[5] &&
+        (b.len() == 6 || b[6] == b[7]);
+    let mut out = String::from("#");
+    if short {
+        out.push(b[0] as char);
+        out.push(b[2] as char);
+        out.push(b[4] as char);
+        if b.len() == 8 { out.push(b[6] as char); }
+    } else { out.push_str(hex); }
+    if out == "#f00" { return Some(String::from("red")); }
+    if out.len() == 7 {
+        for pair in names.split_ascii_whitespace() {
+            let (name,rgb) = pair.split_once(':')?;
+            if name.len() < out.len() && rgb == hex { return Some(String::from(name)); }
+        }
+    }
+    Some(out)
+}
+
+// Shorthands use the top/right/bottom/left expansion order (for radii,
+// the four corners clockwise from top left). Reduce each axis separately.
+fn axis(t: &[Token], start: usize, end: usize, property: &str) -> Option<String> {
+    let corner = property.ends_with("-radius") && property != "border-radius";
+    let auto = matches!(property,"margin" | "inset");
+    let mut values = Vec::new();
+    let mut i = start;
+    while i < end {
+        if values.len() == 4 || (i != start && !t[i].space) { return None; }
+        if auto && t[i].raw == "auto" { values.push(String::from("auto")); i += 1; }
+        else {
+            let n = scalar(t,i,end)?;
+            if !auto && n.number.starts_with('-') { return None; }
+            i = n.end;
+            // A percentage can have a different basis from an absolute 0.
+            if n.unit == "%" {
+                let mut number = n.number;
+                number.push('%');
+                values.push(number);
+            } else { values.push(dimension(n,false,false)?); }
+        }
+    }
+    let mut size = values.len();
+    if size == 0 || (corner && size > 2) { return None; }
+    if size == 4 && values[1] == values[3] { size = 3; }
+    if size == 3 && values[0] == values[2] { size = 2; }
+    if size == 2 && values[0] == values[1] { size = 1; }
+    let mut out = String::new();
+    for j in 0..size {
+        if j > 0 { out.push(' '); }
+        out.push_str(&values[j]);
+    }
+    Some(out)
+}
+
+fn box_value(t: &[Token], start: usize, end: usize, property: &str, compact: bool) -> Option<String> {
+    let mut slash = start;
+    while slash < end && t[slash].raw != "/" { slash += 1; }
+    let mut out = axis(t,start,slash,property)?;
+    if slash < end {
+        if property != "border-radius" { return None; }
+        let second = axis(t,slash+1,end,property)?;
+        if out != second {
+            out.push_str(if compact { "/" } else { " / " });
+            out.push_str(&second);
+        }
+    }
+    Some(out)
+}
+
+fn keyword(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().as_str(), "serif" | "sans-serif" | "monospace" |
+        "cursive" | "fantasy" | "system-ui" | "ui-serif" | "ui-sans-serif" | "ui-monospace" |
+        "ui-rounded" | "emoji" | "math" | "fangsong" | "default" | "initial" | "inherit" |
+        "unset" | "revert" | "revert-layer" | "revert-rule")
+}
+
+// A quoted family may lose quotes only when tokenization and keyword
+// recognition leave its name unchanged. Validate the entire list first.
+pub fn family(t: &[Token], start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end {
+        if string(t[i].raw) || keyword(t[i].raw) { i += 1; }
+        else {
+            let first = i;
+            while i < end && plain_ident(t[i].raw) && !keyword(t[i].raw) { i += 1; }
+            if first == i { return false; }
+        }
+        if i == end { return true; }
+        if t[i].raw != "," { return false; }
+        i += 1;
+    }
+    false
+}
+
+// Blur and spread default to zero. A var(), calc(), or unknown token
+// may change the number of lengths, so trim only a complete literal run.
+fn shadow(t: &[Token], begin: usize, start: usize, end: usize) -> Option<(usize,String)> {
+    let first = scalar(t,start,end)?;
+    let next = first.end;
+    let value = dimension(first,false,false)?;
+    let mut i = start;
+    while i > begin && t[i-1].raw != "," {
+        i -= 1;
+        if start-i > 2 || (t[i].raw != "inset" && color(t[i].raw).is_none()) {
+            return Some((next,value));
+        }
+    }
+    i = next;
+    let mut extra = Vec::new();
+    while i < end && t[i].space {
+        let Some(n) = scalar(t,i,end) else { break; };
+        let after = n.end;
+        let Some(length) = dimension(n,false,false) else { break; };
+        extra.push(length);
+        if extra.len() > 3 { return Some((next,value)); }
+        i = after;
+    }
+    let mut j = i;
+    while j < end && t[j].raw != "," {
+        if j-i >= 2 || (t[j].raw != "inset" && color(t[j].raw).is_none()) {
+            return Some((next,value));
+        }
+        j += 1;
+    }
+    while extra.len() > 1 && extra[extra.len()-1] == "0" { extra.pop(); }
+    let mut out = value;
+    for length in extra {
+        out.push(' ');
+        out.push_str(&length);
+    }
+    Some((i,out))
+}
+
+fn unquote(raw: &str) -> bool {
+    raw.is_ascii() && raw.split(' ').all(|word| plain_ident(word) && !keyword(word))
+}
+
+// CSS Fonts 4. Read the optional style/variant/weight/width prefix,
+// then the mandatory size and family, before discarding initial values.
+pub fn font(t: &[Token], start: usize, end: usize) -> Option<(usize,String)> {
+    let mut i = start;
+    let mut seen = 0;
+    let mut slots = 0;
+    let mut out = String::new();
+    while i < end {
+        let s = t[i].raw;
+        let kind = match s {
+            "normal" => 0,
+            "italic" | "oblique" => 1,
+            "small-caps" => 2,
+            "bold" | "bolder" | "lighter" | "100" | "200" | "300" | "400" | "500" |
+            "600" | "700" | "800" | "900" => 4,
+            "condensed" | "semi-condensed" | "extra-condensed" | "ultra-condensed" |
+            "expanded" | "semi-expanded" | "extra-expanded" | "ultra-expanded" => 8,
+            _ => break,
+        };
+        if slots >= 4 || seen & kind != 0 { return None; }
+        seen |= kind;
+        slots += 1;
+        i += 1;
+        if kind != 0 {
+            out.push_str(if s == "bold" { "700" } else { s });
+            out.push(' ');
+            if s == "oblique" && i < end && t[i].raw.ends_with("deg") {
+                out.push_str(t[i].raw);
+                out.push(' ');
+                i += 1;
+            }
+        }
+    }
+    let size = scalar(t,i,end)?;
+    if !length(&size.unit) && size.unit != "%" { return None; }
+    i = size.end;
+    out.push_str(&size.number);
+    out.push_str(&size.unit);
+    if i < end && t[i].raw == "/" {
+        let height = scalar(t,i+1,end)?;
+        if !height.unit.is_empty() && !length(&height.unit) && height.unit != "%" { return None; }
+        i = height.end;
+        out.push('/');
+        out.push_str(&height.number);
+        out.push_str(&height.unit);
+    }
+    if !family(t,i,end) { return None; }
+    if t[i].space || (string(t[i].raw) && unquote(&t[i].raw[1..t[i].raw.len()-1])) { out.push(' '); }
+    Some((i,out))
+}
+
+pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, compact: bool) -> Option<(usize,String)> {
+    let s = t[i].raw;
+    let mut next = i+1;
+    let value = match property {
+        "box-shadow" if s.as_bytes()[0].is_ascii_digit() || matches!(s, "." | "+" | "-") || s.starts_with('-') => {
+            return shadow(t,start,i,end);
+        }
+        "color" | "background" | "background-color" | "border" | "border-color" |
+        "border-left" | "border-right" | "border-top" | "border-bottom" |
+        "border-left-color" | "border-right-color" | "border-top-color" | "border-bottom-color" |
+        "box-shadow" | "text-shadow" | "fill" | "stroke" | "outline" | "outline-color" |
+        "text-decoration" | "text-decoration-color" | "caret-color" | "accent-color" => color(s)?,
+        "font-weight" if start == i && next == end => {
+            if s.eq_ignore_ascii_case("normal") { String::from("400") }
+            else if s.eq_ignore_ascii_case("bold") { String::from("700") }
+            else { return None; }
+        }
+        "font-family" if string(s) => {
+            let raw = &s[1..s.len()-1];
+            if !unquote(raw) { return None; }
+            String::from(raw)
+        }
+        "transform" if next < end && t[next].raw == "(" && t[next].offset == t[i].offset+s.len() => {
+            next = t[next].pair+1;
+            if next > end { return None; }
+            transform(t,i,next-1,compact)?
+        }
+        "transition" | "transition-delay" | "transition-duration" |
+        "animation" | "animation-delay" | "animation-duration" => {
+            if i > start && !t[i].space && t[i-1].raw != "," { return None; }
+            let n = scalar(t,i,end)?;
+            next = n.end;
+            time(n)?
+        }
+        "margin" | "padding" | "inset" | "border-radius" | "border-top-left-radius" |
+        "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius" => {
+            if i != start { return None; }
+            next = end;
+            box_value(t,i,end,property,compact)?
+        }
+        _ => return None,
+    };
+    Some((next,value))
+}

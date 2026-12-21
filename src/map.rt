@@ -1,4 +1,5 @@
 // Source Map v3 columns count UTF-16 code units, not UTF-8 bytes.
+#[derive(Clone, Copy)]
 struct Cursor {
     offset: usize,
     line: i32,
@@ -7,9 +8,9 @@ struct Cursor {
 
 impl Cursor {
     fn advance(&mut self, source: &str, end: usize) {
-        let mut cr = false;
+        let mut cr = self.offset > 0 && source.as_bytes()[self.offset-1] == 13;
         for c in source[self.offset..end].chars() {
-            if c == '\n' || c == '\r' {
+            if matches!(c,'\n' | '\r' | '\u{2028}' | '\u{2029}') {
                 if !cr || c != '\n' { self.line += 1; }
                 self.column = 0;
             } else {
@@ -36,6 +37,7 @@ fn vlq(out: &mut String, delta: i32) {
 pub struct Map {
     source: Cursor,
     target: Cursor,
+    checkpoints: Vec<Cursor>,
     pub mappings: String,
 }
 
@@ -44,6 +46,7 @@ impl Map {
         Self {
             source: Cursor { offset: 0, line: 0, column: 0 },
             target: Cursor { offset: 0, line: 0, column: 0 },
+            checkpoints: Vec::new(),
             mappings: String::new(),
         }
     }
@@ -53,6 +56,23 @@ impl Map {
         let column = self.source.column;
         let prev = self.target.line;
         let mut generated = self.target.column;
+        // Swapping branches may move the source position backwards.
+        // Build a sparse index only on the first reversal. This bounds
+        // the work for many reordered branches even on a single long line.
+        if start < self.source.offset {
+            if self.checkpoints.is_empty() {
+                let mut at = Cursor { offset: 0, line: 0, column: 0 };
+                let mut i = 0;
+                while i <= source.len() {
+                    let mut j = i;
+                    while j < source.len() && source.as_bytes()[j] & 192 == 128 { j -= 1; }
+                    at.advance(source,j);
+                    self.checkpoints.push(at);
+                    i += 256;
+                }
+            }
+            self.source = self.checkpoints[start/256];
+        }
         self.source.advance(source, start);
         self.target.advance(target, target.len());
         if self.target.line > prev {

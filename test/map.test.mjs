@@ -41,3 +41,14 @@ test('inline and both return a decodable UTF-8 source map, invalid combinations 
   await assert.rejects(transform('42',{sourcemap:'invalid'}),/sourcemap/)
   await assert.rejects(transform('const x=<p/>',{sourcemap:true, loader:'jsx'}),/source map/)
 })
+
+test('inverting a test maps both reordered arms to original UTF-16 columns', async () => {
+  const input = '/*' + '中'.repeat(170) + '*/\r\nif (!flag)\u2028  left();\r\nelse right();'
+  const {code,map} = await transform(input,{minifySyntax:true,sourcemap:true})
+  assert.equal(code,'flag ? right() : left();\n')
+  const lookup = new SourceMap(JSON.parse(map))
+  for (const [column,line,original] of [[0,1,5],[7,3,5],[17,2,2]]) {
+    const entry = lookup.findEntry(0,column)
+    assert.deepEqual([entry.originalLine,entry.originalColumn],[line,original])
+  }
+})

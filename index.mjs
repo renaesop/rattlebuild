@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.2'
+export const version = '0.3.0-dev.3'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -153,11 +153,18 @@ function jsxHeader(options, scope) {
   return String.fromCharCode(48 + settings) + jsxFactory + '\n' + jsxFragment + '\n' + jsxImportSource + '\n'
 }
 
-function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>') {
+function minification(options) {
+  const {minify = false, minifyWhitespace = minify, minifySyntax = minify} = options
+  for (const [name, value] of Object.entries({minify,minifyWhitespace,minifySyntax})) {
+    if (typeof value !== 'boolean') throw new TypeError('Expected a boolean ' + name + ' option')
+  }
+  return {compact:minifyWhitespace, syntax:minifySyntax}
+}
+
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false) {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
   const data = dataLoaders.indexOf(loader)
   if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
-  if (typeof minify !== 'boolean') throw new TypeError('Expected a boolean minify option')
   if (typeof treeShaking !== 'boolean') throw new TypeError('Expected boolean treeShaking')
   const mode = data >= 0 ? 32 + 8 * data
     : Number(loader.startsWith('ts')) + 8 * Number(loader.endsWith('x')) + 16 * Number(treeShaking)
@@ -168,9 +175,13 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
   }
   const flags = mode + 64 * Number(!!header) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
-  const input = encoder.encode(' ' + header + roots + source)
-  input.sourceOffset = 1 + encoder.encode(header + roots).length
-  input[0] = flags
+  // The optional prefix leaves all eight legacy JS flags available.
+  const extended = syntax && data < 0
+  const input = encoder.encode((extended ? '  ' : ' ') + header + roots + source)
+  input.flagIndex = extended ? 1 : 0
+  input.sourceOffset = input.flagIndex + 1 + encoder.encode(header + roots).length
+  if (extended) input[0] = parserOnly ? 59 : 60
+  input[input.flagIndex] = flags | (syntax && loader === 'css' ? 64 : 0)
   if (input.length > maxInput + input.sourceOffset) throw new RangeError('Input exceeds 256 KiB')
   return input
 }
@@ -219,15 +230,22 @@ export async function scanFirst(source) {
   return {kind,value:kind === 'number' ? Number(value) : value,warnings}
 }
 
-function transformWith(module, source, options) {
+// Internal parser tests use a normal printer even when parsing with MinifySyntax.
+export async function printParsed(source, options = {}) {
+  const copy = {...options}
+  return transformWith(await compile(), source, copy, true)
+}
+
+function transformWith(module, source, options, parserOnly = false) {
+  const {compact,syntax} = minification(options)
   modernTarget(options.target)
-  const { loader = 'js', minify = false, treeShaking = false, preserveFormatting = false,
+  const { loader = 'js', treeShaking = false, preserveFormatting = false,
     sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
   if (source instanceof Uint8Array) source = new TextDecoder('utf-8', {fatal:true}).decode(source)
   if (typeof source !== 'string') fail('Transform','The input to "transform" must be a string or a Uint8Array')
   for (const name of Object.keys(options)) {
     if (options[name] === undefined) continue
-    if (![...jsxKeys,'loader','charset','target','minify','minifyWhitespace','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+    if (![...jsxKeys,'loader','charset','target','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
@@ -236,13 +254,13 @@ function transformWith(module, source, options) {
   if (sourcemap && !['js','ts'].includes(loader)) throw new Error('This loader has no source map support')
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
-  const input = inputFor(source, loader, options.minifyWhitespace ?? minify, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile)
+  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile, syntax, parserOnly)
   if (options.charset !== undefined && options.charset !== 'utf8') {
-    if (options.charset === 'ascii' && loader === 'css') input[0] |= 1
+    if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
   }
-  if (sourcemap) input[0] |= 64
-  if (preserveFormatting) input[0] |= 128
+  if (sourcemap) input[input.flagIndex] |= 64
+  if (preserveFormatting) input[input.flagIndex] |= 128
   const warnings = []
   const result = run(module, input, warnings, sourcefile)
   if (!sourcemap) return {code:result, warnings}
@@ -324,7 +342,7 @@ function origin(binding) {
 // The Rattle parser emits import and export records separately from the code.
 // Link the acyclic graph in dependency order and resolve stars after explicit
 // exports so an explicit alias always wins, independent of source order.
-function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx) {
+function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax) {
   const done = new Map()
   const visiting = new Set()
   const styles = new Map()
@@ -337,10 +355,10 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     const loader = ext === '.txt' ? 'text' : ext.replace(/^\.m?/, '')
     const source = sources.get(path)
     if (loader === 'css') {
-      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false),warnings,path))
+      if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false, false, '', '', path, syntax),warnings,path))
       return {css:true}
     }
-    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path),warnings,path)
+    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax),warnings,path)
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
     visiting.add(path)
@@ -413,7 +431,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     }
     if (treeShaking && !dataLoaders.includes(node.loader)) {
       const roots = [...keep].join(' ') + '\n' + [...node.imports.keys()].join(' ') + '\n'
-      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path))
+      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax))
       const boundary = result.indexOf('\n\n')
       if (boundary < 0) throw new Error('Missing module header')
       const used = new Set()
@@ -475,10 +493,11 @@ function buildWith(module, options) {
     return {outputFiles,warnings,errors:[]}
   }
   if (typeof options.entryPoints === 'string') fail('Build','"entryPoints" must be an array or an object')
-  const { files, entryPoints, minify = false, write = false, bundle = true,
+  const {compact,syntax} = minification(options)
+  const { files, entryPoints, write = false, bundle = true,
     treeShaking = true, format = 'esm', globalName, outfile, outdir } = options
   for (const key of Object.keys(options)) {
-    if (![...jsxKeys, 'files', 'readFile', 'entryPoints', 'target', 'minify', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
+    if (![...jsxKeys, 'files', 'readFile', 'entryPoints', 'target', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
       throw new TypeError('Unknown option ' + key)
     }
   }
@@ -530,7 +549,7 @@ function buildWith(module, options) {
   }
   const jsx = jsxHeader(options,'Build')
   for (const {entry, path} of entries) {
-    const {js, css} = link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx)
+    const {js, css} = link(module, sources, entry, compact, treeShaking, format, globalName, warnings, jsx, syntax)
     if (js !== undefined) emit(path, js)
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path

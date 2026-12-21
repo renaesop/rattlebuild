@@ -21,7 +21,8 @@ The strict command returns a nonzero status while any check fails or coverage is
 
 - The JS API and plugin test tables are loaded in memory. The final call to the upstream installer is replaced with a return of the tables. Original test functions receive the local Rattlebuild module. Assertions and expected values stay intact.
 - The CLI adapter uses the original end-to-end test functions with the local executable. Two Wasm CLI tests additionally need an independent native esbuild 0.28.2 executable at `ESBUILD_NATIVE_REFERENCE` to generate comparison output. CI verifies the Linux binary digest. Without it those two checks remain pending. There is no official Wasm dependency.
-- A Go standard library AST reader inventories all 34 Go test files and 1,400 top-level test functions. It extracts 5,963 direct comparisons. For 4,414 output comparisons the runner compares emitted text byte for byte. For 700 CSS parser checks it also compares the complete expected diagnostic text, including notes and empty logs. The 289 CSS printer checks include 34 ASCII cases and 28 string quoting cases. These comparisons cover individual assertions. Parent Go tests can contain many more assertions, generated inputs and internal compiler checks.
+- A Go standard library AST reader inventories all 34 Go test files and 1,400 top-level test functions. It extracts 8,889 direct comparisons. For 7,340 output comparisons the runner compares emitted text byte for byte. For 1,314 CSS parser checks it also compares the complete expected diagnostic text, including notes and empty logs. The 289 CSS printer checks include 34 ASCII cases and 28 string quoting cases. These comparisons cover individual assertions. Parent Go tests can contain many more assertions, generated inputs and internal compiler checks.
+- Syntax minification adds 2,034 outputs and 892 paired normal outputs. Each `expectPrintedNormalAndMangle` call gets independent `:normal` and `:mangle` IDs. The JS parser helpers enable syntax optimization with a normal printer. The printer helpers also enable shorter literal spellings. CSS checks compare both code and the full diagnostic log. The original strings remain in the Go tests.
 - The JSX parser helper has two independent expected strings. The runner checks each, using `:preserve` and `:transform` on the same source location. The JSX printer assertions select preservation, including compact and ASCII modes. Automatic runtime tests read literal configuration values from the original Go AST. The adapter maps the upstream option that omits runtime imports to `jsxRuntimeImports: false`. Dynamic and conditional configurations remain pending.
 - For the 209 lexer assertions, `scanFirst` stops after the first token. The runner checks complete diagnostic text, or the token kind and original value with an empty diagnostic stream. The reader converts expected Go numeric constants to float64 independently and keeps BigInt and identifier spellings as strings.
 - The remaining 1,340 checks compare the diagnostic stream expected by `expectParseError`, `expectParseErrorJSX`, `expectParseErrorTS`, `expectParseErrorTSX` and `expectParseErrorJSXAutomatic`. The upstream helper checks log text, including 238 cases with an empty expected log. The adapter formats a compiler syntax error with the default input label and error severity. A different error message or an unrelated runtime exception fails the check. These assertions do not validate printed output.
@@ -34,6 +35,28 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 ## Remaining work
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
+
+## v0.3.0-dev.3 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed all 8,816 previously tracked checks. The CLI passed 68 formerly failing end-to-end tests. No previous pass regressed. Of the 2,926 new Go comparisons, 1,712 passed. The baseline now records 11,742 individual results.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go CSS printer and parser comparisons | 988 | 1 |
+| Go CSS syntax minification | 415 | 199 |
+| Go JS lexer comparisons | 208 | 1 |
+| Go JS, TS and TSX output comparisons including paired normal outputs | 2,858 | 983 |
+| Go JS, TS and JSX syntax minification | 629 | 791 |
+| Go JSX output comparisons | 442 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 456 | 878 |
+| Go automatic JSX output and diagnostic comparisons | 40 | 0 |
+| JS API test tables | 406 | 867 |
+| Plugin test tables | 0 | 97 |
+| Wasm CLI tests | 6 | 7 |
+| End-to-end CLI tests | 422 | 1,048 |
+| **Executed** | **6,870** | **4,872** |
+
+The strict runner exited with status 1. The 1,400 parent Go functions, 2,168 unmapped helper calls and 33 Make targets remain pending and overlap. The syntax pass still has gaps in nested control flow, object and array effects, optional chains, CSS calculations, media queries and rule merging.
 
 ## v0.3.0-dev.2 Linux test run
 

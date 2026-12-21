@@ -25,6 +25,16 @@ pub struct Token {
     pub function_end: usize,
     pub fold_end: usize,
     pub replacement: usize,
+    pub statement_end: usize,
+    pub if_body: usize,
+    pub in_list: bool,
+    pub function_close: bool,
+    pub expr_stmt: bool,
+    pub atom: bool,
+    pub paren_end: usize,
+    pub module_marker: bool,
+    pub directive: bool,
+    pub sequence: bool,
     pub properties: usize,
 }
 
@@ -48,6 +58,16 @@ pub fn token(start: usize, end: usize, newline: bool) -> Token {
             group_end: 0,
             function_end: 0,
             fold_end: 0,
+            statement_end: 0,
+            if_body: 0,
+            in_list: false,
+            function_close: false,
+            expr_stmt: false,
+            atom: false,
+            paren_end: 0,
+            module_marker: false,
+            directive: false,
+            sequence: false,
             properties: 0,
             replacement: 0 }
 }

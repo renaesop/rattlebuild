@@ -1,0 +1,211 @@
+use crate::lexer::Token;
+use crate::fold::Fold;
+
+fn raw<'a>(src: &'a str, token: Token, pool: &'a [String]) -> &'a str {
+    if token.replacement != 0 { pool[token.replacement-1].as_str() }
+    else { &src[token.start..token.end] }
+}
+
+fn quoted(s: &str) -> bool {
+    s.starts_with("'") || s.starts_with('"')
+}
+
+fn primitive(s: &str) -> bool {
+    !s.is_empty() && (matches!(s,"true" | "false" | "null" | "void 0") ||
+        s.as_bytes()[0].is_ascii_digit() || quoted(s) || (s.starts_with('\x60') && s.ends_with('\x60')))
+}
+
+fn clean(tokens: &mut [Token]) {
+    for t in tokens {
+        t.hidden = true;
+        t.finish = false;
+        t.semi = false;
+    }
+}
+
+// Short-circuit, conditional and comma expressions yield a value. Removing
+// them can turn that value into a Reference Record. Restrict rewrites to
+// simple chains, and keep a comma when the context can observe the change.
+fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bool) {
+    let end = tokens[i].paren_end;
+    if end <= i+2 || end-i > 256 || tokens[i].hidden || tokens[end-1].hidden ||
+        tokens[i].replacement != 0 || tokens[i].expr_stmt || i == 0 ||
+        tokens[i..end].iter().any(|t| t.module_marker) { return; }
+    let prev = raw(src,tokens[i-1],&fold.pool);
+    let next = raw(src,tokens[end],&fold.pool);
+    if tokens[i-1].hidden || tokens[end].hidden || matches!(prev,"new" | "++" | "--") { return; }
+    let mut a = i+1;
+    let mut b = end-1;
+    let head = raw(src,tokens[a],&fold.pool);
+    let op = raw(src,tokens[a+1],&fold.pool);
+    let selected = matches!(op,"," | "?" | "&&" | "||" | "??");
+    if selected {
+        if !primitive(head) || tokens[a].hidden || tokens[a+1].hidden { return; }
+        let truthy = matches!(head,"true" | "1");
+        let falsy = matches!(head,"false" | "0" | "null");
+        if op == "?" {
+            if !truthy && !falsy { return; }
+            // Only accept a single, unambiguous conditional at this level.
+            let mut colon = 0;
+            for n in a+2..b {
+                if tokens[n].hidden { return; }
+                match raw(src,tokens[n],&fold.pool) {
+                    ":" => { if colon != 0 { return; } colon = n; }
+                    "?" | "," | "\x60" => return,
+                    _ => {}
+                }
+            }
+            if colon == 0 { return; }
+            if truthy { a += 2; b = colon; } else { a = colon+1; }
+        } else {
+            if (op == "&&" && !truthy) || (op == "||" && !falsy) || (op == "??" && head != "null") { return; }
+            a += 2;
+        }
+    } else if prev != "delete" { return; }
+    if a >= b || tokens[a].hidden { return; }
+    let name = raw(src,tokens[a],&fold.pool);
+    let single = a+1 == b;
+    let literal = primitive(name);
+    if !tokens[a].atom || (!literal && crate::unicode::name_end(name,0) != name.len()) { return; }
+    if matches!(name,"import" | "super" | "await" | "yield" | "async" | "let") { return; }
+    if literal && (!single || matches!(next,"." | "?." | "[" | "(" | "**") || next.starts_with('\x60')) { return; }
+    let mut j = a+1;
+    let mut optional = false;
+    while j < b {
+        if tokens[j].hidden { return; }
+        let property = raw(src,tokens[j],&fold.pool);
+        if property == "?." { optional = true; j += 1; }
+        if j >= b { return; }
+        if raw(src,tokens[j],&fold.pool) == "[" {
+            if j+2 >= b || !tokens[j+1].atom || raw(src,tokens[j+2],&fold.pool) != "]" { return; }
+            j += 3;
+        } else {
+            if property == "." { j += 1; }
+            else if property != "?." { return; }
+            if j >= b { return; }
+            let key = raw(src,tokens[j],&fold.pool);
+            if key.is_empty() || crate::unicode::name_end(key,0) != key.len() { return; }
+            j += 1;
+        }
+    }
+    let call = matches!(next,"(" | "?.") || next.starts_with('\x60');
+    let receiver = !single || name == "eval" || dynamic;
+    let barrier = selected && !literal && (prev == "delete" || (prev == "typeof" && single) ||
+        (call && receiver) || (next == ")" && prev == "("));
+    if optional && !barrier && (call || matches!(next,"." | "[")) { return; }
+    if barrier {
+        fold.pool.push(String::from("0"));
+        tokens[i+1].replacement = fold.pool.len();
+        fold.pool.push(String::from(","));
+        tokens[i+2].replacement = fold.pool.len();
+        clean(&mut tokens[i+3..a]);
+    } else {
+        clean(&mut tokens[i..a]);
+        tokens[end-1].hidden = true;
+    }
+    clean(&mut tokens[b..end-1]);
+}
+
+fn mark_directives(src: &str, tokens: &mut [Token], start: usize) {
+    let mut i = start;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if !t.expr_stmt || !quoted(&src[t.start..t.end]) { return; }
+        let end = t.statement_end;
+        if end != i+1 && !(end == i+2 && &src[tokens[i+1].start..tokens[i+1].end] == ";") { return; }
+        tokens[i].directive = true;
+        i = end;
+    }
+}
+
+pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold) {
+    let dynamic = tokens.iter().any(|t| t.with_stmt);
+    mark_directives(src,tokens,0);
+    for i in 0..tokens.len() {
+        if tokens[i].block && &src[tokens[i].start..tokens[i].end] == "{" { mark_directives(src,tokens,i+1); }
+        if tokens[i].paren_end != 0 { group(src,tokens,fold,i,dynamic); }
+    }
+    for i in 0..tokens.len() {
+        let t = tokens[i];
+        if !t.expr_stmt || !t.in_list || t.hidden || t.directive { continue; }
+        let mut end = t.statement_end;
+        if end <= i { continue; }
+        if raw(src,tokens[end-1],&fold.pool) == ";" { end -= 1; }
+        let s = raw(src,t,&fold.pool);
+        if (end == i+1 && (primitive(s) || s.starts_with('/'))) ||
+            (t.fold_end == end && t.replacement != 0 && primitive(s)) ||
+            t.function_end == end ||
+            (t.group_end == end && tokens[i+1].function_end == end-1) {
+            if tokens[i..end].iter().any(|t| t.module_marker) { continue; }
+            clean(&mut tokens[i..t.statement_end]);
+            continue;
+        }
+        // Discard ! and void only when they cover the entire expression.
+        // Keep typeof on a bare name: unresolvable names and TDZ differ.
+        if t.unary && t.fold_end == end && matches!(s,"!" | "void" | "typeof") {
+            let operand = raw(src,tokens[i+1],&fold.pool);
+            if tokens[i+1].atom && !primitive(operand) && operand != "let" && operand != "async" &&
+                (s != "typeof" || (i+2 < end && raw(src,tokens[i+2],&fold.pool) == "(")) {
+                tokens[i].hidden = true;
+            }
+        }
+        if end-i > 256 { continue; }
+        for j in i+1..end {
+            if tokens[j].hidden || !tokens[j].sequence { continue; }
+            if j+2 < end && tokens[j+2].sequence && !tokens[j+1].hidden && primitive(raw(src,tokens[j+1],&fold.pool)) {
+                tokens[j].hidden = true;
+                tokens[j+1].hidden = true;
+            }
+        }
+    }
+}
+
+pub fn literals(src: &str, tokens: &mut [Token], fold: &mut Fold, print: bool, compact: bool) {
+    for i in 0..tokens.len() {
+        let t = tokens[i];
+        if t.hidden || (!t.atom && t.fold_end == 0) { continue; }
+        let mut j = i + 1;
+        while j < tokens.len() && tokens[j].hidden { j += 1; }
+        let next = if j < tokens.len() { raw(src,tokens[j],&fold.pool) } else { "" };
+        let parens = matches!(next,"." | "?." | "[" | "(" | "**") || next.starts_with('\x60');
+        let s = raw(src,t,&fold.pool);
+        let value = match s {
+            "true" if print => "!0",
+            "false" if print => "!1",
+            "undefined" if fold.unbound(s) => "void 0",
+            "Infinity" if print && (t.fold_end != 0 || fold.unbound(s)) => if compact { "1/0" } else { "1 / 0" },
+            "-Infinity" if print && t.fold_end != 0 => if compact { "-1/0" } else { "-1 / 0" },
+            _ => continue,
+        };
+        let mut k = i;
+        while k > 0 && tokens[k-1].hidden { k -= 1; }
+        let prev = if k != 0 { raw(src,tokens[k-1],&fold.pool) } else { "" };
+        let wrap = parens || prev == "new" || (s.ends_with("Infinity") &&
+            matches!(prev,"**" | "*" | "/" | "%" | "!" | "~" | "typeof" | "void" | "delete" | "await" | "-" | "+"));
+        let mut out = String::new();
+        if wrap { out.push('('); }
+        out.push_str(value);
+        if wrap { out.push(')'); }
+        fold.pool.push(out);
+        tokens[i].replacement = fold.pool.len();
+    }
+}
+
+// An uncomputed __proto__ data property is a prototype setter. Never turn
+// a computed property into this special form (including escaped spellings).
+pub fn object_key(src: &str, tokens: &mut [Token], fold: &mut Fold, start: usize, end: usize) {
+    let computed = end == start+3;
+    if !computed && end != start+1 { return; }
+    let i = if computed { start+1 } else { start };
+    let key = raw(src,tokens[i],&fold.pool);
+    if !matches!(key.as_bytes()[0],34 | 39) { return; }
+    let Some(name) = crate::fold::string_value(key) else { return; };
+    if name.is_empty() || name == "__proto__" || crate::unicode::name_end(&name,0) != name.len() { return; }
+    fold.pool.push(name);
+    tokens[i].replacement = fold.pool.len();
+    tokens[i].atom = false;
+    if computed {
+        tokens[start].hidden = true;
+        tokens[end-1].hidden = true;
+    }
+}

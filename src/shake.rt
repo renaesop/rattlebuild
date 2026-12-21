@@ -15,7 +15,7 @@ fn candidate<'a>(src: &'a str, tokens: &[Token]) -> &'a str {
     let mut arrow = false;
     let mut close = 0;
     for &t in tokens {
-        if t.init { return ""; }
+        if t.init || t.module_marker { return ""; }
         if t.hidden { continue; }
         let s = text(src, t);
         if s == ";" { continue; }

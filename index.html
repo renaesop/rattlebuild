@@ -28,7 +28,7 @@ button:hover,select:hover{border-color:var(--ink)}
 button:disabled{opacity:.45;cursor:default}
 label{font-size:14px;display:flex;gap:8px;align-items:center}
 input{accent-color:var(--ink);width:17px;height:17px;margin:0}
-.controls{display:flex;gap:16px;align-items:center}
+.controls{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 .workspace{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--ink);border-radius:12px;overflow:hidden;box-shadow:0 5px 0 #182a2610}
 section{min-width:0;background:white}
 section+section{color:#e4efea;background:var(--ink)}
@@ -55,16 +55,20 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 </header>
 <div class="intro">
   <div><h1>Try the compiler.</h1><p>Edit JS, TS, TSX or CSS and see the output as you type.</p></div>
-  <div class="stamp">WASM + JS · GZIP<b>155 KB</b>v0.3.0-dev.2</div>
+  <div class="stamp">WASM + JS · GZIP<b>181 KB</b>v0.3.0-dev.3</div>
 </div>
 <div class="row">
   <label>Example
-    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option></select>
+    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option></select>
   </label>
   <label id="jsx-mode" hidden>JSX
     <select id="jsx"><option value="transform">Classic</option><option value="automatic">Automatic</option><option value="preserve">Preserve</option></select>
   </label>
-  <div class="controls"><label><input type="checkbox" id="compact" checked>Minify</label><button id="reset">Reset</button></div>
+  <div class="controls">
+    <label id="syntax-mode"><input type="checkbox" id="syntax" checked>Simplify syntax</label>
+    <label><input type="checkbox" id="compact" checked>Compact</label>
+    <button id="reset">Reset</button>
+  </div>
 </div>
 <div class="workspace">
   <section>
@@ -79,7 +83,7 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 <footer><span id="status" role="status">Loading WebAssembly…</span><span>Runs locally. Your code is never executed or uploaded.</span></footer>
 <aside>
   <p id="dependency" hidden>The second file, <code>math.ts</code>, exports <code>twice(n: number) { return n * 2 }</code>.</p>
-  <p>Supports a <a href="https://github.com/renaesop/rattlebuild#scope">subset of esbuild features</a>. Minify removes comments and unnecessary whitespace. The compiler is experimental.</p>
+  <p>Supports a <a href="https://github.com/renaesop/rattlebuild#scope">subset of esbuild features</a>. Try <b>Conditional calls</b> or <b>Style sheet</b> to compare syntax changes with whitespace removal. The compiler is experimental.</p>
 </aside>
 </main>
 <script type="module">
@@ -90,19 +94,22 @@ const samples = [
   ['main.js', 'const prices = [8, 13, 21];\n\n// Convert dollars to cents\nexport const cents = prices.map(\n  price => price * 100\n);'],
   ['main.ts', 'import { twice } from "./math.ts";\n\nexport const answer: number = twice(21);'],
   ['main.tsx', 'interface Props { name: string }\n\nexport default function Hello({name}: Props) {\n  return <h1 className="title">Hello, {name}!</h1>\n}'],
-  ['main.css', '.card {\n  padding: 1rem;\n  width: calc(100% - 2rem);\n  color: teal;\n}'],
+  ['main.css', '.card {\n  padding: 1rem 2rem 1rem 2rem;\n  width: calc(100% - 2rem);\n  color: #ff0000;\n}'],
   ['main.json', '{\n  "greeting": "Hello, world!",\n  "count": 42\n}'],
+  ['main.js', 'if (ready) {\n  send(6 * 7);\n} else {\n  retry(false);\n}'],
 ]
 const source = el('source'), output = el('output'), menu = el('example')
 const bytes = s => new TextEncoder().encode(s).length + ' bytes'
 let revision = 0
 async function update() {
   const version = ++revision
-  const code = source.value, minify = el('compact').checked
+  const code = source.value
+  const minifyWhitespace = el('compact').checked, minifySyntax = el('syntax').checked
   const bundle = menu.selectedIndex === 2
   const file = samples[menu.selectedIndex][0]
   const jsx = file.endsWith('tsx') ? el('jsx').value : undefined
   el('jsx-mode').hidden = !jsx
+  el('syntax-mode').hidden = file.endsWith('.json')
   el('before').textContent = bytes(code)
   el('filename').textContent = file
   el('dependency').hidden = !bundle
@@ -111,8 +118,8 @@ async function update() {
   el('copy').textContent = 'Copy'
   try {
     const result = bundle
-      ? (await build({ files: { 'main.ts': code, 'math.ts': 'export function twice(n: number): number {return n * 2}' }, entryPoints: [file], minify })).outputFiles[0].text
-      : (await transform(code, {loader: file.split('.').pop(), minify, jsx})).code
+      ? (await build({ files: { 'main.ts': code, 'math.ts': 'export function twice(n: number): number {return n * 2}' }, entryPoints: [file], minifyWhitespace, minifySyntax })).outputFiles[0].text
+      : (await transform(code, {loader: file.split('.').pop(), minifyWhitespace, minifySyntax, jsx})).code
     if (version !== revision) return
     output.textContent = result
     output.className = el('status').className = ''
@@ -129,7 +136,7 @@ async function update() {
 }
 function reset() { source.value = samples[menu.selectedIndex][1]; update() }
 menu.onchange = el('reset').onclick = reset
-el('jsx').onchange = el('compact').onchange = source.oninput = update
+el('jsx').onchange = el('syntax').onchange = el('compact').onchange = source.oninput = update
 el('copy').onclick = async () => {
   const version = revision
   try {

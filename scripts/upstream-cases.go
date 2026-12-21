@@ -278,6 +278,20 @@ func main() {
 								}
 							}
 						}
+					case "expectPrintedNormalAndMangle":
+						if group == "js_parser" && len(call.Args) == 4 {
+							input, a := literal(call.Args[1])
+							normal, b := literal(call.Args[2])
+							mangle, c := literal(call.Args[3])
+							if a && b && c {
+								result.Checks = append(result.Checks,
+									check{ID: id + ":normal", Helper: "expectPrinted", Input: input, Expected: normal},
+									check{ID: id + ":mangle", Helper: "expectPrintedMangle", Input: input, Expected: mangle})
+								return true
+							}
+						}
+					case "expectPrintedMangle", "expectPrintedMangleMinify", "expectPrintedMangleJSX", "expectPrintedMangleTS":
+						take = len(call.Args) == 3
 					case "expectPrintedJSX":
 						// The parser helper asserts two distinct outputs for the
 						// same input. The printer helper only asserts preservation.
@@ -304,7 +318,7 @@ func main() {
 						take = len(call.Args) == 3
 					}
 				case "css_parser":
-					take = (ident.Name == "expectPrinted" || ident.Name == "expectPrintedMinify") && len(call.Args) == 4
+					take = (ident.Name == "expectPrinted" || ident.Name == "expectPrintedMinify" || ident.Name == "expectPrintedMangle" || ident.Name == "expectPrintedMangleMinify") && len(call.Args) == 4
 				}
 				if take {
 					input, ok := literal(call.Args[1])
