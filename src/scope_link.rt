@@ -7,6 +7,21 @@ fn name(s:&str)->bool {
     parser::binding_name(s) && unicode::name_end(s,0)==s.len()
 }
 
+// A comma nested in a call, array or object belongs to the initializer.
+// Only a comma at declaration depth introduces another binding.
+pub(crate) fn single(src:&str,t:&[lexer::Token])->bool {
+    let mut depth=0;
+    for tok in t {
+        match &src[tok.start..tok.end] {
+            "("|"["|"{"=>depth+=1,
+            ")"|"]"|"}"=>{if depth==0 {return false;} depth-=1;},
+            "," if depth==0=>return false,
+            _=>{}
+        }
+    }
+    depth==0
+}
+
 // Name planning uses actual module declarations, not every identifier in
 // the file. A second call edits only the declarations chosen by the linker.
 // Temporary namespace reads become ordinary import aliases in prepare().
@@ -32,16 +47,18 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
     for (s,index,_) in &bindings {
         let i=*index;
         let Ok(slot)=graph.names.binary_search(s) else {continue;};
-        // A literal initializer cannot infer a function or class name.
+        // A literal or a call does not infer a function or class name.
         // Keep hoisted duplicates and destructuring in separate scopes.
         if declarations[slot]!=t.len() || targets[slot].1=="*" || i==0 ||
             !matches!(word(i-1),"let"|"const"|"var") || word(i+1)!="=" ||
-            !ranges.iter().any(|&(a,b)|a+1==i && (b==a+4 || b==a+5 && word(a+4)==";")) {
-            return Ok(String::new());
-        }
-        let v=word(i+2);
-        if !matches!(v,"true"|"false"|"null") && !v.starts_with('"') && !v.starts_with('\'') &&
-            !v.as_bytes()[0].is_ascii_digit() {return Ok(String::new());}
+            !ranges.iter().any(|&(a,b)| {
+                if a+1!=i {return false;}
+                let end=if word(b-1)==";" {b-1}else{b};
+                let v=word(i+2);
+                if end==a+6 && name(v) && word(a+4)=="(" && word(a+5)==")" {return true;}
+                end==a+4 && (matches!(v,"true"|"false"|"null") || v.starts_with('"') ||
+                    v.starts_with('\'') || v.as_bytes()[0].is_ascii_digit())
+            }) {return Ok(String::new());}
         declarations[slot]=i;
     }
     let mut out=String::from("Q");
@@ -149,7 +166,17 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     dynamic.sort_unstable();
     aliases.sort_unstable();
     exposed.sort_unstable();
-    for (local,_) in &aliases {graph.names.push(local.clone());}
+    // Track both ends of every alias. The destination can be shadowed
+    // by a nested parameter even when it is not itself an import.
+    let mut tracked=Vec::new();
+    for (local,target) in &aliases {
+        tracked.push(local.clone());
+        tracked.push(target.clone());
+    }
+    tracked.sort_unstable();
+    for key in tracked {
+        if graph.names.last()!=Some(&key) {graph.names.push(key);}
+    }
     let mut t=lexer::scan(src)?;
     let (graph,mut bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
     bindings.sort_unstable_by_key(|item|item.1);
@@ -157,7 +184,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut out=String::from("D");
     let mut generated=t.len();
     for (s,index,_) in &bindings {
-        if !name(s) || graph.names.binary_search(s).is_ok() {return Ok(String::new());}
+        if !name(s) || aliases.binary_search_by(|item|item.0.cmp(s)).is_ok() {return Ok(String::new());}
         // Target lowering may have changed the generated declaration to
         // var. Rename the binding regardless of its declaration kind.
         if *s==synthetic {
@@ -205,6 +232,9 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut declaration=t.len();
     let mut terminator=t.len();
     let mut simple_default=false;
+    let mut classes=Vec::new();
+    let hoisted=ranges.iter().any(|&(a,_)|word(a)=="function" ||
+        word(a)=="async" && word(a+1)=="function");
     for &(a,stop) in &ranges {
         let kind=word(a);
         let end=if word(stop-1)==";" {stop-1}else{stop};
@@ -213,6 +243,16 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             continue;
         }
         prologue=false;
+        if kind=="class" && end==a+4 && word(a+2)=="{" && !hoisted && name(word(a+1)) {
+            let key=word(a+1);
+            if let Ok(pos)=used.binary_search(&(key,a+1)) {
+                if (pos==0 || used[pos-1].0!=key) && (pure_prefix || exposed.binary_search(&key).is_err()) {
+                    classes.push(a);
+                }
+            }
+            pure_prefix=false;
+            continue;
+        }
         // An effect can observe the TDZ through a closure or a live
         // export. Only widen across it when there is no other reference
         // at all, including imports retained by another module.
@@ -267,16 +307,18 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         let mut pos=used.binary_search(&(key,a+1)).unwrap_or(used.len());
         if pos==used.len() || pos>0 && used[pos-1].0==key {continue;}
         pos+=1;
-        if !early && (pos<used.len() && used[pos].0==key || exposed.binary_search(&key).is_ok()) {continue;}
-        // Multiple declarators can include a second immutable binding.
-        if !simple && (a+3..end).any(|i|word(i)==",") {continue;}
+        let visible=if key==synthetic {allocated}else{key};
+        if !early && (hoisted && pos<used.len() && used[pos].0==key ||
+            exposed.binary_search(&visible).is_ok()) {continue;}
+        if !simple && !single(src,&t[a+3..end]) {continue;}
         let mut safe=true;
-        if kind=="const" {
-            while pos<used.len() && used[pos].0==key {
-                let i=used[pos].1;
-                if !t[i].atom || graph.writes.binary_search(&i).is_ok() {safe=false;break;}
-                pos+=1;
+        while pos<used.len() && used[pos].0==key {
+            let i=used[pos].1;
+            if i<end || kind=="const" && (!t[i].atom || graph.writes.binary_search(&i).is_ok()) {
+                safe=false;
+                break;
             }
+            pos+=1;
         }
         if safe {widen.push(a);}
     }
@@ -301,10 +343,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         raw.ends_with('=') || matches!(raw,"for"|"{"|"yield"|"await")
     })) {out.push('X');}
     out.push('\n');
-    let mut next=0;
+    // The program's own destination is the intended binding.
+    let mut next=1;
     let mut offset=0;
     let mut directive=0;
-    let mut shadow=vec![0usize;aliases.len()];
+    let mut shadow=vec![0usize;graph.names.len()];
     for i in 0..t.len()-1 {
         graph.advance(&mut next,i,&mut shadow);
         if t[i].start<offset {continue;}
@@ -333,6 +376,16 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             offset=t[i+1].start;
             continue;
         }
+        if classes.binary_search(&i).is_ok() {
+            out.push_str(&src[offset..t[i].start]);
+            out.push_str("var ");
+            out.push_str(word(i+1));
+            out.push_str(" = class");
+            out.push_str(&src[t[i+1].end..t[i+3].end]);
+            out.push(';');
+            offset=t[i+3].end;
+            continue;
+        }
         if widen.binary_search(&i).is_ok() {
             out.push_str(&src[offset..t[i].start]);
             out.push_str("var");
@@ -359,11 +412,10 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if unicode::identifier(raw,0,true)==0 {continue;}
         let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
         if i<shadow[slot] {continue;}
+        let Ok(alias)=aliases.binary_search_by(|item|item.0.as_str().cmp(raw)) else {continue;};
         if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
-        let target=&aliases[slot].1;
+        let target=&aliases[alias].1;
         if !t[i].atom || target==raw {continue;}
-        // Two imported aliases may share one target. An inner parameter
-        // that shadows the identity alias must not capture the other read.
         if let Ok(dest)=graph.names.binary_search(target) {
             if i<shadow[dest] {return Ok(String::new());}
         }
@@ -371,7 +423,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if t[i].key {
             if raw=="__proto__" {out.push_str("[\"__proto__\"]");}
             else {out.push_str(raw);}
-            out.push(':');
+            out.push_str(if t[i].start>0 && src.as_bytes()[t[i].start-1].is_ascii_whitespace() {": "}else{":"});
         }
         out.push_str(target);
         offset=t[i].end;

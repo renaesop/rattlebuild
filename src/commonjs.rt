@@ -25,7 +25,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     if let Some(name)=input.strip_prefix("runtime ") {return runtime(name);}
     let bad="Invalid CommonJS module header";
     let (header,src)=input.split_once('\n').ok_or(bad)?;
-    let factory=header!="entry";
+    let inspect=header.starts_with("names ");
+    let factory=header!="entry" && !inspect;
     let mut out=String::from("=");
     if factory {
         let (helper,rest)=header.split_once(' ').ok_or(bad)?;
@@ -44,6 +45,37 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     g.names.push(String::from("module"));
     let (graph,bindings,ranges)=parser::link_scope(src,&mut t,g)?;
     let word=|i:usize| &src[t[i].start..t[i].end];
+    // Distinguish actual lexical references from property spellings.
+    // Member names selected from a namespace are candidate import aliases.
+    if inspect {
+        let mut stars=Vec::new();
+        for key in header[6..].split_ascii_whitespace() {stars.push(key);}
+        stars.sort_unstable();
+        for (key,_,_) in &bindings {
+            out.push_str(key);
+            out.push(' ');
+        }
+        out.push('\n');
+        let mut fields=String::new();
+        for i in 0..t.len()-1 {
+            let raw=word(i);
+            if t[i].escaped || t[i].with_stmt || raw=="eval" {return Ok(String::new());}
+            if !valid(raw) {continue;}
+            if i>0 && matches!(word(i-1),"."|"?.") {
+                if i>=2 && stars.binary_search(&word(i-2)).is_ok() {
+                    fields.push_str(raw);
+                    fields.push(' ');
+                }
+                continue;
+            }
+            if t[i].property_name==1 && word(i+1)==":" {continue;}
+            out.push_str(raw);
+            out.push(' ');
+        }
+        out.push('\n');
+        out.push_str(&fields);
+        return Ok(out);
+    }
     let mut next=0;
     let mut shadow=vec![0usize;2];
     let mut parameters=0;
@@ -99,8 +131,10 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     let hoisted=ranges.iter().any(|&(a,_)|word(a)=="function" ||
         word(a)=="async" && word(a+1)=="function");
     for &(a,b) in &ranges {
-        if hoisted || !matches!(word(a),"const"|"let") || b<a+3 || !valid(word(a+1)) ||
-            word(a+2)!="=" || (a+3..b).any(|i|word(i)==",") {continue;}
+        let class=word(a)=="class" && b==a+4 && word(a+2)=="{";
+        if hoisted || b<a+3 || !valid(word(a+1)) || !class &&
+            (!matches!(word(a),"const"|"let") || word(a+2)!="=" ||
+            !crate::scope_link::single(src,&t[a+3..b])) {continue;}
         let key=word(a+1);
         let Ok(mut pos)=used.binary_search(&(key,a+1)) else {continue;};
         if pos>0 && used[pos-1].0==key {continue;}
@@ -114,8 +148,17 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         }
         if !safe {continue;}
         body.push_str(&src[offset..t[a].start]);
-        body.push_str("var");
-        offset=t[a].end;
+        if class {
+            body.push_str("var ");
+            body.push_str(key);
+            body.push_str(" = class");
+            body.push_str(&src[t[a+1].end..t[b-1].end]);
+            body.push(';');
+            offset=t[b-1].end;
+        } else {
+            body.push_str("var");
+            offset=t[a].end;
+        }
     }
     body.push_str(&src[offset..]);
     if factory {

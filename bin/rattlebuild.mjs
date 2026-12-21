@@ -33,7 +33,7 @@ function writeOutputs(outputs,inputs) {
       check(t.path)
       t.parent=realpathSync(dirname(t.path))
       t.temp=mkdtempSync(resolve(t.parent,'.rattlebuild-'))
-      writeFileSync(resolve(t.temp,'new'),t.data,{flag:'wx'})
+      writeFileSync(resolve(t.temp,'new'),t.data,{flag:'wx',mode:Object.hasOwn(t,'executable') && t.executable?0o777:0o666})
     }
     for(const t of targets) {
       if(realpathSync(dirname(t.path))!==t.parent) throw new Error('Output directory changed')
@@ -232,7 +232,7 @@ async function main(args, opts) {
     const generated=!file.isAsset && Object.hasOwn(result.metafile.outputs,key)
     if(generated && data.length && data.at(-1)!==10) data=Buffer.concat([data,Buffer.from('\n')])
     if(metafile && generated) result.metafile.outputs[key].bytes=data.length
-    return {path,data}
+    return {path,data,executable:generated && Object.hasOwn(file,'isExecutable')}
   })
   if(metafile) outputs.push({path:metafile,data:JSON.stringify(result.metafile,null,2)+'\n'})
   writeOutputs(outputs,inputs)
