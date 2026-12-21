@@ -485,7 +485,7 @@ impl<'a> Lower<'a> {
     // ECMA-262 ForIn/OfBodyEvaluation and AsyncIteratorClose. The iterator
     // becomes eligible for closing only after reading a value. Advancing,
     // including continue, clears that flag before the next call to next().
-    fn for_await(&mut self, i: usize, end: usize, scope: Scope) -> Check {
+    fn for_await(&mut self, label: usize, i: usize, end: usize, scope: Scope) -> Check {
         let of = self.tokens[i].left;
         let body = self.tokens[i].right;
         let first = i+3;
@@ -513,7 +513,12 @@ impl<'a> Lower<'a> {
             self.range(first,of,scope)?;
             self.out.push_str("=void 0;}while(false);");
         }
-        self.loop_code("try{for(;;#active=false){const #step=@object(",&local);
+        // LoopContinues uses the label set of the iteration statement.
+        // A continue to this loop advances without closing it. A jump
+        // out of an inner loop must still cross the inner finally.
+        self.out.push_str("try{");
+        if label<i {self.out.push_str(&self.src[self.tokens[label].start..self.tokens[i].start]);}
+        self.loop_code("for(;;#active=false){const #step=@object(",&local);
         self.suspend(scope.kind,true);
         self.loop_code("#it.next()",&local);
         self.suspend(scope.kind,false);
@@ -561,7 +566,15 @@ impl<'a> Lower<'a> {
                     insertion = self.out.len();
                 }
             }
-            if word == "async" && t.function_end > i && next != "=>" {
+            let mut head=i;
+            while head+2<end && self.tokens[head].label_slot!=0 && self.tokens[head].statement_end>head &&
+                self.text(head+1)==":" {head+=2;}
+            if head+1<end && self.text(head)=="for" && self.text(head+1)=="await" && (self.features & 256 != 0 ||
+                       matches!(scope.kind,Kind::Task | Kind::Generator)) {
+                after = self.tokens[head].statement_end;
+                if after > end { return Err("Invalid for-await boundary"); }
+                self.for_await(i,head,after,scope)?;
+            } else if word == "async" && t.function_end > i && next != "=>" {
                 after = t.function_end;
                 if after > end { return Err("Invalid async function boundary"); }
                 let generator = self.text(i+2)=="*";
@@ -610,11 +623,6 @@ impl<'a> Lower<'a> {
                     self.out.push(')');
                     after = close+1;
                 } else { self.out.push('('); }
-            } else if word == "for" && next == "await" && (self.features & 256 != 0 ||
-                       matches!(scope.kind,Kind::Task | Kind::Generator)) {
-                after = t.statement_end;
-                if after > end { return Err("Invalid for-await boundary"); }
-                self.for_await(i,after,scope)?;
             } else if word == "await" && t.unary && t.right > i && self.features & 128 != 0 &&
                       scope.kind == Kind::Plain {
                 return Err("Unsupported top-level await lowering");

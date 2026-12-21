@@ -7,11 +7,103 @@ fn name(s:&str)->bool {
     parser::binding_name(s) && unicode::name_end(s,0)==s.len()
 }
 
+// Name planning uses actual module declarations, not every identifier in
+// the file. A second call edits only the declarations chosen by the linker.
+// Temporary namespace reads become ordinary import aliases in prepare().
+fn plan(header:&str,src:&str)->Result<String,&'static str> {
+    let mut graph=requests::Graph::new(true);
+    let mut targets=Vec::new();
+    for pair in header[1..].split_ascii_whitespace() {
+        let (key,value)=pair.split_once('=').ok_or("Missing link name")?;
+        if !name(key) || value!="*" && !name(value) {return Ok(String::new());}
+        targets.push((key,value));
+    }
+    targets.sort_unstable();
+    for &(key,_) in &targets {graph.names.push(String::from(key));}
+    let mut t=lexer::scan(src)?;
+    let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    if header=="?" {
+        let mut out=String::from("D");
+        for (s,_,_) in &bindings {out.push(' ');out.push_str(s);}
+        return Ok(out);
+    }
+    let mut declarations=vec![t.len();targets.len()];
+    for (s,index,_) in &bindings {
+        let i=*index;
+        let Ok(slot)=graph.names.binary_search(s) else {continue;};
+        // A literal initializer cannot infer a function or class name.
+        // Keep hoisted duplicates and destructuring in separate scopes.
+        if declarations[slot]!=t.len() || targets[slot].1=="*" || i==0 ||
+            !matches!(word(i-1),"let"|"const"|"var") || word(i+1)!="=" ||
+            !ranges.iter().any(|&(a,b)|a+1==i && (b==a+4 || b==a+5 && word(a+4)==";")) {
+            return Ok(String::new());
+        }
+        let v=word(i+2);
+        if !matches!(v,"true"|"false"|"null") && !v.starts_with('"') && !v.starts_with('\'') &&
+            !v.as_bytes()[0].is_ascii_digit() {return Ok(String::new());}
+        declarations[slot]=i;
+    }
+    let mut out=String::from("Q");
+    let mut body=String::new();
+    let mut offset=0;
+    // Skip the program's own declared names. Parameter, block and
+    // function scopes still shadow these names for their entire extent.
+    let mut next=1;
+    let mut shadow=vec![0usize;targets.len()];
+    for i in 0..t.len()-1 {
+        graph.advance(&mut next,i,&mut shadow);
+        let raw=word(i);
+        if t[i].escaped || t[i].with_stmt || raw=="eval" {return Ok(String::new());}
+        if t[i].hidden || t[i].single_param || t[i].start<offset || unicode::identifier(raw,0,true)==0 {continue;}
+        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        if i<shadow[slot] {continue;}
+        let target=targets[slot].1;
+        if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
+        if declarations[slot]!=i && !t[i].atom {continue;}
+        body.push_str(&src[offset..t[i].start]);
+        if target=="*" {
+            // Only extract a plain value. Parenthesized calls, optional
+            // chains, tags, deletes and writes need their Reference Record.
+            if i+3>=t.len() || t[i].key || word(i+1)!="." || !name(word(i+2)) ||
+                !matches!(word(i+3),","|")"|"]"|";") {return Ok(String::new());}
+            let mut a=i;
+            while a>0 && word(a-1)=="(" {a-=1;}
+            if a>0 && matches!(word(a-1),"delete"|"++"|"--") {return Ok(String::new());}
+            let mut end=i+3;
+            while end<t.len()-1 && word(end)==")" {end+=1;}
+            if matches!(word(end),"("|"?."|"++"|"--") || word(end).starts_with('`') {return Ok(String::new());}
+            out.push(' ');
+            out.push_str(raw);
+            out.push('.');
+            out.push_str(word(i+2));
+            body.push_str("__rb_ns_");
+            body.push_str(&i.to_string());
+            out.push('=');
+            out.push_str(&i.to_string());
+            offset=t[i+2].end;
+        } else {
+            if declarations[slot]==t.len() {return Ok(String::new());}
+            if t[i].key {
+                if raw=="__proto__" {body.push_str("[\"__proto__\"]");}else{body.push_str(raw);}
+                body.push_str(": ");
+            }
+            body.push_str(target);
+            offset=t[i].end;
+        }
+    }
+    out.push('\n');
+    out.push_str(&body);
+    out.push_str(&src[offset..]);
+    Ok(out)
+}
+
 // Header lines carry declarations, possible captures and context flags.
 // A blank result means keep this module
 // isolated. Never apply a partial rewrite on a rejected graph.
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
+    if header=="?" || header.starts_with('@') {return plan(header,src);}
     if src.starts_with("#!") || src.contains("\\u") {return Ok(String::new());}
     let mut graph=requests::Graph::new(true);
     let mut aliases=Vec::new();
@@ -77,6 +169,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut prologue=true;
     let mut directives=Vec::new();
     let mut widen=Vec::new();
+    let mut split=Vec::new();
     let mut pure_prefix=true;
     let mut declaration=t.len();
     let mut terminator=t.len();
@@ -96,6 +189,25 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if !matches!(kind,"let"|"const") || end<a+2 || !name(word(a+1)) {
             pure_prefix=false;
             continue;
+        }
+        // For an initial list of primitive let declarations there is
+        // no code between initializers that can observe a later TDZ.
+        if pure_prefix && kind=="let" && end>=a+8 && (end-a)%4==0 {
+            let mut k=a+1;
+            let mut valid=true;
+            while k<end {
+                let v=word(k+2);
+                if !name(word(k)) || word(k+1)!="=" || k+3<end && word(k+3)!="," ||
+                    !matches!(v,"true"|"false"|"null") && !v.starts_with('"') && !v.starts_with('\'') &&
+                    !v.as_bytes()[0].is_ascii_digit() {valid=false;break;}
+                k+=4;
+            }
+            if valid {
+                widen.push(a);
+                k=a+4;
+                while k<end {split.push(k);k+=4;}
+                continue;
+            }
         }
         let key=word(a+1);
         if key==synthetic && end>=a+4 && word(a+2)=="=" {
@@ -184,6 +296,12 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             out.push_str(&src[offset..t[i].start]);
             offset=t[end-1].end;
             directive+=1;
+            continue;
+        }
+        if split.binary_search(&i).is_ok() {
+            out.push_str(&src[offset..t[i].start]);
+            out.push_str(if t[i+1].start==t[i].end {";var "}else{";\nvar "});
+            offset=t[i+1].start;
             continue;
         }
         if widen.binary_search(&i).is_ok() {

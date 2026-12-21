@@ -162,3 +162,58 @@ test('unknown import bindings, package-level mutation and shadowed booleans stay
     assert.equal(Pending.length,1)
   }
 })
+
+test('literal build options and internal external matchers preserve phase, order and empty values',t=>{
+  const {write,read}=suite(t)
+  const args=fixture.replace('Mode:',`MainFields:[]string{}, Conditions:[]string{"one","two"}, CodeSplitting:true,
+    ExternalPackages:true, InjectPaths:[]string{"/shim.js"}, KeepNames:false,
+    TSConfigPath:"/other.json", GlobalName:[]string{"lib","version"},
+    ExternalSettings:config.ExternalSettings{
+      PreResolve:config.ExternalMatchers{Exact:map[string]bool{"lib":true},
+        Patterns:[]config.WildcardPattern{{Prefix:"@scope/",Suffix:".js"},{}}},
+      PostResolve:config.ExternalMatchers{Exact:map[string]bool{"/src/x.js":true}},
+    }, Mode:`)
+  write(declaration+fn('Options',call(args)),'TestOptions\nbody')
+  const {Checks,Pending}=read()
+  assert.deepEqual(Pending,[])
+  assert.deepEqual(Checks[0].Options,{
+    Mode:'config.ModeBundle',AbsOutputFile:'/out.js',MainFields:[],Conditions:['one','two'],CodeSplitting:true,
+    ExternalPackages:true,InjectPaths:['/shim.js'],KeepNames:false,TSConfigPath:'/other.json',GlobalName:['lib','version'],
+    ExternalSettings:{PreResolve:{Exact:['lib'],Patterns:[{Prefix:'@scope/',Suffix:'.js'},{}]},
+      PostResolve:{Exact:['/src/x.js']}},
+  })
+  const invalid=['PreResolve:other.Matcher','Exact:map[string]bool{"lib":value()}','Suffix:unknown',
+    'Prefix:"*",Prefix:"second"','PreResolve:config.ExternalMatchers{Ignored:true},PreResolve:config.ExternalMatchers',
+    'Unknown:config.ExternalMatchers']
+  const replacements=['PreResolve:config.ExternalMatchers','Exact:map[string]bool{"lib":true}','Suffix:".js"',
+    'Prefix:"@scope/"','PreResolve:config.ExternalMatchers','PreResolve:config.ExternalMatchers']
+  for(const [i,value] of invalid.entries()){
+    write(declaration+fn('Options',call(args.replace(replacements[i],value))),'TestOptions\nbody')
+    assert.equal(read().Pending.length,1)
+  }
+})
+
+test('target helpers and feature masks require exact static declarations and verified imports',t=>{
+  const {dir,write,read}=suite(t)
+  const helper=join(dir,'bundler_test.go')
+  const features='import "github.com/evanw/esbuild/internal/compat"\n'
+  const es=header+features+`func es(version int) compat.JSFeature {
+	return compat.UnsupportedJSFeatures(map[compat.Engine]compat.Semver{
+		compat.ES: {Parts: []int{version}},
+	})
+}
+`
+  writeFileSync(helper,es)
+  const masks=['es(2019)','compat.ClassField | (compat.ImportMeta | compat.Arrow)',
+    'es(version)','es(2019, 2020)','es(versions...)','compat.ClassField | other.Arrow','compat.Arrow & compat.ClassField',
+    'compat.Unknown','compat.Arrow | getFlags()','es(9999)']
+  const source=declaration+masks.map((mask,i)=>fn('Mode'+i,call(fixture.replace('Mode:',
+    'UnsupportedJSFeatures:'+mask+',Mode:')))).join('')
+  const snaps=masks.map((_,i)=>'TestMode'+i+'\nexpected').join(separator)
+  write(features+source,snaps)
+  assert.deepEqual(read().Checks.map(c=>c.Options.UnsupportedJSFeatures),['es2019',['class-field','import-meta','arrow']])
+  writeFileSync(helper,es.replace('[]int{version}','[]int{5}'))
+  assert.deepEqual(read().Checks.map(c=>c.Name),['TestMode1'])
+  write(features.replace('github.com/evanw/esbuild','example.invalid')+source,snaps)
+  assert.equal(read().Checks.length,0)
+})

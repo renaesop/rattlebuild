@@ -36,6 +36,33 @@ function bytes(value) {
   return data
 }
 
+const jsFeatures=new Set((
+  'arbitrary-module-namespace-names arrow async-await top-level-await async-generator '+
+  'class-field class-static-field class-private-accessor class-private-brand-check '+
+  'class-private-field class-private-method class-private-static-accessor '+
+  'class-private-static-field class-private-static-method const-and-let decorators '+
+  'dynamic-import for-await import-meta inline-script logical-assignment '+
+  'object-extensions optional-chain template-literal using'
+).split(' '))
+
+function validateExternals(value) {
+  assert.ok(dictionary(value))
+  for(const [phase,rules] of Object.entries(value)) {
+    assert.ok(['PreResolve','PostResolve'].includes(phase) && dictionary(rules))
+    for(const [kind,items] of Object.entries(rules)){
+      if(kind==='Exact') assert.ok(strings(items))
+      else {
+        assert.ok(kind==='Patterns' && Array.isArray(items))
+        for(const pattern of items) {
+          assert.ok(dictionary(pattern))
+          for(const [key,text] of Object.entries(pattern))
+            assert.ok(['Prefix','Suffix'].includes(key) && typeof text==='string')
+        }
+      }
+    }
+  }
+}
+
 export function snapshotOptions(row) {
   assert.ok(row.Helper==='expectBundled' || row.Helper==='expectBundledUnix')
   assert.equal(row.ExpectedScanLog,'')
@@ -48,9 +75,15 @@ export function snapshotOptions(row) {
   const o=row.Options
   assert.ok(dictionary(o))
   for(const [name,v] of Object.entries(o)) {
-    if(['MinifySyntax','MinifyWhitespace','MinifyIdentifiers','TreeShaking'].includes(name)) assert.equal(typeof v,'boolean')
+    if(['MinifySyntax','MinifyWhitespace','MinifyIdentifiers','TreeShaking','KeepNames','CodeSplitting','ExternalPackages'].includes(name)) assert.equal(typeof v,'boolean')
     else if(['AbsOutputDir','AbsOutputFile','AbsOutputBase','PublicPath','Mode','OutputFormat','Platform'].includes(name)) assert.equal(typeof v,'string')
-    else if(name==='ExtensionOrder') assert.ok(strings(v))
+    else if(['ExtensionOrder','MainFields','Conditions'].includes(name)) assert.ok(strings(v))
+    else if(name==='InjectPaths') assert.ok(strings(v) && v.every(x=>posix.isAbsolute(x) && !x.includes('\0')))
+    else if(name==='TSConfigPath') assert.ok(typeof v==='string' && posix.isAbsolute(v) && !v.includes('\0'))
+    else if(name==='GlobalName') assert.ok(strings(v) && v.length && v.every(x=>/^[$_a-zA-Z][$_a-zA-Z0-9]*$/.test(x)))
+    else if(name==='ExternalSettings') validateExternals(v)
+    else if(name==='UnsupportedJSFeatures') assert.ok(typeof v==='string' ? /^es(5|201[5-9]|202[0-5])$/.test(v) :
+      strings(v) && v.length && v.every(x=>jsFeatures.has(x)))
     else if(name==='ExtensionToLoader') assert.ok(dictionary(v) && strings(Object.values(v)))
     else assert.fail('Unmapped bundler option')
   }
@@ -67,6 +100,17 @@ export function snapshotOptions(row) {
     minifySyntax:!!o.MinifySyntax,minifyWhitespace:!!o.MinifyWhitespace,
   }
   if(o.MinifyIdentifiers) options.minifyIdentifiers=true
+  if(o.MainFields) options.mainFields=o.MainFields
+  if(o.Conditions) options.conditions=o.Conditions
+  if(o.InjectPaths) options.inject=o.InjectPaths
+  if(o.TSConfigPath) options.tsconfig=o.TSConfigPath
+  if(o.GlobalName) options.globalName=o.GlobalName.join('.')
+  if(o.ExternalPackages!==undefined) options.packages=o.ExternalPackages?'external':'bundle'
+  if(o.KeepNames!==undefined) options.keepNames=o.KeepNames
+  if(o.CodeSplitting!==undefined) options.splitting=o.CodeSplitting
+  const features=o.UnsupportedJSFeatures
+  if(typeof features==='string') options.target=features
+  else if(features) options.supported=Object.fromEntries(features.map(name=>[name,false]))
   if(o.AbsOutputFile) options.outfile=o.AbsOutputFile
   else options.outdir=o.AbsOutputDir||cwd
   if(o.AbsOutputBase) options.outbase=o.AbsOutputBase
@@ -88,7 +132,7 @@ export function compareBundle(row,buildSync) {
   // Reject changes to the reader contract before invoking the compiler.
   const options=snapshotOptions(row)
   let result
-  try { result=buildSync(options) } catch {return 'Build failed'}
+  try { result=buildSync(options,row.Options.ExternalSettings) } catch {return 'Build failed'}
   if(result.errors?.length!==0 || result.warnings?.length!==0) return 'Diagnostic log differs'
   if(!Array.isArray(result.outputFiles)) return 'Missing output files'
   const chunks=[]

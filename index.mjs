@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.39'
+export const version = '0.3.0-dev.40'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -1958,12 +1958,41 @@ function projectBuiltin(env,ref,kind) {
   return ref
 }
 
-function projectExternal(o,name) {
-  if (o.platform==='node' && (name.startsWith('node:') || nodeBuiltins.has(name))) return true
-  return o.external?.some(pattern=>{
-    const i=pattern.indexOf('*')
-    return i<0 ? pattern===name || name.startsWith(pattern+'/') : name.startsWith(pattern.slice(0,i)) && name.endsWith(pattern.slice(i+1)) && name.length>=pattern.length-1
-  })
+// Keep each stage independent. A package rule expands to its subpaths,
+// while a file rule can also match an absolute path after resolution.
+function projectExternals(sys,o,settings) {
+  function matcher(rules) {
+    const exact=new Set(rules?.Exact)
+    const patterns=(rules?.Patterns??[]).map(({Prefix='',Suffix=''})=>[Prefix,Suffix])
+    function add(name,packagePath) {
+      const i=name.indexOf('*')
+      if(i>=0) patterns.push([name.slice(0,i),name.slice(i+1)])
+      else {
+        exact.add(name)
+        if(packagePath) patterns.push([name+'/',''])
+      }
+    }
+    function matches(name) {
+      return exact.has(name) || patterns.some(([start,end])=>
+        name.length>=start.length+end.length && name.startsWith(start) && name.endsWith(end))
+    }
+    return {add,matches}
+  }
+  const before=matcher(settings?.PreResolve),after=matcher(settings?.PostResolve)
+  for(const name of o.external??[]) {
+    const file=/^(?:\.{1,2}(?:\/|$)|\/)/.test(name) ||
+      sys.path?.sep==='\\' && /^(?:\.{1,2}\\|\\|[a-z]:[\\/])/i.test(name)
+    before.add(name,!file)
+    if(file) {
+      const path=sys.absolute(name)
+      // Normalization can remove a component containing the wildcard.
+      if(!name.includes('*') || path.includes('*')) after.add(path,false)
+    }
+  }
+  return {
+    external:name=>o.platform==='node' && (name.startsWith('node:') || nodeBuiltins.has(name)) || before.matches(name),
+    fileExternal:(path,kind)=>kind!=='entry-point' && kind!=='require-config' && after.matches(path)
+  }
 }
 
 // Every rebuild has fresh caches. A base file can be shared by multiple
@@ -2177,7 +2206,8 @@ function projectPnP(sys,parent,module,o) {
 
 // Each build owns a manifest cache so a rebuild sees new package fields.
 // All package candidates go through the same disk or virtual input hooks.
-function projectPackages(sys,o,result,raw,module) {
+function projectPackages(sys,o,result,raw,module,settings) {
+  const {external,fileExternal}=projectExternals(sys,o,settings)
   const {cwd,absolute,relative,dirname,has,read,virtual}=sys
   const platform=o.platform??'browser'
   const browser=platform==='browser'
@@ -2258,7 +2288,7 @@ function projectPackages(sys,o,result,raw,module) {
     // A directory mapping may resolve to the package root itself.
     // In that case adding an extension would probe a sibling package.
     const direct=directory || file===boundary?undefined:asFile(file,false,kind)
-    if(direct) return finish(direct)
+    if(direct) return finish(direct,kind)
     const pkg=manifest(file)
     if(pkg) {
       const order=!o.mainFields && browser && kind.startsWith('require')?['browser','main','module']:fields
@@ -2270,11 +2300,11 @@ function projectPackages(sys,o,result,raw,module) {
         const target=map(base,file)
         if(target) return target
         const resolved=asFile(base,false,kind) || asFile(absolute('index',base),false,kind)
-        if(resolved) return finish(resolved)
+        if(resolved) return finish(resolved,kind)
       }
     }
     const index=absolute('index',file)
-    return map(index,file) || finish(asFile(index,false,kind))
+    return map(index,file) || finish(asFile(index,false,kind),kind)
   }
   function packageTarget(pkg,table,key,kind,imports,depth) {
     const conditions=new Set(['default',kind.startsWith('require')?'require':'import',...o.conditions??[]])
@@ -2356,7 +2386,7 @@ function projectPackages(sys,o,result,raw,module) {
     if(target?.path) {
       // Only a folder mapping opts into CommonJS extension and index
       // lookup. Exact and wildcard package targets retain exact lookup.
-      return folder?asPath(target.path,kind,depth,pkg.dir):finish(asFile(target.path,true))
+      return folder?asPath(target.path,kind,depth,pkg.dir):finish(asFile(target.path,true),kind)
     }
   }
   // Browser maps use the nearest enclosing object-valued map. Unlike
@@ -2445,8 +2475,9 @@ function projectPackages(sys,o,result,raw,module) {
     }
     return false
   }
-  function finish(file) {
+  function finish(file,kind) {
     if(!file) return
+    if(fileExternal(file,kind)) return {path:file,namespace:'file',external:true}
     file=sys.identity(file)
     const pkg=scope(dirname(file))
     return {path:file,sideEffects:hasEffects(pkg,file),
@@ -2485,7 +2516,7 @@ function projectPackages(sys,o,result,raw,module) {
         dir=cwd
       }
     }
-    if(!entry && (projectExternal(o,name) || css && /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(name))) return {path:name,external:true}
+    if(!entry && (external(name) || css && /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(name))) return {path:name,external:true}
     if(!dir && !/^(?:[\\/]|[a-z]:[\\/])/i.test(name)) return
     if(!entry && dir && !/^\.{1,2}(?:[\\/]|$)/.test(name)) {
       const config=configFor(dir)
@@ -2498,7 +2529,9 @@ function projectPackages(sys,o,result,raw,module) {
       // Normalization erases the final dot component or separator. Keep
       // its directory intent so "../" can't accidentally load a sibling.
       const directory=/(?:^|[\\/])\.{0,2}$/.test(name)
-      const file=asPath(absolute(name,dir||cwd),kind,depth,undefined,skip,undefined,directory)
+      const path=absolute(name,dir||cwd)
+      if(fileExternal(path,kind)) return {path,namespace:'file',external:true}
+      const file=asPath(path,kind,depth,undefined,skip,undefined,directory)
       if(file || isPath(name)) return file
     }
     const pkg=scope(dir)
@@ -2546,7 +2579,7 @@ function projectPackages(sys,o,result,raw,module) {
       if(file) return file
     }
   }
-  return {resolve,configFor}
+  return {resolve,configFor,external}
 }
 
 function* projectResolve(env, args, result, optional=false) {
@@ -2568,7 +2601,7 @@ function* projectResolve(env, args, result, optional=false) {
   const css=['import-rule','url-token','composes-from'].includes(kind)
   const data=name.startsWith('data:') && name.includes(',')
   if(kind!=='entry-point' && (data || /^(?:https?:)?\/\//.test(name))) {
-    if(data && (kind==='import-rule' || !css) && !projectExternal(o,name)) {
+    if(data && (kind==='import-rule' || !css) && !env.external(name)) {
       const type=name.slice(5,name.indexOf(',')).split(';',1)[0]
       let inline
       if(type==='text/css') inline='css'
@@ -2581,7 +2614,7 @@ function* projectResolve(env, args, result, optional=false) {
   if(args.namespace==='dataurl' && !resolveDir) {
     // A data URL has no local base. Don't probe the host filesystem,
     // even for absolute paths or aliases that resolve from the cwd.
-    if(!projectExternal(o,name) && !(css && /^(?:[a-z][a-z0-9+.-]*:|#)/i.test(name)))
+    if(!env.external(name) && !(css && /^(?:[a-z][a-z0-9+.-]*:|#)/i.test(name)))
       throw new Error('Cannot resolve a local path from a data URL')
     return projectBuiltin(env,{path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with},kind)
   }
@@ -2591,7 +2624,9 @@ function* projectResolve(env, args, result, optional=false) {
     const split=name.slice(1).search(/[?#]/)+1
     if(split>0) {
       ref=env.resolve(name.slice(0,split),resolveDir,kind)
-      rest=name.slice(split)
+      // A resolved file external uses its final file path. A literal
+      // pre-resolution match above still carries its original suffix.
+      if(!ref?.external || ref.namespace!=='file') rest=name.slice(split)
     }
   }
   if(ref) return projectBuiltin(env,{namespace:ref.external?'':ref.disabled?'disabled':'file',external:false,
@@ -2677,7 +2712,7 @@ function projectAttrKey(item) {
 }
 
 function projectId(item) {
-  return JSON.stringify([item.namespace,item.path,item.suffix,projectAttrKey(item)])
+  return JSON.stringify([item.namespace,item.path,item.suffix,projectAttrKey(item),!!item.external])
 }
 
 function projectLocalCSS(env,node) {
@@ -2946,7 +2981,7 @@ function projectCSS(env,roots,output) {
 
   function url(dep,path) {
     const suffix=dep.suffix??''
-    if(dep.external) return dep.path+suffix
+    if(dep.external) return projectExternalPath(env,dep,output)
     if(dep.asset) {
       let target=dep.value
       if(!o.publicPath) {
@@ -3037,7 +3072,7 @@ function projectCSS(env,roots,output) {
       } else if (kind!=='import-rule' && kind!=='composes-from') {
         throw new Error('Unknown CSS dependency kind')
       } else if (dep.external) {
-        hoist(imports,{url:dep.path+suffix,conditions:edge.conditions})
+        hoist(imports,{url:projectExternalPath(env,dep,output),conditions:edge.conditions})
       } else {
         if (dep.loader==='empty' || active.has(dep)) continue
         if (!dep.css) throw new Error('A CSS import must resolve to a stylesheet')
@@ -3645,13 +3680,13 @@ function projectReachable(root,shake,ignoreAnnotations) {
   return {needed,edges,queue}
 }
 
-function projectExternalName(env,dep,out) {
+function projectExternalPath(env,dep,out) {
   let name=dep.path
   if (dep.namespace==='file') {
     name=env.sys.relative(name,out==='<stdout>'?env.sys.cwd:env.sys.dirname(out))
     if (!name.startsWith('../') && !name.startsWith('./')) name='./'+name
   }
-  return JSON.stringify(name+dep.suffix)
+  return name+dep.suffix
 }
 
 function projectComment(node) {
@@ -3737,22 +3772,23 @@ function projectFlat(env,root,modules) {
 
 // Link static, acyclic ES modules in dependency order. Other graphs use
 // isolated module scopes. Nothing is committed until every binding checks.
-function projectScopeBundle(env,root,modules,graph,out) {
+function projectScopeBundle(env,root,modules,graph,out,spec) {
   const {format,compact,options}=env
   if(options.metafile || options.globalName || options.sourcemap || options.preserveFormatting ||
       !root.esm && format==='cjs') return
-  const schedule=new Map()
+  const schedule=new Map(),externals=new Map()
   let reserved
-  function allocate(node) {
+  function allocate(node,hint) {
     if(!reserved) {
       // Reserve a superset, including nested parameters and free globals.
       // The native pass separately validates every shared-scope read.
       reserved=new Set()
       for(const item of modules) if(!item.data) {
+        for(const local of item.imports.keys()) reserved.add(local)
         for(const m of item.code.matchAll(/[a-zA-Z_$][\w$]*/g)) reserved.add(m[0])
       }
     }
-    const base=projectDefaultName(env,node)
+    const base=hint??projectDefaultName(env,node)
     let local=base,n=1
     while(reserved.has(local)) local=base+(++n)
     reserved.add(local)
@@ -3770,15 +3806,22 @@ function projectScopeBundle(env,root,modules,graph,out) {
     if(node.common || node.importValues || node.indirect || node.injected ||
         node.css || node.data || !node.origins || [...node.imports.values()].some(b=>b.injected)) return
     for(const edge of node.requests) {
-      // An export star referring to the current module contributes no
-      // additional names. A read through a self namespace is different.
-      if(edge.dep===node && edge.star && !edge.bound && !edge.local) continue
+      // Self re-exports need no extra visit. Retained namespace reads
+      // still require the isolated module path below.
+      if(edge.dep===node && edge.kind==='import-statement' && !edge.local) continue
+      if(edge.dep.external && format==='esm' && edge.kind==='import-statement' &&
+          !edge.assert && !Object.keys(edge.with??{}).length && (!edge.star || node===root)) {
+        // Indirect named exports require a generated binding in this scope.
+        if([...node.exports.values()].some(b=>b?.edge===edge && !b.importedAs)) return
+        if(graph.edges.has(edge)) externals.set(edge,[])
+        continue
+      }
       // A side-effect stylesheet is emitted separately by projectStyles.
       if(edge.dep.css && !edge.dep.classes && !edge.dep.styleStub && !edge.bound && !edge.local) continue
       if(edge.kind!=='import-statement' || edge.dep.external ||
           graph.edges.has(edge) && !schedule.has(edge.dep)) return
     }
-    schedule.set(node,{keep:new Set(),references:new Map()})
+    schedule.set(node,{keep:new Set(),references:new Map(),renames:new Map()})
   }
   function resolve(node,key) {
     const origin=node.origins?.get(key)??(!node.origins && key==='default'?{node,name:key}:undefined)
@@ -3793,18 +3836,17 @@ function projectScopeBundle(env,root,modules,graph,out) {
     const origin=resolve(root,key)
     if(!origin?.name || !schedule.has(origin.node)) return
     schedule.get(origin.node).keep.add(origin.name)
-    exports.push({local:origin.name,key})
+    exports.push({local:origin.name,key,node:origin.node})
   }
   const publicNames=new Set(exports.map(e=>e.local))
-  // Allocate names after collecting re-exports. Only rename declarations
-  // synthesized by the parser, and only within a closed static graph.
+  // Reserve generated default names before allocating shared locals.
   if(!compact && !options.keepNames && !env.renamer?.pairs) for(const [node,part] of schedule) {
     if(node!==root && !part.local && node.generatedDefault && !publicNames.has(node.generatedDefault))
       part.allocated=allocate(node)
   }
   function emitted(node,name) {
     const part=schedule.get(node)
-    return part.allocated && name===node.generatedDefault?part.allocated:name
+    return part.allocated && name===node.generatedDefault?part.allocated:part.renames?.get(name)??name
   }
   // Propagate demand backwards, including through export stars. A binding
   // used by two importers must survive pruning in their shared dependency.
@@ -3827,21 +3869,95 @@ function projectScopeBundle(env,root,modules,graph,out) {
     }
     const roots=shake?[...part.keep].join(' ')+'\n'+[...node.imports.keys()].join(' ')+'\n':''
     const copy={...node}
-    let result
     try {
       const lines=projectRecords(env,copy,roots,false)
       const used=new Set(lines.filter(line=>line.startsWith('U ')).map(line=>line.slice(2)))
-      const aliases=[...part.keep].filter(name=>publicNames.has(name)).map(name=>'!'+name)
-      if(part.allocated) aliases.push('~'+node.generatedDefault+'='+part.allocated)
+      const edits=[]
+      part.externalNames=[]
       for(const [local,{edge,key}] of node.imports) {
         if(shake && !used.has(local)) continue
+        if(externals.has(edge)) {
+          if(owners.has(local)) return
+          owners.set(local,node)
+          externals.get(edge).push({local,key})
+          part.externalNames.push(local)
+          continue
+        }
+        if(edge.dep===node) return
+        if(key===null) {
+          if(edge.dep.dynamicStar || !edge.dep.esm || !schedule.has(edge.dep)) return
+          edits.push(local+'=*')
+          continue
+        }
         const origin=resolve(edge.dep,key)
         if(!origin?.name || !schedule.has(origin.node)) return
         schedule.get(origin.node).keep.add(origin.name)
         part.references.set(local,origin)
-        aliases.push(local+'='+emitted(origin.node,origin.name))
       }
-      const input=encoder.encode('w'+aliases.join(' ')+'\n'+copy.code)
+      if(edits.length) {
+        if(copy.code.includes('__rb_ns_') || copy.code.includes('\\u')) return
+        const request=encoder.encode('w@'+edits.join(' ')+'\n'+copy.code)
+        if(request.length>maxInput) return
+        const plan=run(env.module,request)
+        if(!plan) return
+        const split=plan.indexOf('\n')
+        if(plan[0]!=='Q' || split<0) throw new Error('Invalid module rewrite plan')
+        copy.code=plan.slice(split+1)
+        for(const item of plan.slice(0,split).split(' ').slice(1)) {
+          const [path,index]=item.split('='),[local,key]=path.split('.')
+          const origin=resolve(node.imports.get(local).edge.dep,key)
+          if(!origin?.name || !schedule.has(origin.node) || origin.name.startsWith('__rb_ns_')) return
+          const temp='__rb_ns_'+index
+          if(node.imports.has(temp)) return
+          schedule.get(origin.node).keep.add(origin.name)
+          part.references.set(temp,origin)
+        }
+      }
+      part.source=copy.code
+    } catch(error) {
+      if(error instanceof SyntaxError || error instanceof RangeError) return
+      throw error
+    }
+  }
+  // Only declarations surviving tree shaking can reserve a name.
+  // Allocate them in dependency order before resolving any aliases.
+  if(modules.length>1 && !options.keepNames && !env.renamer?.pairs) {
+    const claimed=new Set()
+    for(const [node,part] of schedule) {
+      if(part.local || !node.esm || !part.source) continue
+      const input=encoder.encode('w?\n'+part.source)
+      if(input.length>maxInput) return
+      let result
+      try {result=run(env.module,input)}
+      catch(error) {
+        if(error instanceof SyntaxError || error instanceof RangeError) return
+        throw error
+      }
+      if(!result.startsWith('D')) return
+      for(const name of new Set(result.split(' ').slice(1))) {
+        if(name===node.generatedDefault || name.startsWith('__rb_ns_')) continue
+        if(!claimed.has(name)) claimed.add(name)
+        else part.renames.set(name,allocate(node,name))
+      }
+    }
+  }
+  for(const [node,part] of schedule) {
+    if(part.local) continue
+    let result
+    try {
+      const aliases=[...part.keep].filter(name=>publicNames.has(name)).map(name=>'!'+emitted(node,name))
+      if(part.allocated) aliases.push('~'+node.generatedDefault+'='+part.allocated)
+      for(const local of part.externalNames) aliases.push(local+'='+local)
+      for(const [local,origin] of part.references) aliases.push(local+'='+emitted(origin.node,origin.name))
+      if(part.renames.size) {
+        const edits=Array.from(part.renames,([old,fresh])=>old+'='+fresh)
+        const request=encoder.encode('w@'+edits.join(' ')+'\n'+part.source)
+        if(request.length>maxInput) return
+        const plan=run(env.module,request)
+        if(!plan.startsWith('Q\n')) return
+        part.source=plan.slice(2)
+      }
+      const input=encoder.encode('w'+aliases.join(' ')+'\n'+part.source)
       if(input.length>maxInput) return
       result=run(env.module,input)
     } catch(error) {
@@ -3877,13 +3993,45 @@ function projectScopeBundle(env,root,modules,graph,out) {
         if(binding?.node!==owner || binding.name!==name) return
       }
     }
-    if(code) parts.push((compact?'':projectComment(node))+code)
+    if(!externals.size && code) parts.push((compact?'':projectComment(node))+code)
+  }
+  if(externals.size) {
+    // Interleave import declarations with the first visit to each
+    // dependency. Grouping them by module would reorder host side effects.
+    const seen=new Set()
+    let previous
+    function append(node,code) {
+      if(!code) return
+      if(node===previous) parts[parts.length-1]+=(compact?'':'\n')+code
+      else parts.push((compact?'':projectComment(node))+code)
+      previous=node
+    }
+    function visit(node) {
+      if(seen.has(node)) return
+      seen.add(node)
+      for(const edge of node.requests) {
+        if(!graph.edges.has(edge)) continue
+        if(!externals.has(edge)) {
+          if(schedule.has(edge.dep)) visit(edge.dep)
+          continue
+        }
+        const path=spec(edge.dep)
+        const source=edge.star?'export * from '+path+';':projectImportStatement(path,externals.get(edge))
+        append(node,transformWith(env.module,source,{loader:'js',minifyWhitespace:compact,charset:options.charset},false,'Build').code.trimEnd())
+      }
+      append(node,schedule.get(node).code)
+    }
+    visit(root)
+    if(seen.size!==schedule.size) return
   }
   if(format==='cjs' && ['module','exports','require','__filename','__dirname'].some(k=>owners.has(k))) return
   const nl=compact?'':'\n'
   let text=parts.join(compact?'':'\n\n')
   if(format==='esm'){
-    const names=exports.map(({key,local})=>local===key?key:local+' as '+exportName(key))
+    const names=exports.map(({key,local,node})=>{
+      const symbol=emitted(node,local)
+      return symbol===key?key:symbol+' as '+exportName(key)
+    })
     if(names.length) text+=compact?'export{'+names.join(',')+'};':
       (text?'\n':'')+'export {\n  '+names.join(',\n  ')+'\n};'
     return text && !compact?text+'\n':text
@@ -3911,7 +4059,8 @@ function projectScopeBundle(env,root,modules,graph,out) {
     prelude+='var '+local+'=typeof module!=="undefined"?(module.exports={__proto__:null}):typeof exports!=="undefined"?exports:{};'+nl
     const define='({}).constructor.defineProperty('+local+','
     if(!root.exports.has('__esModule')) prelude+=define+'"__esModule",{value:true});'+nl
-    for(const {local:binding,key} of exports) {
+    for(const {local,node,key} of exports) {
+      const binding=emitted(node,local)
       const read=legacy?'function(){return '+binding+'}':'()=>'+binding
       const prop=jsQuoted(key)
       prelude+=define+prop+',{enumerable:true,get:'+read+'});'+nl
@@ -4313,7 +4462,7 @@ function projectJS(env,root,out,graph) {
   if(split) for(const member of queue) order(member)
   else order(root)
   function hostPath(dep) {
-    return dep.loader==='copy'?JSON.stringify(projectAssetURL(env,dep,out)):projectExternalName(env,dep,out)
+    return dep.loader==='copy'?JSON.stringify(projectAssetURL(env,dep,out)):JSON.stringify(projectExternalPath(env,dep,out))
   }
   function spec(dep,dynamic=false) {
     const path=hostPath(dep)
@@ -4345,7 +4494,7 @@ function projectJS(env,root,out,graph) {
   if(!split && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
       format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
-    const flat=native??projectCommonJS(env,root,modules,graph,out)??projectScopeBundle(env,root,modules,graph,out)
+    const flat=native??projectCommonJS(env,root,modules,graph,out)??projectScopeBundle(env,root,modules,graph,out,spec)
     if(flat!==undefined) return flat
   }
   // An isolated ESM needs no loader. Its exported local declarations
@@ -4377,7 +4526,7 @@ function projectJS(env,root,out,graph) {
         return (!legacy && !compact?'(() => {':wrapper)+nl+'})();'+nl
       }
     }
-    const head=imports(root).map(({dep})=>format==='esm'?'import '+spec(dep)+';':'require('+spec(dep)+');')
+    const head=imports(root).map(({dep,star})=>format==='esm'?(star?'export * from ':'import ')+spec(dep)+';':'require('+spec(dep)+');')
     const before=head.join(nl)+(head.length?nl:'')
     if (format!=='iife' && !(format==='esm' && root.common)) {
       const comment=!compact && (before || root.code)?projectComment(root):''
@@ -4403,7 +4552,8 @@ function projectJS(env,root,out,graph) {
   // CommonJS require returns the original value. Static and dynamic ESM
   // imports share a separate namespace with live reads of the properties.
   const namespaces=new Map(),requireViews=new Set()
-  let copyNeeded=false
+  let copyNeeded=false,objectNeeded=false
+  const namespaceObject=p+'Object'
   const copy=p+'copy'
   function namespace(dep,nodeMode) {
     const name=ids.get(dep)+(nodeMode?'node':'esm')
@@ -4468,6 +4618,7 @@ function projectJS(env,root,out,graph) {
     return callback(load(dep))
   }
   function helpers() {
+    if(objectNeeded) chunks.unshift('var '+namespaceObject+'=Object;')
     if(format==='esm' && (dynamicBridges.size || needsRequire)) chunks.unshift(projectRequire(env,loader))
     if(dynamicBridges.size) {
       for(const code of dynamicBridges.values()) chunks.unshift(code)
@@ -4533,7 +4684,7 @@ function projectJS(env,root,out,graph) {
       const binding=node.exports.get(key)
       if (binding) {
         const value=binding.local??ref(binding,node)
-        props.push(legacy?'Object.defineProperty('+mod+'.exports,'+jsQuoted(key)+
+        props.push(legacy?namespaceObject+'.defineProperty('+mod+'.exports,'+jsQuoted(key)+
           ',{enumerable:true,configurable:true,get:function(){return '+value+'}});':
           'get ['+jsQuoted(key)+'](){return '+value+'}')
       }
@@ -4552,9 +4703,15 @@ function projectJS(env,root,out,graph) {
     // Do not insert a namespace setup or strict directive before it.
     const esm=!common(node)
     const inside=esm && !node.importValues
-    const setup=legacy?mod+'.exports=Object.create(null);'+props.join(''):
+    const setup=legacy?mod+'.exports='+namespaceObject+'.create(null);'+props.join(''):
       mod+'.exports={__proto__:null,'+props.join(',')+'};'
-    const initialize=esm?setup+(inside?run:'')+dynamic:''
+    // Static namespace getters must already be non-configurable when a
+    // cycle observes them. Runtime stars add their keys before sealing.
+    // The CommonJS entry still needs its host marker after evaluation.
+    const seal=node.esm && !(node===root && (format==='cjs' || graph.live))?
+      namespaceObject+'.freeze('+mod+'.exports);':''
+    if(esm && (legacy || seal)) objectNeeded=true
+    const initialize=esm?setup+(dynamic?'':seal)+(inside?run:'')+dynamic+(dynamic?seal:''):''
     // Cache a throw completion for ES modules, even if the thrown
     // value is undefined. CommonJS drops its partial exports on error.
     const failed=esm?'if('+cache+'.failed)throw '+cache+'.error;':''
@@ -4625,7 +4782,7 @@ function projectJS(env,root,out,graph) {
   return projectJoin(env,split?graph:root,out,chunks,nl)+nl
 }
 
-function projectEnv(module,options,hooks) {
+function projectEnv(module,options,hooks,externalSettings) {
   const sys=projectSystem(options)
   let features
   const frame={}
@@ -4635,7 +4792,7 @@ function projectEnv(module,options,hooks) {
   const write=options.write ?? (!sys.virtual && !!(options.outfile || options.outdir))
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
-  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),styleNames:new Set(),...projectPackages(sys,options,result,config,module),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
+  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),styleNames:new Set(),...projectPackages(sys,options,result,config,module,externalSettings),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
     frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build',frame),...minification(options)}
 }
@@ -4889,7 +5046,7 @@ function projectMetadata(env,root,graph,file) {
     if(node.external) continue
     const dependencies=[]
     for(const edge of node.requests) {
-      const item={path:edge.dep.external?edge.dep.path+edge.dep.suffix:displayPath(edge.dep,'metafile'),kind:edge.kind}
+      const item={path:edge.dep.external?projectExternalPath(env,edge.dep,file.path):displayPath(edge.dep,'metafile'),kind:edge.kind}
       if(edge.dep.external) {
         item.external=true
         if(reachable.has(node) && (!graph.edges || graph.edges.has(edge))) imports.push(item)
@@ -5218,18 +5375,18 @@ export function buildSync(options = {}) {
 
 // Mirrors the internal bundle printer. It uses the same resolver, linker,
 // diagnostics and output files, with runtime declarations omitted at emission.
-export function printBundle(options) {
+export function printBundle(options,externalSettings) {
   const input={...options}
   if(!pluginObject(input.files) || input.write!==false || input.readFile!==undefined || input.plugins!==undefined)
     fail('Build','The bundle printer requires a read-only virtual file map')
-  return syncBuild(input,true)
+  return syncBuild(input,true,externalSettings)
 }
 
-function syncBuild(options,omitRuntime) {
+function syncBuild(options,omitRuntime,externalSettings) {
   if(options.plugins?.length) fail('Build','Cannot use plugins in synchronous API calls')
   if(!projectRequired(options)) return buildWith(compileSync(),options)
   if(options.plugins!==undefined && !Array.isArray(options.plugins)) fail('Build','"plugins" must be an array')
-  const env=projectEnv(compileSync(),projectOptions(projectSnapshot(options)),null)
+  const env=projectEnv(compileSync(),projectOptions(projectSnapshot(options)),null,externalSettings)
   env.omitRuntime=omitRuntime
   try {
     if(!projectBuild(env).next().done) throw new Error('Unexpected asynchronous operation in buildSync')

@@ -100,3 +100,35 @@ test('internal snapshots omit only runtime definitions, retaining the exact fact
   assert.equal(compareBundle({...input,Expected:input.Expected.replace('require_m()', 'require_m')},printBundle),'Output differs')
   assert.equal(compareBundle({...input,Expected:input.Expected.replace('exports.n = 1','exports.n = 2')},printBundle),'Output differs')
 })
+
+test('translate literal build flags without conflating package and file rules or omission and empty lists',()=>{
+  const options={...fixture.Options,MainFields:[],Conditions:['custom'],TSConfigPath:'/config.json',KeepNames:true,
+    InjectPaths:['/shim.js'],ExternalPackages:true,CodeSplitting:true,UnsupportedJSFeatures:'es2019'}
+  const o=snapshotOptions({...fixture,Options:options})
+  assert.deepEqual(o.mainFields,[])
+  assert.deepEqual(o.conditions,['custom'])
+  assert.equal(o.tsconfig,'/config.json')
+  assert.equal(o.target,'es2019')
+  assert.equal(o.packages,'external')
+  assert.equal(o.splitting,true)
+  assert.equal(o.keepNames,true)
+  assert.deepEqual(o.inject,['/shim.js'])
+  const mask=snapshotOptions({...fixture,Options:{OutputFormat:'config.FormatIIFE',GlobalName:['lib','version'],
+    UnsupportedJSFeatures:['class-field','import-meta']}})
+  assert.equal(mask.mainFields,undefined)
+  assert.equal(mask.globalName,'lib.version')
+  assert.deepEqual(mask.supported,{'class-field':false,'import-meta':false})
+  for(const bad of [{CodeSplitting:1},{MainFields:'main'},{Undefined:true},{GlobalName:['lib.name']},
+    {UnsupportedJSFeatures:'es2000'},{UnsupportedJSFeatures:['not-a-feature']},
+    {ExternalSettings:{Unknown:{}}},{ExternalSettings:{PreResolve:{Exact:'lib'}}},
+    {ExternalSettings:{PostResolve:{Patterns:[{Suffix:false}]}}}])
+    assert.throws(()=>snapshotOptions({...fixture,Options:bad}))
+})
+
+test('the Unix comparison passes external rules without inferring package subpaths',()=>{
+  const row={...fixture,Files:{'/src/demo.js':'import "./x.js";import "lib"'},
+    Options:{...fixture.Options,ExternalSettings:{PreResolve:{Exact:['lib']},PostResolve:{Exact:['/src/x.js']}}},
+    Expected:'---------- /out.js ----------\n// src/demo.js\nimport "./src/x.js";\nimport "lib";\n'}
+  assert.equal(compareBundle(row,printBundle),undefined)
+  assert.equal(compareBundle({...row,Files:{'/src/demo.js':'import "lib/nested"'}},printBundle),'Build failed')
+})

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -244,8 +245,172 @@ func dictionary(x ast.Expr, loader bool) (map[string]any, bool) {
 	return result, true
 }
 
-func option(k string, x ast.Expr) (any, bool) {
+var globalPart = regexp.MustCompile(`^[$_a-zA-Z][$_a-zA-Z0-9]*$`)
+
+// These are internal matchers. Exact package names have no implicit
+// subpath wildcard, and pre-resolution rules need not have a post rule.
+func externalSettings(x ast.Expr) (any, bool) {
+	c, ok := x.(*ast.CompositeLit)
+	if !ok || qualified(c.Type, "config") != "ExternalSettings" {
+		return nil, false
+	}
+	result := map[string]any{}
+	valid := fields(c, func(phase string, v ast.Expr) bool {
+		m, ok := v.(*ast.CompositeLit)
+		if !ok || (phase != "PreResolve" && phase != "PostResolve") || qualified(m.Type, "config") != "ExternalMatchers" {
+			return false
+		}
+		match := map[string]any{}
+		result[phase] = match
+		return fields(m, func(k string, v ast.Expr) bool {
+			entries, ok := v.(*ast.CompositeLit)
+			if !ok {
+				return false
+			}
+			switch k {
+			case "Exact":
+				t, ok := entries.Type.(*ast.MapType)
+				if !ok || ident(t.Key) != "string" || ident(t.Value) != "bool" {
+					return false
+				}
+				names := []string{}
+				seen := map[string]bool{}
+				for _, e := range entries.Elts {
+					kv, ok := e.(*ast.KeyValueExpr)
+					if !ok || ident(kv.Value) != "true" {
+						return false
+					}
+					name, ok := literal(kv.Key)
+					if !ok || seen[name] {
+						return false
+					}
+					names = append(names, name)
+					seen[name] = true
+				}
+				match[k] = names
+			case "Patterns":
+				t, ok := entries.Type.(*ast.ArrayType)
+				if !ok || t.Len != nil || qualified(t.Elt, "config") != "WildcardPattern" {
+					return false
+				}
+				patterns := []map[string]string{}
+				for _, e := range entries.Elts {
+					p, ok := e.(*ast.CompositeLit)
+					if !ok || p.Type != nil {
+						return false
+					}
+					pattern := map[string]string{}
+					if fields(p, func(k string, v ast.Expr) bool {
+						s, ok := literal(v)
+						pattern[k] = s
+						return ok && (k == "Prefix" || k == "Suffix")
+					}) != "" {
+						return false
+					}
+					patterns = append(patterns, pattern)
+				}
+				match[k] = patterns
+			default:
+				return false
+			}
+			return true
+		}) == ""
+	})
+	return result, valid == ""
+}
+
+// Never evaluate a call. Require the complete helper declaration from
+// the pinned source, including the engine and the actual version operand.
+const esHelper = `func es(version int) compat.JSFeature {
+	return compat.UnsupportedJSFeatures(map[compat.Engine]compat.Semver{
+		compat.ES: {Parts: []int{version}},
+	})
+}`
+
+var jsFlags = map[string]string{
+	"ArbitraryModuleNamespaceNames": "arbitrary-module-namespace-names", "Arrow": "arrow",
+	"AsyncAwait": "async-await", "TopLevelAwait": "top-level-await", "AsyncGenerator": "async-generator",
+	"ClassField": "class-field", "ClassStaticField": "class-static-field",
+	"ClassPrivateAccessor": "class-private-accessor", "ClassPrivateBrandCheck": "class-private-brand-check",
+	"ClassPrivateField": "class-private-field", "ClassPrivateMethod": "class-private-method",
+	"ClassPrivateStaticAccessor": "class-private-static-accessor", "ClassPrivateStaticField": "class-private-static-field",
+	"ClassPrivateStaticMethod": "class-private-static-method", "ConstAndLet": "const-and-let",
+	"Decorators": "decorators", "DynamicImport": "dynamic-import", "ForAwait": "for-await",
+	"ImportMeta": "import-meta", "InlineScript": "inline-script", "LogicalAssignment": "logical-assignment",
+	"ObjectExtensions": "object-extensions", "OptionalChain": "optional-chain", "TemplateLiteral": "template-literal", "Using": "using",
+}
+
+func (src source) jsFeatures(x ast.Expr) (any, bool) {
+	if c, ok := x.(*ast.CallExpr); ok {
+		id, ok := c.Fun.(*ast.Ident)
+		if !ok || id.Name != "es" || id.Obj != nil || !src.es || len(c.Args) != 1 || c.Ellipsis.IsValid() {
+			return nil, false
+		}
+		n, ok := c.Args[0].(*ast.BasicLit)
+		if ok && n.Kind == token.INT {
+			switch n.Value {
+			case "5", "2015", "2016", "2017", "2018", "2019", "2020", "2021", "2022", "2023", "2024", "2025":
+				return "es" + n.Value, true
+			}
+		}
+		return nil, false
+	}
+	if !src.compat {
+		return nil, false
+	}
+	flags := []string{}
+	work := []ast.Expr{x}
+	for len(work) > 0 {
+		i := len(work) - 1
+		e := work[i]
+		work = work[:i]
+		switch e := e.(type) {
+		case *ast.ParenExpr:
+			work = append(work, e.X)
+		case *ast.BinaryExpr:
+			if e.Op != token.OR {
+				return nil, false
+			}
+			work = append(work, e.Y, e.X)
+		case *ast.SelectorExpr:
+			pkg, ok := e.X.(*ast.Ident)
+			name := jsFlags[e.Sel.Name]
+			if !ok || pkg.Obj != nil || pkg.Name != "compat" || name == "" {
+				return nil, false
+			}
+			flags = append(flags, name)
+		default:
+			return nil, false
+		}
+	}
+	return flags, len(flags) > 0
+}
+
+func (src source) option(k string, x ast.Expr) (any, bool) {
 	switch k {
+	case "UnsupportedJSFeatures":
+		return src.jsFeatures(x)
+	case "ExternalSettings":
+		return externalSettings(x)
+	case "GlobalName":
+		names, ok := list(x)
+		for _, name := range names {
+			if !globalPart.MatchString(name) {
+				return nil, false
+			}
+		}
+		return names, ok && len(names) > 0
+	case "InjectPaths":
+		paths, ok := list(x)
+		for _, name := range paths {
+			if !path.IsAbs(name) || strings.IndexByte(name, 0) >= 0 {
+				return nil, false
+			}
+		}
+		return paths, ok
+	case "TSConfigPath":
+		name, ok := literal(x)
+		return name, ok && path.IsAbs(name) && strings.IndexByte(name, 0) < 0
 	case "Mode":
 		return enum(x, "ModeBundle ModePassThrough ModeConvertFormat")
 	case "OutputFormat":
@@ -255,10 +420,10 @@ func option(k string, x ast.Expr) (any, bool) {
 	case "AbsOutputFile", "AbsOutputDir", "AbsOutputBase", "PublicPath":
 		s, ok := literal(x)
 		return s, ok && (k == "PublicPath" || s == "" || path.IsAbs(s))
-	case "MinifySyntax", "MinifyWhitespace", "MinifyIdentifiers", "TreeShaking":
+	case "MinifySyntax", "MinifyWhitespace", "MinifyIdentifiers", "TreeShaking", "ExternalPackages", "KeepNames", "CodeSplitting":
 		s := ident(x)
 		return s == "true", s == "true" || s == "false"
-	case "ExtensionOrder":
+	case "ExtensionOrder", "MainFields", "Conditions":
 		return list(x)
 	case "ExtensionToLoader":
 		return dictionary(x, true)
@@ -284,7 +449,7 @@ func fields(c *ast.CompositeLit, accept func(string, ast.Expr) bool) string {
 	return ""
 }
 
-func (row *check) arguments(x ast.Expr) string {
+func (row *check) arguments(src source, x ast.Expr) string {
 	c, ok := x.(*ast.CompositeLit)
 	if !ok || ident(c.Type) != "bundled" {
 		return "nonliteral bundle"
@@ -311,7 +476,7 @@ func (row *check) arguments(x ast.Expr) string {
 				return false
 			}
 			optionError = fields(o, func(field string, x ast.Expr) bool {
-				value, ok := option(field, x)
+				value, ok := src.option(field, x)
 				if ok {
 					row.Options[field] = value
 				}
@@ -342,13 +507,23 @@ func (row *check) arguments(x ast.Expr) string {
 }
 
 type source struct {
-	file    string
-	tree    *ast.File
-	imports bool
+	file                string
+	tree                *ast.File
+	imports, compat, es bool
 }
 type suite struct {
 	name        string
 	declaration *ast.Ident
+}
+
+func hasCompat(tree *ast.File) bool {
+	for _, imp := range tree.Imports {
+		p, ok := literal(imp.Path)
+		if ok && p == "github.com/evanw/esbuild/internal/compat" && imp.Name == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func imports(tree *ast.File) bool {
@@ -359,6 +534,9 @@ func imports(tree *ast.File) bool {
 			return false
 		}
 		id := path.Base(p)
+		if id == "es" || id == "compat" && p != "github.com/evanw/esbuild/internal/compat" {
+			return false
+		}
 		if expected, must := known[id]; must {
 			if p != expected {
 				return false
@@ -468,7 +646,7 @@ func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite,
 		return "unknown or mutable suite"
 	}
 	row.Suite = s.name
-	if reason := row.arguments(call.Args[1]); reason != "" {
+	if reason := row.arguments(src, call.Args[1]); reason != "" {
 		return reason
 	}
 	value, ok := expected[snapshot{row.Suite, row.Name}]
@@ -491,27 +669,56 @@ func main() {
 	dir := filepath.Join(root, directory)
 	var sources []source
 	shadowed := false
+	hasES := false
+	esBindings := 0
 	for _, entry := range dirEntries(dir) {
 		name := entry.Name()
 		if !strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), name, read(dir, name), 0)
+		set := token.NewFileSet()
+		data := read(dir, name)
+		f, err := parser.ParseFile(set, name, data, 0)
 		if err != nil || f.Name.Name != "bundler_tests" {
 			fail("invalid bundler test file %s", name)
 		}
-		for _, id := range []string{"true", "false", "string", "testing", "config"} {
+		for _, id := range []string{"true", "false", "string", "bool", "int", "testing", "config", "compat"} {
 			if f.Scope.Lookup(id) != nil {
 				shadowed = true
 			}
 		}
-		sources = append(sources, source{directory + "/" + name, f, imports(f)})
+		src := source{file: directory + "/" + name, tree: f, imports: imports(f), compat: hasCompat(f)}
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "es" {
+				esBindings++
+				if name == "bundler_test.go" && src.imports && src.compat && string(data[set.PositionFor(fn.Pos(), false).Offset:set.PositionFor(fn.End(), false).Offset]) == esHelper {
+					hasES = true
+				}
+			} else if decl, ok := d.(*ast.GenDecl); ok {
+				for _, spec := range decl.Specs {
+					switch v := spec.(type) {
+					case *ast.ValueSpec:
+						for _, id := range v.Names {
+							if id.Name == "es" {
+								esBindings++
+							}
+						}
+					case *ast.TypeSpec:
+						if v.Name.Name == "es" {
+							esBindings++
+						}
+					}
+				}
+			}
+		}
+		sources = append(sources, src)
 	}
 	expected := snapshots(filepath.Join(dir, "snapshots"))
 	groups := suites(sources)
 	result := report{len(expected), []check{}, []pending{}}
 	names := map[string]bool{}
 	for _, src := range sources {
+		src.es = hasES && esBindings == 1
 		for _, decl := range src.tree.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") || fn.Name.Name == "TestMain" {
