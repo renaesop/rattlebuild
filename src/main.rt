@@ -17,6 +17,7 @@ mod properties;
 mod requests;
 mod chunks;
 mod scope_link;
+mod namespace;
 mod rename;
 mod defines;
 mod type_warnings;

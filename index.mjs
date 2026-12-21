@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.43'
+export const version = '0.3.0-dev.44'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3675,7 +3675,7 @@ function projectJoin(env,root,out,chunks,nl) {
 // Track module evaluation separately from export use. A require or
 // dynamic import is reachable at link time but evaluated only at its call.
 function projectReachable(root,shake,ignoreAnnotations) {
-  const needed=new Map(), edges=new Set(), queue=[]
+  const needed=new Map(), edges=new Set(), queue=[], views=new Set()
   function visit(node,key) {
     let keys=needed.get(node)
     if (!keys) {
@@ -3691,6 +3691,7 @@ function projectReachable(root,shake,ignoreAnnotations) {
     }
   }
   function follow(edge,key) {
+    if(key===null && (edge.kind==='import-statement' || edge.kind==='dynamic-import')) views.add(edge.dep)
     edges.add(edge)
     visit(edge.dep,key)
   }
@@ -3704,7 +3705,7 @@ function projectReachable(root,shake,ignoreAnnotations) {
       else if (edge.kind!=='import-statement' || edge.dep.loader==='copy' || !edge.dep.data && (ignoreAnnotations || edge.dep.sideEffects!==false)) follow(edge)
     }
   }
-  return {needed,edges,queue}
+  return {needed,edges,queue,views}
 }
 
 function projectExternalPath(env,dep,out) {
@@ -3797,6 +3798,10 @@ function projectFlat(env,root,modules) {
   return lines.join(compact?'':'\n\n')
 }
 
+function projectNamespaceRuntime(env,helper,register='') {
+  return run(env.module,encoder.encode('w#namespace\n'+helper+'\n'+register))
+}
+
 // Link static, acyclic ES modules in dependency order. Other graphs use
 // isolated module scopes. Nothing is committed until every binding checks.
 function projectScopeBundle(env,root,modules,graph,out,spec) {
@@ -3833,8 +3838,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     if(node.common || node.importValues || node.indirect || node.injected ||
         node.css || node.data || !node.origins || [...node.imports.values()].some(b=>b.injected)) return
     for(const edge of node.requests) {
-      // Self re-exports need no extra visit. Retained namespace reads
-      // still require the isolated module path below.
+      // A self re-export doesn't advance the evaluation order.
       if(edge.dep===node && edge.kind==='import-statement' && !edge.local) continue
       if(edge.dep.external && format==='esm' && edge.kind==='import-statement' &&
           !edge.assert && !Object.keys(edge.with??{}).length && (!edge.star || node===root)) {
@@ -3850,8 +3854,29 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     }
     schedule.set(node,{keep:new Set(),references:new Map(),renames:new Map()})
   }
+  // Publish the identity before resolving members. A module that exports
+  // its own namespace reaches this record again through its own getters.
+  const captured=new Map()
+  function capture(node) {
+    const part=schedule.get(node)
+    if(!part || !node.esm || node.dynamicStar) return
+    if(captured.has(node)) return captured.get(node)
+    const name=allocate(node,projectDefaultName(env,node).slice(0,-8)+'_exports')
+    const ns={node,name,members:[]}
+    captured.set(node,ns)
+    for(const [key,binding] of node.exports) {
+      if(!binding) continue
+      const origin=resolve(node,key)
+      if(!origin?.name || !schedule.has(origin.node)) return
+      schedule.get(origin.node).keep.add(origin.name)
+      ns.members.push({key,origin})
+    }
+    ns.members.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0)
+    return ns
+  }
   function resolve(node,key) {
     const origin=node.origins?.get(key)??(!node.origins && key==='default'?{node,name:key}:undefined)
+    if(origin?.name===null) return capture(origin.node)
     const leaf=origin && schedule.get(origin.node)
     if(leaf?.local && (origin.name==='default' || origin.name===origin.node.exports.get('default').local)) {
       return {node:origin.node,name:leaf.local}
@@ -3910,7 +3935,13 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           part.externalNames.push(local)
           continue
         }
-        if(edge.dep===node) return
+        if(edge.dep===node) {
+          if(key!==null) return
+          const ns=capture(node)
+          if(!ns) return
+          part.references.set(local,ns)
+          continue
+        }
         if(key===null) {
           if(edge.dep.dynamicStar || !edge.dep.esm || !schedule.has(edge.dep)) return
           edits.push(local+'=*')
@@ -3932,7 +3963,14 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         copy.code=plan.slice(split+1)
         for(const item of plan.slice(0,split).split(' ').slice(1)) {
           const [path,index]=item.split('='),[local,key]=path.split('.')
-          const origin=resolve(node.imports.get(local).edge.dep,key)
+          const dep=node.imports.get(local).edge.dep
+          if(key==='*') {
+            const ns=capture(dep)
+            if(!ns) return
+            part.references.set(local,ns)
+            continue
+          }
+          const origin=resolve(dep,key)
           if(!origin?.name || !schedule.has(origin.node) || origin.name.startsWith('__rb_ns_')) return
           const temp='__rb_ns_'+index
           if(node.imports.has(temp)) return
@@ -3972,7 +4010,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     if(part.local) continue
     let result
     try {
-      const aliases=[...part.keep].filter(name=>publicNames.has(name)).map(name=>'!'+emitted(node,name))
+      const aliases=[...part.keep].filter(name=>publicNames.has(name) || captured.has(node)).map(name=>'!'+emitted(node,name))
       if(part.allocated) aliases.push('~'+node.generatedDefault+'='+part.allocated)
       for(const local of part.externalNames) aliases.push(local+'='+local)
       for(const [local,origin] of part.references) aliases.push(local+'='+emitted(origin.node,origin.name))
@@ -4009,6 +4047,21 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     part.code=result.slice(flags+1).trim()
   }
   const parts=[]
+  const legacy=!!(env.features & 134217728)
+  const nl=compact?'':'\n'
+  let helper,register
+  if(captured.size) {
+    // Intrinsics used by the runtime must remain outside module scopes
+    // that shadow them. In that case keep the isolated loader.
+    if(['Object','Symbol','Proxy','Reflect'].some(k=>owners.has(k))) return
+    helper=allocate(root,'__namespace')
+    register=allocate(root,'__export')
+    for(const {name,node} of captured.values()) {
+      if(legacy && node.exports.has('__proto__')) return
+      owners.set(name,node)
+    }
+    if(!env.omitRuntime) parts.push(projectNamespaceRuntime(env,helper,register))
+  }
   for(const [node,{keep,references,names,code}] of schedule) {
     for(const name of keep) if(owners.get(emitted(node,name))!==node) return
     // Sharing a scope must not capture a global or an aliased reference
@@ -4020,11 +4073,12 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         if(binding?.node!==owner || binding.name!==name) return
       }
     }
-    if(!externals.size && code) parts.push((compact?'':projectComment(node))+code)
+    if(!externals.size && !captured.size && code) parts.push((compact?'':projectComment(node))+code)
   }
-  if(externals.size) {
-    // Interleave import declarations with the first visit to each
-    // dependency. Grouping them by module would reorder host side effects.
+  if(externals.size || captured.size) {
+    // Publish namespace getters on entry and evaluate the body on exit.
+    // Interleave imports with the first visit to each dependency to
+    // preserve host side effects.
     const seen=new Set()
     let previous
     function append(node,code) {
@@ -4036,6 +4090,23 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     function visit(node) {
       if(seen.has(node)) return
       seen.add(node)
+      const ns=captured.get(node)
+      if(ns) {
+        const assign=compact?'=':' = '
+        let code='var '+ns.name+assign+'{};'
+        if(ns.members.length) {
+          const fields=ns.members.map(({key,origin})=>{
+            const value=emitted(origin.node,origin.name)
+            const read=legacy?'function(){return '+value+'}':(compact?'()=>':'() => ')+value
+            const label=key==='__proto__'?'["__proto__"]':exportName(key)
+            return label+(compact?':':': ')+read
+          })
+          code+=nl+register+'('+ns.name+(compact?',{':', {\n  ')+fields.join(compact?',':',\n  ')+nl+'});'
+        }
+        // Runtime declarations wrap the live getter table only once.
+        if(!env.omitRuntime) code+=nl+'var '+ns.name+assign+helper+'('+ns.name+');'
+        append(node,code)
+      }
       for(const edge of node.requests) {
         if(!graph.edges.has(edge)) continue
         if(!externals.has(edge)) {
@@ -4052,7 +4123,6 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     if(seen.size!==schedule.size) return
   }
   if(format==='cjs' && ['module','exports','require','__filename','__dirname'].some(k=>owners.has(k))) return
-  const nl=compact?'':'\n'
   let text=parts.join(compact?'':'\n\n')
   if(format==='esm'){
     const names=exports.map(({key,local,node})=>{
@@ -4066,7 +4136,6 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   const directive='"use strict";'
   const explicit=schedule.get(root).strict
   const strict=modules.some(node=>node.esm && schedule.get(node).strictBody)
-  const legacy=!!(env.features & 134217728)
   if(format==='iife') {
     if(!compact && text.includes('\n') && (text.includes('\x60') || text.includes('\\\n'))) return
     const head=legacy?(compact?'(function(){':'(function() {'):(compact?'(()=>{':'(() => {')
@@ -4518,7 +4587,12 @@ function projectJS(env,root,out,graph) {
       }
     }
   }
-  if(!split && !o.sourcemap && !o.preserveFormatting) {
+  // An explicit CommonJS self re-export aliases module.exports, including
+  // the host marker. Keep this one object in the loader cache. A private
+  // self import instead shares an ES namespace with dynamic imports.
+  const publicSelf=format==='cjs' && root.origins &&
+    [...root.origins.values()].some(origin=>origin?.node===root && origin.name===null)
+  if(!split && !publicSelf && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
       format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
     const flat=native??projectCommonJS(env,root,modules,graph,out)??projectScopeBundle(env,root,modules,graph,out,spec)
@@ -4579,8 +4653,12 @@ function projectJS(env,root,out,graph) {
   // CommonJS require returns the original value. Static and dynamic ESM
   // imports share a separate namespace with live reads of the properties.
   const namespaces=new Map(),requireViews=new Set()
-  let copyNeeded=false,objectNeeded=false
+  let copyNeeded=false,objectNeeded=false,viewNeeded=false
   const namespaceObject=p+'Object'
+  const view=p+'Namespace'
+  const views=graph.views
+  const hostView=format==='cjs' && !publicSelf && root.esm && !root.common && !root.dynamicStar && views.has(root)
+  if(hostView) copyNeeded=true
   const copy=p+'copy'
   function namespace(dep,nodeMode) {
     const name=ids.get(dep)+(nodeMode?'node':'esm')
@@ -4645,20 +4723,24 @@ function projectJS(env,root,out,graph) {
     return callback(load(dep))
   }
   function helpers() {
+    if(viewNeeded) chunks.unshift(projectNamespaceRuntime(env,view))
     if(objectNeeded) chunks.unshift('var '+namespaceObject+'=Object;')
     if(format==='esm' && (dynamicBridges.size || needsRequire)) chunks.unshift(projectRequire(env,loader))
     if(dynamicBridges.size) {
       for(const code of dynamicBridges.values()) chunks.unshift(code)
       for(const name of dynamicLoaders) chunks.unshift(projectExternalEdit(env,'runtime '+name+' '+loader))
     }
+    // Static ES module export names are enumerable by definition.
+    // propertyIsEnumerable would read the live descriptor and trigger
+    // the TDZ while a cyclic require is just installing forwarders.
     if(copyNeeded && legacy) {
       // Each callback owns its key, including in getters read after the loop.
-      chunks.unshift('function '+copy+'(to,from,star){if(from!=null)Object.getOwnPropertyNames(Object(from)).forEach(function(k){'+
+      chunks.unshift('function '+copy+'(to,from,star,esm){if(from!=null)Object.getOwnPropertyNames(Object(from)).forEach(function(k){'+
         'if(star&&(k==="default"||k==="__esModule")||Object.prototype.hasOwnProperty.call(to,k))return;'+
-        'Object.defineProperty(to,k,{enumerable:Object.prototype.propertyIsEnumerable.call(from,k),get:function(){return from[k]}})});return to}')
-    } else if(copyNeeded) chunks.unshift('function '+copy+'(to,from,star){if(from!=null)for(const k of Object.getOwnPropertyNames(from)){'+
+        'Object.defineProperty(to,k,{enumerable:esm||Object.prototype.propertyIsEnumerable.call(from,k),get:function(){return from[k]}})});return to}')
+    } else if(copyNeeded) chunks.unshift('function '+copy+'(to,from,star,esm){if(from!=null)for(const k of Object.getOwnPropertyNames(from)){'+
       'if(star&&(k==="default"||k==="__esModule")||Object.prototype.hasOwnProperty.call(to,k))continue;'+
-      'Object.defineProperty(to,k,{enumerable:Object.prototype.propertyIsEnumerable.call(from,k),get:()=>from[k]})}return to}')
+      'Object.defineProperty(to,k,{enumerable:esm||Object.prototype.propertyIsEnumerable.call(from,k),get:()=>from[k]})}return to}')
     // Static imports must not capture a local variable called require.
     // Keep require() calls in user code separate, including retries.
     if(format!=='esm') for(const [dep,id] of external) {
@@ -4669,7 +4751,7 @@ function projectJS(env,root,out,graph) {
     for(const dep of requireViews) {
       const id=ids.get(dep)
       chunks.push('var '+id+'view;function '+id+'Require(){return '+id+'view||('+id+'view='+copy+
-        '(Object.defineProperty({},"__esModule",{value:true}),'+load(dep)+',false))}')
+        '(Object.defineProperty({},"__esModule",{value:true}),'+load(dep)+',false'+(dep.esm && !dep.dynamicStar?',true':'')+'))}')
     }
   }
 
@@ -4735,9 +4817,12 @@ function projectJS(env,root,out,graph) {
     // Static namespace getters must already be non-configurable when a
     // cycle observes them. Runtime stars add their keys before sealing.
     // The CommonJS entry still needs its host marker after evaluation.
-    const seal=node.esm && !(node===root && (format==='cjs' || graph.live))?
-      namespaceObject+'.freeze('+mod+'.exports);':''
-    if(esm && (legacy || seal)) objectNeeded=true
+    const publish=node.esm && !(node===root && (format==='cjs' && !hostView || graph.live && dynamic))
+    const exotic=publish && views.has(node) && !dynamic
+    const seal=exotic?mod+'.exports='+view+'('+mod+'.exports);':
+      publish?namespaceObject+'.freeze('+mod+'.exports);':''
+    if(esm && exotic) viewNeeded=true
+    if(esm && (legacy || publish && !exotic)) objectNeeded=true
     const initialize=esm?setup+(dynamic?'':seal)+(inside?run:'')+dynamic+(dynamic?seal:''):''
     // Cache a throw completion for ES modules, even if the thrown
     // value is undefined. CommonJS drops its partial exports on error.
@@ -4771,7 +4856,8 @@ function projectJS(env,root,out,graph) {
   if (format==='cjs') {
     if (!root.common && !root.exports.size && !root.dynamicStar) chunks.push(main+';')
     else {
-      chunks.push(declare+p+'result='+main+';')
+      const value=hostView?copy+'(Object.create(null),'+main+',false,true)':main
+      chunks.push(declare+p+'result='+value+';')
       if(!root.common && !root.exports.has('__esModule')) chunks.push('Object.defineProperty('+p+'result,"__esModule",{value:true});')
       chunks.push('if(typeof module!=="undefined")module.exports='+p+'result;else if(typeof exports!=="undefined")Object.assign(exports,'+p+'result);')
     }
@@ -4780,12 +4866,12 @@ function projectJS(env,root,out,graph) {
     else if(root) {
       chunks.push(declare+p+'result='+main+';')
       if(graph.live) {
-        // These are accessor properties. Freezing the containing object
-        // prevents writes and deletions without caching any binding value.
+        // Only runtime stars still have an open getter table here. The
+        // cached namespace must keep its writable data descriptors.
         const result=p+'result'
-        chunks.push('if(typeof Symbol==="function"&&Symbol.toStringTag&&Object.isExtensible('+result+'))'+
+        chunks.push('if(Object.isExtensible('+result+')){if(typeof Symbol==="function"&&Symbol.toStringTag)'+
           'Object.defineProperty('+result+',Symbol.toStringTag,{value:"Module"});'+
-          'Object.freeze('+result+');export{'+result+' as '+graph.live+'};')
+          'Object.freeze('+result+')}export{'+result+' as '+graph.live+'};')
       }
       let i=0
       for (const name of needed.get(root)) {
@@ -5172,7 +5258,7 @@ function projectSplit(env,entries,base) {
   const nodes=graph.queue.filter(n=>!n.external && (n.loader!=='copy' || entryNodes.has(n)))
   const index=new Map(nodes.map((n,i)=>[n,i]))
   const chunk=(root,name,pattern)=>({root,name,pattern,owner,roots,queue:[],edges:graph.edges,
-    needed:graph.needed,imports:new Map(),symbols:new Set(),links:new Set(),dynamic:new Set()})
+    needed:graph.needed,views:graph.views,imports:new Map(),symbols:new Set(),links:new Set(),dynamic:new Set()})
   for(const {entry,node} of entries) {
     if(roots.has(node)) throw new Error('Duplicate splitting entry point')
     roots.set(node,chunk(node,projectEntryName(env,entry,node,base),o.entryNames??'[dir]/[name]'))

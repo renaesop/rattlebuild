@@ -207,6 +207,7 @@ console.log(code)
 - `:has()` 内的嵌套选择器可引用复杂的父选择器。如果目标环境无法等价表达某个 Shadow DOM 选择器，编译器会保留受影响的嵌套规则，并报告 `unsupported-css-nesting`。面向不支持嵌套的浏览器时请检查这条警告。
 - 在 **CSS nesting** 示例中切换 Chrome 55、100 和 120，可比较嵌套选择器、带透明度的十六进制颜色、媒体查询和 `inset` 的输出。设置 `supported: { nesting: false }` 可以单独降级嵌套规则。部分渐变和广色域转换尚未实现，若展开父选择器列表会改变优先级，编译器可能保留 `:is()`，并对旧目标报告 `unsupported-css-nesting`。
 - CSS 支持 `@scope`、嵌套规则、关键帧、自定义属性、媒体查询、数学表达式和 URL。语法压缩会化简部分 `calc()`，保留依赖变量、取值范围或单位换算的表达式。使用 `charset: "ascii"` 转义非 ASCII 字符，使用 `preserveFormatting: true` 保留原文。文件结束时遇到未闭合的块或函数会保留内容并警告，未闭合的注释会抛出语法错误，可从 `partialCode` 查看已恢复的 CSS。部分括号不匹配仍会中断转换。
+- 开启 `bundle: true` 后，同一模块的静态导入和再导出共享[命名空间对象](test/namespace44.test.mjs)，能读到更新后的值。支持 Proxy 和 Symbol 的环境可按 UTF-16 顺序列出导出名，读取模块标签和反映当前值的数据属性描述符。缺少 Proxy 时使用只读访问器，整数键按普通对象的规则排序。来自 CommonJS 和外部模块的动态星号导出仍有互操作限制。
 - `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，独立 ESM 入口和部分懒加载模块可读取更新后的导出值。复杂入口的再导出、部分导入和导出 `then` 的模块仍有限制。
 - 设置 `external: ['lib', './src/assets/*']` 后，包及其子路径会保留为外部依赖。文件规则也会匹配以工作目录为基准的解析结果。直接命中导入原文时保留原写法。解析后命中的文件会按 JS 或 CSS 输出文件的位置改写相对路径，见[路径测试](test/externals40.test.mjs)。
 - 无循环依赖且能确定绑定归属的静态 ES 模块可以共享作用域，转导出会追溯到原始声明。[链接器](test/scope40.test.mjs)可以直接读取部分命名空间属性，也能给初始值简单的同名变量分配独立名称。其他模块图仍可能需要包装函数。CSS 打包按输出文件计算资源相对路径，并处理循环导入。复杂条件下的层合并和外部 `composes` 的路径改写仍有限制。
@@ -249,10 +250,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.43 的 Wasm 为 1,746,017 字节，gzip 后为 650,383 字节。加上单独压缩的 JavaScript 接口共 733,339 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.44 的 Wasm 为 1,747,940 字节，gzip 后为 651,242 字节。加上单独压缩的 JavaScript 接口共 735,358 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev43-linux-test-run)中 15,776 项通过，744 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev44-linux-test-run)中 15,799 项通过，721 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

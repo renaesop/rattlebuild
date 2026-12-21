@@ -65,8 +65,16 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         if target=="*" {
             // Only extract a plain value. Parenthesized calls, optional
             // chains, tags, deletes and writes need their Reference Record.
+            // Keep the original identifier for a namespace value. The
+            // alias pass handles shorthand properties and shadowing later.
             if i+3>=t.len() || t[i].key || word(i+1)!="." || !name(word(i+2)) ||
-                !matches!(word(i+3),","|")"|"]"|";") {return Ok(String::new());}
+                !matches!(word(i+3),","|")"|"]"|";") {
+                out.push(' ');
+                out.push_str(raw);
+                out.push_str(".*=0");
+                offset=t[i].start;
+                continue;
+            }
             let mut a=i;
             while a>0 && word(a-1)=="(" {a-=1;}
             if a>0 && matches!(word(a-1),"delete"|"++"|"--") {return Ok(String::new());}
@@ -103,6 +111,11 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
 // isolated. Never apply a partial rewrite on a rejected graph.
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
+    if header=="#namespace" {
+        let (helper,register)=src.split_once('\n').ok_or("Missing namespace helper")?;
+        if !name(helper) || !register.is_empty() && !name(register) {return Err("Invalid namespace helper");}
+        return Ok(crate::namespace::runtime(helper,register));
+    }
     if header=="?" || header.starts_with('@') {return plan(header,src);}
     if src.starts_with("#!") || src.contains("\\u") {return Ok(String::new());}
     let mut graph=requests::Graph::new(true);
@@ -142,8 +155,15 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     bindings.sort_unstable_by_key(|item|item.1);
     let word=|i:usize| &src[t[i].start..t[i].end];
     let mut out=String::from("D");
-    for (s,_,_) in &bindings {
+    let mut generated=t.len();
+    for (s,index,_) in &bindings {
         if !name(s) || graph.names.binary_search(s).is_ok() {return Ok(String::new());}
+        // Target lowering may have changed the generated declaration to
+        // var. Rename the binding regardless of its declaration kind.
+        if *s==synthetic {
+            if generated!=t.len() || word(*index)!=synthetic {return Ok(String::new());}
+            generated=*index;
+        }
         out.push(' ');
         out.push_str(if *s==synthetic {allocated}else{s});
     }
@@ -164,7 +184,8 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             if unicode::name_end(raw,0)!=raw.len() {return Ok(String::new());}
             // An explicit property key in a pattern is not a reference
             // or a declaration. Shorthand and computed keys still count.
-            if t[i].property_name!=1 || word(i+1)!=":" {used.push((raw,i));}
+            if (t[i].property_name!=1 || word(i+1)!=":") &&
+                (i==0 || !matches!(word(i-1),"."|"?.")) {used.push((raw,i));}
         }
     }
     used.sort_unstable();
@@ -183,7 +204,6 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut pure_prefix=true;
     let mut declaration=t.len();
     let mut terminator=t.len();
-    let mut generated=t.len();
     let mut simple_default=false;
     for &(a,stop) in &ranges {
         let kind=word(a);
@@ -221,7 +241,6 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         let key=word(a+1);
         if key==synthetic && end>=a+4 && word(a+2)=="=" {
-            generated=a+1;
             // A fresh local in an acyclic dependency cannot be referenced
             // by earlier statements or captured by the anonymous body.
             if word(a+3)=="function" && word(a+4)=="(" && t[a+3].function_end==end {
