@@ -44,6 +44,46 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.39 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 16,335 checks. Of these, 15,612 passed and 723 failed. The same inventory ran on the previous version. A total of 38 checks changed from failing to passing with no missing IDs or regressions.
+
+All 38 new passes are Go comparisons in the JavaScript parser. They cover loop initializers, labelled jumps, switch selection, catch parameters, conditional blocks, and class field initialization after a super call. The 575 Unix bundler snapshots have the same outcomes as the previous run. None of the upstream inputs, expected outputs or reader settings changed.
+
+The [control-flow tests](../control39.test.mjs) check short-circuit effects, fall-through, exception scope, and expressions ending in a closing brace. See the [ECMAScript notes](../../docs/parser-specs.md#loop-bodies-exception-bindings-and-switch-clauses). Local execution checks also exercised 960 combinations of control statements and minifier settings and 327 switch scenarios. These checks are separate from the upstream count.
+
+There are 42 CSS differences in the raw Go comparisons. The 15 number, time and shorthand cases concern invalid decimals, negative padding and older browser fallbacks. The 13 selector cases include root matching, specificity, cascade order and token boundaries. The other 14 involve channel precision or color conversion. See the [spec references](../../docs/parser-specs.md#css-token-boundaries-selector-matching-and-colors). They all count as failures. Additional browser checks cannot substitute for these comparisons.
+
+The Linux compiler build passed all 1,451 project tests. All 12,907 Go literal and 575 Unix snapshot outcomes matched by ID when rerun locally with the same Wasm module.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 52 | 24 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 107 | 3 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 3,972 | 69 |
+| Go JS, TS and JSX syntax minification | 1,751 | 61 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,905 | 6 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 469 | 99 |
+| Go TS assignment semantics | 56 | 10 |
+| Unix bundler snapshots | 295 | 280 |
+| JS API test tables | 1,239 | 34 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 7 | 6 |
+| End-to-end CLI tests | 1,381 | 89 |
+| **Executed** | **15,612** | **723** |
+
+The strict runner exited with status 1. The inventory still tracks 1,400 parent Go functions and 33 Make targets separately. These overlap and may contain assertions outside the scope of the reader. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive remains unchanged. The CI summary groups failures by area and lists the largest remaining Go test groups.
+
 ## v0.3.0-dev.38 Linux test run
 
 Linux x64 with Node.js 22.22.0 executed 16,335 checks. Of these, 15,574 passed and 761 failed. The same inventory ran on the previous version. A total of 53 checks changed from failing to passing with no missing IDs or regressions.

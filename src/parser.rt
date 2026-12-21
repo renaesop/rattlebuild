@@ -2471,6 +2471,7 @@ impl<'a> Parser<'a> {
     }
 
     fn loop_body(&mut self, start:usize) -> Check {
+        self.tokens[start].control_body=self.pos;
         self.jumps.push(start);
         self.statement()?;
         self.jumps.pop();
@@ -2758,13 +2759,18 @@ impl<'a> Parser<'a> {
             self.need(")")?;
             self.tokens[start].if_body = self.pos;
             self.statement_at(StatementSite::IfArm)?;
-            if self.eat("else") { self.statement_at(StatementSite::IfArm)?; }
+            if self.eat("else") {
+                let head=self.tokens[start].if_body;
+                self.tokens[self.pos-1].newline=token_text(self.src,self.tokens,head)=="try";
+                self.statement_at(StatementSite::IfArm)?;
+            }
         } else if self.eat("while") || self.eat("with") {
             if token_text(self.src,self.tokens,start) == "with" { self.tokens[start].with_stmt = true; }
             self.need("(")?;
             self.sequence(true)?;
             self.need(")")?;
             if self.tokens[start].with_stmt {
+                self.tokens[start].control_body=self.pos;
                 self.requests.enter(self.pos,false);
                 if self.requests.defining { return Err("Cannot use define or drop inside a with statement"); }
                 self.requests.bind("require",false);
@@ -2862,6 +2868,7 @@ impl<'a> Parser<'a> {
             self.requests.leave(self.pos);
         } else if self.eat("try") {
             self.block()?;
+            let clause=self.pos;
             let caught = self.eat("catch");
             if caught {
                 self.requests.enter(self.pos,false);
@@ -2876,7 +2883,9 @@ impl<'a> Parser<'a> {
                         self.declarations.parameter(self.pos,name,i,pattern);
                     }
                 }
+                self.tokens[clause].control_body=self.pos;
                 self.block()?;
+                self.tokens[clause].statement_end=self.pos;
                 self.requests.leave(self.pos);
             }
             if self.eat("finally") { self.block()?; }

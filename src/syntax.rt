@@ -723,7 +723,10 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
         ok=op=="=" || (!call && matches!(op,"+="|"-="|"*="|"/="|"||="|"&&="|"??="));
     } else if !ret && read==a && !call && !literal && op=="(" && op_end==b {
         ok=true;
-    } else if !ret && first=="if" && t[a].if_body==a+4 && read==a+2 {
+    } else if !ret && read==a+2 && (first=="if" && t[a].if_body==a+4 ||
+        first=="switch" && a+3<b && text(a+3)==")") {
+        // Both conditions and switch discriminants are evaluated once,
+        // before entering the branch or the lexical case environment.
         ok=true;
     }
     if !ok {return;}

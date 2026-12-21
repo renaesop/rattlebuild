@@ -919,6 +919,35 @@ impl<'a> Flow<'a> {
         true
     }
 
+    // An entire block containing one guarded abrupt completion can be
+    // folded into the outer test. The inner comma expression must stay
+    // grouped and run only when the outer test succeeds.
+    fn guarded_exit(&mut self,start:usize,then:Arm,end:usize)->bool {
+        if !self.tokens[then.start].block || then.end!=end || self.text(end-1)!="}" {return false;}
+        let inner=then.value;
+        if inner>=end-1 || self.tokens[inner].statement_end!=end-1 || self.text(inner)!="if" {return false;}
+        let branch=self.tokens[inner].if_body;
+        if branch<=inner+3 || branch>=end-1 || self.tokens[branch].statement_end!=end-1 ||
+            !matches!(self.text(branch),"return"|"throw") {return false;}
+        let arm=self.arm(branch,end-1);
+        self.out.clear();
+        self.put(start,"if");
+        self.put(start+1,"(");
+        if !self.value(start+2,then.start-1,4) {return false;}
+        self.put(inner,"&&");
+        if !self.value(inner+2,branch-1,4) {return false;}
+        self.put(branch-1,")");
+        let slot=self.out.len();
+        self.put(branch,if arm.kind==Kind::Return {"return"} else {"throw"});
+        if arm.value<arm.stop && !self.value(arm.value,arm.stop,0) {return false;}
+        if self.out.len()>end-start {return false;}
+        self.out[slot].newline=true;
+        self.out[slot].statement_end=end;
+        self.out[0].if_body=start+slot;
+        self.commit(start,end,false);
+        true
+    }
+
     fn conditional(&mut self, start: usize, mut end: usize) {
         let body = self.tokens[start].if_body;
         if body <= start+2 || body >= end { return; }
@@ -979,7 +1008,12 @@ impl<'a> Flow<'a> {
                 self.out.clear();
             }
         }
-        if split == end && self.join_tests(start,if negated { no } else { yes },end) { return; }
+        if split==end {
+            let then=if negated {no} else {yes};
+            if self.guarded_exit(start,then,end) {return;}
+            self.out.clear();
+            if self.join_tests(start,then,end) {return;}
+        }
         // An abrupt consequent cannot reach its alternate. Splice that
         // alternate into the same list, retaining lexical block scopes.
         if split<end && self.tokens[start].in_list && self.text(split)=="else" {
@@ -1162,6 +1196,28 @@ impl<'a> Flow<'a> {
         self.put(close-1,";");
         self.out.last_mut().unwrap().pad = false;
         self.put(close,")");
+        // When the alternate exits, the consequent becomes the first
+        // statement in the continuing body. Keep its boundary with the tail.
+        if !invert && block && action.kind==Kind::Expr && tail.kind==Kind::Expr {
+            let open=self.out.len();
+            self.put(body,"{");
+            self.out[open].block=true;
+            for part in [action,tail] {
+                if matches!(self.text(part.value),"let"|"class"|"function"|"async"|"{") ||
+                    !self.value(part.value,part.stop,0) {return;}
+                self.put(part.stop,";");
+                let last=self.out.last_mut().unwrap();
+                last.pad=false;
+                last.finish=true;
+            }
+            self.put(end-1,"}");
+            self.out.last_mut().unwrap().block=true;
+            let n=self.out.len();
+            if n>end-start {return;}
+            self.commit(start,end,false);
+            self.tokens[start+n-1].semi=false;
+            return;
+        }
         let body_slot = self.out.len();
         let mut empty = true;
         for part in [action,tail] {
@@ -1311,6 +1367,48 @@ impl<'a> Flow<'a> {
         self.tokens[body].block=false;
     }
 
+    // A one-case switch with an abrupt body needs one strict comparison.
+    // Keep this in a statement list so a new if cannot capture an else.
+    fn switch_test(&mut self,start:usize,end:usize,clause:(usize,usize,usize)) {
+        let (key,body,close)=clause;
+        if !self.tokens[start].in_list || key==0 || body>=close || self.tokens[body].statement_end!=close ||
+            !matches!(self.text(body),"return"|"throw") || !self.tokens[key].atom || !self.tokens[start+2].atom {return;}
+        let arm=self.arm(body,close);
+        self.put(start,"if");
+        self.put(start+1,"(");
+        if !self.value(start+2,start+3,6) {return;}
+        self.put(key,"===");
+        if !self.value(key,key+1,6) {return;}
+        self.put(start+3,")");
+        let slot=self.out.len();
+        self.put(body,if arm.kind==Kind::Return {"return"}else{"throw"});
+        if arm.value<arm.stop && !self.value(arm.value,arm.stop,0) {return;}
+        self.out[0].if_body=start+slot;
+        self.out[slot].statement_end=end;
+        self.out[slot].newline=true;
+        self.commit(start,end,false);
+    }
+
+    // A switch with no reachable clause still contributes VarDeclaredNames.
+    // Do not evaluate initializers or destructuring in the discarded body.
+    fn dead_switch(&mut self,start:usize,end:usize) {
+        if !self.tokens[start].in_list {return;}
+        let Some(names)=self.dead_vars(self.arm(start+5,end-1)) else {return;};
+        if names.is_empty() {self.remove(start,end);return;}
+        self.put(start,"if");
+        self.put(start+1,"(");
+        self.put(start+2,"0");
+        self.put(start+3,")");
+        self.put(start+4,"var");
+        self.out[4].statement_end=end;
+        self.out[4].newline=true;
+        for (n,&i) in names.iter().enumerate() {
+            if n!=0 {self.put(i,",");}
+            if !self.value(i,i+1,0) {return;}
+        }
+        self.commit(start,end,false);
+    }
+
     // A single case and default may share an equality test if both
     // arms are expressions and the first cannot fall through.
     fn switch_pair(&mut self, start: usize, end: usize, clauses: &[(usize,usize,usize)]) {
@@ -1413,7 +1511,15 @@ impl<'a> Flow<'a> {
             return;
         }
         if !known {
-            if !lexical { self.switch_pair(start,end,&clauses); }
+            if lexical {return;}
+            if clauses.len()==1 {self.switch_test(start,end,clauses[0]);return;}
+            // Empty literal cases immediately before the final default
+            // fall through to the same body and have no selector effects.
+            let last=clauses.len()-1;
+            if last>1 && clauses[last].0==0 && clauses[1..last].iter().all(|&(key,body,close)|
+                key!=0 && body==close && crate::fold::case_equal(self.text(key),self.text(key)).is_some()) {
+                self.switch_pair(start,end,&[clauses[0],clauses[last]]);
+            } else {self.switch_pair(start,end,&clauses);}
             return;
         }
         let selected = found.or(fallback);
@@ -1424,6 +1530,7 @@ impl<'a> Flow<'a> {
         }
         let Some(index) = selected else {
             if !hoisted { self.remove(start,end); }
+            else {self.dead_switch(start,end);}
             return;
         };
         if lexical { return; }
@@ -1442,6 +1549,15 @@ impl<'a> Flow<'a> {
             let mut j = body;
             while j < close {
                 let next = self.tokens[j].statement_end;
+                // A labelled jump targets an enclosing statement. Leave
+                // its label and all intervening fall-through clauses intact.
+                if matches!(self.text(j),"break"|"continue") && j+1<next && self.tokens[j+1].label_slot!=0 {
+                    let from=if index==0 {start+5} else {clauses[index-1].2};
+                    hide(&mut self.tokens[start+5..from]);
+                    hide(&mut self.tokens[next..end-1]);
+                    self.terminate(j,next);
+                    return;
+                }
                 if self.jump(j,next,"break") || (self.jump(j,next,"continue") && self.loop_body(start,end)) {
                     if self.out.is_empty() { self.remove(start,end); }
                     else { self.commit(start,end,true); }
@@ -1730,44 +1846,149 @@ impl<'a> Flow<'a> {
         }
     }
 
-    fn loop_label(&mut self,start:usize) {
+    // Only a simple BindingIdentifier can be removed without evaluating a
+    // binding pattern. Inspect the surviving handler, including closures,
+    // assignments and var declarations that redeclare the catch parameter.
+    fn catch_binding(&mut self, start:usize, open:usize, end:usize) {
+        if open!=start+4 || open>=end || self.text(start+1)!="(" || self.text(start+3)!=")" ||
+            self.text(open)!="{" || self.tokens[start+1..open].iter().any(|t|t.escaped || t.hidden) {return;}
+        let name=self.text(start+2);
+        for i in open+1..end {
+            let t=self.tokens[i];
+            if t.hidden {continue;}
+            let s=self.text(i);
+            if t.escaped || t.jsx || s==name || s=="eval" ||
+                t.replacement!=0 && (s.contains(name) || s.contains("eval")) {return;}
+        }
+        hide(&mut self.tokens[start+1..open]);
+    }
+
+    // A removed closing brace can supply ASI for the final statement.
+    // Preserve that terminator even when an expression ends in a brace.
+    fn unbrace(&mut self,open:usize,first:usize,close:usize,indent:bool) {
+        hide(&mut self.tokens[open..open+1]);
+        hide(&mut self.tokens[close..close+1]);
+        self.tokens[first].in_list=!indent;
+        if indent {self.tokens[first].newline=true;}
+        let mut stop=close;
+        while stop>first && self.tokens[stop-1].hidden {stop-=1;}
+        if stop<=first {return;}
+        // A final brace may close an operand of a nested statement,
+        // e.g. if (x) throw function(){}. A following '(' can attach
+        // to that operand unless its statement keeps a terminator.
+        if !self.tokens[stop-1].block || (first..stop).any(|i|{
+            let t=self.tokens[i];
+            !t.hidden && t.statement_end>=stop && t.statement_end<=close &&
+                (t.expr_stmt || matches!(self.text(i),"return"|"throw"|"var"))
+        }) {self.terminate(first,stop);}
+    }
+
+    // A block can contain a declaration that is illegal in the single
+    // Statement grammar. Never move lexical declarations across this edge.
+    fn single_body(&mut self,start:usize,open:usize,end:usize,indent:bool)->bool {
+        if open+2>=end || self.tokens[open].hidden || !self.tokens[open].block ||
+            self.text(open)!="{" || self.text(end-1)!="}" || self.tokens[end-1].hidden {return false;}
+        let close=end-1;
+        let first=self.next(open+1,close);
+        if first>=close {return false;}
+        let child=self.tokens[first];
+        let stop=child.statement_end;
+        if stop<=first || stop>close || self.next(stop,close)!=close {return false;}
+        let control=child.if_body>first || child.control_body>first || child.label_slot!=0;
+        if !control && !child.expr_stmt && !matches!(self.text(first),
+            "break"|"continue"|"var"|"debugger"|"return"|"throw"|"try"|"switch"|";") {return false;}
+        if child.resource || child.module_marker || matches!(self.text(first),"let"|"using"|"async") {return false;}
+        // A nested if may become the new nearest candidate for an else.
+        // Wrap the whole consequent. Never interpose a block between a
+        // continue label and the iteration statement it targets.
+        if control && self.text(self.next(end,self.tokens.len()-1))=="else" {
+            if start>0 && self.text(start-1)==":" {return false;}
+            self.tokens[start].guard_else=true;
+        }
+        self.unbrace(open,first,close,indent);
+        if !indent {self.tokens[first].in_list=self.tokens[start].in_list;}
+        true
+    }
+
+    fn label_body(&mut self,start:usize,end:usize) {
         let head=self.tokens[start];
-        let end=head.statement_end;
-        if head.hidden || end>=self.tokens.len() {return;}
-        if head.in_list && start+4<end && end-start<=256 && self.text(start+1)==":" &&
-            self.tokens[start+2].block && self.text(start+2)=="{" &&
-            self.tokens[start+2].statement_end==end && self.text(end-1)=="}" {
-            let a=self.next(start+3,end-1);
-            if a>=end-1 {return;}
-            let stop=self.tokens[a].statement_end;
-            if stop<=a || stop>=end || self.next(stop,end-1)!=end-1 {return;}
+        if head.escaped || start+2>=end || self.text(start+1)!=":" || self.tokens[start+1].hidden {return;}
+        let body=self.next(start+2,end);
+        if body>=end {return;}
+        let block=self.tokens[body].block && self.text(body)=="{" && self.text(end-1)=="}";
+        let stop=if block {end-1} else {end};
+        let first=if block {self.next(body+1,stop)} else {body};
+        let after=if first<stop {self.tokens[first].statement_end} else {0};
+        if first+1<stop && self.text(first)=="break" && !self.tokens[first+1].hidden &&
+            self.text(first+1)==self.text(start) && after>first+1 && after<=stop && self.next(after,stop)==stop {
             self.out.clear();
-            if self.text(a)=="break" && a+1<stop && !self.tokens[a+1].hidden && self.text(a+1)==self.text(start) {
-                self.remove(start,end);
-            } else if self.tokens[a].expr_stmt && !self.text(a).starts_with("'") &&
-                !self.text(a).starts_with('"') && !(a..stop).any(|j|!self.tokens[j].hidden && matches!(self.text(j),"break"|"continue")) {
-                let expr=self.arm(a,stop);
-                if self.value(expr.value,expr.stop,0) {self.commit(start,end,true);}
+            self.remove(start,end);
+            return;
+        }
+        // Count only visible, explicitly targeted jumps. A same-spelled
+        // identifier in the surrounding function is not a label reference.
+        let mut used=false;
+        for j in body..end {
+            if self.tokens[j].hidden || !matches!(self.text(j),"break"|"continue") {continue;}
+            let target=self.next(j+1,end);
+            if target<end && (self.tokens[target].escaped || self.text(target)==self.text(start)) {used=true;break;}
+        }
+        if used {
+            if block {self.single_body(start,body,end,true);}
+            return;
+        }
+        if self.text(body)=="function" || self.text(body).starts_with('"') || self.text(body).starts_with('\'') {return;}
+        if block && first<stop {
+            if self.text(first).starts_with('"') || self.text(first).starts_with('\'') {return;}
+            // Flatten multiple children only in a statement list and only
+            // when no child declares a lexical binding.
+            if !self.single_body(start,body,end,false) && head.in_list {
+                let mut i=first;
+                while i<stop {
+                    let t=self.tokens[i];
+                    if t.statement_end<=i || t.statement_end>stop ||
+                        !t.expr_stmt && !matches!(self.text(i),"break"|"continue"|"throw"|"return"|"debugger") {break;}
+                    i=self.next(t.statement_end,stop);
+                }
+                if i==stop {self.unbrace(body,first,stop,false);}
+            }
+        }
+        if !self.tokens[start].guard_else {hide(&mut self.tokens[start..start+2]);}
+    }
+
+    fn control(&mut self,start:usize,body:usize,end:usize) {
+        if body<=start || body>=end || self.tokens[body].hidden {return;}
+        // The value optimizer deliberately skips dynamic environments.
+        // Rewriting the loop's punctuation here never moves a read.
+        if self.text(start)=="while" && self.text(start+1)=="(" && self.text(body-1)==")" {
+            self.out.clear();
+            self.put(start,"for");
+            self.put(start+1,"(;");
+            self.put(body-1,";)");
+            self.tokens[start].replacement=self.out[0].replacement;
+            self.tokens[start+1].replacement=self.out[1].replacement;
+            self.tokens[body-1].replacement=self.out[2].replacement;
+        }
+        let stop=self.tokens[body].statement_end;
+        if stop<=body || stop>end {return;}
+        if self.text(start)=="do" {
+            if self.text(body)=="{" && stop==body+2 && self.text(body+1)=="}" {
+                self.out.clear();
+                self.put(body,";");
+                self.out[0].newline=true;
+                self.commit(body,stop,false);
             }
             return;
         }
-        // A label only participates in the resolution of explicit jumps.
-        // After merging tests, count visible targets, never general reads
-        // of a same-spelled variable. Skip potentially escaped targets.
-        if start+2<end && end-start<=1024 && self.text(start+1)==":" &&
-            !self.tokens[start+1].hidden && !self.tokens[start+2].hidden &&
-            self.tokens[start+2].statement_end==end && matches!(self.text(start+2),"while"|"for"|"do") {
-            if head.escaped {return;}
-            for j in start+3..end {
-                if !self.tokens[j].hidden && matches!(self.text(j),"break"|"continue") {
-                    let label=self.next(j+1,end);
-                    if label<end && (self.tokens[label].escaped || self.text(label)==self.text(start)) {return;}
-                }
+        if stop!=end || !matches!(self.text(start),"for"|"with") {return;}
+        if self.single_body(start,body,end,true) {
+            let first=self.next(body,end);
+            if first<end && self.text(first)=="for" {
+                let inner=self.tokens[first].control_body;
+                if inner>first && inner<end && self.text(inner)==";" {self.tokens[inner].newline=true;}
             }
-            hide(&mut self.tokens[start..start+2]);
         }
     }
-
     // A dead statement can separate an initialized literal from its
     // sole read. Only forward it if these are the only visible statements
     // in this function and both are direct children of its body.
@@ -1810,6 +2031,55 @@ impl<'a> Flow<'a> {
         if self.value(a,b,1) {self.replace(open,close+1);}
     }
 
+    // Move an immediately preceding expression or var declaration into
+    // a classic for initializer. The NoIn grammar excludes an ungrouped
+    // "in", and a lexical loop head introduces its own environment.
+    fn loop_init(&mut self,start:usize,end:usize) {
+        let loop_head=self.tokens[end];
+        let body=loop_head.control_body;
+        if body<=end+2 || body>=loop_head.statement_end || body-start>512 ||
+            self.text(end)!="for" || self.text(end-1)!=";" || self.tokens[end-1].hidden {return;}
+        let decl=self.text(start)=="var";
+        if !decl && !self.tokens[start].expr_stmt || self.tokens[start].directive ||
+            self.text(start).starts_with('"') || self.text(start).starts_with('\'') {return;}
+        let from_while=self.text(end+1)=="(;";
+        if !from_while && self.text(end+1)!="(" {return;}
+        for i in start..end-1 {
+            let t=self.tokens[i];
+            if t.hidden || t.block || t.jsx || t.module_marker || t.resource || t.pure ||
+                matches!(self.text(i),"in"|"of"|"let"|"using"|"async"|"await"|"yield"|"super"|"new"|"import"|"export") {return;}
+        }
+        let mut limit=end+2;
+        let mut sep="";
+        if from_while {sep=";";}
+        else if self.text(limit)!=";" {
+            if decl!=(self.text(limit)=="var") {return;}
+            let mut i=limit;
+            while i<body && self.text(i)!=";" {
+                let t=self.tokens[i];
+                if t.hidden || t.block || t.resource || t.module_marker ||
+                    matches!(self.text(i),"in"|"of"|"let"|"const"|"using"|"await") {return;}
+                i+=1;
+            }
+            if i>=body {return;}
+            if decl {limit+=1;}
+            sep=",";
+        }
+        self.out.clear();
+        self.put(end,"for");
+        self.put(end+1,"(");
+        if !self.value(start,end-1,0) {return;}
+        if !sep.is_empty() {
+            self.put(end-1,sep);
+            self.out.last_mut().unwrap().pad=false;
+        }
+        if self.out.len()>limit-start {return;}
+        self.replace(start,limit);
+        self.tokens[start].expr_stmt=false;
+        self.tokens[start].statement_end=loop_head.statement_end;
+        self.tokens[start].control_body=body;
+    }
+
     fn statement(&mut self, start: usize) {
         let head = self.tokens[start];
         let end = head.statement_end;
@@ -1833,8 +2103,12 @@ impl<'a> Flow<'a> {
             if self.tokens[start].hidden { return; }
         }
         if !head.in_list { return; }
-        let first = self.arm(start,end);
         let next = self.tokens[end];
+        if !next.hidden && next.in_list && next.control_body>end && self.text(end)=="for" {
+            self.loop_init(start,end);
+            return;
+        }
+        let first = self.arm(start,end);
         if first.kind == Kind::Return && first.value == first.stop && next.function_close {
             self.remove(start,end);
             return;
@@ -1855,7 +2129,11 @@ impl<'a> Flow<'a> {
                 self.put(end,",");
                 if !self.value(end+2,next.if_body-1,0) { return; }
                 self.put(next.if_body-1,")");
+                let slot=self.out.len();
                 self.put(arm.start,if arm.kind == Kind::Return { "return" } else { "throw" });
+                self.out[slot].newline=self.tokens[arm.start].newline;
+                self.out[slot].statement_end=next.statement_end;
+                self.out[0].if_body=start+slot;
                 if arm.value < arm.stop && !self.value(arm.value,arm.stop,0) { return; }
                 self.commit(start,next.statement_end,false);
                 return;
@@ -1922,16 +2200,33 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
             flow.unreachable(i);
         }
     }
-    // Defer removing label heads until all enclosing loops have been
-    // visited. A labelled statement is still their original body token.
     for j in 0..flow.tokens.len() {
-        if flow.tokens[j].statement_end>j+2 {flow.loop_label(j);}
         let body=flow.tokens[j];
         let end=body.function_end;
         if body.block && !body.hidden && end>j+2 && end<flow.tokens.len() && end-j<=128 &&
             flow.tokens[end-1].function_close && flow.text(j)=="{" && flow.text(end-1)=="}" {
             flow.final_local(j,end-1);
             flow.concise(j,end-1);
+        }
+    }
+}
+
+// Visit child statements first. These structural changes do not depend
+// on binding values and can also run around a with or direct eval.
+pub fn bodies(src:&str,tokens:&mut [Token],pool:&mut Vec<String>,optional_catch:bool) {
+    if src.contains("/*!") || src.contains("//!") || src.contains("@license") || src.contains("@preserve") {return;}
+    let mut flow=Flow{src,tokens,pool,out:Vec::new()};
+    let mut i=flow.tokens.len();
+    while i>0 {
+        i-=1;
+        let t=flow.tokens[i];
+        let end=t.statement_end;
+        if t.hidden || end<=i || end>=flow.tokens.len() || end-i>2048 {continue;}
+        if t.label_slot!=0 {flow.label_body(i,end);}
+        else if t.control_body>i && t.control_body<end {
+            if flow.text(i)=="catch" {
+                if optional_catch {flow.catch_binding(i,t.control_body,end);}
+            } else {flow.control(i,t.control_body,end);}
         }
     }
 }

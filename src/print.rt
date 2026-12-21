@@ -22,7 +22,7 @@ fn space(left: &str, right: &str) -> bool {
 fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
     if left == "@" { return false; }
     if space(left, right) { return true; }
-    if right == ";)" { return left == "(;"; }
+    if right == ";)" { return matches!(left,"(;"|";"); }
     if left == ";" && matches!(right, ";" | ")") { return true; }
     if left == "," && right == "," { return true; }
     if right == "[" && matches!(left, "var" | "let" | "const") { return true; }
@@ -493,11 +493,28 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         if ctor[index]&CLOSE_POWER!=0 {out.push(')');previous=")";}
         while nested_ifs.last()==Some(&index) {
             nested_ifs.pop();
-            if indent>0 {indent-=1;}
-            out.push('\n');
-            for _ in 0..indent {out.push_str("  ");}
+            if pretty {
+                if indent>0 {indent-=1;}
+                out.push('\n');
+                for _ in 0..indent {out.push_str("  ");}
+            }
             out.push('}');
             previous="}";
+            newline=true;
+        }
+        // After unwrapping a singleton body the original else still
+        // belongs to its enclosing if, including in compact output.
+        if t.guard_else && !t.hidden {
+            if pretty {
+                if newline {
+                    out.push('\n');
+                    for _ in 0..indent {out.push_str("  ");}
+                } else {out.push(' ');}
+                indent+=1;
+            }
+            out.push('{');
+            nested_ifs.push(t.statement_end);
+            previous="{";
             newline=true;
         }
         if pretty && !t.hidden && raw=="if" && t.if_body>index && t.if_body<tokens.len() {
@@ -512,7 +529,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             }
             inner_if=t.if_body;
         }
-        if pretty && previous=="}" && raw=="else" && !t.hidden && out.ends_with('}') {newline=false;}
+        if pretty && previous=="}" && raw=="else" && !t.hidden && out.ends_with('}') {newline=t.newline;}
         // Keep a grouped operand after a TS closing angle. It marks a
         // potential argument list at the boundary of a type argument scan.
         let keep_angle = flags & 1 != 0 && previous == ">";
@@ -612,7 +629,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             // A line terminator after a control head survives removal
             // of a line comment even when the body has no braces.
             if pretty && (t.newline || previous=="do" && text!=";") && !t.in_list && !t.block && t.statement_end > index &&
-                matches!(previous,")" | ";)" | "else" | "do") {
+                matches!(previous,")" | ";)" | "else" | "do" | ":") {
                 bodies.push(t.statement_end);
                 indent += 1;
                 newline = true;
