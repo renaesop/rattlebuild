@@ -27,7 +27,7 @@ const cases = [
 ]
 for (const [name, source, expected, warnings = []] of cases) {
   test(name, async () => {
-    assert.deepEqual(await transform(source, compact), { code: expected, warnings })
+    assert.deepEqual(await transform(source, compact), { code: expected ? expected + '\n' : '', warnings })
   })
 }
 
@@ -51,7 +51,7 @@ test('unsupported syntax never returns partial output', async () => {
 test('calls share no input, failed output or partial UTF-8', async () => {
   const big = 'const text: string = "' + '🦀'.repeat(20000) + '";'
   const results = await Promise.allSettled([transform(big, compact), transform('let ='), transform('42;')])
-  assert.equal(results[0].value.code, 'const text="' + '🦀'.repeat(20000) + '";')
+  assert.equal(results[0].value.code, 'const text="' + '🦀'.repeat(20000) + '";\n')
   assert.equal(results[1].status, 'rejected')
   assert.equal(results[2].value.code, '42;\n')
   await assert.rejects(transform('🦀'.repeat(65537)), /256 KiB/)

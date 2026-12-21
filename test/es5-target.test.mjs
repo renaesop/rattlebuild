@@ -14,7 +14,7 @@ test('ES5 accepts existing accessors and ordinary names even when they resemble 
 
 test('ES5 arrows use lexical this and arguments across nested arrows, functions and directives',()=>{
   assert.equal(es5('x => x'),'(function(x) {\n  return x;\n});\n')
-  assert.equal(es5('() => {}',{minifyWhitespace:true}),'(function(){});')
+  assert.equal(es5('() => {}',{minifyWhitespace:true}),'(function(){});\n')
   const src=`
     function receiver(n){
       'use strict';

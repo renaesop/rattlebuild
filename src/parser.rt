@@ -310,6 +310,8 @@ pub const NO_SOURCE:u32=4096;
 pub const FORMAT_IMPORT:u32=8192;
 pub const CHECK_IMPORT:u32=16384;
 pub const FILE_MODULE:u32=32768;
+pub const EXOTIC_TYPEOF:u32=65536;
+const GROUP_PROPERTY_TARGET:u32=131072;
 const INCOMPLETE_REGEX:u32=8;
 
 // An eager scanner may hit a malformed regexp after a TS syntax
@@ -507,6 +509,19 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
         if wrapper {p.plan.push_str("Y\n");}
     }
+    // A bare import.meta has no observable read after the module
+    // has been classified. Keep the marker in standalone transforms,
+    // where it might be the only indication of strict module code.
+    if syntax && (p.requests.active || ts_options & crate::syntax::UNLINKED_REFERENCES!=0) && src.contains("import") {
+        for i in 0..p.tokens.len().saturating_sub(3) {
+            let t=p.tokens[i];
+            if !t.hidden && t.in_list && t.expr_stmt && t.module_marker && token_text(src,p.tokens,i)=="import" &&
+                token_text(src,p.tokens,i+1)=="." && token_text(src,p.tokens,i+2)=="meta" &&
+                (t.statement_end==i+3 || t.statement_end==i+4 && token_text(src,p.tokens,i+3)==";") {
+                for x in &mut p.tokens[i..t.statement_end] {x.hidden=true;x.finish=false;x.semi=false;}
+            }
+        }
+    }
     // ImportMeta is supplied by the host of the output module. Mark it
     // once so the linker can require an ESM output without scanning text.
     if p.requests.active && p.module && p.tokens.iter().any(|t|
@@ -545,8 +560,11 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
             if end!=next.2 || p.tokens[start..end].iter().any(|t|t.module_marker) {continue;}
             for t in &mut p.tokens[start..end] {t.hidden=true;t.finish=false;t.semi=false;}
         }
+        if ts_options & crate::syntax::UNLINKED_REFERENCES!=0 && !bundle {
+            p.declarations.unlinked(src,p.tokens);
+        }
         crate::syntax::unused(src,p.tokens,&mut p.fold,ts_options,compact);
-        crate::flow::optimize(src,p.tokens,&mut p.fold.pool);
+        crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options);
         p.classes.prune_blocks(src,p.tokens);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
     } else if optimize {
@@ -1551,6 +1569,7 @@ impl<'a> Parser<'a> {
         // Do not change its scheduling even for the value undefined.
         if self.fold.syntax && !(asynchronous && generator) && self.fold.unbound("undefined") {
             let close=self.pos-1;
+            self.tokens[close].implicit_undefined=true;
             let end=if token_text(self.src,self.tokens,close-1)==";" {close-1}else{close};
             if end>=open+3 && self.tokens[end-2].in_list && self.tokens[end-2].statement_end==close &&
                 token_text(self.src,self.tokens,end-2)=="return" && self.tokens[end-1].atom &&
@@ -3224,7 +3243,16 @@ impl<'a> Parser<'a> {
         if self.text(0) != "{" {
             let saved=self.begin_body(start,async_arrow,false);
             self.declarations.enter(start,true);
+            let body=self.pos;
             self.expr_context(1,allow_in,before_colon)?;
+            // Only an entire concise body can turn into an empty block.
+            // A value in a larger expression or a void call is observable.
+            if self.fold.syntax && (self.pos==body+1 && self.fold.unbound("undefined") &&
+                token_text(self.src,self.tokens,body)=="undefined" ||
+                self.pos==body+2 && token_text(self.src,self.tokens,body)=="void" &&
+                token_text(self.src,self.tokens,body+1)=="0") {
+                self.tokens[body].empty_arrow=true;
+            }
             self.declarations.leave();
             self.requests.leave(self.pos);
             self.restore_body(saved);
@@ -3648,6 +3676,14 @@ impl<'a> Parser<'a> {
             }
         } else {
             return self.token_error("Unexpected ",if first.starts_with("}") { "}" } else { first },"");
+        }
+        // Affected WebKit releases require a group around a function
+        // or class literal used as the base of a property access. Use
+        // the same source span mechanism as erased TypeScript casts.
+        if self.ts_options & GROUP_PROPERTY_TARGET!=0 && matches!(self.text(0),"."|"["|"?.") &&
+            (first=="class" && self.tokens[start].class_body!=0 ||
+             matches!(first,"function"|"async") && self.tokens[start].function_end==self.pos) {
+            self.tokens[self.pos].cast_base=self.tokens[start].start+1;
         }
         let mut string_tail = 0;
         let mut previous_binary=0;

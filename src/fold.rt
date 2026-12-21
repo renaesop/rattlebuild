@@ -359,7 +359,7 @@ impl Fold {
             let argument = left == "(" && right == ")" &&
                 !matches!(before,"delete" | "catch" | "++" | "--" | "(") &&
                 matches!(after,"" | ";" | ")" | "," | "." | "?." | "[" | "**");
-            let read = argument || left == "?" || (left == ":" && matches!(right,";" | "")) ||
+            let read = argument || left == "=>" || left == "?" || (left == ":" && matches!(right,";" | "")) ||
                 (left == "," && right == ")" &&
                 matches!(after,"" | ";" | ")" | "," | "." | "?." | "[" | "**")) ||
                 matches!(left, "!" | "~" | "typeof" | "==" | "===" | "!=" | "!==" | "+" | "-" | "/" | "%" |

@@ -18,7 +18,7 @@ test('empty static blocks do not introduce wrappers, symbols or extra class bind
   assert.equal(lower('class A{static{}m(){}static{;}}'),'class A {\n  m() {\n  }\n}\n')
   assert.equal(lower('export default class {static{}}'),'export default class {\n}\n')
   assert.equal(lower('const Named=class extends Base{static {} static value(){return this}}',true),
-    'const Named=class extends Base{static value(){return this}};')
+    'const Named=class extends Base{static value(){return this}};\n')
   await check('const events=[];class A extends (events.push("base"),Object){static {}'+
     '[(events.push("key"),"x")](){return class {static{} static y=1}}static {}}'+
     'export const result=[events,A.name,new A().x().y]',[['base','key'],'A',1])

@@ -12,7 +12,7 @@ test('preserved TSX keeps raw children and parses nested JavaScript expressions'
   assert.equal(transformSync('<><A v={<b/>}/><c {...attrs} /></>',preserve).code,
     '<><A v={<b />} /><c {...attrs} /></>;\n')
   assert.equal(transformSync('<a a={x,y} b={a?.b ?? 1}/>', {...preserve,minify:true}).code,
-    '<a a={(x,y)}b={a?.b??1}/>;')
+    '<a a={(x,y)}b={a?.b??1}/>;\n')
   assert.equal(transformSync('<a:b attr:n="&#10;"/>',preserve).code,
     '<a:b attr:n="&#10;" />;\n')
   assert.equal(transformSync('<x>{/* note */} a {}</x>',preserve).code,

@@ -8,11 +8,11 @@ test('Unicode identifiers keep lexical boundaries in both printing modes', async
   const source = 'const π=84; function 半(𠀀){return 𠀀 / 2} export const 结果=半(π);'
   for (const minify of [false,true]) {
     const {code} = await transform(source,{minify})
-    if (minify) assert.equal(code,'const π=84;function 半(𠀀){return 𠀀/2}export const 结果=半(π);')
+    if (minify) assert.equal(code,'const π=84;function 半(𠀀){return 𠀀/2}export const 结果=半(π);\n')
     assert.equal((await evaluate(code)).结果,42)
   }
   assert.equal((await transform('/a/ in obj; π / /a/.test(x)',{minifyWhitespace:true})).code,
-    '/a/ in obj;π/ /a/.test(x);')
+    '/a/ in obj;π/ /a/.test(x);\n')
   assert.equal((await transform('const π=2; π(3); π[0]; π++')).code,
     'const π = 2;\nπ(3);\nπ[0];\nπ++;\n')
 })
@@ -21,7 +21,7 @@ test('ID_Continue marks, joiners and other start characters preserve distinct sp
   const input = 'const é=1,e\u0301=2,$π=3,_𠀀=4,a\u200c=5,b\u200d=6,℘=7; export const r=[é,e\u0301,$π,_𠀀,a\u200c,b\u200d,℘]'
   const {code} = await transform(input,{minify:true})
   assert.deepEqual((await evaluate(code)).r,[1,2,3,4,5,6,7])
-  assert.equal((await transform('let 名・字=1;名・字++',{minify:true})).code,'let 名・字=1;名・字++;')
+  assert.equal((await transform('let 名・字=1;名・字++',{minify:true})).code,'let 名・字=1;名・字++;\n')
 })
 
 test('a digit, combining mark, joiner or emoji cannot start an identifier', async () => {
@@ -79,6 +79,6 @@ const r = /\u0061/;
 test('the lexical grammar only recognizes a hashbang at the beginning',async () => {
   const code='#!/usr/bin/env node\nconst result=6*7'
   assert.deepEqual(await scanFirst(code),{kind:'hashbang',value:'#!/usr/bin/env node',warnings:[]})
-  assert.equal((await transform(code,{minifyWhitespace:true})).code,'#!/usr/bin/env node\nconst result=6*7;')
+  assert.equal((await transform(code,{minifyWhitespace:true})).code,'#!/usr/bin/env node\nconst result=6*7;\n')
   await assert.rejects(transform(' '+code),SyntaxError)
 })

@@ -13,8 +13,8 @@ test('using declarations accept only simple bindings and preserve lexical scope'
     ['for (using x of xs) use(x)', 'for (using x of xs) use(x);\n'],
     ['for (using of xs) use(using)', 'for (using of xs) use(using);\n'],
   ]) assert.equal(transformSync(input).code,expected)
-  assert.equal(transformSync('using x: Resource = open()', {loader:'ts',minify:true}).code,'using x=open();')
-  assert.equal(transformSync('for await(await using r of files) read(r)',{minify:true}).code,'for await(await using r of files)read(r);')
+  assert.equal(transformSync('using x: Resource = open()', {loader:'ts',minify:true}).code,'using x=open();\n')
+  assert.equal(transformSync('for await(await using r of files) read(r)',{minify:true}).code,'for await(await using r of files)read(r);\n')
   assert.throws(()=>buildSync({files:{'a.js':'await using f=open()'},entryPoints:['a.js']}),/Asynchronous modules/)
 })
 

@@ -9,8 +9,8 @@ test('minifySyntax folds small arithmetic according to precedence and keeps larg
   const input = 'x = [3 + 6, 8 - 4 * 3, (1 + 2) * 3, 3 / 6, 3 % 6, 3 ** 6, 256 * 10, +"-123", ~5]'
   assert.equal((await transform(input,syntax)).code,
     'x = [9, -4, 9, 3 / 6, 3 % 6, 3 ** 6, 256 * 10, -123, -6];\n')
-  assert.equal((await transform('x=2+3*4',{minifyWhitespace:true,minifySyntax:false})).code,'x=2+3*4;')
-  assert.equal((await transform('x=2+3*4',compact)).code,'x=14;')
+  assert.equal((await transform('x=2+3*4',{minifyWhitespace:true,minifySyntax:false})).code,'x=2+3*4;\n')
+  assert.equal((await transform('x=2+3*4',compact)).code,'x=14;\n')
 })
 
 test('bitwise conversion truncates modulo 2^32 and masks the shift count', async () => {
@@ -92,7 +92,7 @@ test('global constants remain writable references and local bindings are not cap
 
 test('folded negative exponents keep short decimal spelling', async () => {
   const {code}=await transform('return [-1e100,-1e-100,-5e-324]',compact)
-  assert.equal(code,'return[-1e100,-1e-100,-5e-324];')
+  assert.equal(code,'return[-1e100,-1e-100,-5e-324];\n')
   assert.deepEqual(new Function(code)(),[-1e100,-1e-100,-5e-324])
 })
 

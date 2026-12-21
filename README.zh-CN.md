@@ -180,6 +180,7 @@ console.log(code)
 - `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。命名空间支持对象和数组的解构导出。顶层 `export = value` 在模块主体执行完毕后赋给 `module.exports`。支持折叠常量成员和字符串值的 UTF-16 长度。动态初始化、成员写入或把枚举对象传给其他代码都可能阻止内联。这些变换后的源码映射仍待实现。
 - 文件构建和虚拟项目打包可以通过 Yarn Plug’n’Play 查找依赖和继承的 TypeScript 配置。解析器能读取 `.pnp.data.json`，也能从常见的 `.pnp.cjs` 和 `.pnp.js` 中提取静态清单数据，无需执行脚本。请使用已解压的依赖。暂不支持 ZIP 归档、`ignorePatternData` 和任意初始化代码。清单也受 256 KiB 输入上限约束，见[相关测试](test/pnp37.test.mjs)。
+- [压缩条件分支](docs/parser-specs.md#conditional-exits-and-minified-output)时，对部分带空值检查的方法调用可使用可选链，也可简化函数末尾的提前返回。面向 Safari 16.3 之前的版本，访问函数或类表达式的属性时会补上括号。`transform` 输出的非空紧凑 JavaScript 以换行符结尾。
 - 普通脚本打包到严格模式的 ES 模块时，可以保留[块内函数的外层绑定](docs/parser-specs.md#block-functions-and-runtime-require)。ESM 和 IIFE 输出中的动态 `require` 可以使用宿主提供的加载器，调用时仍无加载器会抛出错误。空 ES 模块没有隐式默认导出。
 - 使用浏览器默认的[包入口选择规则](docs/parser-specs.md#package-entry-points-and-linked-names)时，`import` 和 `require` 引入同一个双入口包可以共享一份 CommonJS 实例。只用 `import` 时仍可选用 ES 模块。自定义 `mainFields` 或条件导出可以选择不同的文件。
 - [CommonJS 打包](docs/parser-specs.md#commonjs-factories-and-entry-scope)可以推迟到首次 `require` 时才执行本地模块。重复调用共享导出对象，循环引用能读到已初始化的部分，加载失败后可以重试。新的输出逻辑适用于依赖都能在本地同步解析的模块图。混合导出、代码分割、源码映射和空白压缩仍走其他链接路径。
@@ -254,10 +255,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.48 的 Wasm 为 1,791,021 字节，gzip 后为 667,653 字节。加上单独压缩的 JavaScript 接口共 754,402 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.49 的 Wasm 为 1,808,842 字节，gzip 后为 673,540 字节。加上单独压缩的 JavaScript 接口共 760,580 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev48-linux-test-run)中 15,891 项通过，629 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev49-linux-test-run)中 15,928 项通过，592 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

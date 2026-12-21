@@ -47,8 +47,8 @@ test('malformed escapes fail before folding and tagged template raw pieces are n
 
 test('inline script boundaries are protected after decoding, folding and operator spacing', async () => {
   assert.equal(await print("x='</Sc\\x52iPt>'"), 'x = "<\\/ScRiPt>";\n')
-  assert.equal(await print('x=1 << /SCRIPT/.test(y)', {minifyWhitespace:true}), 'x=1<< /SCRIPT/.test(y);')
-  assert.equal(await print('x=1 < / script/.test(y)', {minifyWhitespace:true}), 'x=1</ script/.test(y);')
+  assert.equal(await print('x=1 << /SCRIPT/.test(y)', {minifyWhitespace:true}), 'x=1<< /SCRIPT/.test(y);\n')
+  assert.equal(await print('x=1 < / script/.test(y)', {minifyWhitespace:true}), 'x=1</ script/.test(y);\n')
   const code = await print("return ['</s'+'cript>',\x60</SCript\x24{1}</scripT>\x60,'</ script>','<script>']", {minify:true})
   assert.doesNotMatch(code, /<\/script/i)
   assert.deepEqual(Function(code)(), ['</script>', '</SCript1</scripT>', '</ script>', '<script>'])

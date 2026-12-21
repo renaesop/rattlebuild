@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.48'
+export const version = '0.3.0-dev.49'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -293,7 +293,7 @@ function annotationHeader({pure,ignoreAnnotations},scope) {
   return header+'\0'
 }
 
-function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false, features = 0, definitions = '', extra = 0, annotations = '') {
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false, features = 0, definitions = '', extra = 0, annotations = '', compat = 0) {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
   const data = dataLoaders.indexOf(loader)
   if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
@@ -314,16 +314,19 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     extra|=1<<28
     header=annotations+header
   }
-  if (extra && data<0) {
+  if ((extra || compat) && data<0) {
     // Extended JS options precede the define and JSX headers. Include
     // them in sourceOffset so diagnostics still index only the input.
     features|=65536
     // Legacy prefixes are one byte or '@' plus six digits. Use a
     // distinct tag for the wider bit set so the source cannot shift.
     extra >>>= 0
-    const extended = extra > 0xffffff
-    header=(extra<16 ? String.fromCharCode(48+extra) :
-      (extended?'A':'@')+extra.toString(16).padStart(extended?8:6,'0'))+header
+    const extended = extra > 0xffffff || compat
+    // B carries one additional byte of printer and optimizer settings
+    // before the standard 32-bit syntax feature word.
+    const tag=compat?'B'+compat.toString(16).padStart(2,'0'):extended?'A':'@'
+    header=(!compat && extra<16 ? String.fromCharCode(48+extra) :
+      tag+extra.toString(16).padStart(extended?8:6,'0'))+header
   }
   const flags = mode + 64 * Number(jsxSettings) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
@@ -372,6 +375,8 @@ const featureTargets = [
   // feature, mask, ES, Chrome, Edge, Firefox, iOS, Node, Safari, Deno, Opera
   // Browser support for the individual ES2015 productions differs.
   // These thresholds follow the pinned esbuild JS compatibility table.
+  ['typeof-exotic-object-is-object',0,2020,0,0,0,0,0,0,0,0],
+  ['function-or-class-property-access',0,0,0,0,0,0,0,16.3,0,0,0],
   ['arrow',134217728,2015,49,13,45,10,6,10,1,36],
   ['class',0,2015,49,13,45,10,6,10,1,36],
   ['default-argument',0,2015,49,14,53,10,6,10,1,36],
@@ -553,6 +558,7 @@ function globalPrefix(module, name, format, features, compact, charset) {
 }
 
 // Bit positions shared with the Rattle target passes.
+const compatibilityFeatures=new Map([['typeof-exotic-object-is-object',1],['function-or-class-property-access',2]])
 const extraFeatures=new Map([
   'import-assertions','import-attributes','generator','const-and-let',
   'class','default-argument','destructuring','for-of','rest-argument',
@@ -649,11 +655,15 @@ function targetFeatures({target, supported},css=false,frame={}) {
       if (major < first || major === first && minor < second) {
         mask |= row[1]
         if (!css && extraFeatures.has(row[0])) frame.extra |= extraFeatures.get(row[0])
+        if (!css && compatibilityFeatures.has(row[0])) frame.compat |= compatibilityFeatures.get(row[0])
       }
     }
   }
   if (!css && supported) for (const [name,bit] of extraFeatures) {
     if (Object.hasOwn(supported,name)) frame.extra=supported[name] ? frame.extra & ~bit : frame.extra | bit
+  }
+  if (!css && supported) for (const [name,bit] of compatibilityFeatures) {
+    if (Object.hasOwn(supported,name)) frame.compat=supported[name] ? frame.compat & ~bit : frame.compat | bit
   }
   // A static-only override can leave instance slots in native syntax.
   const instanceStorage=!css && !(mask&2) && supported?.['class-private-static-field']===false &&
@@ -844,7 +854,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if(parserOnly && !css) frame.extra |= parserOnly==='printer'?1<<29:1<<23
   if(tsModule && loader==='ts') frame.extra |= noAmbiguousLessThan
   if(frame.extra & 1<<26 && (nodeMode || /\.m[jt]s$/.test(sourcefile))) frame.extra |= 1<<27
-  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope))
+  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope),frame.compat)
   if(dataModule && options.charset==='utf8') input[input.flagIndex]|=1
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8' && !(dataModule && options.charset==='ascii')) {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
@@ -896,6 +906,9 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
       }
     }
   }
+  // A transform returns a whole file. Parser fragments and individual
+  // contributions to a bundle have their own output boundaries.
+  if (compact && !parserOnly && scope==='Transform' && result && !result.endsWith('\n')) result+='\n'
   if (!sourcemap) return {code:projectDecorate(result,options.banner,options.footer), warnings,
     ...(legalComments!==undefined?{legalComments}:{}),
     ...(options.mangleCache!==undefined?{mangleCache:Object.fromEntries(renamer.cache)}:{})}
@@ -1033,7 +1046,7 @@ function origin(binding) {
 // The Rattle parser emits import and export records separately from the code.
 // Link the acyclic graph in dependency order and resolve stars after explicit
 // exports so an explicit alias always wins, independent of source order.
-function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax, features, policy, options, extra) {
+function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax, features, policy, options, extra, compat) {
   const done = new Map()
   const visiting = new Set()
   const styles = new Map()
@@ -1054,7 +1067,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
       }
       return {css:true}
     }
-    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features,'',tsModule?extra|noAmbiguousLessThan:extra),warnings,path,policy)
+    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features,'',tsModule?extra|noAmbiguousLessThan:extra,'',compat),warnings,path,policy)
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
     visiting.add(path)
@@ -1132,7 +1145,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     }
     if (treeShaking && !dataLoaders.includes(node.loader)) {
       const roots = [...keep].join(' ') + '\n' + [...node.imports.keys()].join(' ') + '\n'
-      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax, false, false, features,'',node.tsModule?extra|noAmbiguousLessThan:extra))
+      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax, false, false, features,'',node.tsModule?extra|noAmbiguousLessThan:extra,'',compat))
       const boundary = result.indexOf('\n\n')
       if (boundary < 0) throw new Error('Missing module header')
       const used = new Set()
@@ -1271,7 +1284,7 @@ function buildWith(module, options) {
   }
   const jsx = jsxHeader(jsxConfig(options,config),'Build')
   for (const {entry, path} of entries) {
-    const {js, css} = link(module, sources, entry, compact, treeShaking, format, prefix, warnings, jsx, syntax, features, policy, options, frame.extra)
+    const {js, css} = link(module, sources, entry, compact, treeShaking, format, prefix, warnings, jsx, syntax, features, policy, options, frame.extra, frame.compat)
     if (js !== undefined) emit(path, js)
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path
@@ -3163,7 +3176,7 @@ function projectRecords(env,node,roots='',live=true) {
     annotations=(paths[0]==='1'?'3':'2')+env.hostRequire+'\0'+paths.slice(1)
   }
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,annotations)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,annotations,env.frame.compat)
   if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {

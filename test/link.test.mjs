@@ -49,7 +49,7 @@ test('tree shaking follows used names across modules while retaining calls and s
 test('standalone shaking preserves exports, direct eval, ASI and effectful initializers', async () => {
   const options = {treeShaking:true, minify:true}
   const {code} = await transform('const dead=0; function a(){return b()} function b(){return a()} const fn=(x)=>x; const keep=42; export const result=keep;', options)
-  assert.equal(code, 'const keep=42;export const result=keep;')
+  assert.equal(code, 'const keep=42;export const result=keep;\n')
   assert.equal((await load(code)).result, 42)
   assert.match((await transform('const n=42; eval("n");', options)).code, /const n/)
   for (const minify of [false,true]) {

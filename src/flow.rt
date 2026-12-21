@@ -19,6 +19,7 @@ struct Flow<'a> {
     tokens: &'a mut [Token],
     pool: &'a mut Vec<String>,
     out: Vec<Token>,
+    optional: bool,
 }
 
 fn hide(tokens: &mut [Token]) {
@@ -547,6 +548,21 @@ impl<'a> Flow<'a> {
         if colon <= q+1 || colon+1 >= b { return; }
         let yes = q+1;
         let no = colon+1;
+        if q==a+1 && self.tokens[a].atom {
+            let stmt=if a>0 && matches!(self.text(a-1),"return"|"throw") {a-1}else{a};
+            if self.tokens[a].unlinked || crate::syntax::recent_binding(self.src,self.tokens,self.pool,stmt,self.text(a),false,false) {
+                let same_yes=colon==yes+1 && self.tokens[yes].atom && self.text(yes)==self.text(a);
+                let same_no=b==no+1 && self.tokens[no].atom && self.text(no)==self.text(a);
+                if same_yes || same_no {
+                    self.out.clear();
+                    if !self.value(a,q,0) {return;}
+                    self.put(q,if same_yes {"||"}else{"&&"});
+                    let ok=if same_yes {self.value(no,b,3)}else{self.value(yes,colon,4)};
+                    if ok {self.replace(a,b);}
+                    return;
+                }
+            }
+        }
         if self.common_call(a,b,yes,colon,no) { return; }
         self.out.clear();
         if colon == yes+1 && b == no+1 {
@@ -888,23 +904,76 @@ impl<'a> Flow<'a> {
 
     // At a function tail, falling through is equivalent to a bare return.
     // Never apply this rule at an arbitrary block end, including finally.
+    fn bare_exit(&self,arm:Arm,close:usize)->bool {
+        arm.kind==Kind::Return && (arm.value==arm.stop || self.tokens[close].implicit_undefined &&
+            arm.value+1==arm.stop && self.tokens[arm.value].atom && self.text(arm.value)=="undefined")
+    }
+
+    // At the end of a function or a loop, a skipped var initializer
+    // still declares its name in the same function environment.
+    fn guard_var(&mut self,start:usize,test:usize,close:usize,at:usize,end:usize,invert:bool)->bool {
+        if at>=end || self.text(at)!="var" || self.tokens[at].statement_end!=end ||
+            self.tokens[at].hidden || !self.tokens[at].in_list || end-start>256 {return false;}
+        self.out.clear();
+        self.put(start,"if");
+        self.put(start+1,"(");
+        if invert {self.put(test,"!");}
+        if !self.value(test,close,if invert {6}else{0}) {self.out.clear();return false;}
+        self.put(close,")");
+        let slot=self.out.len();
+        if !self.value(at,end,0) || self.out.len()>end-start {self.out.clear();return false;}
+        self.out[slot].newline=true;
+        self.out[slot].statement_end=end;
+        self.out[0].if_body=start+slot;
+        self.commit(start,end,false);
+        true
+    }
+
     fn early_return(&mut self, start: usize, test: usize, close: usize, end: usize, yes: Arm, no: Arm) -> bool {
-        let invert = yes.kind == Kind::Return;
+        let next = self.tokens[end];
+        let invert=if yes.kind==Kind::Return && no.kind==Kind::Return {
+            if !next.function_close {return false;}
+            self.bare_exit(yes,end)
+        } else {yes.kind==Kind::Return};
         let exit = if invert { yes } else { no };
         let branch = if invert { no } else { yes };
-        if exit.kind != Kind::Return || exit.value != exit.stop ||
-            !matches!(branch.kind,Kind::Expr | Kind::Empty) { return false; }
-        let next = self.tokens[end];
+        if exit.kind!=Kind::Return {return false;}
+        if next.function_close && branch.kind==Kind::Return &&
+            self.bare_exit(exit,end) && branch.value<branch.stop && !self.bare_exit(branch,end) {
+            self.put(start,"if");
+            self.put(start+1,"(");
+            if invert {self.put(test,"!");}
+            if !self.value(test,close,if invert {6}else{0}) {return true;}
+            self.put(close,")");
+            let slot=self.out.len();
+            self.put(branch.start,"return");
+            if !self.value(branch.value,branch.stop,0) {return true;}
+            self.out[slot].newline=true;
+            self.out[slot].statement_end=end;
+            self.out[0].if_body=start+slot;
+            self.commit(start,end,false);
+            return true;
+        }
+        if !matches!(branch.kind,Kind::Expr | Kind::Empty) {return false;}
+        if branch.kind==Kind::Empty && next.in_list && next.statement_end>end &&
+            self.tokens[next.statement_end].function_close && self.bare_exit(exit,next.statement_end) &&
+            self.guard_var(start,test,close,end,next.statement_end,invert) {return true;}
         let mut tail = self.arm(end,end);
         if next.in_list && next.expr_stmt && !next.hidden && next.statement_end > end {
             tail = self.arm(end,next.statement_end);
         }
-        if !self.tokens[tail.end].function_close || (branch.kind == Kind::Empty && tail.kind == Kind::Empty) {
-            return false;
-        }
-        let level = if invert { 3 } else { 4 };
-        if !self.value(test,close,level) { return true; }
-        self.put(close,if invert { "||" } else { "&&" });
+        if !self.tokens[tail.end].function_close || !self.bare_exit(exit,tail.end) ||
+            branch.kind == Kind::Empty && tail.kind == Kind::Empty {return false;}
+        // A preceding expression joins this guard through a comma.
+        // Negate just the test, never the prefix expression.
+        let prefix=invert && (start.saturating_sub(128)..start).rev().any(|i| {
+            let t=self.tokens[i];
+            t.statement_end==start && t.in_list && t.expr_stmt && !t.hidden && !t.directive
+        });
+        if prefix {self.put(test,"!");}
+        let level = if invert && !prefix { 3 } else { 4 };
+        if !self.value(test,close,if prefix {6}else{level}) { return true; }
+        self.put(close,if invert && !prefix { "||" } else { "&&" });
         if branch.kind == Kind::Expr && tail.kind == Kind::Expr {
             self.put(close,"(");
             if !self.value(branch.value,branch.stop,0) { return true; }
@@ -931,11 +1000,15 @@ impl<'a> Flow<'a> {
             !matches!(self.text(branch),"return"|"throw") {return false;}
         let arm=self.arm(branch,end-1);
         self.out.clear();
-        self.put(start,"if");
-        self.put(start+1,"(");
+        let tail=self.tokens[start].in_list && self.tokens[end].function_close && self.bare_exit(arm,end);
+        if !tail {
+            self.put(start,"if");
+            self.put(start+1,"(");
+        }
         if !self.value(start+2,then.start-1,4) {return false;}
         self.put(inner,"&&");
         if !self.value(inner+2,branch-1,4) {return false;}
+        if tail {self.commit(start,end,true);return true;}
         self.put(branch-1,")");
         let slot=self.out.len();
         self.put(branch,if arm.kind==Kind::Return {"return"} else {"throw"});
@@ -1054,6 +1127,8 @@ impl<'a> Flow<'a> {
                 return;
             }
             if branch.kind != Kind::Expr { return; }
+            if close==test+3 && branch.value>close &&
+                self.optional_guard(start,end,test,branch.value,branch.stop,invert) {return;}
             let level = if invert { 3 } else { 4 };
             if !self.value(test,close,level) { return; }
             self.put(close,if invert { "||" } else { "&&" });
@@ -1064,6 +1139,19 @@ impl<'a> Flow<'a> {
         if yes.kind != no.kind || yes.kind == Kind::Other { return; }
         if yes.kind == Kind::Return { self.put(start,"return"); }
         if yes.kind == Kind::Throw { self.put(start,"throw"); }
+        if close==test+1 && self.tokens[test].atom &&
+            (self.tokens[test].unlinked || crate::syntax::recent_binding(self.src,self.tokens,self.pool,start,self.text(test),false,false)) {
+            let left=yes.value+1==yes.stop && self.tokens[yes.value].atom && self.text(test)==self.text(yes.value);
+            let right=no.value+1==no.stop && self.tokens[no.value].atom && self.text(test)==self.text(no.value);
+            if left || right {
+                let action=if left {no}else{yes};
+                if !self.value(test,close,0) {return;}
+                self.put(close,if left {"||"}else{"&&"});
+                if !self.value(action.value,action.stop,if left {3}else{4}) {return;}
+                self.commit(start,end,yes.kind==Kind::Expr);
+                return;
+            }
+        }
         if !self.value(test,close,2) { return; }
         self.put(close,"?");
         if !self.value(yes.value,yes.stop,1) { return; }
@@ -1242,6 +1330,7 @@ impl<'a> Flow<'a> {
         if yes<=start+3 || yes>=after {return false;}
         let split=self.tokens[yes].statement_end;
         if split<=yes || split>after || !self.jump(yes,split,"continue") {return false;}
+        if split==after && self.guard_var(start,start+2,yes-1,after,stop,true) {return true;}
         let no=if split==after {after}else{split+1};
         let first=self.arm(no,after);
         let last=self.arm(after,stop);
@@ -1671,6 +1760,35 @@ impl<'a> Flow<'a> {
         true
     }
 
+    // The falsy branch of && and the truthy branch of || have
+    // different values from an optional chain. Only use this for an
+    // expression statement, never a value read by an enclosing operator.
+    fn optional_guard(&mut self,stmt:usize,end:usize,test:usize,chain:usize,stop:usize,invert:bool)->bool {
+        if !self.optional || stop<=chain+2 || stop-test>192 ||
+            self.tokens[test..test+3].iter().any(|t|t.hidden || t.block || t.module_marker || t.pure || t.jsx) ||
+            self.tokens[chain..stop].iter().any(|t|t.hidden || t.block || t.module_marker || t.pure || t.jsx) {return false;}
+        if self.text(test+1)!=if invert {"=="}else{"!="} {return false;}
+        let name=if self.text(test)=="null" {test+2}else if self.text(test+2)=="null" {test}else{return false;};
+        if !self.tokens[name].atom || !self.tokens[chain].atom || self.text(name)!=self.text(chain) ||
+            self.text(name)=="eval" || !self.tokens[name].unlinked &&
+            !crate::syntax::repeatable_local(self.src,self.tokens,self.pool,stmt,self.text(name)) {return false;}
+        // Traverse just the outer chain. Keys and arguments stay inside
+        // the chain, preserving method receivers and skipped effects.
+        let mut pos=chain+1;
+        while pos<stop {
+            let t=self.tokens[pos];
+            if t.left!=chain || t.right<=pos || t.right>stop || !matches!(self.text(pos),"."|"?."|"["|"(") {return false;}
+            pos=t.right;
+        }
+        self.out.clear();
+        if !self.value(chain,chain+1,0) {return false;}
+        self.put(chain+1,"?.");
+        let first=if matches!(self.text(chain+1),"."|"?.") {chain+2}else{chain+1};
+        if !self.value(first,stop,0) {self.out.clear();return false;}
+        self.commit(stmt,end,true);
+        true
+    }
+
     fn discarded_effects(&mut self, a:usize) {
         let head=self.tokens[a];
         let end=head.statement_end;
@@ -1678,6 +1796,9 @@ impl<'a> Flow<'a> {
             self.tokens[a..end].iter().any(|t|t.hidden || t.block || t.pure || t.jsx || t.module_marker) {return;}
         let b=if self.text(end-1)==";" {end-1} else {end};
         self.out.clear();
+        if b>a+6 && self.tokens[a+3].left==a && self.tokens[a+3].right==b &&
+            matches!(self.text(a+3),"&&"|"||") && self.tokens[a+1].left==a && self.tokens[a+1].right==a+3 &&
+            self.optional_guard(a,end,a,a+4,b,self.text(a+3)=="||") {return;}
         if head.template_end==b && b>a+1 {
             if !self.template_effects(a,b) {return;}
         } else if b>=a+2 && self.text(a)=="[" && self.text(b-1)=="]" {
@@ -2091,7 +2212,7 @@ impl<'a> Flow<'a> {
             // before a return. Reuse the usual comma and precedence rules.
             let chosen=self.tokens[start];
             if !chosen.hidden && chosen.in_list && chosen.expr_stmt && chosen.if_body==0 &&
-                chosen.statement_end==end && self.text(end)=="return" {self.statement(start);}
+                chosen.statement_end==end && matches!(self.text(end),"return"|"throw") {self.statement(start);}
             return;
         }
         if self.text(start) == "try" { self.simplify_try(start,end); return; }
@@ -2165,12 +2286,12 @@ impl<'a> Flow<'a> {
 
 // Visit children and following siblings before their parent. All ranges
 // originate in the parser; punctuation inside strings cannot change them.
-pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
+pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>, options:u32) {
     // Moving a statement must not orphan a retained license comment.
     if src.contains("eval") || src.contains("/*!") || src.contains("//!") ||
         src.contains("@license") || src.contains("@preserve") ||
         tokens.iter().any(|t| t.with_stmt) { return; }
-    let mut flow = Flow { src, tokens, pool, out: Vec::new() };
+    let mut flow = Flow { src, tokens, pool, out: Vec::new(), optional:options & 64==0 };
     for i in 0..flow.tokens.len() {
         // DebuggerStatement cannot become a comma or logical operand.
         if flow.tokens[i].expr_stmt && flow.text(i)=="debugger" {flow.tokens[i].expr_stmt=false;}
@@ -2215,7 +2336,7 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>) {
 // on binding values and can also run around a with or direct eval.
 pub fn bodies(src:&str,tokens:&mut [Token],pool:&mut Vec<String>,optional_catch:bool) {
     if src.contains("/*!") || src.contains("//!") || src.contains("@license") || src.contains("@preserve") {return;}
-    let mut flow=Flow{src,tokens,pool,out:Vec::new()};
+    let mut flow=Flow{src,tokens,pool,out:Vec::new(),optional:false};
     let mut i=flow.tokens.len();
     while i>0 {
         i-=1;

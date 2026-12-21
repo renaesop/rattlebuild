@@ -690,6 +690,10 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 js_string::literal(text,allow_template,syntax,ascii,&mut out);
             } else if ascii && !t.jsx && !text.is_ascii() && !matches!(first,47 | 96 | 125) {
                 ascii_text(text,&mut out);
+            } else if pretty && text=="{}" && previous=="=>" {
+                out.push_str("{\n");
+                for _ in 0..indent {out.push_str("  ");}
+                out.push('}');
             } else if pretty && text == ";)" { out.push_str("; )"); }
             else { out.push_str(text); }
             if pretty && t.enum_comment!=0 {

@@ -36,7 +36,7 @@ test('BigInt preserves significant digits and radix in expressions and binding k
   await assert.rejects(transform('let {2n}=o'), SyntaxError)
   const input = 'export const list=[9_007_199_254_740_993n,0B00_101n,0o1_2n,0xF_f_Fn,0n]'
   const {code} = await transform(input,{minify:true})
-  assert.equal(code,'export const list=[9007199254740993n,0B00101n,0o12n,0xFfFn,0n];')
+  assert.equal(code,'export const list=[9007199254740993n,0B00101n,0o12n,0xFfFn,0n];\n')
   assert.deepEqual((await import('data:text/javascript,' + encodeURIComponent(code))).list,
     [9007199254740993n,5n,10n,4095n,0n])
 })
@@ -48,7 +48,7 @@ test('legacy octal ends before property access, non-octal decimal permits fracti
   assert.equal((await transform('01289.345')).code, '1289.345;\n')
   await assert.rejects(transform('01.2'), SyntaxError)
   await assert.rejects(transform('01e2'), SyntaxError)
-  assert.equal((await transform('return [0o123, 0x53, 8.99]', {minify:true})).code,'return[83,83,8.99];')
+  assert.equal((await transform('return [0o123, 0x53, 8.99]', {minify:true})).code,'return[83,83,8.99];\n')
 })
 
 test('legacy octal early errors respect directive boundaries, strict classes and module code', async () => {

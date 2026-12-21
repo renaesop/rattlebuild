@@ -8,8 +8,8 @@ const cli = (...args) => execFileSync(process.execPath,['bin/rattlebuild.mjs',..
 test('syntax and whitespace options are independent for API and CLI', async () => {
   const source = 'const value = true'
   assert.equal((await transform(source,syntax)).code, 'const value = !0;\n')
-  assert.equal(transformSync(source,{minify:true}).code,'const value=!0;')
-  assert.equal(transformSync(source,{minify:true,minifySyntax:false}).code,'const value=true;')
+  assert.equal(transformSync(source,{minify:true}).code,'const value=!0;\n')
+  assert.equal(transformSync(source,{minify:true,minifySyntax:false}).code,'const value=true;\n')
   assert.equal(transformSync(source,{minify:true,minifyWhitespace:false}).code,'const value = !0;\n')
   assert.equal(cli('--minify-syntax'),'const value = !0;\n')
   assert.equal(cli('--minify-whitespace'),'const value=true;\n')

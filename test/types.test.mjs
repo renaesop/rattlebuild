@@ -19,7 +19,7 @@ test('does not erase comparisons or assignments on a new line after contextual n
 test('allows adjacent type closers before assignment and arrow tokens', async()=>{
   const src='const a: Box<A>=1;let b: Box<B<C>>=2;const sum = (): Box<D<E<F>>>=> a+b;export const value=sum();'
   const {code}=await transform(src,{...ts,minify:true})
-  assert.equal(code,'const a=1;let b=2;const sum=()=>a+b;export const value=sum();')
+  assert.equal(code,'const a=1;let b=2;const sum=()=>a+b;export const value=sum();\n')
   assert.equal((await load(code)).value,3)
   const kept=await transform('let a: Box<B<C>>= 1;',{...ts,preserveFormatting:true})
   assert.equal(kept.code,'let a= 1;')
@@ -36,7 +36,7 @@ test('template, mapped, constrained infer and import types leave no runtime load
     'export const value: Get<Dict> = x + Number(s[2]);'
   ].join('\n')
   const {code}=await transform(src,{...ts,minify:true})
-  assert.equal(code,'let x=40;const s="x-2";export const value=x+Number(s[2]);')
+  assert.equal(code,'let x=40;const s="x-2";export const value=x+Number(s[2]);\n')
   const result=await build({files:{'main.ts':src},entryPoints:['main.ts']})
   assert.equal((await load(result.outputFiles[0].text)).value,42)
 })
@@ -79,7 +79,7 @@ test('parameter properties are initialized after super and before the remaining 
 
 test('function overloads and a typed this parameter leave only the implementation',async()=>{
   const src='export function fn(x:number):number; export function fn(x:string):string; export function fn(this:void,x:number|string){return x}'
-  assert.equal((await transform(src,{...ts,minify:true})).code,'export function fn(x){return x}')
+  assert.equal((await transform(src,{...ts,minify:true})).code,'export function fn(x){return x}\n')
   const r=await build({entryPoints:['a.ts'],files:{'a.ts':src}})
   assert.equal((await load(r.outputFiles[0].text)).fn('ok'),'ok')
   assert.equal((await transform('const k: unique\nsymbol = Symbol();',ts)).code,'const k = Symbol();\n')

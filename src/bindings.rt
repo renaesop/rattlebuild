@@ -85,6 +85,25 @@ impl<'a> Table<'a> {
         self.lexical.push((open+1,name,i,if pattern_catch { LEXICAL } else { PARAMETER }));
     }
 
+    // In a parser dump a free identifier denotes an unresolved symbol.
+    // Executable code can instead resolve it through a host accessor.
+    // Any declaration, including a later lexical binding, disqualifies
+    // the spelling here. A nested declaration may only inhibit folding.
+    pub fn unlinked(&self,src:&str,t:&mut [Token]) {
+        if self.dynamic || src.contains("eval") || t.iter().any(|x|x.escaped || x.with_stmt) {return;}
+        let mut declared=Vec::new();
+        for &(_,s,_,_) in &self.lexical {declared.push(s);}
+        for &(_,s,_) in &self.variables {declared.push(s);}
+        declared.sort_unstable();
+        for tok in t {
+            if !tok.atom || tok.hidden || tok.replacement!=0 || tok.key {continue;}
+            let s=&src[tok.start..tok.end];
+            if crate::parser::binding_name(s) && declared.binary_search(&s).is_err() {
+                tok.unlinked=true;
+            }
+        }
+    }
+
     pub fn block_function(&mut self,start:usize,arm:bool,label:bool) {
         if arm || label || !self.scopes[self.current].2 {
             self.blocks.push((start,self.current,arm,label));

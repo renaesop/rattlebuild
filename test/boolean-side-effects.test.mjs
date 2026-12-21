@@ -43,8 +43,8 @@ test('observable conditions retain evaluation order, exceptions and short-circui
 
 test('new boolean literals honor printer minification',async()=>{
   const options={minifySyntax:true,minifyWhitespace:true}
-  assert.equal((await transform('while(false) f()',options)).code,'for(;!1;)f();')
-  assert.equal((await transform('return !(x || [0])',options)).code,'return!(x||!0);')
+  assert.equal((await transform('while(false) f()',options)).code,'for(;!1;)f();\n')
+  assert.equal((await transform('return !(x || [0])',options)).code,'return!(x||!0);\n')
 })
 
 test('selecting a branch keeps GetValue in delete and typeof, and stops on an abrupt read',async()=>{

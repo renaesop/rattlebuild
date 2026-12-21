@@ -19,7 +19,7 @@ test('constructor parentheses distinguish a call of the result from invoking the
     ['new C().method()','new C().method();','new C().method();'],
   ]) {
     assert.equal(transformSync(input).code,pretty+'\n',input)
-    assert.equal(transformSync(input,{minifyWhitespace:true}).code,compact,input)
+    assert.equal(transformSync(input,{minifyWhitespace:true}).code,compact+'\n',input)
   }
 })
 

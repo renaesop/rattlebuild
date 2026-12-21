@@ -5,7 +5,7 @@ import {transform} from '../index.mjs'
 
 test('v3 source map has literal VLQ offsets and source metadata', async () => {
   const {code,map} = await transform('let n: number = 42;', {loader:'ts',minify:true,sourcemap:true,sourcefile:'src/n.ts'})
-  assert.equal(code, 'let n=42;')
+  assert.equal(code, 'let n=42;\n')
   // (0,0), (4,4), (6,16), all on line zero
   assert.deepEqual(JSON.parse(map), {
     version:3,sources:['src/n.ts'],sourcesContent:['let n: number = 42;'],

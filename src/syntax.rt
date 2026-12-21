@@ -1164,10 +1164,26 @@ pub fn recent_binding(src: &str, tokens: &[Token], pool: &[String], stmt: usize,
     found
 }
 
+// A fresh object literal cannot be the browser's legacy document.all
+// value. Match only a complete, adjacent single declarator. Another
+// initializer or an intervening statement might replace a mutable local.
+pub fn repeatable_local(src:&str,t:&[Token],pool:&[String],stmt:usize,name:&str)->bool {
+    if recent_binding(src,t,pool,stmt,name,true,false) {return true;}
+    if stmt<5 || !t[stmt].in_list {return false;}
+    let end=if raw(src,t[stmt-1],pool)==";" {stmt-1}else{stmt};
+    for i in (stmt.saturating_sub(256)..stmt).rev() {
+        if !t[i].in_list || t[i].statement_end!=stmt {continue;}
+        return !t[i].hidden && i+4<end && matches!(raw(src,t[i],pool),"const"|"let") &&
+            raw(src,t[i+1],pool)==name && !t[i+1].hidden && raw(src,t[i+2],pool)=="=" &&
+            raw(src,t[i+3],pool)=="{" && t[i+3].object_end==end && !t[i+3].hidden;
+    }
+    false
+}
+
 // ECMA-262 13.5.3: "undefined" is the only typeof result greater
 // than "u". Keep the typeof operand intact, including unresolved names,
 // property accesses and temporal dead zone checks.
-fn type_test(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize) {
+fn type_test(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize,legacy:bool) {
     let a=tokens[i].left;
     let b=tokens[i].right;
     if a>=i || b<=i+1 || b-a>256 || tokens[a].expr_stmt ||
@@ -1200,13 +1216,20 @@ fn type_test(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize) {
         backwards=false;
     }
     if !undefined {return;}
+    // Older hosts can report additional typeof strings. Both operands
+    // are strings so loose equality is still exact in those targets.
+    if legacy {
+        fold.pool.push(String::from(if equal {"=="}else{"!="}));
+        tokens[op].replacement=fold.pool.len();
+        return;
+    }
     fold.pool.push(String::from(if equal!=backwards {">"} else {"<"}));
     tokens[op].replacement=fold.pool.len();
     fold.pool.push(String::from("\"u\""));
     tokens[literal].replacement=fold.pool.len();
 }
 
-// Restrict the two reads to a fresh primitive local. A global accessor
+// In executable output require a known local value. A global accessor
 // or a property could differ on each read, and IsHTMLDDA objects compare
 // loosely equal to null but are neither strictly null nor undefined.
 fn strict_pair(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize,unsupported:u32) {
@@ -1230,7 +1253,7 @@ fn strict_pair(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize,unsupported:u
     let stmt=if text(a-1)=="return" {a-1}
         else if a>=2 && text(a-1)=="=" && tokens[a-2].atom && tokens[a-2].expr_stmt {a-2}
         else {return;};
-    if !recent_binding(src,tokens,&fold.pool,stmt,text(x),true,false) {return;}
+    if !tokens[x].unlinked && !repeatable_local(src,tokens,&fold.pool,stmt,text(x)) {return;}
     let mut end=b;
     let mut last=if n {if x==a {a+2} else {a}} else if y==i+1 {i+3} else {i+1};
     let mut op=if is_null {"=="} else {"!="};
@@ -1288,7 +1311,7 @@ fn choice_test(src:&str,t:&mut [Token],fold:&mut Fold,q:usize) {
 
 // A loose null check is only equivalent to a nullish check if the
 // operand cannot be the web legacy IsHTMLDDA object. Require a fresh
-// primitive binding and never eliminate a shadowed undefined lookup.
+// local of known origin and never eliminate a shadowed undefined lookup.
 fn guarded_read(src: &str, tokens: &mut [Token], fold: &mut Fold, q: usize, unsupported: u32) {
     let a = tokens[q].left;
     let b = tokens[q].right;
@@ -1304,7 +1327,39 @@ fn guarded_read(src: &str, tokens: &mut [Token], fold: &mut Fold, q: usize, unsu
     if !matches!(eq,"==" | "!=") { return; }
     let nullish = |i:usize| text(i) == "null" || (text(i) == "undefined" && fold.unbound("undefined"));
     let name = if nullish(a) { a+2 } else if nullish(a+2) { a } else { return; };
-    if !tokens[name].atom || !recent_binding(src,tokens,&fold.pool,stmt,text(name),true,false) { return; }
+    if !tokens[name].atom || !repeatable_local(src,tokens,&fold.pool,stmt,text(name)) { return; }
+    // Collapse a right-nested series of defaults only when every
+    // successful arm reads the same stable primitive as its own guard.
+    if eq=="!=" && b>q+4 && unsupported & 16==0 && (b-a-1)%6==0 && tokens[b-1].atom {
+        let mut pos=a;
+        let mut values=Vec::new();
+        while pos+6<b {
+            if text(pos+1)!="!=" || text(pos+3)!="?" || text(pos+5)!=":" || !tokens[pos+5].pad ||
+                tokens[pos+3].left!=pos || tokens[pos+3].right!=b || !tokens[pos+4].atom {break;}
+            let x=if nullish(pos) {pos+2}else if nullish(pos+2) {pos}else{break;};
+            if text(x)!=text(pos+4) || !tokens[x].atom ||
+                !recent_binding(src,tokens,&fold.pool,stmt,text(x),true,false) {break;}
+            values.push(tokens[x]);
+            pos+=6;
+        }
+        if pos==b-1 {
+            let mut i=a;
+            let first=tokens[a];
+            fold.pool.push(String::from("??"));
+            for value in values {
+                tokens[i]=value;
+                tokens[i+1]=crate::lexer::token(value.start,value.end,false);
+                tokens[i+1].replacement=fold.pool.len();
+                i+=2;
+            }
+            tokens[a].expr_stmt=first.expr_stmt;
+            tokens[a].statement_end=first.statement_end;
+            tokens[a].in_list=first.in_list;
+            tokens[i]=tokens[b-1];
+            clean(&mut tokens[i+1..b]);
+            return;
+        }
+    }
     let (chain,stop,fallback) = if eq == "!=" { (q+1,b-2,b-1) } else { (q+3,b,q+1) };
     let colon = if eq == "!=" { b-2 } else { q+2 };
     if text(colon) != ":" || !tokens[colon].pad || text(chain) != text(name) ||
@@ -1726,6 +1781,35 @@ fn boolean_calls(src:&str,t:&mut [Token],fold:&mut Fold,dynamic:bool) {
     }
 }
 
+// The comparison result can be discarded only if no ToPrimitive hook
+// is lost. Keep a typeof reference intact whenever a local declaration
+// could be in its temporal dead zone, even if the declaration is later.
+fn unused_typeof(src:&str,t:&mut [Token],pool:&[String],a:usize,b:usize)->bool {
+    if b<a+2 || raw(src,t[a],pool)!="typeof" || !t[a].unary || t[a].right!=a+2 ||
+        !t[a+1].atom || t[a+1].hidden || (!t[a+1].unlinked &&
+        !recent_binding(src,t,pool,a,raw(src,t[a+1],pool),false,false)) {return false;}
+    let end=t[a].statement_end;
+    if b==a+2 {clean(&mut t[a..end]);return true;}
+    let op=a+2;
+    if b<=op+1 || t[op].left!=a || t[op].right!=b || t[op].hidden ||
+        !matches!(raw(src,t[op],pool),"=="|"!="|"==="|"!==") {return false;}
+    let first=op+1;
+    if !primitive_result(src,t,pool,first,b) {return false;}
+    if first+1==b && primitive(raw(src,t[first],pool)) {
+        clean(&mut t[a..end]);
+    } else {
+        // Moving an object, function or string to the beginning of a
+        // statement can change its grammar or turn it into a directive.
+        let s=raw(src,t[first],pool);
+        if !t[first].atom || quoted(s) || matches!(s,"let"|"async"|"function"|"class"|"{") {return false;}
+        t[first].in_list=true;
+        t[first].expr_stmt=true;
+        t[first].statement_end=end;
+        clean(&mut t[a..first]);
+    }
+    true
+}
+
 pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32, compact:bool) {
     let dynamic = tokens.iter().any(|t| t.with_stmt);
     boolean_calls(src,tokens,fold,dynamic);
@@ -1772,7 +1856,7 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
                         logical_group(src,tokens,&fold.pool,i+1,op.right,i,true);
                     }
                     "===" | "!==" | "==" | "!=" => {
-                        type_test(src,tokens,fold,i);
+                        type_test(src,tokens,fold,i,unsupported & crate::parser::EXOTIC_TYPEOF!=0);
                         if tokens[i].right==i+2 && tokens[i+1].atom && fold.unbound("undefined") &&
                             matches!(raw(src,tokens[i],&fold.pool),"=="|"!=") &&
                             raw(src,tokens[i+1],&fold.pool)=="undefined" {
@@ -1817,7 +1901,8 @@ pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32
         if end <= i { continue; }
         if raw(src,tokens[end-1],&fold.pool) == ";" { end -= 1; }
         let s = raw(src,t,&fold.pool);
-        if (end == i+1 && (primitive(s) || s.starts_with('/'))) ||
+        if forward && unused_typeof(src,tokens,&fold.pool,i,end) {continue;}
+        if (end == i+1 && (primitive(s) || s.starts_with('/') || s=="Object" && t.unlinked && fold.intrinsics)) ||
             (t.fold_end == end && t.replacement != 0 && primitive(s)) ||
             t.function_end == end ||
             (t.group_end == end && tokens[i+1].function_end == end-1) {
@@ -1884,6 +1969,14 @@ pub fn literals(src: &str, tokens: &mut [Token], fold: &mut Fold, print: bool, c
         if t.with_stmt {
             let end=if t.statement_end>i {t.statement_end} else {tokens.len()};
             dynamic_end=dynamic_end.max(end);
+        }
+        if t.empty_arrow && !t.hidden && i>0 && !tokens[i-1].hidden && raw(src,tokens[i-1],&fold.pool)=="=>" {
+            let last=if &src[t.start..t.end]=="void" && i+1<tokens.len() && !tokens[i+1].hidden &&
+                raw(src,tokens[i+1],&fold.pool)=="0" {i+1}else{i};
+            if last!=i {clean(&mut tokens[i..last]);}
+            fold.pool.push(String::from("{}"));
+            tokens[last].replacement=fold.pool.len();
+            continue;
         }
         if t.hidden || (!t.atom && t.fold_end == 0) { continue; }
         let mut j = i + 1;

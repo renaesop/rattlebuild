@@ -20,7 +20,7 @@ test('import and construction retain argument comments at list boundaries',()=>{
     'new Job(new URL(\n  "data",\n  // origin\n  import.meta.url\n));\n')
   assert.equal(code('run(/* first */ value, /* done */)'),'run(\n  /* first */\n  value\n  /* done */\n);\n')
   assert.equal(code('run(\n    /* alpha\n     * beta */ 1)'),'run(\n  /* alpha\n   * beta */\n  1\n);\n')
-  assert.equal(code('run(/* ordinary */ 1)',{minifyWhitespace:true}),'run(1);')
+  assert.equal(code('run(/* ordinary */ 1)',{minifyWhitespace:true}),'run(1);\n')
   assert.equal(code('run("/* text */", /abc/)'),'run("/* text */", /abc/);\n')
   assert.doesNotThrow(()=>Function(code('return f(// a\n1,/* b */2,/* end */)')))
   assert.deepEqual(Function('f',code('return f(// a\n1,/* b */2,/* end */)'))((...args)=>args),[1,2])
