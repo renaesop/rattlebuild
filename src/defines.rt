@@ -31,7 +31,7 @@ fn identifier(s: &str) -> bool {
     !s.is_empty() && unicode::name_end(s,0) == s.len()
 }
 
-fn property(src: &str, t: &[Token], i: usize) -> Option<(String,usize)> {
+pub(crate) fn property(src: &str, t: &[Token], i: usize) -> Option<(String,usize)> {
     let value = raw(src,t,i+1);
     match raw(src,t,i) {
         "." if identifier(value) => Some((String::from(value),i+2)),
@@ -43,7 +43,7 @@ fn property(src: &str, t: &[Token], i: usize) -> Option<(String,usize)> {
 
 // Reconstruct validated paths from tokens so no trivia in the option can
 // swallow adjacent source or introduce an additional statement.
-fn path(src: &str) -> Result<Vec<String>,&'static str> {
+pub(crate) fn path(src: &str) -> Result<Vec<String>,&'static str> {
     let bad = "Invalid define path";
     let t = lexer::scan(src).map_err(|_| bad)?;
     let root = raw(src,&t,0);

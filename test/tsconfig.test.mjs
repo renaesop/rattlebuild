@@ -21,7 +21,10 @@ test('tsconfigRaw accepts JSON with comments and trailing commas without alterin
   const {code}=await transform('<b/>',{loader:'tsx',tsconfigRaw})
   assert.match(code,/from "pkg\/\/x\/\*a\*\/,}\/jsx-runtime";/)
   const config={compilerOptions:{jsxFactory:'h',jsxFragmentFactory:'F'}}
-  assert.equal(transformSync('<><b/></>',{loader:'jsx',tsconfigRaw:config,jsxFactory:'m',minify:true}).code,'m(F,null,m("b",null));')
+  // Keep the unused call observable while checking the factory override.
+  const settings={loader:'jsx',tsconfigRaw:config,jsxFactory:'m',minify:true}
+  assert.equal(transformSync('<><b/></>',{...settings,jsxSideEffects:true}).code,'m(F,null,m("b",null));')
+  assert.equal(transformSync('return <><b/></>',settings).code,'return m(F,null,m("b",null));')
   for(const raw of ['{/**','{"a":1,,}','{"a":1/*x*/2}','{,}',null,[],{compilerOptions:42}]) {
     await assert.rejects(transform('',{tsconfigRaw:raw}),/tsconfigRaw/)
   }

@@ -82,7 +82,7 @@ impl Graph {
     }
 
     pub fn enter(&mut self, start: usize, function: bool) {
-        if !self.active && !self.observe_nan && !self.live_imports {
+        if !self.active && !self.observe_nan && !self.live_imports && self.names.is_empty() {
             return;
         }
         let index = self.scopes.len();
@@ -92,7 +92,7 @@ impl Graph {
     }
 
     pub fn leave(&mut self, end: usize) {
-        if !self.active && !self.observe_nan && !self.live_imports {
+        if !self.active && !self.observe_nan && !self.live_imports && self.names.is_empty() {
             return;
         }
         self.scopes[self.current].end = end;
@@ -101,16 +101,14 @@ impl Graph {
 
     pub fn bind(&mut self, name: &str, hoist: bool) {
         if name=="NaN" { self.hide_nan(hoist); }
-        if !self.active && !self.live_imports {
-            return;
-        }
-        if self.defining {
+        if self.defining || !self.names.is_empty() {
             if let Ok(key) = self.names.binary_search(&String::from(name)) {
                 let index = if hoist { self.scopes[self.current].var } else { self.current };
                 self.scopes[index].declared.push(key);
             }
-            return;
+            if self.defining {return;}
         }
+        if !self.active && !self.live_imports {return;}
         let owner=if hoist { self.scopes[self.current].var } else { self.current };
         if self.live_imports && owner!=0 {
             self.locals.push((owner,String::from(name)));
@@ -135,6 +133,67 @@ impl Graph {
             }
             *next += 1;
         }
+    }
+
+    pub fn top_name(&mut self,name:&str) {
+        self.locals.push((0,String::from(name)));
+    }
+
+    // Name changes must respect parameter and body environments, catch
+    // blocks and var hoisting. Reuse the same intervals as live reads.
+    pub fn collect_names(&mut self) {
+        let mut ordered=Vec::new();
+        for (_,name) in &self.locals {ordered.push(name.as_str());}
+        ordered.sort_unstable();
+        let mut previous="";
+        for name in ordered {
+            if name!=previous { self.names.push(String::from(name));previous=name; }
+        }
+        for (owner,name) in &self.locals {
+            if let Ok(slot)=self.names.binary_search(name) {
+                self.scopes[*owner].declared.push(slot);
+            }
+        }
+    }
+
+    // Resolve pure options against the complete lexical environment,
+    // including declarations following the call. Reuse the name table
+    // before import tracking populates it with module-local names.
+    pub fn track_calls(&mut self,paths:&[Vec<String>]) {
+        for path in paths {self.names.push(path[0].clone());}
+        self.names.sort_unstable();
+        if self.scopes.is_empty() {self.enter(0,true);}
+    }
+
+    pub fn mark_calls(&mut self,src:&str,t:&mut [Token],paths:&[Vec<String>]) {
+        self.leave(t.len());
+        if !t.iter().any(|v|v.with_stmt) && !src.contains("eval") {
+            let mut next=0;
+            let mut shadow=vec![0usize;self.names.len()];
+            for i in 0..t.len()-1 {
+                self.advance(&mut next,i,&mut shadow);
+                let head=t[i];
+                let word=raw(src,t,i);
+                let meta=word=="import" && head.module_marker && raw(src,t,i+1)=="." && raw(src,t,i+2)=="meta";
+                if head.hidden || head.single_param || head.key || !meta && !head.atom ||
+                    i>0 && raw(src,t,i-1)=="new" && t[i-1].unary {continue;}
+                let root=String::from(if meta {"import.meta"} else {word});
+                let Ok(slot)=self.names.binary_search(&root) else {continue;};
+                if i<shadow[slot] {continue;}
+                let mut path=vec![root];
+                let mut j=if meta {i+3}else{i+1};
+                while j<t.len() && path.len()<64 && matches!(raw(src,t,j),"."|"[") && t[j].left==i {
+                    let Some((key,end))=crate::defines::property(src,t,j) else {break;};
+                    path.push(key);
+                    j=end;
+                }
+                if raw(src,t,j)=="(" && t[j].left==i && t[j].right>j && paths.binary_search(&path).is_ok() {
+                    t[i].pure=true;
+                }
+            }
+        }
+        self.names.clear();
+        for scope in &mut self.scopes {scope.declared.clear();}
     }
 
     // ECMA-262 CreateImportBinding. The loader passes a zero-argument

@@ -245,10 +245,8 @@ impl<'a> Writer<'a> {
     }
 }
 
-pub fn emit(input:&str,flags_byte:u8,features:u32) -> Result<String,&'static str> {
-    let (header,src)=input.split_once('\n').ok_or("Missing CSS browser versions")?;
+pub fn emit(header:&str,code:String,flags_byte:u8) -> Result<String,&'static str> {
     let targets=browsers(header)?;
-    let code=css::emit_for_target(src,flags_byte,features & !8192)?;
     let mut enabled=[0u8;33];
     for i in 0..PROPERTIES.len() {enabled[i]=flags(PROPERTIES[i],&targets);}
     if flags_byte & 128!=0 || !enabled.iter().any(|v| *v!=0) {return Ok(code);}

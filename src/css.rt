@@ -1,4 +1,4 @@
-use crate::css_text::{decode, escape, ident, name_byte, quote, whitespace};
+use crate::css_text::{decode, escape, ident, name_byte, quote_for_target, whitespace};
 use crate::lexer::at;
 use crate::css_warn::Log;
 
@@ -481,7 +481,14 @@ pub fn known_rule(s: &str) -> bool {
         "@bottom-center" | "@bottom-left" | "@bottom-left-corner" | "@left-bottom" | "@left-middle" | "@left-top")
 }
 
-struct Printer {
+// CSS feature bits are independent of the JS feature bank.
+const NO_INLINE_STYLE: u32 = 256;
+const OMIT_LEGAL: u32 = 32768;
+const EXTRACT_LEGAL: u32 = 131072;
+
+struct Printer<'a> {
+    source: &'a str,
+    notices: Vec<(usize,usize)>,
     out: String,
     log: Log,
     compact: bool,
@@ -490,7 +497,7 @@ struct Printer {
     features: u32,
 }
 
-impl Printer {
+impl<'a> Printer<'a> {
     fn indent(&mut self, depth: usize) {
         if !self.compact {
             for _ in 0..depth { self.out.push_str("  "); }
@@ -504,15 +511,17 @@ impl Printer {
     fn token(&mut self, raw: &str, selector: bool, import: bool) -> bool {
         let c = raw.as_bytes()[0];
         if string(raw) {
-            quote(&decode(&raw[1..raw.len()-1]), false, self.ascii, &mut self.out);
+            quote_for_target(&decode(&raw[1..raw.len()-1]), false, self.ascii, self.features & NO_INLINE_STYLE == 0, &mut self.out);
         } else if starts_string(raw) {
             // Do not accidentally close a malformed string or swallow
             // subsequent declarations when removing whitespace.
-            self.out.push_str(raw);
+            crate::css_text::raw_text(raw,self.features & NO_INLINE_STYLE == 0,&mut self.out);
             self.out.push('\n');
+        } else if raw.starts_with("/*") {
+            crate::css_text::raw_text(raw,self.features & NO_INLINE_STYLE == 0,&mut self.out);
         } else if url(raw) {
             if !import { self.out.push_str("url("); }
-            quote(&url_value(raw), !import, self.ascii, &mut self.out);
+            quote_for_target(&url_value(raw), !import, self.ascii, self.features & NO_INLINE_STYLE == 0, &mut self.out);
             if !import { self.out.push(')'); }
         } else if raw.contains('\\') || raw.contains('\0') || !raw.is_ascii() {
             return ident(raw, selector, self.ascii, &mut self.out);
@@ -544,7 +553,7 @@ impl Printer {
             if value {
                 let decoded = if string(raw) { decode(&raw[1..raw.len()-1]) } else { decode(raw) };
                 if plain_ident(&decoded) { ident(&decoded, true, self.ascii, &mut self.out); }
-                else { quote(&decoded, false, self.ascii, &mut self.out); }
+                else { quote_for_target(&decoded, false, self.ascii, self.features & NO_INLINE_STYLE == 0, &mut self.out); }
                 flag = true;
             } else { self.token(raw, true, false); }
             value = raw == "=";
@@ -724,7 +733,7 @@ impl Printer {
                 }
             }
             if t.bad_url {
-                self.out.push_str(s);
+                crate::css_text::raw_text(s,self.features & NO_INLINE_STYLE == 0,&mut self.out);
                 hex = false;
             } else if string(s) && (keyframes(rule) || animation.is_some()) && nesting == 0 {
                 let raw = &s[1..s.len()-1];
@@ -927,9 +936,17 @@ impl Printer {
         while begin < end {
             let first = tokens[begin].raw;
             if first.starts_with("/*") {
-                self.indent(depth);
-                self.out.push_str(first);
-                self.newline();
+                // Only collect notices at actual rule boundaries. A string,
+                // URL or custom property block can contain the same bytes.
+                let start = tokens[begin].offset;
+                if self.features & (OMIT_LEGAL | EXTRACT_LEGAL) != 0 {
+                    self.notices.push((start,start+first.len()));
+                } else {
+                    self.indent(depth);
+                    self.out.push_str(&crate::css_text::comment(self.source,start,first,
+                        if self.compact { 0 } else { depth },self.features & NO_INLINE_STYLE == 0));
+                    self.newline();
+                }
                 begin += 1;
                 continue;
             }
@@ -1042,7 +1059,11 @@ impl Printer {
                 } else { self.out.push(';'); }
             } else {
                 self.declaration(tokens, begin, i, depth);
-                if !self.compact || i + 1 < end { self.out.push(';'); }
+                let mut next = i+1;
+                if self.features & (OMIT_LEGAL | EXTRACT_LEGAL) != 0 {
+                    while next < end && tokens[next].raw.starts_with("/*") { next += 1; }
+                }
+                if !self.compact || next < end { self.out.push(';'); }
             }
             self.newline();
             begin = i + 1;
@@ -1054,27 +1075,38 @@ pub fn lower(src: &str, use_is: bool) -> ResultOf<String> {
     crate::css_nesting::lower(src,use_is)
 }
 
-pub fn emit_for_target(src: &str, flags: u8, features: u32) -> ResultOf<String> {
-    let code = if features & 1 != 0 {
+pub fn emit_for_target(input: &str, flags: u8, features: u32) -> ResultOf<String> {
+    let (header,src) = if features & 8192 != 0 {
+        input.split_once('\n').ok_or("Missing CSS browser versions")?
+    } else { ("",input) };
+    let mut comments = String::new();
+    let mut code = if features & 1 != 0 {
         let lowered = lower(src,features & 2 == 0)?;
-        print(&lowered,flags,features)?
-    } else { print(src,flags,features)? };
+        print(&lowered,flags,features,&mut comments)?
+    } else { print(src,flags,features,&mut comments)? };
     // The syntax minifier can introduce a new #RGBA token, so lower
     // colors after both selector expansion and value simplification.
     if features & (4|8|128|512|1024|2048|4096) != 0 {
-        return crate::css_min::lower_values(&code,flags,features);
+        code = crate::css_min::lower_values(&code,flags,features)?;
+    }
+    if features & 8192 != 0 { code = crate::css_prefix::emit(header,code,flags)?; }
+    // Never feed the JSON metadata back into CSS lowering or prefixing.
+    if features & EXTRACT_LEGAL != 0 {
+        comments.push('\n');
+        comments.push_str(&code);
+        return Ok(comments);
     }
     Ok(code)
 }
 
 pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
-    print(src,flags,0)
+    print(src,flags,0,&mut String::new())
 }
 
-fn print(src: &str, flags: u8, features: u32) -> ResultOf<String> {
+fn print(src: &str, flags: u8, features: u32, comments: &mut String) -> ResultOf<String> {
     let mut log = Log::new();
     let tokens = scan(src, &mut log)?;
-    let mut p = Printer { out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0, features };
+    let mut p = Printer { source:src, notices:Vec::new(), out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0, features };
     p.rules(&tokens, 0, tokens.len()-1, 0, true, false);
     let mut end = tokens.len()-1;
     while end > 0 && synthetic(&tokens,end-1) { end -= 1; }
@@ -1092,12 +1124,27 @@ fn print(src: &str, flags: u8, features: u32) -> ResultOf<String> {
     // be recovered unambiguously. Other warnings disable rule rewriting.
     if p.syntax && p.log.count == p.log.recovered_layers && p.log.count < 128 && end == tokens.len()-1 {
         if let Some(reduced) = crate::css_rules::reduce(&tokens) {
-            let mut next = Printer { out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii,features };
+            let mut next = Printer { source:src, notices:Vec::new(), out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii,features };
             next.rules(&reduced,0,reduced.len()-1,0,true,false);
             if next.log.count == 0 { p.out = next.out; }
         }
     }
     if !crate::write_all(2, p.log.records.as_bytes()) { return Err("Could not write CSS diagnostics"); }
-    if flags & 128 != 0 && !p.compact { return Ok(String::from(src)); }
+    let original = flags & 128 != 0 && !p.compact;
+    let mut from = 0;
+    if original { p.out.clear(); }
+    for (start,end) in p.notices {
+        if features & EXTRACT_LEGAL != 0 {
+            if !comments.is_empty() { comments.push(','); }
+            let text = crate::css_text::comment(src,start,&src[start..end],0,
+                features & (OMIT_LEGAL | NO_INLINE_STYLE) == 0);
+            crate::data::quote(&text,comments);
+        }
+        if original {
+            p.out.push_str(&src[from..start]);
+            from = end;
+        }
+    }
+    if original { p.out.push_str(&src[from..]); }
     Ok(p.out)
 }

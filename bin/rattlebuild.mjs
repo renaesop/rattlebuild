@@ -70,12 +70,15 @@ async function main(args, opts) {
   let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
-    const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    const minify = /^--minify(?:-(syntax|whitespace|identifiers))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
-      const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
+      const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : minify[1]==='identifiers'?'minifyIdentifiers':'minify'
       opts[key] = minify[2] !== 'false'
-    } else if (arg==='--bundle'||arg==='--bundle=true') bundle=true
+    } else if(arg.startsWith('--mangle-props=')) opts.mangleProps=new RegExp(arg.slice(15))
+    else if(arg.startsWith('--reserve-props=')) opts.reserveProps=new RegExp(arg.slice(16))
+    else if(/^--mangle-quoted(?:=(?:true|false))?$/.test(arg)) opts.mangleQuoted=!arg.endsWith('=false')
+    else if (arg==='--bundle'||arg==='--bundle=true') bundle=true
     else if (arg==='--bundle=false') bundle=false
     else if (/^--preserve-symlinks(?:=(?:true|false))?$/.test(arg)) opts.preserveSymlinks=!arg.endsWith('=false')
     else if (arg==='--splitting'||arg==='--splitting=true') opts.splitting=true
@@ -99,6 +102,9 @@ async function main(args, opts) {
     else if (/^--sources-content=(?:true|false)$/.test(arg)) opts.sourcesContent=arg.endsWith('true')
     else if (arg==='--sourcemap') opts.sourcemap=true
     else if (arg.startsWith('--sourcemap=')) opts.sourcemap=arg.slice(12)
+    else if (arg.startsWith('--pure:')) (opts.pure??=[]).push(arg.slice(7))
+    else if (arg==='--ignore-annotations' || arg==='--ignore-annotations=true') opts.ignoreAnnotations=true
+    else if (arg==='--ignore-annotations=false') opts.ignoreAnnotations=false
     else if (arg.startsWith('--drop:')) (opts.drop??=[]).push(arg.slice(7))
     else if (/^--(?:define|loader|alias|banner|footer|out-extension):/.test(arg)) {
       const parts=/^--([\w-]+):([^=]*)=([\s\S]*)$/.exec(arg)

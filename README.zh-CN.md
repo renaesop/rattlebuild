@@ -201,8 +201,11 @@ console.log(code)
 - 单文件转换支持 `format: 'cjs'` 和 `format: 'iife'`，外部静态依赖使用运行时 `require`。IIFE 的 `globalName` 可使用标识符及字面属性路径。支持 `keepNames` 保留部分函数与类的推断名称。格式转换暂时不保留源码位置。
 - `transform` 和 `build` 的 `logOverride` 可关闭指定警告或把它提升为错误。支持 `confusing-typescript-cast`、`semicolon-after-return` 和 `unsupported-require-call` 等警告。例如 `logOverride: { 'css-syntax-error': 'error' }` 会保留 CSS 的位置和备注。命令行支持 `--log-override:duplicate-object-key=error` 和 `--log-level=silent`。静默模式的编译错误仍会返回非零退出码。
 - `minifySyntax: true` 可简化部分常量表达式、条件分支、返回语句和 CSS 属性值。例如 `if (ready) run(6 * 7);` 会生成 `ready && run(42);`。在示例页选择 **Conditional calls** 或 **Style sheet** 可以单独切换语法简化和紧凑排版。
-- `minifyWhitespace: true` 控制紧凑排版。`minify: true` 同时启用两项，单项显式设置为 `false` 可关闭对应功能。CLI 支持 `--minify-syntax`、`--minify-whitespace` 和 `--minify --minify-syntax=false`。尚未实现标识符重命名。
-- 打包和 IIFE 转换默认开启保守的 Tree Shaking。转换单个文件时可设置 `treeShaking: true`。压缩会移除空白和注释，包括许可证注释。保留必要的许可声明。
+- `minifyWhitespace` 控制紧凑排版，`minifyIdentifiers` 缩短局部变量名和标签。`minify: true` 请求同时启用三项。单项可显式关闭，例如 `--minify --minify-identifiers=false`。涉及 `eval`、`with`、`keepNames`、公开声明和转义名称时会保守处理。显式改名暂不能与源码映射、保留排版或保留 JSX 同时使用。
+- `mangleProps: /_$/` 适合只在项目内使用的属性。用 `reserveProps` 排除名称，用 `mangleQuoted: true` 纳入支持的字符串键。目前只处理符合标识符语法的名称。传入 `mangleCache: {}`，下次转换可复用返回的缓存。值为 `false` 的名称不会改动。外部代码或动态拼接的键仍可能依赖原名。
+- `pure: ['trace']` 可删除结果未使用的调用，并保留实参中的副作用。`ignoreAnnotations` 忽略纯调用注解和包的副作用提示。命令行可用 `--pure:trace` 和 `--ignore-annotations`。
+- CSS 转换支持 `legalComments` 的 `inline`、`eof`、`external` 和 `none` 模式。`external` 模式可从返回的 `legalComments` 读取声明。浏览器目标会转义 CSS 文本中的样式结束标签，可用 `inline-style` 单独控制。
+- 打包和 IIFE 转换默认开启保守的 Tree Shaking。转换单个文件时可设置 `treeShaking: true`。压缩可能移除部分注释，请保留必要的许可声明。
 - 浏览器及 Node.js 共用一份 Wasm。提供 `transformSync`、`buildSync` 和 `stop()`。命令行支持标准输入或多个文件入口。多个入口需指定 `--outdir`。依赖和包描述文件的读取范围限制在工作目录内，符号链接指向的文件也受此限制。文件构建默认按真实路径识别模块。使用 `--preserve-symlinks` 或 `preserveSymlinks: true` 时保留链接路径，并相对链接所在目录解析依赖。命令行优先查找本地依赖，然后查找 `NODE_PATH` 中位于工作目录内的目录。
 
 ```sh
@@ -225,10 +228,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.28 的 Wasm 为 1,601,623 字节，gzip 后为 599,077 字节。加上单独压缩的 JavaScript 接口共 658,394 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.29 的 Wasm 为 1,634,611 字节，gzip 后为 610,174 字节。加上单独压缩的 JavaScript 接口共 673,277 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev28-linux-test-run)中 15,293 项通过，1,042 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev29-linux-test-run)中 15,352 项通过，983 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

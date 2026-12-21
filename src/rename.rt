@@ -1,0 +1,210 @@
+// Rename JavaScript using parser-classified property names and lexical
+// scope intervals. The host evaluates RegExp filters once for the graph.
+use crate::{fold,lexer,parser,requests,unicode};
+use crate::lexer::Token;
+
+fn word<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    &src[t[i].start..t[i].end]
+}
+
+fn identifier(s:&str)->bool {
+    !s.is_empty() && unicode::identifier(s,0,true)!=0 && unicode::name_end(s,0)==s.len()
+}
+
+// 1 is an ordinary property, 2 a shorthand with a separate lexical
+// reference, and 3 a quoted property. Strings elsewhere are data.
+fn kind(src:&str,t:&[Token],i:usize)->u8 {
+    let raw=word(src,t,i);
+    let quoted=raw.starts_with('"') || raw.starts_with('\'');
+    if t[i].property_name!=0 {
+        if quoted {return 3;}
+        if identifier(raw) {return t[i].property_name;}
+    }
+    if quoted {
+        if word(src,t,i+1)=="in" && t[i+1].left==i && t[i+1].right>i+1 {return 3;}
+        if i>0 && word(src,t,i-1)=="[" && word(src,t,i+1)=="]" &&
+            (t[i-1].property_name!=0 || t[i-1].right==i+2 ||
+             i>1 && word(src,t,i-2)=="?." && t[i-2].right==i+2) {return 3;}
+    } else if i>0 && matches!(word(src,t,i-1),"."|"?.") && t[i-1].right==i+1 &&
+        identifier(raw) {return 1;}
+    0
+}
+
+fn property(raw:&str,kind:u8)->Option<String> {
+    if kind==3 {fold::string_value(raw)}
+    else if kind!=0 {Some(String::from(raw))}
+    else {None}
+}
+
+const DIGITS:&str="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
+
+fn name(mut id:usize,first:&[u8],more:&[u8])->String {
+    let mut result=String::new();
+    result.push(first[id%first.len()] as char);
+    id/=first.len();
+    while id!=0 {
+        id-=1;
+        result.push(more[id%more.len()] as char);
+        id/=more.len();
+    }
+    result
+}
+
+// Keep a spelling if any use could resolve outside the scopes that
+// bind it. This also protects top-level exports and references in
+// default parameters that precede the function's var environment.
+fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool)->Vec<String> {
+    let mut replacements=vec![String::new();graph.names.len()];
+    let observed=compact_only && src.contains(".name");
+    if src.contains("eval") || t.iter().any(|v|v.with_stmt || v.escaped) {
+        return replacements;
+    }
+    let mut visible=vec![0usize;graph.names.len()];
+    let mut allowed=vec![true;graph.names.len()];
+    let mut uses=vec![0usize;graph.names.len()];
+    let mut free=vec![false;graph.names.len()];
+    let mut functions=vec![false;graph.names.len()];
+    let mut start=vec![t.len();graph.names.len()];
+    let mut taken=Vec::new();
+    let mut next=0;
+    let mut max_label=0;
+    let mut freq=[0usize;128];
+    for i in 0..t.len()-1 {
+        graph.advance(&mut next,i,&mut visible);
+        let raw=word(src,t,i);
+        if t[i].label_slot!=0 {
+            max_label=max_label.max(t[i].label_slot);
+            continue;
+        }
+        for &c in raw.as_bytes() {if c<128 {freq[c as usize]+=1;}}
+        if !identifier(raw) || kinds[i]==1 {continue;}
+        taken.push(raw);
+        if let Ok(slot)=graph.names.binary_search(&String::from(raw)) {
+            // A sloppy block-level function can also introduce a binding
+            // in the surrounding var scope (ECMA-262 Annex B.3.2).
+            if i>0 && word(src,t,i-1)=="function" {functions[slot]=true;}
+            if compact_only && unicode::identifier(raw,0,true)==raw.len() || observed && i>0 && matches!(word(src,t,i-1),"function"|"class") {
+                allowed[slot]=false;
+            }
+            if visible[slot]<=i && t[i].atom && !t[i].module_marker && !t[i].module_alias {
+                free[slot]=true;
+                continue;
+            }
+            if visible[slot]<=i || t[i].module_marker || t[i].module_alias ||
+               matches!(raw,"arguments"|"eval"|"async"|"of"|"get"|"set"|"as"|"from"|"using"|"accessor") ||
+               !parser::binding_name(raw) {allowed[slot]=false;}
+            if start[slot]==t.len() {start[slot]=i;}
+            uses[slot]+=1;
+        }
+    }
+    taken.sort_unstable();
+    let mut order=Vec::new();
+    for (i,s) in graph.names.iter().enumerate() {
+        if !allowed[i] || uses[i]==0 || free[i] && functions[i] {continue;}
+        for &c in s.as_bytes() {
+            if c<128 {
+                let n=freq[c as usize];
+                freq[c as usize]=n-n.min(uses[i]-1);
+            }
+        }
+        order.push((t.len()-uses[i],start[i],i));
+    }
+    order.sort_unstable();
+    let mut chars=Vec::new();
+    for (k,&c) in DIGITS.as_bytes().iter().enumerate() {chars.push((src.len()-freq[c as usize],k));}
+    chars.sort_unstable();
+    let mut first=Vec::new();
+    let mut more=Vec::new();
+    for (_,k) in chars {
+        let c=DIGITS.as_bytes()[k];
+        if !c.is_ascii_digit() {first.push(c);}
+        more.push(c);
+    }
+    let mut id=0;
+    while labels.len()<max_label {
+        let alias=name(id,&first,&more);
+        id+=1;
+        if parser::binding_name(&alias) {labels.push(alias);}
+    }
+    id=0;
+    for (_,_,slot) in order {
+        loop {
+            let alias=name(id,&first,&more);
+            id+=1;
+            if taken.binary_search(&alias.as_str()).is_ok() || !parser::binding_name(&alias) {continue;}
+            if alias.len()<=graph.names[slot].len() {replacements[slot]=alias;}
+            break;
+        }
+    }
+    replacements
+}
+
+// A request starts with '?' for a property inventory, or a numeric
+// mask for lexical, compact and quoted modes followed by key=value pairs.
+pub fn run(input:&str)->Result<String,&'static str> {
+    let (header,src)=input.split_once('\n').ok_or("Missing rename header")?;
+    let mut t=lexer::scan(src)?;
+    let mut fields=header.split_ascii_whitespace();
+    let mode=if header=="?" {0} else {fields.next().ok_or("Missing rename mode")?.parse::<usize>().map_err(|_|"Invalid rename mode")?};
+    let graph=parser::rename_scope(src,&mut t,mode&8!=0)?;
+    let mut kinds=Vec::new();
+    let mut out=String::new();
+    for i in 0..t.len()-1 {
+        let tag=kind(src,&t,i);
+        kinds.push(tag);
+        if header=="?" && tag!=0 {
+            if let Some(key)=property(word(src,&t,i),tag) {
+                if identifier(&key) {
+                    out.push_str(if tag==3 {"Q "}else{"P "});
+                    out.push_str(&key);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    if header=="?" {return Ok(out);}
+    let mut pairs=Vec::new();
+    for pair in fields {
+        let (a,b)=pair.split_once('=').ok_or("Invalid property name mapping")?;
+        if !identifier(a) || !identifier(b) {return Err("Invalid property name mapping");}
+        pairs.push((a,b));
+    }
+    pairs.sort_unstable();
+    let mut labels=Vec::new();
+    let renamed=if mode&1!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0)}else{Vec::new()};
+    let mut next=0;
+    let mut visible=vec![0usize;graph.names.len()];
+    let mut offset=0;
+    for i in 0..t.len()-1 {
+        let raw=word(src,&t,i);
+        let tag=kinds[i];
+        let mut local=raw;
+        graph.advance(&mut next,i,&mut visible);
+        if t[i].label_slot!=0 && !labels.is_empty() {
+            local=&labels[t[i].label_slot-1];
+        } else if !renamed.is_empty() && tag!=1 && identifier(raw) {
+            if let Ok(slot)=graph.names.binary_search(&String::from(raw)) {
+                if i<visible[slot] && !renamed[slot].is_empty() {local=&renamed[slot];}
+            }
+        }
+        let mut key=raw;
+        if tag!=0 && !(tag==3 && mode&4==0) && !pairs.is_empty() {
+            if let Some(original)=property(raw,tag) {
+                if let Ok(k)=pairs.binary_search_by_key(&original.as_str(),|x|x.0) {key=pairs[k].1;}
+            }
+        }
+        if local==raw && key==raw {continue;}
+        out.push_str(&src[offset..t[i].start]);
+        if tag==2 && local!=key {
+            if key=="__proto__" {out.push_str("[\"__proto__\"]");} else {out.push_str(key);}
+            out.push_str(if mode&2!=0 {":"}else{": "});
+            out.push_str(local);
+        } else if tag==3 {
+            crate::data::quote(key,&mut out);
+        } else if tag!=0 {out.push_str(key);}
+        else {out.push_str(local);}
+        offset=t[i].end;
+    }
+    out.push_str(&src[offset..]);
+    Ok(out)
+}

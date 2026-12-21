@@ -77,6 +77,10 @@ fn end_style(text: &str, i: usize) -> bool {
 // Choose between single quotes, double quotes and an unquoted URL by the
 // number of escapes needed. The value is already decoded CSS text.
 pub fn quote(text: &str, url: bool, ascii: bool, out: &mut String) {
+    quote_for_target(text,url,ascii,true,out);
+}
+
+pub fn quote_for_target(text: &str, url: bool, ascii: bool, inline: bool, out: &mut String) {
     let mut single = 2;
     let mut double = 2;
     let mut bare = 0;
@@ -93,12 +97,57 @@ pub fn quote(text: &str, url: bool, ascii: bool, out: &mut String) {
         if matches!(c, '\n' | '\r' | '\u{c}' | '\u{feff}') || (ascii && !c.is_ascii()) {
             hex(out, c, at(text.as_bytes(), i + c.len_utf8()));
         } else {
-            if c == '\\' || c == delim || (c == '/' && end_style(text, i)) ||
+            if c == '\\' || c == delim || (inline && c == '/' && end_style(text, i)) ||
                 (delim == '\0' && matches!(c, '\t' | ' ' | '(' | ')' | '"' | '\'')) { out.push('\\'); }
             out.push(c);
         }
     }
     if delim != '\0' { out.push(delim); }
+}
+
+// HTML §13.1.2.6 applies to the raw text of a style element, even
+// when CSS is recovering from malformed input. Preserve bad strings
+// and bad URLs without inserting a missing closing delimiter.
+pub fn raw_text(text: &str, inline: bool, out: &mut String) {
+    if !inline || !text.contains("</") { out.push_str(text); return; }
+    for (i,c) in text.char_indices() {
+        if c == '/' && end_style(text,i) { out.push('\\'); }
+        out.push(c);
+    }
+}
+
+// Remove only the common indentation following the first line. The
+// original comment column bounds the amount removed. Embedded comments
+// use the same case-insensitive closing-tag protection as CSS strings.
+pub fn comment(source: &str, start: usize, text: &str, indent: usize, inline: bool) -> String {
+    let lines = text.replace("\r\n","\n").replace("\r","\n").replace("\u{2028}","\n").replace("\u{2029}","\n");
+    let mut trim = 0;
+    if lines.contains('\n') {
+        let b = source.as_bytes();
+        let mut i = start;
+        while i > 0 && !matches!(b[i-1],10|13) {
+            i -= 1;
+            if b[i] & 192 == 128 { continue; }
+            if crate::lexer::separator(b,i) { break; }
+            trim += 1;
+        }
+        for (row,part) in lines.split('\n').enumerate() {
+            if row == 0 { continue; }
+            let mut n = 0;
+            while n < trim && n < part.len() && matches!(part.as_bytes()[n],9|32) { n += 1; }
+            trim = n;
+        }
+    }
+    let mut out = String::new();
+    for (row,part) in lines.split('\n').enumerate() {
+        if row != 0 {
+            out.push('\n');
+            for _ in 0..indent { out.push_str("  "); }
+        }
+        let line = if row == 0 { part } else { &part[trim..] };
+        raw_text(line,inline,&mut out);
+    }
+    out
 }
 
 // Return whether a following significant space needs another space to

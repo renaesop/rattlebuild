@@ -493,7 +493,9 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         out.push('<');
         out.push_str(&tag);
     } else {
-        if !compact && !state.effects { out.push_str("/* @__PURE__ */ "); }
+        // This is the intermediate JS consumed by the parser. Its
+        // printer strips the annotation for compact output.
+        if !state.effects { out.push_str("/* @__PURE__ */ "); }
         if !automatic {
             out.push_str(if state.factory.is_empty() { "React.createElement" } else { &state.factory });
             out.push('(');

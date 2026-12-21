@@ -364,6 +364,22 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
     Ok(ranges)
 }
 
+// Reparse emitted JavaScript to include erased type syntax, generated
+// code and lowered scopes in the same name analysis as ordinary JS.
+pub(crate) fn rename_scope(src:&str,t:&mut [Token],closed:bool)->Result<crate::requests::Graph,&'static str> {
+    let fold=crate::fold::Fold::new(src,t,false,false);
+    let mut graph=crate::requests::Graph::new(false);
+    graph.track_imports();
+    let mut p=Parser::new(src,t,fold,false,0,graph);
+    program(&mut p,false)?;
+    p.requests.leave(p.tokens.len());
+    if closed && !src.contains("export") && !src.contains("import") {
+        for (name,_) in p.declarations.module_declarations() {p.requests.top_name(name);}
+    }
+    p.requests.collect_names();
+    Ok(p.requests)
+}
+
 // The linker analyzes the emitted JS, so generated helpers and lowered
 // declarations participate in capture checks along with authored names.
 pub(crate) fn link_scope(src:&str,t:&mut [Token],mut graph:crate::requests::Graph)
@@ -398,11 +414,11 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty())
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[])
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>]) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
     let requests=crate::requests::Graph::new(bundle && ts_options & 67108864 != 0);
@@ -410,6 +426,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     p.original=original;
     p.origins=origins;
     if ts_options & 2 != 0 { p.requests.track_imports(); }
+    if !pure.is_empty() {p.requests.track_calls(pure);}
     if ts_options & 134217728!=0 && src.contains("NaN") { p.requests.watch_nan(); }
     p.bundle=bundle;
     p.default_name=default_name;
@@ -447,6 +464,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     warnings.push_str(&p.properties.log.records);
     let strict = p.directive(0).is_some();
     let force_strict = ts_options & 33554432 != 0;
+    if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
     p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,ts_options & WARN_REQUIRE!=0,warnings)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
     // ImportMeta is supplied by the host of the output module. Mark it
@@ -801,6 +819,7 @@ impl<'a> Parser<'a> {
                     if arrow {return self.error_at(self.pos,"Invalid binding pattern");}
                     return self.fail_at(self.pos,"Expected identifier but found ",self.text(0),"");
                 }
+                if object && !rest {self.tokens[self.pos].property_name=1;}
                 if object && !rest && self.eat("[") {
                     self.expr(1)?;
                     self.need("]")?;
@@ -816,6 +835,7 @@ impl<'a> Parser<'a> {
                         self.name()?;
                         if self.eat(":") { self.binding(module,arrow,names)?; }
                         else {
+                            self.tokens[self.pos-1].property_name=2;
                             self.check_binding_identifier(self.pos-1,arrow)?;
                             self.strict.name(self.pos-1,key,true);
                             names.push((key,self.pos-1));
@@ -978,7 +998,7 @@ impl<'a> Parser<'a> {
             while self.eat(",") { self.ty()?; }
             self.hide(start);
         }
-        if self.requests.defining {
+        if self.requests.defining || !self.requests.names.is_empty() {
             self.requests.enter(self.pos,false);
             self.requests.bind("this",false);
         }
@@ -1065,6 +1085,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let key_at=self.pos;
+            self.tokens[key_at].property_name=1;
             let key=self.text(0);
             if key=="*" {return self.error_at(self.pos,"Unexpected \"*\"");}
             if key.starts_with('`') {return module_error("Expected identifier but found ",key,"");}
@@ -1182,7 +1203,7 @@ impl<'a> Parser<'a> {
             if erased { self.hide(start); }
         }
         self.tokens[self.pos - 1].block = true;
-        if self.requests.defining { self.requests.leave(self.pos); }
+        if self.requests.defining || !self.requests.names.is_empty() { self.requests.leave(self.pos); }
         if (legacy || lowering) && (!members.is_empty() || !decorators.is_empty()) {
             self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,heritage:(heritage_start,heritage_end)});
         }
@@ -1788,7 +1809,7 @@ impl<'a> Parser<'a> {
                                  mut annotations:Option<&mut Vec<(usize,usize)>>,async_param:bool,
                                  outer:(u8,bool,Position)) -> Check {
         self.requests.enter(self.pos,false);
-        if self.requests.defining && !arrow {
+        if !arrow && (self.requests.defining || !self.requests.names.is_empty()) {
             self.requests.bind("this",false);
             self.requests.bind("arguments",false);
         }
@@ -2173,7 +2194,8 @@ impl<'a> Parser<'a> {
         } else {
             named = self.pos;
             self.bindings(&mut items, false)?;
-            if self.ts && !items.is_empty() && self.tokens[named+1].newline {
+            if !items.is_empty() && (self.ts && self.tokens[named+1].newline ||
+                !self.bundle && self.ts_options & 2 != 0 && self.text(0)!="from") {
                 self.tokens[named].multiline=true;
                 self.tokens[self.pos-1].multiline=true;
                 for item in &items {
@@ -2405,6 +2427,8 @@ impl<'a> Parser<'a> {
             let mut message=if let Some(mut i)=self.label(name) {
                 while i+1<self.tokens.len() && token_text(self.src,self.tokens,i+1)==":" { i+=2; }
                 if !continuing || matches!(token_text(self.src,self.tokens,i),"for"|"while"|"do") {
+                    let target=self.label(name).ok_or("Missing label")?;
+                    self.tokens[self.pos-1].label_slot=self.tokens[target].label_slot;
                     return self.end();
                 }
                 String::from("Cannot continue to label ")
@@ -2459,6 +2483,12 @@ impl<'a> Parser<'a> {
                 crate::write_all(2,log.records.as_bytes());
                 return Err("");
             }
+            let mut level=1;
+            for &parent in self.jumps.iter().rev() {
+                if token_text(self.src,self.tokens,parent)=="{" {break;}
+                if self.tokens[parent].label_slot!=0 {level=self.tokens[parent].label_slot+1;break;}
+            }
+            self.tokens[start].label_slot=level;
             self.jumps.push(start);
             self.pos += 2;
             let nested = if matches!(site,StatementSite::List | StatementSite::Label) {
@@ -2943,6 +2973,7 @@ impl<'a> Parser<'a> {
                 if generator { self.tokens[self.pos-1].unary = true; }
                 let shorthand = identifier(self.text(0));
                 let key = self.pos;
+                self.tokens[key].property_name=if shorthand && matches!(self.text(1),"="|"}"|",") {2} else {1};
                 if self.text(0).starts_with('#') || self.text(0).starts_with('\x60') {
                     return self.fail_at(self.pos,"Expected identifier but found ",self.text(0),"");
                 }

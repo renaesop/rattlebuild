@@ -17,6 +17,7 @@ mod properties;
 mod requests;
 mod chunks;
 mod scope_link;
+mod rename;
 mod defines;
 mod type_warnings;
 mod comparison_warnings;
@@ -60,6 +61,7 @@ mod module_format;
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 248 { return rename::run(source); }
     if flags == 119 { return scope_link::prepare(source); }
     if flags == 126 { return chunks::partition(source); }
     if flags == 127 { return data::expression(source); }
@@ -92,6 +94,25 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     // standalone format conversion lower them to host require calls.
     let targets=targets & !(1<<22 | 1<<24 | 1<<25);
     let targets=if bundle {targets & !(lower_import::TARGET | lower_import::NODE_MODE)} else {targets};
+    // Optional configuration is length-bounded by the input frame.
+    // Member paths are parsed as syntax, never emitted as source.
+    let mut ignored=false;
+    let mut pure=Vec::new();
+    if targets & (1<<28)!=0 {
+        let error="Invalid pure path";
+        if !source.starts_with('0') && !source.starts_with('1') {return Err(error);}
+        ignored=source.starts_with('1');
+        source=&source[1..];
+        loop {
+            let (path,tail)=source.split_once('\0').ok_or(error)?;
+            source=tail;
+            if path.is_empty() {break;}
+            let parts=defines::path(path).map_err(|_|error)?;
+            if !ignored {pure.push(parts);}
+        }
+    }
+    pure.sort_unstable();
+    let targets=targets & !(1<<28);
     let extra=targets as u8;
     let features=features & !65536;
     let mut definitions = if features & 1073741824 != 0 {
@@ -129,7 +150,6 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             0 => data::emit(source, true, bundle, format, flags),
             8 => data::emit(source, false, bundle, format, flags),
             16 if features & 16384 != 0 => css_modules::print_local(source,flags),
-            16 if features & 8192 != 0 => css_prefix::emit(source,flags,features),
             16 => css::emit_for_target(source, flags, features),
             24 => {
                 let mut out = String::new();
@@ -253,6 +273,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         js.as_str()
     } else { source };
     let origins=parser::Origins {spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
+    let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
+    let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
     let replaced;
     let source = if let Some(ref mut config) = definitions {
         if jsx.preserve { return Err("Cannot use define or drop with preserved JSX"); }
@@ -273,10 +295,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             }
         }
     }
-    let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
-    let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
     let ts_options=if to_esm && !bundle && original_positions {ts_options | parser::WARN_REQUIRE} else {ts_options};
-    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records,original,origins);
+    if ignored {for t in &mut tokens {t.pure=false;}}
+    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | (features & 80),&mut jsx.log.records,original,origins,&pure);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     if let Some(ref result)=runtime {

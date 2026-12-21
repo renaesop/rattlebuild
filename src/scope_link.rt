@@ -7,20 +7,27 @@ fn name(s:&str)->bool {
     parser::binding_name(s) && unicode::name_end(s,0)==s.len()
 }
 
-// Two ASCII-space-separated header lines carry declared names and all
-// names which might be captured. A blank result means keep this module
+// Header lines carry declarations, possible captures and context flags.
+// A blank result means keep this module
 // isolated. Never apply a partial rewrite on a rejected graph.
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
     if src.starts_with("#!") || src.contains("\\u") {return Ok(String::new());}
     let mut graph=requests::Graph::new(true);
     let mut aliases=Vec::new();
+    let mut exposed=Vec::new();
     for pair in header.split_ascii_whitespace() {
+        if let Some(s)=pair.strip_prefix('!') {
+            if !name(s) {return Ok(String::new());}
+            exposed.push(s);
+            continue;
+        }
         let (local,target)=pair.split_once('=').ok_or("Missing import target")?;
         if !name(local) || !name(target) {return Ok(String::new());}
         aliases.push((String::from(local),String::from(target)));
     }
     aliases.sort_unstable();
+    exposed.sort_unstable();
     for (local,_) in &aliases {graph.names.push(local.clone());}
     let mut t=lexer::scan(src)?;
     let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
@@ -33,10 +40,15 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     }
     out.push_str("\nR");
     let mut used=Vec::new();
+    let mut script=bindings.is_empty() && graph.writes.is_empty();
+    let mut receiver=false;
     for i in 0..t.len()-1 {
         let raw=word(i);
         if t[i].escaped || t[i].module_marker || t[i].with_stmt ||
             matches!(raw,"eval"|"import"|"export") {return Ok(String::new());}
+        if matches!(raw,"this"|"arguments"|"super") {receiver=true;}
+        if matches!(raw,"this"|"arguments"|"super"|"function"|"class"|"new"|"return"|"delete"|"throw"|
+            "=>"|"++"|"--"|"="|"require"|"exports"|"module") {script=false;}
         if unicode::identifier(raw,0,true)!=0 {
             if unicode::name_end(raw,0)!=raw.len() {return Ok(String::new());}
             used.push((raw,i));
@@ -48,24 +60,41 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if s!=previous {out.push(' ');out.push_str(s);previous=s;}
     }
     out.push('\n');
-    // A lexical declaration can use var for an acyclic bundle when its
-    // name has no earlier read, its initializer cannot run code before
-    // initialization, and no later write relies on constant semantics.
-    // Stop at the first statement that could invoke a function. A call
-    // before a declaration may read the binding from a later function body.
+    // Move an actual Use Strict Directive, never a string at the start
+    // of a call, property access, binary expression or later statement.
+    let mut prologue=true;
+    let mut directives=Vec::new();
     let mut widen=Vec::new();
+    let mut pure_prefix=true;
     for &(a,stop) in &ranges {
         let kind=word(a);
-        if !matches!(kind,"let"|"const") || stop<a+4 || !name(word(a+1)) || word(a+2)!="=" {break;}
         let end=if word(stop-1)==";" {stop-1}else{stop};
+        if prologue && end==a+1 && (kind.starts_with('"') || kind.starts_with('\'')) {
+            if matches!(kind,"\"use strict\""|"'use strict'") {directives.push((a,stop));}
+            continue;
+        }
+        prologue=false;
+        // An effect can observe the TDZ through a closure or a live
+        // export. Only widen across it when there is no other reference
+        // at all, including imports retained by another module.
+        if !matches!(kind,"let"|"const") || end<a+2 || !name(word(a+1)) {
+            pure_prefix=false;
+            continue;
+        }
         let key=word(a+1);
-        let mut pos=used.binary_search(&(key,a+1)).unwrap_or(used.len());
-        if pos==used.len() || pos>0 && used[pos-1].0==key {break;}
-        let value=word(a+3);
-        let simple=end==a+4 && (matches!(value,"true"|"false"|"null") ||
+        let uninitialized=kind=="let" && end==a+2;
+        if !uninitialized && (end<a+4 || word(a+2)!="=") {pure_prefix=false;continue;}
+        let value=if uninitialized {""}else{word(a+3)};
+        let simple=uninitialized || end==a+4 && (matches!(value,"true"|"false"|"null") ||
             value.starts_with('"') || value.starts_with('\'') || value.as_bytes()[0].is_ascii_digit());
-        if !simple {break;}
+        let early=pure_prefix && simple;
+        pure_prefix=early;
+        let mut pos=used.binary_search(&(key,a+1)).unwrap_or(used.len());
+        if pos==used.len() || pos>0 && used[pos-1].0==key {continue;}
         pos+=1;
+        if !early && (pos<used.len() && used[pos].0==key || exposed.binary_search(&key).is_ok()) {continue;}
+        // Multiple declarators can include a second immutable binding.
+        if !simple && (a+3..end).any(|i|word(i)==",") {continue;}
         let mut safe=true;
         if kind=="const" {
             while pos<used.len() && used[pos].0==key {
@@ -76,11 +105,31 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         if safe {widen.push(a);}
     }
+    out.push('F');
+    if !directives.is_empty() {out.push('S');}
+    if script {out.push('P');}
+    if receiver {out.push('T');}
+    // A plain sequence of calls is insensitive to strict mode. A
+    // stylesheet import should not change its generated JS. Writes
+    // (including member updates) can instead throw in strict mode.
+    if !pure_prefix && (!script || (0..t.len()-1).any(|i| {
+        let raw=word(i);
+        raw.ends_with('=') || matches!(raw,"for"|"{"|"yield"|"await")
+    })) {out.push('X');}
+    out.push('\n');
     let mut next=0;
     let mut offset=0;
+    let mut directive=0;
     let mut shadow=vec![0usize;aliases.len()];
     for i in 0..t.len()-1 {
         graph.advance(&mut next,i,&mut shadow);
+        if directive<directives.len() && i==directives[directive].0 {
+            let end=directives[directive].1;
+            out.push_str(&src[offset..t[i].start]);
+            offset=t[end-1].end;
+            directive+=1;
+            continue;
+        }
         if widen.binary_search(&i).is_ok() {
             out.push_str(&src[offset..t[i].start]);
             out.push_str("var");
@@ -95,6 +144,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
         let target=&aliases[slot].1;
         if !t[i].atom || target==raw {continue;}
+        // Two imported aliases may share one target. An inner parameter
+        // that shadows the identity alias must not capture the other read.
+        if let Ok(dest)=graph.names.binary_search(target) {
+            if i<shadow[dest] {return Ok(String::new());}
+        }
         out.push_str(&src[offset..t[i].start]);
         if t[i].key {
             if raw=="__proto__" {out.push_str("[\"__proto__\"]");}

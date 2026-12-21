@@ -40,7 +40,7 @@ test('local CSS recovers an invalid source and preserves literal occurrences of 
   assert.equal(w.text,'"composes" declaration uses invalid location "invalid"')
   assert.deepEqual([w.location.column,w.location.length,w.notes],[19,7,[]])
   const plain=await transform('.a.b{composes:c}',{loader:'css'})
-  assert.deepEqual(plain,{code:'.a.b {\n  composes: c;\n}\n',warnings:[]})
+  assert.deepEqual(plain,{code:'.a.b {\n  composes: c;\n}\n',warnings:[],map:'',mangleCache:undefined,legalComments:undefined})
 })
 
 test('local-css transform reports original byte offsets and honors logOverride',async()=>{
@@ -56,7 +56,7 @@ test('local-css transform reports original byte offsets and honors logOverride',
   const at=w.notes[0].location
   assert.deepEqual([at.file,at.line,at.column,at.length,at.lineText],['demo.css',1,0,4,'.外 {'])
   const silent=await transform(source,{...options,logOverride:{'css-syntax-error':'silent'}})
-  assert.deepEqual(silent,{code,warnings:[]})
+  assert.deepEqual(silent,{code,warnings:[],map:'',mangleCache:undefined,legalComments:undefined})
   await assert.rejects(transform(source,{...options,logOverride:{'css-syntax-error':'error'}}),/demo\.css:2:11/)
 })
 
