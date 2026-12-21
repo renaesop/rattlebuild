@@ -2263,10 +2263,10 @@ impl<'a> Parser<'a> {
             for b in &mut m.items {
                 if m.kind == "B" {
                     let name = token_text(self.src, self.tokens, b.end-1);
-                    // Unused runtime bindings in a bundle are still checked
-                    // by the linker before its ordinary tree-shaking pass.
+                    // TypeScript value elision precedes resolution. The
+                    // legacy in-memory API also validates unused bindings.
                     b.keep = values.binary_search(&name).is_ok() || live.binary_search(&name).is_ok() ||
-                        (self.bundle && types.binary_search(&name).is_err());
+                        (self.bundle && !self.requests.active && types.binary_search(&name).is_err());
                 }
             }
         }
@@ -2851,7 +2851,9 @@ impl<'a> Parser<'a> {
                 self.sequence(true)?;
             }
             self.end()?;
-            if self.tokens[self.pos-1].block && token_text(self.src,self.tokens,start+1)=="class" {
+            // A block at the end of a return expression completes its
+            // function, arrow or class, not the enclosing statement.
+            if self.tokens[self.pos-1].block {
                 self.tokens[self.pos-1].semi=true;
             }
         } else if self.eat("throw") {

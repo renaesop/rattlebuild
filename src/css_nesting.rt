@@ -88,6 +88,12 @@ pub fn specificity(t: &[Token], mut i: usize, end: usize, parent: Option<Weight>
             match name.as_str() {
                 "where" => {}
                 "is"|"not"|"has" => w = add(w,specificity(t,i+1,close,parent)?),
+                // CSS Shadow 1 §3.2.3. Unlike :is(), the host itself
+                // contributes one pseudo-class in addition to its argument.
+                "host"|"host-context" => {
+                    w.1 += 1;
+                    w = add(w,specificity(t,i+1,close,parent)?);
+                }
                 "nth-child"|"nth-last-child" => {
                     w.1 += 1;
                     let mut j = i+1;
@@ -346,6 +352,9 @@ impl<'a,'b> Context<'a,'b> {
             for token in &t[start..stop] { if token.raw == "&" { refs += 1; } }
             let relative = parent.is_some() && (refs == 0 || combinator(t[start].raw));
             if !self.use_is {
+                // Comparing numeric weights alone is insufficient if
+                // the engine can discard an unsupported :is() branch.
+                if !crate::css_rules::stable_is(t,start,stop) { unequal = true; }
                 let mut value = specificity(t,start,stop,parent_weight);
                 if relative {
                     value = match (value,parent_weight) {

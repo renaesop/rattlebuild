@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**649,877 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**658,394 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -234,12 +234,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.27 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.28 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,581,897 | 13,978,850 |
-| Wasm, gzip | 592,029 | 3,726,180 |
-| Wasm + JS | 1,774,113 | 14,032,885 |
-| Wasm + JS, gzip | 649,877 | 3,741,507 |
+| Wasm | 1,601,623 | 13,978,850 |
+| Wasm, gzip | 599,077 | 3,726,180 |
+| Wasm + JS | 1,799,529 | 14,032,885 |
+| Wasm + JS, gzip | 658,394 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -271,6 +271,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - Formatted output is the default. Compact printing removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
 - `build` accepts `stdin`, disk entries in Node.js or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. By default each entry has its own bundle. With `splitting: true`, ESM builds require `outdir` and can emit shared chunks and lazy entry points. Choose `esm`, `cjs` or `iife` via `format`. Mutable CommonJS exports use getters. Isolated ESM entries and supported lazy chunks retain live exports. Some imports, complex entry re-exports and modules exporting `then` still have limitations.
 - Static ES module bundles can share a scope when their dependency graph is acyclic and bindings are unambiguous. Re-exports follow the defining declaration. Other graphs can still require module wrappers. CSS bundles resolve file URLs per output and handle cyclic imports. Complex conditional layers and cross-file CSS Modules `composes` remain incomplete.
+- The project linker recognizes `sideEffects: false` and package-relative `sideEffects` arrays. It validates JavaScript imports before pruning unread bindings. TypeScript can omit unused imports before resolution. A `file` import yields a URL, while `copy` retains a runtime module reference. The output directory holds the asset, and nested entries use relative paths unless a public path is set.
 - The file and plugin linker uses Rattle request records for static imports, import attributes, literal `require`, dynamic import, CSS `@import` and `url()`. It preserves separate module identities for namespaces, suffixes and attribute sets. The JS host joins native JS/TS source mappings across module wrappers. CSS and JSX bundle maps remain unsupported. Plugin filters use JavaScript regular expressions with checks for several unsupported Go patterns. Async plugins cannot run in `buildSync`.
 - File builds support common `package.json` fields, including package imports, conditional and wildcard exports, directory mappings with trailing slashes, browser mappings and entry fields. Browser maps can redirect or disable package and file imports. Circular remappings fail with a diagnostic. Options include `alias`, `mainFields`, `conditions`, `platform`, `packages`, `nodePaths` and `external`. Pass `plugins: []` to use this resolver with a virtual file map when using only default options. The original virtual linker still handles simple relative graphs. CommonJS interoperability includes literal `module.require`, namespace getters, re-exports and caching. Full Node.js resolution and cyclic ESM initialization remain open.
 - For `transform`, `banner` and `footer` are strings. For `build`, they are objects keyed by `js` or `css`. Binary inputs can be loaded as `binary`, `dataurl` or `base64`. The `file` loader uses content-based names and supports `assetNames` with `[name]`, `[hash]`, `[ext]` and a separate `publicPath`.
@@ -299,7 +300,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 575 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev27-linux-test-run) records 15,220 passing and 1,115 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 575 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev28-linux-test-run) records 15,293 passing and 1,042 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

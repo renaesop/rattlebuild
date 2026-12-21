@@ -141,7 +141,7 @@ impl Graph {
     // getter. Read at the reference, including inside closures and before
     // a cycle has finished evaluation. Parentheses keep new and tag calls
     // bound to the value, while shorthand properties keep their own key.
-    fn imports(&mut self,src:&str,t:&mut [Token],plan:&str,pool:&mut Vec<String>) {
+    fn imports(&mut self,src:&str,t:&mut [Token],plan:&mut String,pool:&mut Vec<String>) {
         for line in plan.lines() {
             if let Some(rest)=line.strip_prefix("B ") {
                 if let Some((_,name))=rest.split_once(' ') { self.names.push(String::from(name)); }
@@ -156,6 +156,7 @@ impl Graph {
         }
         let mut next=0;
         let mut shadow=vec![0usize;self.names.len()];
+        let mut read=vec![false;self.names.len()];
         for i in 0..t.len()-1 {
             self.advance(&mut next,i,&mut shadow);
             let token=t[i];
@@ -163,6 +164,7 @@ impl Graph {
             let name=raw(src,t,i);
             let Ok(slot)=self.names.binary_search(&String::from(name)) else { continue; };
             if i<shadow[slot] { continue; }
+            read[slot]=true;
             let mut text=String::new();
             if token.key {
                 // An ordinary __proto__: value is a prototype setter.
@@ -175,6 +177,17 @@ impl Graph {
             text.push_str("())");
             pool.push(text);
             t[i].replacement=pool.len();
+        }
+        // A declaration can still be a named re-export. The host links
+        // and validates every binding before dropping an unused edge.
+        if self.active && !t.iter().any(|token| token.jsx || token.escaped) {
+            for (slot,name) in self.names.iter().enumerate() {
+                if !read[slot] {
+                    plan.push_str("J ");
+                    plan.push_str(name);
+                    plan.push('\n');
+                }
+            }
         }
     }
 

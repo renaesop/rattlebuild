@@ -309,17 +309,28 @@ impl<'a> Lower<'a> {
         } else {cat(&["(",&s,")"])}
     }
 
+    // Repeating a literal primitive key cannot invoke user code. A
+    // computed identifier, object or template may have a conversion
+    // hook and must retain its key through the read and write instead.
+    fn static_key(&self, key:usize, end:usize)->bool {
+        if self.text(key)=="." {return true;}
+        if key+3!=end {return false;}
+        let text=self.text(key+1);
+        matches!(text,"null"|"true"|"false") || text.starts_with('"') ||
+            text.starts_with('\'') || text.as_bytes()[0].is_ascii_digit()
+    }
+
     // At each optional step we have either a plain value or a Reference.
     // Calls on a Reference stay in the receiver-aware lowering below.
     fn inline_slots(&self,e:Rewrite)->Option<usize> {
         if e.short!=0 || e.suspended || e.pair || self.direct_eval {return None;}
         let op=self.text(e.op);
-        if e.parameter && (!matches!(op,"??"|"?.") || self.suspended(e.base,e.end)) {return None;}
+        if e.parameter && self.suspended(e.base,e.end) {return None;}
         let mut n=if self.simple(e) {0}else{1};
         if matches!(op,"??=" | "||=" | "&&=") {
             if n!=0 {
                 let key=self.member(e.base,e.op);
-                if key==0 || self.text(key)!="." || self.text(e.base)=="super" || self.infers_name(e.base,key) {return None;}
+                if key==0 || !self.static_key(key,e.op) || self.text(e.base)=="super" || self.infers_name(e.base,key) {return None;}
                 if e.stable || self.text(e.base)=="this" && key==e.base+1 {n=0;}
                 if op=="??=" && self.features&16!=0 {n+=1;}
             }
@@ -457,19 +468,19 @@ impl<'a> Lower<'a> {
         if !edit.suspended { self.moved(mid+1,end)?; }
         let base=temporary(&self.object,edit);
         let object = self.range(left,key,depth)?;
-        if self.text(key) == "." {
-            let lhs = cat(&[&base,self.text(key),self.text(key+1)]);
+        if self.static_key(key,right) {
+            let lhs = cat(&[&base,&self.range(key,right,depth)?]);
             return Ok(capture(edit,&base,&object,&self.assign(edit,op,&lhs,&rhs)));
         }
-        if !self.reflect && self.features & crate::es5::TARGET==0 { return Err("Cannot lower computed assignment with a shadowed Reflect binding"); }
         // GetValue performs ToPropertyKey once and retains the converted
         // key for PutValue. Object literal evaluation handles both symbols
         // and strings, including "__proto__". A nullish base must throw
         // before invoking a key object's conversion methods.
         let index = self.range(key+1,right-1,depth)?;
         let name=temporary(&self.key,edit);
-        let converted = if self.features & crate::es5::TARGET!=0 {
-            // ES5 lacks computed object literals. defineProperty performs
+        let converted = if !self.reflect || self.features & crate::es5::TARGET!=0 {
+            // A later parameter named Reflect is still in its TDZ here.
+            // As on ES5, avoid that binding. defineProperty performs
             // the same one-time conversion, including the __proto__ key.
             cat(&["(function(o){var c=({}).constructor;return c.getOwnPropertyNames(o)[0]||",
                 "(c.getOwnPropertySymbols&&c.getOwnPropertySymbols(o)[0])||\"\"})",
@@ -550,11 +561,27 @@ impl<'a> Lower<'a> {
         Ok(capture(edit,&name,&result,&call))
     }
 
-    fn chain(&self, reference: Reference, step: usize, end: usize,
+    fn access(&self, step:usize, end:usize, depth:usize)->Result<String,&'static str> {
+        if self.text(step+1)=="[" {self.range(step+1,end,depth)}
+        else {Ok(cat(&[".",self.text(step+1)]))}
+    }
+
+    fn chain(&self, mut reference: Reference, mut step: usize, end: usize,
              edit: Rewrite, depth: usize, paired: bool) -> Result<String,&'static str> {
         if depth > 32 { return Err("Optional chain lowering nesting limit exceeded"); }
         let mut j = self.tokens[step].right;
         if j <= step+1 || j > end { return Err("Unsupported optional chain boundary during lowering"); }
+        // A default may run before any body declarations exist. Keep
+        // o?.[key]?.(args) in one lexical activation: capture o as the
+        // first parameter, and set the second only after the null check.
+        let guard_object = edit.parameter && !edit.suspended && reference.access.is_empty() &&
+            self.text(step+1)!="(" && j<end && self.text(j)=="?." && self.text(j+1)=="(";
+        if guard_object {
+            reference.access=self.access(step,j,depth)?;
+            step=j;
+            j=self.tokens[step].right;
+            if j<=step+1 || j>end {return Err("Unsupported optional chain boundary during lowering");}
+        }
         let call = self.text(step+1) == "(";
         let method = call && !reference.access.is_empty();
         let object=temporary(&self.object,edit);
@@ -573,8 +600,7 @@ impl<'a> Lower<'a> {
             };
             Reference { base:invocation, access:String::new() }
         } else {
-            let access = if self.text(step+1) == "[" { self.range(step+1,j,depth)? }
-                else { cat(&[".",self.text(step+1)]) };
+            let access = self.access(step,j,depth)?;
             Reference { base:value.clone(), access }
         };
         while j < end && self.text(j) != "?." {
@@ -602,12 +628,18 @@ impl<'a> Lower<'a> {
         // Both slots must be own properties even on the nullish path.
         // An empty array could pick up a callable from Array.prototype.
         let short = if edit.deleting { "true" } else if edit.pair { "[void 0,void 0]" } else { "void 0" };
-        let guard = nullish(&value,short,&body);
         if method && reference.base != "super" {
             let read = cat(&[&object,&reference.access]);
-            let inner = capture(edit,&value,&read,&guard);
+            if edit.parameter && !edit.suspended {
+                let names=cat(&[&object,",",&value]);
+                let test=cat(&["(",&value,"=",&read,")"]);
+                let mut guard=nullish(&test,short,&body);
+                if guard_object {guard=nullish(&object,short,&guard);}
+                return Ok(bind(&names,&reference.base,&guard));
+            }
+            let inner = capture(edit,&value,&read,&nullish(&value,short,&body));
             Ok(capture(edit,&object,&reference.base,&inner))
-        } else { Ok(capture(edit,&value,&reference.read(),&guard)) }
+        } else { Ok(capture(edit,&value,&reference.read(),&nullish(&value,short,&body))) }
     }
 
     // Repeated evaluations in different invocations must never share

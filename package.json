@@ -1,6 +1,6 @@
 {
   "name": "rattlebuild",
-  "version": "0.3.0-dev.27",
+  "version": "0.3.0-dev.28",
   "description": "Small native Rattle and WebAssembly compiler for JS, TS, JSX and CSS",
   "type": "module",
   "exports": "./index.mjs",

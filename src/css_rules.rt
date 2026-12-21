@@ -181,24 +181,28 @@ fn safe_selector(s: &[Token]) -> bool {
 }
 
 // A forgiving :is() list drops unsupported branches. Its maximum
-// specificity can vary between engines, so require each argument to
-// pass the compatibility check before eliding the nesting selector.
-fn inline_weight(t: &[Token], start: usize, end: usize) -> Option<(usize,usize,usize)> {
+// specificity can vary between engines. Use the same compatibility
+// check when eliding a nesting selector and when distributing one.
+pub fn stable_is(t: &[Token], start: usize, end: usize) -> bool {
     for i in start..end {
-        // Even inside :where(), an explicit '&' suppresses the
-        // implicit ancestor that adds weight to its sibling branches.
-        if t[i].raw == "&" { return None; }
         if t[i].raw == "(" && i >= start+2 && t[i-2].raw == ":" &&
             crate::css_text::decode(t[i-1].raw).eq_ignore_ascii_case("is") {
             let mut first = i+1;
             for j in first..=t[i].pair {
                 if j == t[i].pair || t[j].raw == "," {
-                    if !safe_selector(&t[first..j]) { return None; }
+                    if !safe_selector(&t[first..j]) { return false; }
                     first = j+1;
                 }
             }
         }
     }
+    true
+}
+
+fn inline_weight(t: &[Token], start: usize, end: usize) -> Option<(usize,usize,usize)> {
+    // Even inside :where(), an explicit '&' suppresses the
+    // implicit ancestor that adds weight to its sibling branches.
+    if t[start..end].iter().any(|x| x.raw == "&") || !stable_is(t,start,end) { return None; }
     crate::css_nesting::specificity(t,start,end,None)
 }
 
@@ -296,7 +300,39 @@ fn flatten<'a>(list: Vec<Rule<'a>>) -> Vec<Token<'a>> {
     out
 }
 
+// CSS Cascade 5 §6.1. Keep the last exact match in a run. Different
+// values can be browser fallbacks, so property names alone never suffice.
+// Bound the scan and the shift even for very large generated stylesheets.
+fn discard_earlier(out: &mut Vec<Rule>, r: &Rule) {
+    if r.declaration {
+        if r.head.len() < 4 || r.head[1].raw != ":" || custom_property(r.head[0].raw) { return; }
+    } else if !r.merge { return; }
+    if r.head.iter().any(|x| x.raw.starts_with("/*")) ||
+        r.body.iter().any(|x| x.raw.starts_with("/*")) { return; }
+    let mut i = out.len();
+    while i > 0 && out.len()-i < 32 {
+        i -= 1;
+        let older = &out[i];
+        if r.declaration {
+            if !older.declaration { break; }
+            if !same(&older.head,&r.head) { continue; }
+        } else {
+            // Only plain, flat rules with identical selectors. Never
+            // cross a layer registration, nested rule or legal comment.
+            if !older.merge || !same(&older.head,&r.head) { break; }
+            if !same(&older.body,&r.body) { continue; }
+        }
+        while i+1 < out.len() {
+            out.swap(i,i+1);
+            i += 1;
+        }
+        out.pop();
+        break;
+    }
+}
+
 fn append<'a>(out: &mut Vec<Rule<'a>>, mut r: Rule<'a>) {
+    discard_earlier(out,&r);
     if r.declaration && out.len() >= 3 {
         let at = out.len()-3;
         if let Some(head) = four_sides([&out[at],&out[at+1],&out[at+2],&r]) {
@@ -312,9 +348,6 @@ fn append<'a>(out: &mut Vec<Rule<'a>>, mut r: Rule<'a>) {
     }
     if prior > 0 {
         let last = &mut out[prior-1];
-        if r.declaration && last.declaration && same(&last.head,&r.head) && !custom_property(r.head[0].raw) {
-            return;
-        }
         if r.declaration && last.declaration {
             if let Some(head) = merge_box(&last.head,&r.head) {
                 last.head = head;

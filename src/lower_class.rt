@@ -71,6 +71,12 @@ struct Lower<'a> {
     prefix: String,
     features: u32,
     shadow_global: bool,
+    taken: Vec<&'a str>,
+    top: Vec<bool>,
+    serial: usize,
+    temps: String,
+    key_helper: String,
+    link_key: bool,
     public_field: String,
     link_field: bool,
     targets: u32,
@@ -347,6 +353,215 @@ impl<'a> Lower<'a> {
         Ok(Some(out))
     }
 
+    // Allocate distinct storage for each top-level class expression and
+    // converted key. A class inside a function or loop instead needs a new
+    // environment on every evaluation, provided by the general lowering.
+    fn temp(&self,n:&mut usize,temps:&mut String)->String {
+        loop {
+            let mut slot=String::from("_");
+            let mut id=*n;
+            loop {
+                slot.push((b'a'+(id%26) as u8) as char);
+                if id<26 {break;}
+                id=id/26-1;
+            }
+            *n+=1;
+            let alias=&slot[1..];
+            if self.taken.binary_search(&slot.as_str()).is_err() &&
+                self.taken.binary_search(&alias).is_err() {
+                temps.push(',');
+                temps.push_str(&slot);
+                return slot;
+            }
+        }
+    }
+
+    // Only move simple public fields. Never hoist across a heritage
+    // expression, private environment, method or static block. Computed
+    // names use the outer this and run before any initializer. Keep the
+    // mutable declaration separate from a captured class receiver.
+    fn simple(&mut self,start:usize,open:usize,elements:&[Element])->ResultOf<Option<(usize,usize,String)>> {
+        // A member read can scan earlier fields. Bound the work in this
+        // size optimization and use the regular path for large classes.
+        if self.targets & 8!=0 || elements.is_empty() || elements.len()>256 ||
+            self.features & (ASSIGN_FIELDS | 1)!=1 ||
+            elements.iter().any(|e|e.body!=0 || e.accessor!=0 || self.raw(e.key).starts_with('#')) {return Ok(None);}
+        let named=open==start+2 && self.raw(start+1)!="extends";
+        if !named && open!=start+1 {return Ok(None);}
+        let name=if named {self.raw(start+1)} else {""};
+        let close=self.pairs[open];
+        let default=start>=2 && self.raw(start-2)=="export" && self.raw(start-1)=="default";
+        let exported=start>0 && self.raw(start-1)=="export";
+        let decl=default || exported || self.t[start].statement_end!=0;
+        let discarded=start>0 && self.t[start-1].expr_stmt && self.t[start-1].group_end==close+2 &&
+            matches!(self.raw(close+2),";"|"");
+        let assigned=start>=2 && self.raw(start-1)=="=" && matches!(self.raw(close+1),";"|"") &&
+            crate::unicode::identifier(self.raw(start-2),0,true)>0 &&
+            (start==2 || matches!(self.raw(start-3),"let"|"const"|"var"|";"));
+        if !decl && !discarded && !assigned {return Ok(None);}
+        let from=if default {start-2} else if exported || discarded {start-1} else {start};
+        if !self.top[from] || !self.t[from].in_list && !assigned {return Ok(None);}
+        let end=if discarded {close+2}else{close+1};
+        // Characterize references using the initializer's grammar. An
+        // ordinary function introduces its own this. Class heritage sees
+        // outer this, while an instance initializer belongs to its instance.
+        let mut capture=false;
+        let mut computed=false;
+        for e in elements {
+            if self.raw(e.key)=="[" {computed=true;}
+            if e.static_ && self.raw(e.after)=="=" {
+                let first=e.after+1;
+                let value=self.raw(first);
+                if value=="this" || value==name || value=="(" ||
+                    (value=="class" && self.raw(first+1)=="extends") {capture=true;}
+            }
+        }
+        if !computed && !elements.iter().any(|e|e.static_) {return Ok(None);}
+        if decl && named && !capture && !computed &&
+            !elements.iter().any(|e|e.static_ && matches!(self.raw(e.after+1),"function"|"class")) {
+            return Ok(None);
+        }
+        let before=self.targets & BEFORE_LINK!=0;
+        // Defining a computed static property such as "prototype" may
+        // throw. Do not initialize the reachable declaration before that.
+        if !before && named && decl && elements.iter().any(|e|e.static_ && self.raw(e.key)=="[") {
+            capture=true;
+        }
+        if capture && (exported || default) && named {return Ok(None);}
+        let mut n=self.serial;
+        let mut temps=String::new();
+        let mut keys=String::new();
+        let mut fields=Vec::new();
+        for e in elements {
+            let raw=self.raw(e.key);
+            let key=if raw=="[" {
+                let first=e.key+1;
+                let mut k=first;
+                if self.raw(k)==name || !(self.raw(k)=="this" ||
+                    crate::unicode::identifier(self.raw(k),0,true)>0) {return Ok(None);}
+                k+=1;
+                while k+1<e.after-1 && self.raw(k)=="." {k+=2;}
+                if k+1!=e.after {return Ok(None);}
+                let expr=&self.src[self.t[first].start..self.t[k-1].end];
+                let key=self.temp(&mut n,&mut temps);
+                keys.push_str(&key);
+                keys.push('=');
+                if before {keys.push_str(expr);}
+                else {
+                    // ToPropertyKey runs now, including Symbol.toPrimitive
+                    // and any exception, not in the generated constructor.
+                    keys.push_str(&join(&[&self.key_helper,"({[",expr,"]:0})"]));
+                }
+                keys.push(if decl {';'} else {','});
+                key
+            } else if numeric_key(raw) || raw.starts_with('"') || raw.starts_with('\'') {
+                String::from(raw)
+            } else {quoted(raw)};
+            fields.push(key);
+        }
+        let owner=if !decl && elements.iter().any(|e|e.static_) {self.temp(&mut n,&mut temps)}
+            else if default && !named {fresh(self.src,self.t,"stdin_default")}
+            else if capture {
+                let alias=join(&["_",name]);
+                if alias==self.public_field || alias==self.key_helper ||
+                    self.taken.binary_search(&alias.as_str()).is_ok() {return Ok(None);}
+                alias
+            } else {String::from(name)};
+        let mut init=String::new();
+        let mut statics=String::new();
+        for (index,e) in elements.iter().enumerate() {
+            let key=&fields[index];
+            let dest=if e.static_ {owner.as_str()}else{"this"};
+            let code=if e.static_ {&mut statics}else{&mut init};
+            code.push_str(&join(&[&self.public_field,"(",dest,",",key]));
+            if self.raw(e.after)=="=" {
+                let first=e.after+1;
+                let last=if self.raw(e.end-1)==";" {e.end-1} else {e.end};
+                let raw=self.raw(first);
+                let mut infer=false;
+                let value=if last==first+1 && raw=="this" {String::from(dest)}
+                    else if last==first+1 && (matches!(raw,"true"|"false"|"null") ||
+                        raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw)) {String::from(raw)}
+                    else if !e.static_ {return Ok(None);}
+                    else if named && raw==name && last==first+1 {owner.clone()}
+                    else if (raw=="this" || raw==name) && last==first+3 && self.raw(first+1)=="." &&
+                        elements[..index].iter().any(|f|f.static_ && self.raw(f.key)==self.raw(first+2)) {
+                        join(&[&owner,".",self.raw(first+2)])
+                    } else if last==first+4 && raw=="(" && self.raw(first+1)==")" && self.raw(first+2)=="=>" &&
+                        (self.raw(first+3)=="this" || self.raw(first+3)==name) {
+                        infer=true;
+                        join(&["()=>",&owner])
+                    } else if raw=="function" && self.raw(first+1)=="(" && self.raw(first+2)==")" &&
+                        self.raw(first+3)=="{" && self.pairs[first+3]+1==last {
+                        // A normal function does not capture class this. Keep
+                        // the class's strictness and reject captures of the
+                        // immutable class binding or its private environment.
+                        if (first+4..last-1).any(|k|self.raw(k)==name || self.raw(k)=="eval" ||
+                            self.raw(k).starts_with('#') || self.t[k].class_body!=0) {return Ok(None);}
+                        infer=true;
+                        let body=&self.src[self.t[first+3].end..self.t[last-1].end];
+                        join(&["function(){",if before {""}else{"'use strict';"},body])
+                    } else if raw=="class" && self.t[first].class_body!=0 && self.pairs[self.t[first].class_body]+1==last {
+                        infer=true;
+                        let inner=self.t[first].class_body;
+                        if inner==first+3 && self.raw(first+1)=="extends" && self.raw(first+2)=="this" && last==inner+2 {
+                            join(&["class extends ",&owner,"{}"])
+                        } else if inner==first+1 {
+                            let nested=self.elements(inner)?;
+                            if nested.iter().any(|f|f.static_ || f.body!=0) {return Ok(None);}
+                            let Some(child)=self.direct(first,inner,&nested)? else {return Ok(None);};
+                            child
+                        } else {return Ok(None);}
+                    } else {return Ok(None);};
+                code.push(',');
+                // Linked output uses NamedEvaluation, including symbols
+                // and numeric names. A computed key avoids __proto__.
+                if infer && !before {code.push_str(&join(&["({[",key,"]:",&value,"})[",key,"]"]));}
+                else {code.push_str(&value);}
+            }
+            code.push(')');
+            code.push(if decl || !e.static_ {';'}else{','});
+        }
+        let alias=decl && capture && named;
+        let mut output=String::new();
+        if !decl && !discarded {output.push('(');}
+        output.push_str(&keys);
+        if default {output.push_str("export default ");}
+        else if exported {output.push_str("export ");}
+        if alias {output.push_str(&join(&["const ",&owner,"="]));}
+        if !decl && !statics.is_empty() {output.push_str(&join(&[&owner,"="]));}
+        let anonymous=discarded && !named && !before && !statics.is_empty();
+        if anonymous {output.push_str("(0,");}
+        output.push_str("class ");
+        if default && !named || alias && before {output.push_str(&owner);}
+        else if named && (decl || !before || statics.is_empty()) {output.push_str(name);}
+        else if assigned && !before {
+            let inferred=self.raw(start-2);
+            if matches!(inferred,"arguments"|"eval"|"yield"|"await"|"let"|"static"|"implements"|"interface"|
+                "package"|"private"|"protected"|"public") {return Ok(None);}
+            output.push_str(inferred);
+        }
+        output.push('{');
+        if !init.is_empty() {output.push_str(&join(&["constructor(){",&init,"}"]));}
+        output.push('}');
+        if anonymous {output.push(')');}
+        if default && !named && !before {
+            output.push_str(&join(&["({}).constructor.defineProperty(",&owner,",\"name\",{value:\"default\",configurable:true});"]));
+        }
+        if alias {output.push(';');}
+        if !decl && !statics.is_empty() {output.push(',');}
+        output.push_str(&statics);
+        if alias {output.push_str(&join(&["let ",name,"=",&owner,";"]));}
+        if !decl && !statics.is_empty() {output.push_str(&owner);}
+        if !decl && !discarded {output.push(')');}
+        self.link_field=true;
+        if computed {self.link_key=true;}
+        self.serial=n;
+        self.temps.push_str(&temps);
+        Ok(Some((from,end,output)))
+    }
+
+
     fn raw(&self, i: usize) -> &'a str {
         if i >= self.t.len() { return ""; }
         &self.src[self.t[i].start..self.t[i].end]
@@ -571,6 +786,16 @@ impl<'a> Lower<'a> {
                         out.push_str(&self.src[copied..self.t[i].start]);
                         out.push_str(&native);
                         i=self.pairs[open]+1;
+                        copied=self.t[i-1].end;
+                        continue;
+                    }
+                }
+                if depth==0 && !self.public_field.is_empty() && init.is_empty() && slots.is_empty() {
+                    if let Some((first,after,code))=self.simple(i,open,&elements)? {
+                        if first<start || self.t[first].start<copied {return Err("Invalid class lowering range");}
+                        out.push_str(&self.src[copied..self.t[first].start]);
+                        out.push_str(&code);
+                        i=after;
                         copied=self.t[i-1].end;
                         continue;
                     }
@@ -970,8 +1195,12 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     let mut dots = Vec::new();
     let mut prefix = String::from("__rbC");
     let mut shadow_global=false;
+    let mut taken=Vec::new();
+    let mut top=Vec::new();
     for (i,t) in tokens.iter().enumerate() {
         let raw = &src[t.start..t.end];
+        if raw.starts_with('_') || i>0 && tokens[i-1].class_body!=0 {taken.push(raw);}
+        top.push(stack.is_empty());
         pairs.push(0usize);
         dots.push(0usize);
         if raw=="globalThis" && !t.key && (!t.atom || t.single_param) &&
@@ -1002,7 +1231,10 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     let public_field=if features & 1!=0 && !tokens.iter().any(|t|t.with_stmt) {
         fresh(src,tokens,"__publicField")
     } else {String::new()};
-    let mut pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false };
+    taken.sort_unstable();
+    let key_helper=fresh(src,tokens,"__classKey");
+    let mut pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false,
+        taken,top,serial:0,temps:String::new(),key_helper,link_key:false };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
     let original = &src[tokens[0].start..tokens[end-1].end];
@@ -1019,6 +1251,17 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         let helper=join(&["function ",&pass.public_field,
             "(receiver,key,value){({}).constructor.defineProperty(receiver,key,{value:value,writable:true,enumerable:true,configurable:true});}"]);
         output.insert_str(at,&helper);
+    }
+    if !pass.temps.is_empty() {
+        let at=crate::defines::prelude_offset(src,tokens);
+        let mut head=String::from(if targets & BEFORE_LINK!=0 {"var "} else {"let "});
+        head.push_str(&pass.temps[1..]);
+        head.push(';');
+        if pass.link_key && targets & BEFORE_LINK==0 {
+            head.push_str(&join(&["function ",&pass.key_helper,
+                "(o){var O=({}).constructor,k=O.getOwnPropertyNames(o);return k.length?k[0]:O.getOwnPropertySymbols(o)[0]}"]));
+        }
+        output.insert_str(at,&head);
     }
     Ok(Some(output))
 }

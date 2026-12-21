@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.27'
+export const version = '0.3.0-dev.28'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -1908,11 +1908,49 @@ function projectPackages(sys,o) {
       } finally {browserStack.delete(id)}
     }
   }
+  // Match package.json sideEffects against the package-relative path.
+  // A basename pattern applies at any depth. A ** segment can also
+  // match zero directories. Use bounded sets of offsets, with no regex
+  // compiled from package text. Keep the module on ambiguous input.
+  function hasEffects(pkg,file) {
+    const value=pkg?.data.sideEffects
+    if(!Array.isArray(value)) return value!==false
+    const path=[...relative(file,pkg.dir).replace(/\\/g,'/')]
+    let budget=1000000
+    for(let pattern of value) {
+      if(typeof pattern!=='string' || pattern.includes('\\') || pattern.split('/').includes('..')) return true
+      if(!pattern.includes('/')) pattern='**/'+pattern
+      const parts=[...pattern.replace(/^(\.\/)+/,'')]
+      if((budget-=(path.length+1)*(parts.length+1))<0) return true
+      let positions=new Set([0])
+      for(let i=0;i<parts.length && positions.size;i++) {
+        const ch=parts[i],next=new Set()
+        if(ch==='*') {
+          const start=i
+          while(parts[i+1]==='*') i++
+          const deep=i>start && (!start || parts[start-1]==='/') && (i+1===parts.length || parts[i+1]==='/')
+          if(deep && parts[i+1]==='/') i++
+          let reachable=false
+          for(let j=0;j<=path.length;j++) {
+            if(positions.has(j)) reachable=true
+            if(!reachable) continue
+            if(!deep || positions.has(j) || path[j-1]==='/' || i===parts.length-1 && parts[i]==='*') next.add(j)
+            if(path[j]==='/' && !deep) reachable=false
+          }
+        } else {
+          for(const j of positions) if(j<path.length && (ch==='?' || ch===path[j])) next.add(j+1)
+        }
+        positions=next
+      }
+      if(positions.has(path.length)) return true
+    }
+    return false
+  }
   function finish(file) {
     if(!file) return
     file=sys.identity(file)
     const pkg=scope(dirname(file))
-    return {path:file,sideEffects:pkg?.data.sideEffects!==false,
+    return {path:file,sideEffects:hasEffects(pkg,file),
       nodeMode:/\.[cm]?[jt]s$/.test(file) && (/\.(?:mts|mjs)$/.test(file) || pkg?.data.type==='module' && !/\.(?:cts|cjs)$/.test(file))}
   }
   function resolve(name,dir,kind,depth=0,skip) {
@@ -2371,6 +2409,7 @@ function projectBindings(node,lines) {
     const [type,key,name]=/^[BEX] /.test(line)?moduleBinding(line):line.split(' ')
     if (type==='S') node.esm=true
     else if(type==='V') node.importValues=true
+    else if(type==='J') node.imports.get(key).unread=true
     else if(type==='P') node.scriptSafe=true
     else if(type==='L') node.literal=JSON.parse(line.slice(2))
     else if(type==='N') (node.injected??=[]).push([Number(key),name])
@@ -2708,7 +2747,7 @@ function projectLinkModules(nodes) {
   for(const node of nodes) {
     for(const binding of [...node.imports.values(),...node.explicit.values()]) {
       const dep=binding?.edge?.dep
-      if(!dep || dep.common || dep.external || dep.styleStub && binding.key===null) continue
+      if(!dep || dep.common || dep.external || dep.loader==='copy' || dep.styleStub && binding.key===null) continue
       if(dep.dynamicStar && !dep.exports.has(binding.key)) continue
       if(dep.esm || dep.exports.size || dep.css) requireExport(dep,binding.key)
     }
@@ -2827,10 +2866,10 @@ function projectReachable(root,shake) {
   }
   for(const item of Array.isArray(root)?root:[root]) visit(item,null)
   for (const node of queue) {
-    for (const {edge,key} of node.imports.values()) follow(edge,key)
+    for (const {edge,key,unread} of node.imports.values()) if(!shake || !unread) follow(edge,key)
     for (const edge of node.requests) {
       if (node.css || edge.local || !shake) follow(edge,null)
-      else if (edge.dep.sideEffects!==false) follow(edge)
+      else if (edge.kind!=='import-statement' || edge.dep.loader==='copy' || !edge.dep.data && edge.dep.sideEffects!==false) follow(edge)
     }
   }
   return {needed,edges,queue}
@@ -2889,7 +2928,7 @@ function projectFlat(env,root,modules) {
 // Link static, acyclic ES modules in dependency order. Other graphs use
 // isolated module scopes. Nothing is committed until every binding checks.
 function projectScopeBundle(env,root,modules,graph) {
-  if(modules.length<2 || env.options.metafile) return
+  if(env.options.metafile) return
   const schedule=new Map()
   for(const node of modules) {
     if(!node.esm || node.common || node.importValues || node.globs || node.injected ||
@@ -2964,6 +3003,39 @@ function projectScopeBundle(env,root,modules,graph) {
   return text && !compact?text+'\n':text
 }
 
+// Copy runs at build time but the copied module loads at run time.
+// Compute the URL separately for every entry or chunk consuming it.
+function projectAssetURL(env,dep,out) {
+  if(env.options.publicPath || !dep.assetOutput) return dep.value
+  const {sys}=env
+  const path=sys.relative(dep.assetOutput,out==='<stdout>'?sys.cwd:sys.dirname(out))
+  return path.startsWith('../')?path:'./'+path
+}
+
+function projectCopyImports(env,root,spec) {
+  if(!root.requests.length || root.exports.size || root.common || root.globs || root.injected ||
+      root.requests.some(e=>e.dep.loader!=='copy' || e.kind!=='import-statement' || e.star) ||
+      [...root.imports.values()].some(b=>b.injected) || root.code.startsWith('#!')) return
+  const groups=new Map(root.requests.map(edge=>[edge,[]]))
+  for(const [local,{edge,key}] of root.imports) groups.get(edge).push({local,key})
+  const flat={...root}
+  projectRecords(env,flat,'',false)
+  const statements=[]
+  for(const [edge,items] of groups) {
+    const parts=[],named=[]
+    for(const {local,key} of items) {
+      if(key===null) parts.push('* as '+local)
+      else if(key==='default' && !parts.length) parts.push(local)
+      else named.push(local===key?local:exportName(key)+' as '+local)
+    }
+    if(named.length) parts.push('{ '+named.join(', ')+' }')
+    statements.push('import '+(parts.length?parts.join(', ')+' from ':'')+spec(edge.dep)+';')
+  }
+  const head=transformWith(env.module,statements.join('\n'),{loader:'js',minifyWhitespace:env.compact,
+    charset:env.options.charset},false,'Build').code
+  return (env.compact?'':projectComment(root))+head+flat.code
+}
+
 function projectDirectESM(node,needed) {
   return node.esm && !node.common && !node.data && !node.css && node.exports.size &&
     !node.requests.length && !node.globs && [...needed.get(node)].every(key=>node.exports.get(key)?.local)
@@ -2998,12 +3070,13 @@ function projectJS(env,root,out,graph) {
     return (compact?'':projectComment(root))+code
   }
   const modules=[],seen=new Set()
+  function externalModule(dep) {return dep.external || dep.loader==='copy'}
   function order(node) {
-    if(seen.has(node) || node.external || split && graph.owner.get(node)!==graph || node.css && !node.classes && !node.styleStub) return
+    if(seen.has(node) || externalModule(node) || split && graph.owner.get(node)!==graph || node.css && !node.classes && !node.styleStub) return
     seen.add(node)
     if(!node.css) for(const edge of node.requests) {
       if(edges.has(edge)) order(edge.dep)
-      else if(!edge.bound && !edge.star && !edge.dep.external && edge.dep.pluginName && !edge.warned) {
+      else if(!edge.bound && !edge.star && !edge.dep.external && edge.dep.sideEffects===false && edge.dep.pluginName && !edge.warned) {
         edge.warned=true
         const warning=projectMessage('Ignoring this import because '+JSON.stringify(edge.dep.label)+
           ' was marked as having no side effects by plugin '+JSON.stringify(edge.dep.pluginName))
@@ -3016,17 +3089,17 @@ function projectJS(env,root,out,graph) {
   if(split) for(const member of queue) order(member)
   else order(root)
   function spec(dep,dynamic=false) {
-    const path=projectExternalName(env,dep,out)
+    const path=dep.loader==='copy'?JSON.stringify(projectAssetURL(env,dep,out)+(dep.suffix??'')):projectExternalName(env,dep,out)
     const key=dep.assert?'assert':'with'
     const attrs=dep[key]
-    if(!dep.external || !dynamic && format!=='esm' || !Object.keys(attrs??{}).length ||
+    if(!externalModule(dep) || !dynamic && format!=='esm' || !Object.keys(attrs??{}).length ||
         env.frame.extra & (dep.assert?1:2)) return path
     const text=projectAttributeText(attrs,dynamic)
     return path+(dynamic?', { '+key+': '+text+' }':' '+key+' '+text)
   }
   const imports=node=>node.css?[]:node.requests.filter(e=>edges.has(e) && !e.local && (!e.dep.css || e.dep.classes || e.dep.styleStub))
   if(!split && format==='esm' && !o.sourcemap && !o.preserveFormatting) {
-    const flat=projectFlat(env,root,modules)??projectScopeBundle(env,root,modules,graph)
+    const flat=projectCopyImports(env,root,spec)??projectFlat(env,root,modules)??projectScopeBundle(env,root,modules,graph)
     if(flat!==undefined) return flat
   }
   const single=modules.filter(n=>n.code)
@@ -3058,7 +3131,7 @@ function projectJS(env,root,out,graph) {
   const ids=graph.ids??new Map(queue.map((node,i)=>[node,p+i]))
   const chunks=[],external=new Map()
   const load=dep=>{
-    if (!dep.external) return ids.get(dep)+'()'
+    if (!externalModule(dep)) return ids.get(dep)+'()'
     external.set(dep,ids.get(dep))
     return ids.get(dep)+(format==='esm'?'':'()')
   }
@@ -3079,7 +3152,7 @@ function projectJS(env,root,out,graph) {
     copyNeeded=true
     return name+'Get()'
   }
-  const common=dep=>dep.external?format!=='esm':dep.common || !dep.esm && !dep.data && !dep.css && !dep.exports.size
+  const common=dep=>externalModule(dep)?format!=='esm':dep.common || !dep.esm && !dep.data && !dep.css && !dep.exports.size
   const ref=({edge:{dep},key},node)=>{
     const value=common(dep)?namespace(dep,node.nodeMode):load(dep)
     return key===null?value:value+'['+JSON.stringify(key)+']'
@@ -3087,7 +3160,7 @@ function projectJS(env,root,out,graph) {
   function thunk({kind,dep},node) {
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
     if (kind==='dynamic-import') {
-      if(dep.external) return callback('import('+spec(dep,true)+')')
+      if(externalModule(dep)) return callback('import('+spec(dep,true)+')')
       if(split) {
         const part=graph.roots.get(dep)
         const url=JSON.stringify(projectChunkURL(env,out,part.path))
@@ -3098,7 +3171,7 @@ function projectJS(env,root,out,graph) {
       }
       return callback('Promise.resolve().then('+callback(common(dep)?namespace(dep,node.nodeMode):load(dep))+')')
     }
-    if(dep.external && format!=='esm') return callback('require('+spec(dep)+')')
+    if(dep.loader==='copy' || dep.external && format!=='esm') return callback('require('+spec(dep)+')')
     if(dep.styleStub) return callback(load(dep))
     if(dep.data || dep.classes) return callback(load(dep)+'.default')
     if(!dep.external && !common(dep)) {
@@ -3142,6 +3215,7 @@ function projectJS(env,root,out,graph) {
       args.push(mod,mod+'.exports')
     }
     for (const [name,binding] of node.imports) {
+      if(!edges.has(binding.edge)) continue
       params.push(name)
       const value=ref(binding,node)
       args.push(node.importValues && !binding.injected?value:callback(value))
@@ -3192,7 +3266,10 @@ function projectJS(env,root,out,graph) {
     const after=nl+'}).call('+
       [node.common?mod+'.exports':'void 0',...args].join(',')+');'+nl+
       'return '+mod+'.exports}catch(error){'+onError+';throw error}}'
-    chunks.push({node,before,after})
+    if(node.loader==='file') {
+      const code=declare+'__rb_data='+JSON.stringify(projectAssetURL(env,node,out))+';'
+      chunks.push({node:{...node,code},before,after})
+    } else chunks.push({node,before,after})
   }
   helpers()
   const main=root?load(root):''
@@ -3298,8 +3375,9 @@ function projectPath(env,pattern,logical,ext,hash) {
   const {sys,options:o}=env
   const parts=logical.replace(/\\/g,'/').split('/').filter(x=>x&&x!=='.')
     .map(x=>x==='..'?'_.._':x.replace(/[<>:"|?*\x00-\x1f]+/g,'_'))
-  const name=parts.pop()
-  if(!name) throw new Error('Invalid output path')
+  const emptyStem=logical==='' || logical.endsWith('/')
+  const name=emptyStem?'':parts.pop()
+  if(name===undefined || !name && !ext) throw new Error('Invalid output path')
   const fields={dir:parts.join('/')||'.',name,ext:ext.slice(1),hash}
   const file=pattern.replace(/\[(dir|name|hash|ext)\]/g,(_,key)=>fields[key])+ext
   const base=sys.absolute(o.outdir),dest=sys.absolute(file,base)
@@ -3321,7 +3399,10 @@ function projectBase(env,entries) {
 }
 
 function projectEntryName(env,entry,node,base) {
-  if(entry.out!==undefined) return entry.out
+  if(entry.out!==undefined) {
+    if(!entry.out || /[\\/]$/.test(entry.out)) throw new Error('Invalid output path')
+    return entry.out
+  }
   const input=node.namespace==='file' && !node.stdin ? env.sys.relative(node.path,base) : entry.in
   return input.replace(/\\/g,'/').replace(/\.[^./]*$/,'')
 }
@@ -3366,7 +3447,8 @@ function projectSplit(env,entries,base) {
   const {options:o}=env
   const roots=new Map(),owner=new Map(),shared=new Map()
   const graph=projectReachable(entries.map(item=>item.node),o.treeShaking!==false)
-  const nodes=graph.queue.filter(n=>!n.external)
+  const entryNodes=new Set(entries.map(item=>item.node))
+  const nodes=graph.queue.filter(n=>!n.external && (n.loader!=='copy' || entryNodes.has(n)))
   const index=new Map(nodes.map((n,i)=>[n,i]))
   const chunk=(root,name,pattern)=>({root,name,pattern,owner,roots,queue:[],edges:graph.edges,
     needed:graph.needed,imports:new Map(),symbols:new Set(),links:new Set(),dynamic:new Set()})
@@ -3379,7 +3461,7 @@ function projectSplit(env,entries,base) {
   for(const node of nodes) {
     const deps=[]
     for(const edge of node.requests) {
-      if(!graph.edges.has(edge)||edge.dep.external) continue
+      if(!graph.edges.has(edge)||edge.dep.external||edge.dep.loader==='copy') continue
       if(edge.kind==='dynamic-import') {
         if(!roots.has(edge.dep)) {
           const file=edge.dep.path.replace(/\\/g,'/').split('/').pop().replace(/\.[^./]*$/,'')
@@ -3424,14 +3506,22 @@ function projectSplit(env,entries,base) {
     part.prefix=prefix
     part.ids=ids
     if(part.root) link(part,part.root)
+    const copies=new Set()
     for(const node of part.queue) for(const edge of node.requests) {
       if(!graph.edges.has(edge) || edge.dep.external) continue
+      if(edge.dep.loader==='copy') {
+        copies.add(edge.dep)
+        continue
+      }
       if(edge.kind==='dynamic-import') {
         const other=roots.get(edge.dep)
         part.dynamic.add(other)
         part.links.add(other)
       } else link(part,edge.dep)
     }
+    // Copied modules are referenced by URL. Include the bytes in the
+    // digest and output set, without assigning an executable chunk.
+    for(const dep of copies) part.queue.push(dep)
   }
   // Native module exports require lexical bindings. For a dynamic
   // facade over one or more wrapped modules, expose a private bridge
@@ -3465,7 +3555,8 @@ function projectSplit(env,entries,base) {
     for(const current of closure) for(const dep of current.links) closure.add(dep)
     const hash=projectContentHash([...closure].map(c=>c.digest))
     const ext=part.root?.css?'.css':'.js'
-    part.path=projectPath(env,part.pattern,part.name,o.outExtension?.[ext]??ext,hash)
+    const suffix=part.root?.loader==='copy'?(/\.[^./\\]+$/.exec(part.root.path)?.[0]??''):o.outExtension?.[ext]??ext
+    part.path=projectPath(env,part.pattern,part.name,suffix,hash)
   }
   return parts
 }
@@ -3479,24 +3570,36 @@ function projectMetadata(env,root,graph,file) {
     for(const dep of graph.imports.keys()) imports.push({path:outputName(dep),kind:'import-statement'})
     for(const dep of graph.dynamic) imports.push({path:outputName(dep),kind:'dynamic-import'})
   }
-  for(const node of graph.queue) {
+  const reachable=new Set(graph.queue)
+  // A pruned module still contributed an input to the build. Exclude
+  // its bytes and external imports from this output only.
+  const scanned=new Set(graph.queue)
+  for(const node of scanned) {
     if(node.external) continue
     const dependencies=[]
     for(const edge of node.requests) {
       const item={path:edge.dep.external?edge.dep.path+edge.dep.suffix:edge.dep.label,kind:edge.kind}
       if(edge.dep.external) {
         item.external=true
-        imports.push(item)
-      } else item.original=edge.path
+        if(reachable.has(node) && (!graph.edges || graph.edges.has(edge))) imports.push(item)
+      } else {
+        item.original=edge.path
+        if(graph.edges && !graph.edges.has(edge)) scanned.add(edge.dep)
+        else if(reachable.has(node) && edge.dep.loader==='copy' && edge.dep.assetOutput) {
+          imports.push({path:env.sys.relative(edge.dep.assetOutput),kind:edge.kind})
+        }
+      }
       if(edge.with && Object.keys(edge.with).length) item.with=edge.with
       dependencies.push(item)
     }
     const info={bytes:node.bytes,imports:dependencies}
     if(Object.keys(node.with??{}).length) info.with={...node.with}
     if(node.common) info.format='cjs'
-    else if(node.exports.size||node.imports.size) info.format='esm'
+    else if(!node.asset && (node.exports.size||node.imports.size)) info.format='esm'
     Object.defineProperty(meta.inputs,node.label,{value:info,enumerable:true,configurable:true})
-    inputs.push([node.label,{bytesInOutput:node.loader==='copy'?node.bytes:encoder.encode(node.code).length}])
+    if(reachable.has(node) && (root===node || node.loader!=='copy')) {
+      inputs.push([node.label,{bytesInOutput:node.loader==='copy'?node.bytes:encoder.encode(node.code).length}])
+    }
   }
   const name=file.path==='<stdout>'?file.path:env.sys.relative(file.path)
   Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,
@@ -3559,7 +3662,7 @@ function* projectBuild(env) {
     const styles=projectStyles(node,graph.edges,o.splitting)
     for(const dep of graph.queue) {
       if(dep.asset && !dep.assetOutput) {
-        const base=node?.css && o.outdir?sys.absolute(o.outdir):path==='<stdout>'?sys.cwd:sys.dirname(path)
+        const base=o.outdir?sys.absolute(o.outdir):path==='<stdout>'?sys.cwd:sys.dirname(path)
         dep.assetOutput=sys.absolute(dep.asset.name,base)
         // Different query/fragment suffixes can refer to the same asset.
         // Keep the collision error for different sources or plugin bytes.
@@ -3567,7 +3670,11 @@ function* projectBuild(env) {
         if(!prior || dep.path!==prior.path || dep.namespace!==prior.namespace ||
             dep.asset.contents.length!==prior.asset.contents.length ||
             !dep.asset.contents.every((b,i)=>b===prior.asset.contents[i])) {
-          add(dep.assetOutput,dep.asset.contents)
+          const file=add(dep.assetOutput,dep.asset.contents)
+          if(result.metafile) {
+            const info={imports:[],exports:[],inputs:{[dep.label]:{bytesInOutput:dep.bytes}},bytes:file.contents.length}
+            Object.defineProperty(result.metafile.outputs,sys.relative(file.path),{value:info,configurable:true,enumerable:true})
+          }
           assets.set(dep.assetOutput,dep)
         }
       }
