@@ -6,6 +6,7 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool) -> Result<Option<String>, &'static str> {
     let features = if code.contains("accessor") { features | 65536 } else { features };
     let mut changed = false;
+    let mut bigint = false;
     let mut pass = 0;
     let mut groups = 0;
     loop {
@@ -16,7 +17,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
         loop {
             pass += 1;
             let result = match pass {
-                1 => basic(&code,&tokens,features)?,
+                1 => basic(&code,&tokens,features,&mut bigint)?,
                 2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features)?,
                 3 if features & 384 != 0 => lower_async::lower(&code,&tokens,features)?,
                 4 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features)?,
@@ -34,7 +35,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                     if !changed { return Ok(None); }
                     if flags & 64 != 0 { return Err("Source maps for target lowering are unsupported"); }
                     if flags & 128 != 0 { return Err("Cannot preserve formatting during target lowering"); }
-                    return Ok(Some(print::emit(&code,&tokens,flags,"",&pool,&code,ascii,syntax)));
+                    return Ok(Some(print::emit_lowered(&code,&tokens,flags,"",&pool,&code,ascii,syntax,bigint)));
                 }
             };
             if let Some(next) = result {
@@ -85,11 +86,46 @@ fn template(src: &str,tokens: &[lexer::Token],start: usize,name: &str,out: &mut 
     out.push_str("])})))");
 }
 
-fn basic(src: &str, tokens: &[lexer::Token], features: u32) -> Result<Option<String>, &'static str> {
+// ECMA-262 LiteralPropertyName uses ToString on the exact numeric
+// value. Convert non-decimal BigInt digits in base 10^8 limbs so even
+// a multiply by 16 plus a carry fits in a u32. Bound the quadratic
+// work across the file just like the other lowering expansion limits.
+fn bigint_decimal(digits: &str, budget: &mut usize) -> Result<String, &'static str> {
+    let radix = match lexer::at(digits.as_bytes(),1) {
+        b'b' | b'B' => 2,
+        b'o' | b'O' => 8,
+        b'x' | b'X' => 16,
+        _ => return Ok(String::from(digits)),
+    };
+    let mut limbs = vec![0u32;1];
+    for c in digits[2..].chars() {
+        // Short literals cost at most 19 limb operations per digit.
+        if digits.len() > 128 {
+            if *budget < limbs.len() { return Err("BigInt property name conversion limit exceeded"); }
+            *budget -= limbs.len();
+        }
+        let mut carry = c.to_digit(radix).ok_or("Invalid BigInt property name")?;
+        for limb in &mut limbs {
+            let n = *limb * radix + carry;
+            *limb = n % 100000000;
+            carry = n / 100000000;
+        }
+        if carry != 0 { limbs.push(carry); }
+    }
+    let mut name = limbs.pop().unwrap().to_string();
+    while let Some(limb) = limbs.pop() {
+        let text = limb.to_string();
+        name.push_str(&"00000000"[text.len()..]);
+        name.push_str(&text);
+    }
+    Ok(name)
+}
+
+fn basic(src: &str, tokens: &[lexer::Token], features: u32, bigint: &mut bool) -> Result<Option<String>, &'static str> {
     let mut out = String::new();
     let mut from = 0;
     let mut binding = String::new();
-    let mut bigint = false;
+    let mut key_budget = 16777216;
     let mut prefix = String::from("__rbTemplate");
     let mut cache = String::new();
     for i in 0..tokens.len()-1 {
@@ -147,19 +183,39 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32) -> Result<Option<Str
             out.push_str(&binding);
             out.push(')');
         } else if features & 4096 != 0 && word.ends_with('n') && word.as_bytes()[0].is_ascii_digit() {
-            bigint = true;
             out.push_str(&src[from..token.start]);
-            let key = token.key || next == "(" && tokens[i+1].right == 0;
-            if key { out.push('['); }
-            out.push_str("/* @__PURE__ */ BigInt(\"");
-            out.push_str(&word[..word.len()-1].replace("_",""));
-            out.push_str("\")");
-            if key { out.push(']'); }
+            let digits = word[..word.len()-1].replace("_","");
+            // The parser marks expression atoms, including computed
+            // keys. Static names in binding patterns and classes are
+            // not expressions and never reference the BigInt global.
+            if token.atom {
+                *bigint = true;
+                out.push_str("/* @__PURE__ */ BigInt(");
+                // Only pass a Number in the safe integer range. Larger
+                // values and very long radix inputs retain string form.
+                let mut quote = true;
+                let mut value = digits;
+                if features & 8388608 != 0 && value.len() <= 128 {
+                    let decimal = bigint_decimal(&value,&mut key_budget)?;
+                    quote = decimal.len() > 16 || decimal.len() == 16 && decimal.as_str() > "9007199254740991";
+                    if decimal.len() < value.len() { value = decimal; }
+                }
+                if quote { out.push('"'); }
+                out.push_str(&value);
+                if quote { out.push('"'); }
+                out.push(')');
+            } else {
+                let key = bigint_decimal(&digits,&mut key_budget)?;
+                let quote = features & 8388608 == 0 || key.parse::<i32>().is_err();
+                if quote { out.push('"'); }
+                out.push_str(&key);
+                if quote { out.push('"'); }
+            }
         } else { continue; }
         from = token.end;
     }
     if from == 0 { return Ok(None); }
-    if bigint && tokens.iter().any(|t| raw(src,*t) == "BigInt" && !t.key) {
+    if *bigint && tokens.iter().any(|t| raw(src,*t) == "BigInt" && !t.key) {
         return Err("Unsupported BigInt lowering with an explicit BigInt reference");
     }
     out.push_str(&src[from..]);

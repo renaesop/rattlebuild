@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.10'
+export const version = '0.3.0-dev.11'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -82,12 +82,13 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
   }
   for (const record of text.split('\n')) {
     if (!record) continue
-    const [offset,length,message,prev,size,note,suggestion,level = 'warning',code,namespace] = JSON.parse(record)
+    const [offset,length,message,prev,size,note,suggestion,level = 'warning',code,namespace,extraNotes] = JSON.parse(record)
     const id = code ?? (level === 'error' ? '' : suggestion ? 'unsupported-css-property' : 'css-syntax-error')
     const severity = level === 'error' ? level : policy?.overrides.get(id) ?? level
     if (severity !== 'warning' && severity !== 'error') continue
     const item = {id,pluginName:'',text:message,location:location(offset,length,suggestion,namespace),
       notes:note ? [{text:note,location:location(prev,size)}] : [],detail:undefined}
+    if(extraNotes) for(const [start,len,text] of extraNotes) item.notes.push({text,location:location(start,len)})
     diagnostics.push(item)
     if (severity === 'error') errors.push(item)
     else warnings.push(item)

@@ -1153,6 +1153,55 @@ impl<'a> Flow<'a> {
         else { self.commit(start,end,true); }
     }
 
+    // Discarding an array or an object literal still evaluates its values
+    // from left to right. A computed key performs ToPropertyKey. Spread
+    // can iterate or read accessors. Keep those containers intact.
+    fn argument_effects(&mut self, a:usize, b:usize, level:usize) -> bool {
+        if a>=b { return true; }
+        if self.pure_truth(a,b).is_some() { return true; }
+        let object=self.text(a)=="{" && self.tokens[a].object_end==b;
+        let array=self.text(a)=="[" && self.text(b-1)=="]";
+        if (object || array) && level<12 {
+            let mut parts=Vec::new();
+            let mut start=a+1;
+            let mut depth=0;
+            let mut plain=true;
+            for j in start..b {
+                let word=self.text(j);
+                if j<b-1 {
+                    if matches!(word,"("|"["|"{") {depth+=1;continue;}
+                    if matches!(word,")"|"]"|"}") {
+                        if depth==0 {plain=false;break;}
+                        depth-=1;
+                        continue;
+                    }
+                    if depth!=0 || word!="," {continue;}
+                }
+                if start<j {
+                    if self.text(start)=="..." {plain=false;break;}
+                    let mut value=start;
+                    if object {
+                        if !self.tokens[start].key || self.text(start)=="[" {plain=false;break;}
+                        if start+1<j {
+                            if self.text(start+1)!=":" {plain=false;break;}
+                            value+=2;
+                        }
+                    }
+                    parts.push((value,j));
+                }
+                start=j+1;
+            }
+            if plain && depth==0 {
+                for (first,end) in parts {
+                    if !self.argument_effects(first,end,level+1) {return false;}
+                }
+                return true;
+            }
+        }
+        if !self.out.is_empty() {self.put(a-1,",");}
+        self.value(a,b,0)
+    }
+
     // An explicit @__PURE__ annotation covers the call, not evaluation
     // of its arguments. Only simple callee paths are eligible. Leave
     // spread calls intact since iteration itself is observable.
@@ -1195,11 +1244,7 @@ impl<'a> Flow<'a> {
             if depth != 0 { return; }
             if a == i { break; }
             if self.text(a) == "..." { return; }
-            if self.constant(a,i).is_none() && !(a+1 == i &&
-                (self.text(a).starts_with("'") || self.text(a).starts_with('"'))) {
-                if !self.out.is_empty() { self.put(a-1,","); }
-                if !self.value(a,i,0) { return; }
-            }
+            if !self.argument_effects(a,i,0) {return;}
             a = i+1;
         }
         if statement {

@@ -120,12 +120,14 @@ console.log(code)
 - `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。完整的枚举内联、命名空间内的解构导出和这些变换后的源码映射仍待实现。
 - `tsconfigRaw` 接收对象或含注释、末尾逗号的 JSON 字符串。支持 `useDefineForClassFields`、`alwaysStrict`、`strict`、`importsNotUsedAsValues`、`preserveValueImports`、`verbatimModuleSyntax` 和 JSX 工厂与运行时设置。TS 配置中早于 ES2022 的目标默认使用字段赋值语义。JS 语法降级由独立的 `target` 控制。内联配置不读取文件，也不加载 `extends`。
-- 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **TSX component**，可切换经典转换、自动运行时和保留 JSX 三种模式。经典模式支持 `jsxFactory` 和 `jsxFragment`。设置 `jsx: "preserve"` 可保留 JSX 并擦除类型。设置 `jsx: "automatic"` 可自动导入运行时，`jsxDev` 附加源码位置，`jsxImportSource` 指定来源。设置 `jsxSideEffects: true` 可关闭纯函数标记。Rattlebuild 扩展选项 `jsxRuntimeImports: false` 由调用者提供辅助函数。虚拟打包只解析相对路径，打包自动运行时需提供对应的相对路径和模块。
+- 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **TSX component**，可切换经典转换、自动运行时和保留 JSX 三种模式。经典模式支持 `jsxFactory` 和 `jsxFragment`。设置 `jsx: "preserve"` 可保留 JSX 并擦除类型。设置 `jsx: "automatic"` 可自动导入运行时，`jsxDev` 附加源码位置，`jsxImportSource` 指定来源。启用 `minifySyntax` 后，未使用的 JSX 可以被移除，组件读取和属性里的调用仍按顺序执行。设置 `jsxSideEffects: true` 可保留工厂调用。Rattlebuild 扩展选项 `jsxRuntimeImports: false` 由调用者提供辅助函数。虚拟打包只解析相对路径，打包自动运行时需提供对应的相对路径和模块。
 - 在示例页选择 **Target ES2015**，可切换输出版本。`target: 'es2015'` 会降级部分公有和私有类成员、静态块、异步函数与生成器、可选链、空值合并、逻辑赋值、幂运算、对象展开、部分剩余属性和可选的 catch 绑定。`supported: { 'optional-chain': false }` 可单独请求降级可选链。部分类特性共用降级步骤。
 - 在 **Field decorator** 示例中，切换到 ESNext 会保留装饰器，切换到 ES2022 会生成公开字段的初始化代码。旧版 TypeScript 装饰器可用 `tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }` 启用。
-- 目标版本设置仅覆盖部分 JavaScript 语法。ES5、私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。转换后的大整数仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。
+- 严格模式检查覆盖指令、模块和类。遇到重复绑定、禁用标识符等问题时，诊断信息可标出之前的声明或启用严格模式的语法位置。
+- 目标版本设置仅覆盖部分 JavaScript 语法。ES5、私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。静态大整数属性名会转成精确的十进制键，超过 `Number.MAX_SAFE_INTEGER` 也能保持精度。运行时的大整数值仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。
 - 支持在现代运行时保留 `using` 和 `await using` 的资源释放语义。暂不向旧版 JavaScript 降级，打包时仍不支持顶层异步模块。
 - JS 和 TS 转换可用 `charset: "ascii"` 转义标识符和字符串。带标签模板的原始文本中可能保留 `</script>`，在 HTML 中请使用独立脚本文件。
+- 设置 `supported: { "color-functions": false }` 可将静态的 `lab()`、`lch()`、`oklab()`、`oklch()` 和部分 `color()` 转为 sRGB。超出色域时可在原声明前生成回退颜色，变量通道和自定义属性保持原样。
 - 在 **CSS nesting** 示例中切换 Chrome 55、100 和 120，可比较嵌套选择器、带透明度的十六进制颜色、媒体查询和 `inset` 的输出。设置 `supported: { nesting: false }` 可以单独降级嵌套规则。部分渐变和广色域转换尚未实现，缺少 `:is()` 的浏览器在展开选择器列表时可能改变优先级。
 - CSS 支持 `@scope`、嵌套规则、关键帧、自定义属性、媒体查询、数学表达式和 URL。语法压缩会化简部分 `calc()`，保留依赖变量、取值范围或单位换算的表达式。使用 `charset: "ascii"` 转义非 ASCII 字符，使用 `preserveFormatting: true` 保留原文。文件结束时遇到未闭合的块或函数会保留内容并警告，未闭合的注释会抛出语法错误，可从 `partialCode` 查看已恢复的 CSS。部分括号不匹配仍会中断转换。
 - `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，部分导入及 ESM 打包导出仍是初始值快照。
@@ -153,10 +155,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.10 的 Wasm 为 996,491 字节，gzip 后为 384,267 字节。加上单独压缩的 JavaScript 接口共 425,951 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.11 的 Wasm 为 1,029,339 字节，gzip 后为 396,221 字节。加上单独压缩的 JavaScript 接口共 437,947 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev10-linux-test-run)中 12,016 项通过，2,806 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对，报告缺失的用例和新增回归。在两者清零前，严格检查保持失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev11-linux-test-run)中 12,268 项通过，2,554 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

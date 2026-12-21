@@ -1,0 +1,211 @@
+// CSS Color 4 §§9–10 and the sample conversion matrices. Use linear
+// sRGB as the common working space; alpha always travels separately.
+use crate::css::Token;
+use crate::css_min::{degree,scalar,shifted};
+
+type Triple = [f64;3];
+
+fn matrix(m: [f64;9], v: Triple) -> Triple {
+    let mut out = [0.0;3];
+    for i in 0..3 { out[i] = m[3*i]*v[0] + m[3*i+1]*v[1] + m[3*i+2]*v[2]; }
+    out
+}
+
+// Rational transfer exponents and signed cube roots require no libm
+// imports. Work on a bounded domain and cap the bisection iterations.
+fn power(mut a: f64, mut n: u32) -> f64 {
+    let mut out = 1.0;
+    while n > 0 {
+        if n&1 != 0 { out *= a; }
+        a *= a;
+        n >>= 1;
+    }
+    out
+}
+
+fn rational(x: f64, p: u32, q: u32) -> f64 {
+    if x == 0.0 || x == 1.0 { return x; }
+    let mut lo = 0.0;
+    let mut hi = x.abs().max(1.0);
+    for _ in 0..50 {
+        let m = (lo+hi)*0.5;
+        if power(m,q) < x.abs() { lo = m; } else { hi = m; }
+    }
+    let y = power((lo+hi)*0.5,p);
+    if x < 0.0 { -y } else { y }
+}
+
+fn unapply(space: &str, v: f64) -> f64 {
+    let a = v.abs();
+    let linear = match space {
+        "a98-rgb" => rational(a,563,256),
+        "prophoto-rgb" => if a <= 0.03125 { a/16.0 } else { rational(a,9,5) },
+        "rec2020" => if a < 0.0812428583 { a/4.5 } else { rational((a+0.09929682680944)/1.09929682680944,20,9) },
+        _ => if a <= 0.04045 { a/12.92 } else { rational((a+0.055)/1.055,12,5) },
+    };
+    if v < 0.0 { -linear } else { linear }
+}
+
+fn gamma(v: f64) -> f64 {
+    if v.abs() <= 0.0031308 { return v*12.92; }
+    let c = 1.055*rational(v.abs(),5,12)-0.055;
+    if v < 0.0 { -c } else { c }
+}
+
+fn d65(v: Triple) -> Triple {
+    matrix([0.955473422,-0.023098455,0.063259243,
+        -0.028369709,1.009995398,0.021041442,
+        0.012314015,-0.020507649,1.330365926],v)
+}
+
+fn lab_axis(f: f64) -> f64 {
+    if f > 6.0/29.0 { f*f*f } else { (116.0*f-16.0)*27.0/24389.0 }
+}
+
+fn oklab_to_linear(v: Triple) -> Triple {
+    let mut lms = matrix([1.0,0.3963377774,0.2158037573,
+        1.0,-0.1055613458,-0.0638541728,
+        1.0,-0.0894841775,-1.291485548],v);
+    for c in &mut lms { *c = *c * *c * *c; }
+    matrix([4.0767416621,-3.3077115913,0.2309699292,
+        -1.2684380046,2.6097574011,-0.3413193965,
+        -0.0041960863,-0.7034186147,1.707614701],lms)
+}
+
+fn linear_to_oklab(v: Triple) -> Triple {
+    let mut lms = matrix([0.4122214708,0.5363325363,0.0514459929,
+        0.2119034982,0.6806995451,0.1073969566,
+        0.0883024619,0.2817188376,0.6299787005],v);
+    for c in &mut lms { *c = rational(*c,1,3); }
+    matrix([0.2104542553,0.793617785,-0.0040720468,
+        1.9779984951,-2.428592205,0.4505937099,
+        0.0259040371,0.7827717662,-0.808675766],lms)
+}
+
+fn polar(v: Triple) -> Triple {
+    // Bound the sine/cosine series to an argument in [-pi, pi].
+    let mut angle = v[2]%360.0;
+    if angle > 180.0 { angle -= 360.0; }
+    if angle < -180.0 { angle += 360.0; }
+    angle *= core::f64::consts::PI/180.0;
+    let mut x = 1.0;
+    let mut y = angle;
+    let mut c = x;
+    let mut s = y;
+    for j in 1..15 {
+        let k = (j*2) as f64;
+        c *= -angle*angle/((k-1.0)*k);
+        s *= -angle*angle/((k+1.0)*k);
+        x += c;
+        y += s;
+    }
+    [v[0],v[1]*x,v[1]*y]
+}
+
+fn linear(space: &str, mut v: Triple) -> Option<Triple> {
+    if matches!(space,"lch"|"oklch") { v = polar(v); }
+    if matches!(space,"display-p3"|"prophoto-rgb"|"a98-rgb"|"rec2020"|"srgb") {
+        for c in &mut v { *c = unapply(space,*c); }
+    }
+    let xyz = match space {
+        "srgb"|"srgb-linear" => return Some(v),
+        "oklab"|"oklch" => return Some(oklab_to_linear(v)),
+        "lab"|"lch" => {
+            let f = (v[0]+16.0)/116.0;
+            d65([lab_axis(f+v[1]/500.0)*0.964295676,lab_axis(f),lab_axis(f-v[2]/200.0)*0.825104603])
+        }
+        "xyz"|"xyz-d65" => v,
+        "xyz-d50" => d65(v),
+        "display-p3" => matrix([0.486570949,0.265667693,0.198217285, 0.228974564,0.691738522,0.079286914, 0.0,0.045113382,1.043944369],v),
+        "a98-rgb" => matrix([0.576669043,0.185558238,0.188228646, 0.297344975,0.627363566,0.075291458, 0.027031361,0.070688853,0.991337537],v),
+        "prophoto-rgb" => d65(matrix([0.797766645,0.135181297,0.031347734, 0.288074829,0.711835235,0.000089937, 0.0,0.0,0.825104603],v)),
+        "rec2020" => matrix([0.636958048,0.144616904,0.168880975, 0.262700212,0.677998072,0.059301716, 0.0,0.028072693,1.060985058],v),
+        _ => return None,
+    };
+    Some(matrix([3.240969942,-1.537383178,-0.49861076,
+        -0.969243636,1.875967502,0.041555057,
+        0.05563008,-0.203976959,1.056971514],xyz))
+}
+
+// Reduce chroma at a fixed Oklab lightness and hue. Like the pinned
+// printer, stop at the first clipped candidate within one perceptual JND.
+fn gamut(v: Triple) -> Triple {
+    let o = linear_to_oklab(v);
+    if o[0] <= 0.0 || o[0] >= 1.0 { return [o[0].clamp(0.0,1.0);3]; }
+    let c2 = o[1]*o[1]+o[2]*o[2];
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let mut result = v;
+    for _ in 0..32 {
+        if (hi-lo)*(hi-lo)*c2 <= 0.0001*0.0001 { break; }
+        let r = (lo+hi)*0.5;
+        let next = [o[0],o[1]*r,o[2]*r];
+        result = oklab_to_linear(next);
+        if result.iter().all(|&x| x >= 0.0 && x <= 1.0) { lo = r; continue; }
+        for x in &mut result { *x = x.clamp(0.0,1.0); }
+        let clipped = linear_to_oklab(result);
+        let mut d = 0.0;
+        for k in 0..3 { let e = clipped[k]-next[k]; d += e*e; }
+        if d < 0.02*0.02 { break; }
+        hi = r;
+    }
+    result
+}
+
+pub fn convert(name: &str, t: &[Token], mut i: usize, end: usize, compact: bool, syntax: bool) -> Option<(String,bool)> {
+    let mut space = String::from(name);
+    if name == "color" {
+        if i+1 >= end || !t[i+1].space { return None; }
+        space = t[i].raw.to_ascii_lowercase();
+        if matches!(space.as_str(),"lab"|"lch"|"oklab"|"oklch") { return None; }
+        i += 1;
+    }
+    let mut v = [0.0;3];
+    let polar = matches!(name,"lch"|"oklch");
+    for j in 0..3 {
+        if i >= end || (j > 0 && !t[i].space) { return None; }
+        let n = scalar(t,i,end)?;
+        i = n.end;
+        if j == 2 && polar { v[j] = degree(&n)?; continue; }
+        let mut value = n.number.parse::<f64>().ok()?;
+        if n.unit == "%" {
+            value *= match name {
+                "lab"|"lch" if j == 0 => 1.0,
+                "lab" => 1.25, "lch" => 1.5,
+                "oklab"|"oklch" if j > 0 => 0.004,
+                _ => 0.01,
+            };
+        } else if !n.unit.is_empty() { return None; }
+        if !value.is_finite() || value.abs() > 1000.0 { return None; }
+        if name != "color" && j == 0 { value = value.clamp(0.0,if name.starts_with("ok") { 1.0 } else { 100.0 }); }
+        if j == 1 && polar { value = value.max(0.0); }
+        v[j] = value;
+    }
+    let mut alpha = String::from("1");
+    if i < end {
+        if t[i].raw != "/" { return None; }
+        let a = scalar(t,i+1,end)?;
+        if a.end != end || !matches!(a.unit.as_str(),""|"%") { return None; }
+        alpha = if a.unit == "%" { shifted(&a.number,-2) } else { a.number };
+        if alpha.starts_with('-') { alpha = String::from("0"); }
+        else if !alpha.starts_with('.') && alpha != "0" { alpha = String::from("1"); }
+    }
+    let mut rgb = linear(&space,v)?;
+    let wide = rgb.iter().any(|&x| x < -0.000001 || x > 1.000001);
+    if wide { rgb = gamut(rgb); }
+    let mut out = String::from(if alpha == "1" { "#" } else { "rgba(" });
+    let digits = b"0123456789abcdef";
+    for c in rgb {
+        let n = (gamma(c.clamp(0.0,1.0))*255.0+0.500000001) as usize;
+        if alpha == "1" {
+            out.push(digits[n/16] as char);
+            out.push(digits[n%16] as char);
+        } else {
+            out.push_str(&n.to_string());
+            out.push_str(if compact { "," } else { ", " });
+        }
+    }
+    if alpha != "1" { out.push_str(&alpha); out.push(')'); }
+    else if syntax { out = crate::css_min::color_text(&out,false)?; }
+    Some((out,wide))
+}

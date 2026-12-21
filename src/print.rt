@@ -236,7 +236,7 @@ const CLOSE_CTOR: u8 = 4;
 fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut [u8]) {
     let text=|i:usize| spelling(src,&t[i],pool);
     for i in 0..t.len()-1 {
-        if t[i].hidden || !t[i].unary || text(i)!="new" { continue; }
+        if t[i].hidden || !t[i].unary || text(i)!="new" || t[i].left!=i { continue; }
         let begin=i+1;
         let mut end=t[i].right;
         if end<=begin || end>=t.len() || end-begin>512 || t[begin].hidden { continue; }
@@ -289,6 +289,10 @@ fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut 
 }
 
 pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool, syntax: bool) -> String {
+    emit_lowered(src,tokens,flags,default_name,pool,original,ascii,syntax,false)
+}
+
+pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool, syntax: bool, bigint: bool) -> String {
     let compact = flags & 2 != 0;
     let preserve = flags & 128 != 0 && !compact;
     let pretty = !compact && !preserve;
@@ -396,7 +400,11 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
         let mut number = None;
         if !t.hidden && !preserve && !raw.is_empty() && (raw.as_bytes()[0].is_ascii_digit() ||
             (raw.starts_with('.') && raw.len() > 1 && raw.as_bytes()[1].is_ascii_digit())) {
-            number = crate::number::spelling(raw, compact);
+            // Lowering selects the shorter exact integer spelling for
+            // generated BigInt calls, after rejecting shadowed bindings.
+            if !(bigint && index >= 2 && previous == "(" && spelling(src,&tokens[index-2],pool) == "BigInt") {
+                number = crate::number::spelling(raw, compact);
+            }
         }
         let text = number.as_deref().unwrap_or(raw);
         if t.init {

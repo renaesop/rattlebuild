@@ -86,7 +86,7 @@ struct Legacy<'a> {
     out: String,
 }
 
-fn degree(n: &Scalar) -> Option<f64> {
+pub fn degree(n: &Scalar) -> Option<f64> {
     let v = n.number.parse::<f64>().ok()?;
     let angle = match n.unit.to_ascii_lowercase().as_str() {
         ""|"deg" => v, "turn" => v*360.0, "grad" => v*0.9,
@@ -105,19 +105,13 @@ fn degrees_text(angle: f64) -> String {
 }
 
 impl<'a> Legacy<'a> {
-    // CSS Color 4 §§4.1, 5, 7, 8 and 10. Parse a complete literal
+    // CSS Color 4 §§4.1, 5, 7 and 8. Parse a complete literal
     // first. Components such as none, relative colors and var() can
     // carry information which the legacy comma syntax can't represent.
     fn function(&self, name: &str, t: &[Token], mut i: usize, end: usize) -> Option<String> {
         let spelling = t[i-2].raw;
-        let srgb = name == "color";
         let hwb = name == "hwb";
         let rgb = matches!(name,"rgb"|"rgba");
-        if srgb {
-            if i >= end || !t[i].raw.eq_ignore_ascii_case("srgb") { return None; }
-            i += 1;
-            if i >= end || !t[i].space { return None; }
-        }
         let mut args = Vec::new();
         let mut commas = false;
         let mut values = [0.0f64,0.0,0.0,1.0];
@@ -126,7 +120,7 @@ impl<'a> Legacy<'a> {
             if i >= end { return None; }
             if j == 1 { commas = t[i].raw == ","; }
             if commas {
-                if srgb || hwb || t[i].raw != "," { return None; }
+                if hwb || t[i].raw != "," { return None; }
                 i += 1;
             } else if j == 3 {
                 if t[i].raw != "/" { return None; }
@@ -134,13 +128,13 @@ impl<'a> Legacy<'a> {
             } else if j > 0 && !t[i].space { return None; }
             let n = scalar(t,i,end)?;
             i = n.end;
-            if !rgb && !srgb && j == 0 { values[j] = degree(&n)?; }
+            if !rgb && j == 0 { values[j] = degree(&n)?; }
             else {
                 if !n.unit.is_empty() && n.unit != "%" { return None; }
                 let v = n.number.parse::<f64>().ok()?;
                 if !v.is_finite() { return None; }
                 values[j] = if n.unit == "%" { v/100.0 }
-                    else if j == 3 || srgb { v }
+                    else if j == 3 { v }
                     else if rgb { v/255.0 }
                     else if commas { return None; }
                     else { v/100.0 };
@@ -151,13 +145,10 @@ impl<'a> Legacy<'a> {
         let mixed = rgb && (args[0].unit != args[1].unit || args[1].unit != args[2].unit);
         if commas && mixed { return None; }
         let sep = if self.compact { "," } else { ", " };
-        if hwb || srgb || (self.syntax && !rgb && args.len() == 4) {
+        if hwb || (self.syntax && !rgb && args.len() == 4) {
             let mut a = values[1];
             let mut b = values[2];
-            let channels = if srgb {
-                if values[..3].iter().any(|&v| !(0.0..=1.0).contains(&v)) { return None; }
-                [values[0],a,b]
-            } else if hwb {
+            let channels = if hwb {
                 a = a.clamp(0.0,1.0);
                 b = b.clamp(0.0,1.0);
                 if a+b >= 1.0 {
@@ -236,7 +227,8 @@ impl<'a> Legacy<'a> {
         }
     }
 
-    fn value(&mut self, t: &[Token], mut i: usize, end: usize) {
+    fn value(&mut self, t: &[Token], mut i: usize, end: usize, gradient: bool) -> bool {
+        let mut wide = false;
         while i < end {
             let token = t[i];
             let mut last = i;
@@ -246,9 +238,14 @@ impl<'a> Legacy<'a> {
                 last = t[i+1].pair;
                 if matches!(name.as_str(),"linear-gradient"|"radial-gradient"|"conic-gradient"|
                     "repeating-linear-gradient"|"repeating-radial-gradient"|"repeating-conic-gradient"|"drop-shadow") {
-                    self.value(t,i+2,last);
+                    wide |= self.value(t,i+2,last,gradient || name != "drop-shadow");
+                } else if !gradient && self.features & 8 != 0 &&
+                    matches!(name.as_str(),"color"|"lab"|"lch"|"oklab"|"oklch") {
+                    if let Some((text,clipped)) = crate::css_color::convert(&name,t,i+2,last,self.compact,self.syntax) {
+                        replacement = Some(text);
+                        wide |= clipped;
+                    }
                 } else if (self.features & 128 != 0 && name == "hwb") ||
-                    (self.features & 8 != 0 && name == "color") ||
                     (self.features & 2048 != 0 && matches!(name.as_str(),"rgb"|"rgba"|"hsl"|"hsla")) {
                     replacement = self.function(&name,t,i+2,last);
                 }
@@ -270,6 +267,7 @@ impl<'a> Legacy<'a> {
             }
             i = t[last].pair.max(last)+1;
         }
+        wide
     }
 
     fn media(&mut self, t: &[Token], mut i: usize, end: usize) {
@@ -295,6 +293,7 @@ impl<'a> Legacy<'a> {
     }
 
     fn rules(&mut self, t: &[Token], mut start: usize, end: usize) {
+        let mut seen = Vec::new();
         while start < end {
             let first = t[start].raw;
             if first == ";" || first.starts_with("/*") { start += 1; continue; }
@@ -324,7 +323,28 @@ impl<'a> Legacy<'a> {
                     "border-inline-start-color"|"border-inline-end-color"|"outline-color"|"column-rule-color"|
                     "text-decoration-color"|"text-emphasis-color"|"caret-color"|"accent-color"|"scrollbar-color"|
                     "flood-color"|"lighting-color"|"stop-color"|"-webkit-text-fill-color"|"-webkit-text-stroke-color") {
-                    self.value(t,start+2,i);
+                    let mark = self.out.len();
+                    let previous = self.offset;
+                    if self.value(t,start+2,i,false) {
+                        // Keep the source declaration for devices with a
+                        // wider gamut. Never override an authored fallback.
+                        if seen.contains(&property) {
+                            self.out.truncate(mark);
+                            self.offset = previous;
+                        } else {
+                            let stop = t[i-1].offset+t[i-1].raw.len();
+                            self.out.push_str(&self.source[self.offset..stop]);
+                            self.out.push(';');
+                            self.offset = t[start].offset;
+                            if !self.compact {
+                                self.out.push('\n');
+                                while self.offset > 0 && self.source.as_bytes()[self.offset-1] == b' ' {
+                                    self.offset -= 1;
+                                }
+                            }
+                        }
+                    }
+                    if !seen.contains(&property) { seen.push(property); }
                 }
             }
             start = if i < end { t[i].pair+1 } else { end };

@@ -237,20 +237,29 @@ fn text_child(raw: &str, out: &mut String) {
     let mut pos = 0;
     loop {
         let mut start = pos;
-        while pos < b.len() && b[pos] != 10 && b[pos] != 13 { pos += 1; }
-        let mut end = pos;
-        if start > 0 {
-            while start < end && b[start].is_ascii_whitespace() { start += 1; }
+        let mut end=pos;
+        let first=pos==0;
+        // Use ECMAScript WhiteSpace and LineTerminator code points. JSX
+        // preserves the outer edges and decodes entities after trimming.
+        while pos<b.len() && !matches!(b[pos],10|13) && !crate::lexer::separator(b,pos) {
+            let width=if b[pos].is_ascii_whitespace() || b[pos]==11 {1}
+                else if b[pos]>=128 {crate::unicode::space(raw,pos)} else {0};
+            if width!=0 {
+                let leading=!first && start==pos;
+                pos+=width;
+                if leading {start=pos;}
+            } else {
+                pos+=if b[pos]<128 {1} else {raw[pos..].chars().next().unwrap().len_utf8()};
+                end=pos;
+            }
         }
-        if pos < b.len() {
-            while end > start && b[end-1].is_ascii_whitespace() { end -= 1; }
-        }
+        if pos==b.len() {end=pos;}
         if start < end {
             if !text.is_empty() { text.push(' '); }
             text.push_str(&raw[start..end]);
         }
         if pos == b.len() { break; }
-        pos += 1;
+        pos+=if crate::lexer::separator(b,pos) {3} else {1};
     }
     if !text.is_empty() {
         out.push(',');
