@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.1'
+export const version = '0.3.0-dev.2'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -38,15 +38,22 @@ export function stop() {
   pending = cached = undefined
 }
 
-function readWarnings(text, input, file, warnings) {
-  const bytes = input.subarray(1)
+function readDiagnostics(text, input, file, warnings, partialCode) {
+  const bytes = input.subarray(input.sourceOffset)
+  const errors = [], diagnostics = []
+  const css = (input[0] & 56) === 48
   const starts = [0]
   for (let i = 0; i < bytes.length; i++) {
     if (bytes[i] === 13 && bytes[i+1] === 10) i++
-    if (bytes[i] === 10 || bytes[i] === 13 || bytes[i] === 12) starts.push(i+1)
+    if (!css && bytes[i] === 226 && bytes[i+1] === 128 && (bytes[i+2] === 168 || bytes[i+2] === 169)) {
+      starts.push(i+3)
+      i += 2
+      continue
+    }
+    if (bytes[i] === 10 || bytes[i] === 13 || (css && bytes[i] === 12)) starts.push(i+1)
   }
   const lines = new Map()
-  function location(offset, length) {
+  function location(offset, length, suggestion = '') {
     if (offset < 0) return null
     let lo = 0, hi = starts.length
     while (lo+1 < hi) {
@@ -56,16 +63,25 @@ function readWarnings(text, input, file, warnings) {
     }
     if (!lines.has(lo)) {
       const line = bytes.subarray(starts[lo], starts[hi] ?? bytes.length)
-      lines.set(lo, new TextDecoder('utf-8',{ignoreBOM:true}).decode(line).replace(/(?:\r\n?|\f|\n)$/,''))
+      lines.set(lo, new TextDecoder('utf-8',{ignoreBOM:true}).decode(line).replace(css ? /(?:\r\n?|\f|\n)$/ : /(?:\r\n?|\n|\u2028|\u2029)$/,''))
     }
     return {file, namespace:'file', line:lo+1, column:offset-starts[lo], length,
-      lineText:lines.get(lo), suggestion:''}
+      lineText:lines.get(lo), suggestion}
   }
   for (const record of text.split('\n')) {
     if (!record) continue
-    const [offset,length,message,prev,size,note] = JSON.parse(record)
-    warnings.push({id:'css-syntax-error',pluginName:'',text:message,location:location(offset,length),
-      notes:note ? [{text:note,location:location(prev,size)}] : [],detail:undefined})
+    const [offset,length,message,prev,size,note,suggestion,level = 'warning',code] = JSON.parse(record)
+    const id = code ?? (level === 'error' ? '' : suggestion ? 'unsupported-css-property' : 'css-syntax-error')
+    const item = {id,pluginName:'',text:message,location:location(offset,length,suggestion),
+      notes:note ? [{text:note,location:location(prev,size)}] : [],detail:undefined}
+    diagnostics.push(item)
+    if (level === 'error') errors.push(item)
+    else warnings.push(item)
+  }
+  if (errors.length) {
+    const error = new SyntaxError(errors[0].text)
+    Object.assign(error,{errors,warnings,diagnostics,partialCode})
+    throw error
   }
 }
 
@@ -103,17 +119,41 @@ function run(module, input, warnings, sourcefile) {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   const text = (status ? stderr : stdout)
     .map(chunk => decoder.decode(chunk, { stream: true })).join('') + decoder.decode()
+  if (status && text.startsWith('[')) readDiagnostics(text,input,sourcefile,warnings ?? [],'')
   if (status) throw new SyntaxError(text || 'Invalid source')
   if (warnings && stderr.length) {
     const log = stderr.map(chunk => decoder.decode(chunk,{stream:true})).join('') + decoder.decode()
-    readWarnings(log,input,sourcefile,warnings)
+    readDiagnostics(log,input,sourcefile,warnings,text)
   }
   return text
 }
 
 const dataLoaders = ['json', 'text', 'css']
 
-function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '') {
+const jsxKeys = ['jsx','jsxFactory','jsxFragment','jsxSideEffects','jsxDev','jsxImportSource','jsxRuntimeImports']
+
+function jsxHeader(options, scope) {
+  const {jsx='transform',jsxFactory='React.createElement',jsxFragment='React.Fragment',jsxSideEffects=false} = options
+  const {jsxDev=false,jsxImportSource='react',jsxRuntimeImports=true} = options
+  if (typeof jsxDev !== 'boolean') fail(scope,'"jsxDev" must be a boolean')
+  if (typeof jsxRuntimeImports !== 'boolean') fail(scope,'"jsxRuntimeImports" must be a boolean')
+  if (typeof jsxImportSource !== 'string' || !jsxImportSource || /[\r\n\0]/.test(jsxImportSource) || jsxImportSource.length > 1024) {
+    fail(scope,'Invalid "jsxImportSource"')
+  }
+  if (jsx !== 'transform' && jsx !== 'preserve' && jsx !== 'automatic') fail(scope,'Unsupported "jsx" mode')
+  if (typeof jsxSideEffects !== 'boolean') fail(scope,'"jsxSideEffects" must be a boolean')
+  for (const [key,value] of Object.entries({jsxFactory,jsxFragment})) {
+    if (typeof value !== 'string') fail(scope,'"' + key + '" must be a string')
+    if (value.length > 256 || !/^[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*$/.test(value)) {
+      fail(scope,'Invalid "' + key + '" member expression')
+    }
+  }
+  const settings = Number(jsx === 'preserve') + 2 * Number(jsxSideEffects) + 4 * Number(options.charset === 'ascii') +
+    8 * Number(jsx === 'automatic') + 16 * Number(jsxDev) + 32 * Number(!jsxRuntimeImports)
+  return String.fromCharCode(48 + settings) + jsxFactory + '\n' + jsxFragment + '\n' + jsxImportSource + '\n'
+}
+
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>') {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
   const data = dataLoaders.indexOf(loader)
   if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
@@ -121,11 +161,17 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
   if (typeof treeShaking !== 'boolean') throw new TypeError('Expected boolean treeShaking')
   const mode = data >= 0 ? 32 + 8 * data
     : Number(loader.startsWith('ts')) + 8 * Number(loader.endsWith('x')) + 16 * Number(treeShaking)
-  const flags = mode + 2 * Number(minify) + 4 * Number(bundle)
+  if (loader !== 'jsx' && loader !== 'tsx') header = ''
+  if (header) {
+    if (/[\r\n\0]/.test(file) || file.length > 4096) throw new TypeError('Invalid JSX sourcefile')
+    header += file + '\n'
+  }
+  const flags = mode + 64 * Number(!!header) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
-  const input = encoder.encode(' ' + roots + source)
+  const input = encoder.encode(' ' + header + roots + source)
+  input.sourceOffset = 1 + encoder.encode(header + roots).length
   input[0] = flags
-  if (input.length > maxInput + 1 + roots.length) throw new RangeError('Input exceeds 256 KiB')
+  if (input.length > maxInput + input.sourceOffset) throw new RangeError('Input exceeds 256 KiB')
   return input
 }
 
@@ -164,6 +210,15 @@ export async function quoteCSSString(value) {
   return run(await compile(),input)
 }
 
+// Stop after the first lexical token, without running the statement parser.
+export async function scanFirst(source) {
+  const input = inputFor(source,'js',false,false)
+  input[0] = 58
+  const warnings = []
+  const [kind,value] = run(await compile(),input,warnings,'<stdin>').split('\n')
+  return {kind,value:kind === 'number' ? Number(value) : value,warnings}
+}
+
 function transformWith(module, source, options) {
   modernTarget(options.target)
   const { loader = 'js', minify = false, treeShaking = false, preserveFormatting = false,
@@ -172,7 +227,7 @@ function transformWith(module, source, options) {
   if (typeof source !== 'string') fail('Transform','The input to "transform" must be a string or a Uint8Array')
   for (const name of Object.keys(options)) {
     if (options[name] === undefined) continue
-    if (!['loader','charset','target','minify','minifyWhitespace','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+    if (![...jsxKeys,'loader','charset','target','minify','minifyWhitespace','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
@@ -181,10 +236,10 @@ function transformWith(module, source, options) {
   if (sourcemap && !['js','ts'].includes(loader)) throw new Error('This loader has no source map support')
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
-  const input = inputFor(source, loader, options.minifyWhitespace ?? minify, false, treeShaking)
+  const input = inputFor(source, loader, options.minifyWhitespace ?? minify, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile)
   if (options.charset !== undefined && options.charset !== 'utf8') {
-    if (options.charset !== 'ascii' || loader !== 'css') throw new TypeError('Unsupported charset for ' + loader)
-    input[0] |= 1
+    if (options.charset === 'ascii' && loader === 'css') input[0] |= 1
+    else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
   }
   if (sourcemap) input[0] |= 64
   if (preserveFormatting) input[0] |= 128
@@ -269,7 +324,7 @@ function origin(binding) {
 // The Rattle parser emits import and export records separately from the code.
 // Link the acyclic graph in dependency order and resolve stars after explicit
 // exports so an explicit alias always wins, independent of source order.
-function link(module, sources, entry, minify, treeShaking, format, globalName, warnings) {
+function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx) {
   const done = new Map()
   const visiting = new Set()
   const styles = new Map()
@@ -285,7 +340,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
       if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false),warnings,path))
       return {css:true}
     }
-    const result = run(module, inputFor(source, loader, minify, true))
+    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path),warnings,path)
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
     visiting.add(path)
@@ -358,7 +413,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     }
     if (treeShaking && !dataLoaders.includes(node.loader)) {
       const roots = [...keep].join(' ') + '\n' + [...node.imports.keys()].join(' ') + '\n'
-      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots))
+      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path))
       const boundary = result.indexOf('\n\n')
       if (boundary < 0) throw new Error('Missing module header')
       const used = new Set()
@@ -423,7 +478,7 @@ function buildWith(module, options) {
   const { files, entryPoints, minify = false, write = false, bundle = true,
     treeShaking = true, format = 'esm', globalName, outfile, outdir } = options
   for (const key of Object.keys(options)) {
-    if (!['files', 'readFile', 'entryPoints', 'target', 'minify', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
+    if (![...jsxKeys, 'files', 'readFile', 'entryPoints', 'target', 'minify', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
       throw new TypeError('Unknown option ' + key)
     }
   }
@@ -473,8 +528,9 @@ function buildWith(module, options) {
     emitted.add(path)
     outputFiles.push({path, text, contents:encoder.encode(text)})
   }
+  const jsx = jsxHeader(options,'Build')
   for (const {entry, path} of entries) {
-    const {js, css} = link(module, sources, entry, minify, treeShaking, format, globalName, warnings)
+    const {js, css} = link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx)
     if (js !== undefined) emit(path, js)
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path

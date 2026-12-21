@@ -10,7 +10,7 @@ enum Value {
     Function,
 }
 
-fn string_value(raw: &str) -> Option<String> {
+pub fn string_value(raw: &str) -> Option<String> {
     if raw.len() < 2 || raw.len() > 8192 { return None; }
     let b = raw.as_bytes();
     if b[0] != b[b.len()-1] { return None; }

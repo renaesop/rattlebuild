@@ -96,40 +96,58 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,5272)
-  assert.equal(UnmappedCalls.length,4706)
+  assert.equal(Checks.length,5963)
+  assert.equal(UnmappedCalls.length,4202)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
-  for (const {ID,Helper,Input,Expected,Log} of Checks) {
-    const diagnostic = Helper.startsWith('expectParseError')
-    const loader = Helper.endsWith('TS') ? 'ts' : Helper.endsWith('TSX') ? 'tsx' : Helper.endsWith('JSX') ? 'jsx'
+  for (const {ID,Helper,Input,Expected,Log,JSX} of Checks) {
+    const first = ID.startsWith('internal/js_lexer/')
+    const diagnostic = Helper === 'expectLexerError' || Helper.startsWith('expectParseError')
+    const jsx = Helper.startsWith('expectPrintedJSX')
+    const effects = Helper === 'expectPrintedJSXSideEffects'
+    const preserve = jsx && !JSX && !effects && !ID.endsWith(':transform')
+    const loader = Helper.endsWith('TS') ? 'ts' : Helper.endsWith('TSX') ? 'tsx' : JSX || jsx || Helper.endsWith('JSX') ? 'jsx'
       : ID.startsWith('internal/css_') ? 'css' : 'js'
-    const minify = Helper === 'expectPrintedMinify'
+    const minify = Helper.endsWith('Minify')
     const cssQuote = Helper === 'expectPrintedString'
-    const ascii = Helper === 'expectPrintedASCII'
+    const ascii = Helper.endsWith('ASCII')
     const parser = ID.startsWith('internal/css_parser/')
-    const group = diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? 'css-ascii' : parser ? 'css-parser'
+    const group = first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
+      : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? 'css-ascii' : parser ? 'css-parser'
       : loader + (minify ? '-compact' : '-print')
     try {
       const options = ascii ? {loader,charset:'ascii'} : {loader,minifyWhitespace:minify}
+      if (JSX) Object.assign(options,{jsx:'automatic',jsxDev:JSX.Development,jsxSideEffects:JSX.SideEffects,
+        jsxImportSource:JSX.ImportSource || undefined,jsxRuntimeImports:!JSX.OmitJSXRuntimeForTests})
+      if (preserve) options.jsx = 'preserve'
+      if (effects) options.jsxSideEffects = true
       let result
       try {
-        result = cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
+        result = first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
           : await compiler.transform(Input,options)
       } catch (error) {
         // expectParseErrorCommon compares the entire diagnostic stream.
         // A thrown error alone cannot satisfy a negative test.
-        if (!diagnostic || !(error instanceof SyntaxError)) throw error
-        const log = '<stdin>: ERROR: ' + error.message + '\n'
-        record(group,ID,log === Expected ? undefined : 'Diagnostic log differs')
-        continue
+        if (!(error instanceof SyntaxError) || (!diagnostic && !parser)) throw error
+        if (error.diagnostics) result = {code:error.partialCode, messages:error.diagnostics,errors:error.errors}
+        else if (diagnostic) {
+          record(group,ID,'<stdin>: ERROR: ' + error.message + '\n' === Expected ? undefined : 'Diagnostic log differs')
+          continue
+        } else throw error
       }
-      const log = result.warnings.map(warning => {
+      const log = (result.messages ?? result.warnings).map(message => {
         const prefix = location => location ? location.file + ': ' : ''
-        return prefix(warning.location) + 'WARNING: ' + warning.text + '\n' +
-          warning.notes.map(note => prefix(note.location) + 'NOTE: ' + note.text + '\n').join('')
+        const level = result.errors?.includes(message) ? 'ERROR: ' : 'WARNING: '
+        return prefix(message.location) + level + message.text + '\n' +
+          message.notes.map(note => prefix(note.location) + 'NOTE: ' + note.text + '\n').join('')
       }).join('')
-      if (diagnostic) record(group,ID,log === Expected ? undefined : 'Diagnostic log differs')
+      if (first && !diagnostic) {
+        const numeric = Helper === 'expectNumber'
+        const kind = {expectIdentifier:'identifier',expectHashbang:'hashbang',expectBigInteger:'bigint'}[Helper]
+        const matches = numeric ? result.kind === 'number' && Object.is(result.value,Number(Expected))
+          : result.kind === kind && result.value === Expected
+        record(group,ID,matches && !log ? undefined : 'First token or diagnostic differs')
+      } else if (diagnostic) record(group,ID,log === Expected ? undefined : 'Diagnostic log differs')
       else if (parser && log !== Log) record(group,ID,'Diagnostic log differs')
       else if (result.code !== Expected) record(group,ID,'Output differs')
       else record(group,ID)

@@ -21,9 +21,7 @@ pub struct End {
 }
 
 fn name(text: &str) -> bool {
-    if text.is_empty() { return false; }
-    let c = text.as_bytes()[0];
-    c.is_ascii_alphabetic() || matches!(c, b'$' | b'_' | b'#')
+    text.starts_with('#') || crate::unicode::identifier(text,0,true) != 0
 }
 
 fn quoted(text: &str) -> bool {

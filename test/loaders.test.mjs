@@ -49,9 +49,20 @@ test('CSS keeps strings, descendant selectors, math spaces and escaped character
   const recovered=await transform('a{',{loader:'css'})
   assert.equal(recovered.code,'a {\n}\n')
   assert.equal(recovered.warnings[0].text,'Expected "}" to go with "{"')
-  for (const invalid of ['}', 'b{content:"x}', 'a{width:calc(1px}', '/*']) {
-    await assert.rejects(transform(invalid,{loader:'css'}), SyntaxError)
-  }
+  const stray=await transform('}',{loader:'css'})
+  assert.equal(stray.code,'} {\n}\n')
+  assert.deepEqual(stray.warnings.map(w=>[w.text,w.location.column]),[['Unexpected "}"',0]])
+  const string=await transform('b{content:"x}',{loader:'css'})
+  assert.equal(string.code,'b {\n  content: "x}\n  ;\n}\n')
+  assert.deepEqual(string.warnings.map(w=>[w.text,w.location.column]),[
+    ['Expected "}" to go with "{"',13],['Unterminated string token',13],
+  ])
+  assert.equal(string.warnings[0].notes[0].location.column,1)
+  const fn=await transform('a{width:calc(1px}',{loader:'css'})
+  assert.equal(fn.code,'a {\n  width: calc(1px});\n}\n')
+  assert.deepEqual(fn.warnings.map(w=>[w.text,w.location.column]),[['Expected ")" to go with "("',17]])
+  assert.equal(fn.warnings[0].notes[0].location.column,12)
+  await assert.rejects(transform('/*',{loader:'css'}),SyntaxError)
 })
 
 test('CSS entry and side-effect imports emit separate style output in dependency order', async () => {

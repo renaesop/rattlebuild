@@ -1,15 +1,16 @@
-use crate::css::Token;
+use crate::css::{synthetic, Token};
 use crate::data::quote;
 
 // Each diagnostic is a JSON record on the diagnostic stream. Offsets are
 // bytes in the original input. Notes can refer to a preceding declaration.
 pub struct Log {
     pub records: String,
-    count: usize,
+    pub count: usize,
+    pub explained_eof: bool,
 }
 
 impl Log {
-    pub fn new() -> Self { Self { records: String::new(), count: 0 } }
+    pub fn new() -> Self { Self { records: String::new(), count: 0, explained_eof: false } }
 
     fn position(&mut self, token: Token) {
         self.records.push_str(&token.offset.to_string());
@@ -19,7 +20,18 @@ impl Log {
     }
 
     pub fn note(&mut self, token: Token, message: &str, prev: Option<Token>, note: &str) {
-        if self.count >= 128 { return; }
+        self.record(token, message, prev, note, "", false);
+    }
+
+    pub fn unfinished_comment(&mut self, eof: Token, opener: Token) {
+        self.record(eof, "Expected \"*/\" to terminate multi-line comment", Some(opener),
+            "The multi-line comment starts here:", "", true);
+    }
+
+    fn record(&mut self, token: Token, message: &str, prev: Option<Token>, note: &str,
+              suggestion: &str, error: bool) {
+        // A warning limit must never suppress a fatal diagnostic.
+        if self.count >= 128 && !error { return; }
         self.count += 1;
         self.records.push('[');
         self.position(token);
@@ -29,6 +41,11 @@ impl Log {
             if let Some(t) = prev { self.position(t); }
             else { self.records.push_str("-1,0,"); }
             quote(note, &mut self.records);
+            if !suggestion.is_empty() || error {
+                self.records.push(',');
+                quote(suggestion, &mut self.records);
+                if error { self.records.push_str(",\"error\""); }
+            }
         }
         self.records.push_str("]\n");
     }
@@ -42,6 +59,88 @@ impl Log {
         if token.raw.is_empty() { message.push_str("end of file"); }
         else { quote(token.raw, &mut message); }
         self.warn(token, &message);
+    }
+
+    // A small set of common property names. Only suggest an unambiguous
+    // substitution, adjacent transposition or omitted character. Preserve
+    // the original spelling and skip custom properties and vendor prefixes.
+    pub fn property(&mut self, t: Token) {
+        if self.count >= 128 || t.raw.len() < 4 || t.raw.len() > 24 || t.raw.starts_with('-') ||
+            !t.raw.as_bytes().iter().all(|&c| c.is_ascii_alphabetic() || c == b'-') { return; }
+        let name = t.raw.to_ascii_lowercase();
+        let a = name.as_bytes();
+        let mut suggestion = "";
+        let names = "color width height min-width min-height max-width max-height background
+            background-color background-image border order border-color border-width border-style
+            border-radius border-top border-left border-right border-bottom margin margin-top
+            margin-left margin-right margin-bottom padding padding-top padding-left padding-right
+            padding-bottom outline display opacity position visibility z-index font-size font-family
+            font-weight line-height text-align letter-spacing box-shadow box-sizing animation
+            transform transition overflow overflow-x overflow-y vertical-align pointer-events
+            flex-grow flex-shrink align-items justify-content grid-template-columns grid-template-rows
+            list-style box-decoration-break user-select text-decoration text-overflow white-space object-fit";
+        for candidate in names.split_ascii_whitespace() {
+            let b = candidate.as_bytes();
+            if b.len() < a.len() || b.len() > a.len()+1 { continue; }
+            let mut i = 0;
+            while i < a.len() && a[i] == b[i] { i += 1; }
+            if b.len() == a.len() && i == a.len() { return; }
+            let near = if a.len()+1 == b.len() { a[i..] == b[i+1..] }
+                else { a[i+1..] == b[i+1..] ||
+                    (i+1 < a.len() && a[i] == b[i+1] && a[i+1] == b[i] && a[i+2..] == b[i+2..]) };
+            if near {
+                if !suggestion.is_empty() { return; }
+                suggestion = candidate;
+            }
+        }
+        if !suggestion.is_empty() {
+            let mut msg = String::new();
+            quote(t.raw,&mut msg);
+            msg.push_str(" is not a known CSS property");
+            let mut note = String::from("Did you mean ");
+            quote(suggestion,&mut note);
+            note.push_str(" instead?");
+            self.record(t,&msg,None,&note,suggestion,false);
+        }
+    }
+
+    pub fn semicolon(&mut self, token: Token) {
+        if token.raw.is_empty() { self.found(token, "Expected \";\" but found "); }
+        else { self.warn(token, "Expected \";\""); }
+    }
+
+    // CSS Cascade 6. Both the root selector list and the "to" clause
+    // are optional. Each selector list must occupy its own simple block.
+    pub fn scope(&mut self, t: &[Token], mut i: usize, end: usize) {
+        if i < end && t[i].raw == "(" { i = t[i].pair + 1; }
+        if i < end && t[i].raw.eq_ignore_ascii_case("to") {
+            i += 1;
+            if i == end || t[i].raw != "(" {
+                self.found(t[i], "Expected \"(\" but found ");
+                return;
+            }
+            i = t[i].pair + 1;
+        }
+        if i < end { self.found(t[i], "Expected \"{\" but found "); }
+    }
+
+    // The CSS Modules extension only accepts one complex selector per
+    // scope switch. Skip complete functions when looking for a list.
+    pub fn scope_switch(&mut self, t: &[Token], open: usize, name: &str) {
+        let mut i = open + 1;
+        while i < t[open].pair {
+            if t[i].raw == "," {
+                let mut msg = String::from("Unexpected \",\" inside \":");
+                msg.push_str(name);
+                msg.push_str("(...)\"");
+                let mut note = String::from("Different CSS tools behave differently in this case, so esbuild doesn't allow it. Either remove this comma or split this selector up into multiple comma-separated \":");
+                note.push_str(name);
+                note.push_str("(...)\" selectors instead.");
+                self.note(t[i], &msg, None, &note);
+                return;
+            }
+            i = t[i].pair + 1;
+        }
     }
 
     pub fn charset(&mut self, t: &[Token], begin: usize, end: usize, prior: Option<Token>) {
@@ -88,6 +187,11 @@ impl Log {
                 connective = "and";
             }
             loop {
+                if t[i].raw == "(" && synthetic(t,t[i].pair) {
+                    self.found(t[t.len()-1], "Expected \")\" but found ");
+                    self.explained_eof = true;
+                    return;
+                }
                 if t[i].raw == "(" && i+2 < t[i].pair && t[i+1].raw == "not" && t[i+2].raw == "(" {
                     let after = t[i+2].pair+1;
                     if after < t[i].pair { self.found(t[after], "Expected \")\" but found "); return; }
@@ -127,11 +231,15 @@ impl Log {
                 if t[i].raw == "," { multiple = true; }
                 name = false;
             } else {
-                if name { self.found(t[i], "Unexpected "); return; }
+                if name {
+                    self.found(t[i], "Unexpected ");
+                    if t[end].raw.is_empty() { self.semicolon(t[end]); }
+                    return;
+                }
                 name = true;
             }
         }
-        if (block && multiple) || (!block && t[end].raw != ";") { self.warn(t[end], "Expected \";\""); }
+        if (block && multiple) || (!block && t[end].raw != ";") { self.semicolon(t[end]); }
         else if !block && !name { self.found(t[end], "Unexpected "); }
     }
 
@@ -175,7 +283,12 @@ impl Log {
                     i += 1;
                 }
                 if t[i].raw == "{" { i = t[i].pair + 1; break; }
-                if i >= end { self.found(t[end], "Expected \"{\" but found "); return false; }
+                if i >= end {
+                    self.explained_eof = synthetic(t,end);
+                    let location = if self.explained_eof { t[t.len()-1] } else { t[end] };
+                    self.found(location, "Expected \"{\" but found ");
+                    return false;
+                }
                 if t[i].raw != "," {
                     step = t[i];
                     if i+1 < end && t[i+1].raw == "%" {
@@ -190,9 +303,8 @@ impl Log {
                 i += 1;
             }
         }
-        true
+        !synthetic(t,end)
     }
-
 
     // Selectors 4 §18.1. Namespace separators and the two halves of a
     // matcher are adjacent tokens. Whitespace before the matcher is legal.

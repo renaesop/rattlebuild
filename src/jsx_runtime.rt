@@ -1,0 +1,160 @@
+// The automatic transform shares the JSX grammar with the classic transform.
+// Helper names are reserved before lowering any element so a binding inside
+// an arrow or function cannot capture an inserted reference.
+pub struct Runtime {
+    pub automatic: bool,
+    pub development: bool,
+    pub globals: bool,
+    pub source: String,
+    pub file: String,
+    pub reserved: String,
+    names: Vec<String>,
+    used: u8,
+    cursor: usize,
+    line: usize,
+    column: usize,
+}
+
+fn helper(i: usize) -> &'static str {
+    match i {
+        0 => "Fragment",
+        1 => "jsx",
+        2 => "jsxs",
+        3 => "jsxDEV",
+        _ => "createElement",
+    }
+}
+
+impl Runtime {
+    pub fn new() -> Self {
+        Self { automatic: false, development: false, globals: false, source: String::new(),
+            file: String::new(), reserved: String::new(), names: Vec::new(), used: 0, cursor: 0, line: 1, column: 1 }
+    }
+
+    pub fn reset(&mut self) {
+        self.used = 0;
+        self.cursor = 0;
+        self.line = 1;
+        self.column = 1;
+    }
+
+    pub fn prepare(&mut self) {
+        if !self.names.is_empty() { return; }
+        for i in 0..5 {
+            let base = helper(i);
+            let mut local = String::from(base);
+            if !self.globals {
+                let mut taken = Vec::new();
+                let mut used = false;
+                for word in self.reserved.split_ascii_whitespace() {
+                    if word == base { used = true; }
+                    else if word.starts_with(base) {
+                        if let Ok(n) = word[base.len()..].parse::<usize>() { taken.push(n); }
+                    }
+                }
+                if used {
+                    taken.sort_unstable();
+                    let mut serial = 2usize;
+                    for n in taken { if n == serial { serial += 1; } }
+                    local.push_str(&serial.to_string());
+                }
+            }
+            self.names.push(local);
+        }
+    }
+
+    // Elements are visited in source order. Track line and UTF-16 column in
+    // one pass over the original input, including any erased type arguments.
+    pub fn position(&mut self, src: &str, start: usize) -> (usize,usize) {
+        if self.development {
+            let mut cr = false;
+            for c in src[self.cursor..start].chars() {
+                if matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+                    if c != '\n' || !cr { self.line += 1; }
+                    self.column = 1;
+                } else { self.column += if c as u32 > 65535 { 2 } else { 1 }; }
+                cr = c == '\r';
+            }
+            self.cursor = start;
+        }
+        (self.line,self.column)
+    }
+
+    pub fn reference(&mut self, i: usize, out: &mut String) {
+        self.used |= 1 << i;
+        out.push_str(&self.names[i]);
+    }
+
+    pub fn call(&mut self, out: &mut String, start: usize, props: usize, children: usize,
+                count: usize, key: &str, fallback: bool, location: (usize,usize)) {
+        let args = String::from(&out[start..]);
+        out.truncate(start);
+        let first = props-start;
+        let body = children-start;
+        if fallback {
+            self.reference(4,out);
+            out.push('(');
+            out.push_str(&args);
+            out.push(')');
+            return;
+        }
+        let many = count > 1 || args[body..].starts_with(",...");
+        self.reference(if self.development { 3 } else if many { 2 } else { 1 },out);
+        out.push('(');
+        out.push_str(&args[..first]);
+        out.push_str(",{");
+        let has_props = args.as_bytes()[first+1] == b'{' && body > first+3;
+        if has_props { out.push_str(&args[first+2..body-1]); }
+        if count != 0 {
+            if has_props { out.push(','); }
+            out.push_str("children:");
+            if many { out.push_str("[\n"); }
+            out.push_str(&args[body+1..]);
+            if many { out.push(']'); }
+        }
+        out.push('}');
+        if !key.is_empty() {
+            out.push(',');
+            out.push_str(key);
+        } else if self.development { out.push_str(",void 0"); }
+        if self.development {
+            out.push_str(if many { ",true" } else { ",false" });
+            out.push_str(",{\nfileName:");
+            crate::data::quote(&self.file,out);
+            out.push_str(",lineNumber:");
+            out.push_str(&location.0.to_string());
+            out.push_str(",columnNumber:");
+            out.push_str(&location.1.to_string());
+            out.push_str("},this");
+        }
+        out.push(')');
+    }
+
+    pub fn imports(&self, out: &mut String) {
+        if self.globals || self.used == 0 { return; }
+        for group in 0..2 {
+            let mask = if group == 0 { 15 } else { 16 };
+            if self.used & mask == 0 { continue; }
+            out.push_str("import {");
+            let mut comma = false;
+            for i in 0..5 {
+                if self.used & mask & (1 << i) == 0 { continue; }
+                if comma { out.push(','); }
+                comma = true;
+                let name = helper(i);
+                out.push_str(name);
+                if name != self.names[i] {
+                    out.push_str(" as ");
+                    out.push_str(&self.names[i]);
+                }
+            }
+            out.push_str("} from ");
+            let mut path = String::from(if self.source.is_empty() { "react" } else { self.source.as_str() });
+            if group == 0 {
+                path.push_str(if self.development { "/jsx-dev-runtime" } else { "/jsx-runtime" });
+            }
+            crate::data::quote(&path,out);
+            out.push_str(";\n");
+        }
+    }
+}

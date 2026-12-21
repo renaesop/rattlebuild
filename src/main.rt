@@ -2,8 +2,12 @@
 
 use std::os::linux;
 
+mod diagnostics;
 mod lexer;
+mod unicode;
 mod jsx;
+mod jsx_runtime;
+mod entities;
 mod parser;
 mod types;
 mod print;
@@ -18,8 +22,9 @@ mod map;
 
 // A one-byte header selects TS, compaction, bundling, JSX, pruning,
 // data loaders, source maps and original whitespace, respectively.
-fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
+fn run(mut flags: u8, mut source: &str) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 58 { return lexer::first(source); }
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
     if flags & 32 != 0 {
         return match flags & 24 {
@@ -34,6 +39,13 @@ fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
             _ => Err("Unknown data loader"),
         };
     }
+    let mut jsx = jsx::State::new();
+    if flags & 72 == 72 {
+        // Source maps are currently JS/TS only. For JSX this bit indicates
+        // a settings byte, classic factories, import source and source file.
+        flags &= !64;
+        source = jsx.header(source)?;
+    }
     let shake = flags & 16 != 0;
     let mut keep = "";
     let mut imports = "";
@@ -45,11 +57,54 @@ fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
         source = tail;
     }
     let mut lowered = String::new();
-    let source = if flags & 8 != 0 {
-        lexer::walk(source, 0, flags, 0, &mut Vec::new(), &mut lowered)?;
-        lowered.as_str()
-    } else { source };
-    let mut tokens = lexer::scan(source)?;
+    let mut tokens = Vec::new();
+    if flags & 8 != 0 {
+        // Trailing pragmas apply to the entire file. Discover them only
+        // while lexing actual comments, then lower with the final settings.
+        jsx.collecting = !jsx.preserve && (jsx.runtime.automatic || source.contains("@jsx"));
+        loop {
+            let result = lexer::walk(source,0,flags,0,&mut tokens,&mut lowered,&mut jsx);
+            if jsx.log.failed {
+                write_all(2,jsx.log.records.as_bytes());
+                return Err("");
+            }
+            result?;
+            if !jsx.collecting { break; }
+            jsx.collecting = false;
+            jsx.end_comments();
+            jsx.runtime.reset();
+            lowered.clear();
+            jsx.replaying = true;
+        }
+        let mut imports = String::new();
+        jsx.runtime.imports(&mut imports);
+        if !imports.is_empty() {
+            // Keep initial string directives (e.g. "use client") first.
+            let parts = lexer::scan(&lowered)?;
+            let mut i = 0;
+            let mut offset = if lexer::hashbang(&lowered) == 0 { 0 } else { parts[0].start };
+            while i+1 < parts.len() {
+                let t = parts[i];
+                if !matches!(lowered.as_bytes()[t.start], 34 | 39) { break; }
+                let after = parts[i+1];
+                if &lowered[after.start..after.end] == ";" {
+                    offset = after.end;
+                    i += 2;
+                } else if after.newline && !matches!(lowered.as_bytes()[after.start],40 | 91 | 96 | 46) {
+                    offset = after.start;
+                    i += 1;
+                } else { break; }
+            }
+            lowered.insert_str(offset,&imports);
+        }
+    }
+    let source = if flags & 8 != 0 && !jsx.preserve { lowered.as_str() } else { source };
+    if jsx.preserve { tokens.push(lexer::token(source.len(),source.len(),false)); }
+    else { tokens = lexer::scan(source)?; }
+    let original = source;
+    let mut normalized = String::new();
+    if tokens.iter().any(|t| t.escaped) { lexer::normalize(source,&mut tokens,&mut normalized)?; }
+    let source = if normalized.is_empty() { source } else { normalized.as_str() };
     let mut default_name = String::from("__rb_default");
     if bundle {
         for t in &tokens {
@@ -59,8 +114,9 @@ fn run(flags: u8, mut source: &str) -> Result<String, &'static str> {
             }
         }
     }
-    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, bundle, &default_name, shake, keep, imports, flags & 128 == 0)?;
-    let code = print::emit(source, &tokens, flags, &default_name, &pool);
+    let (mut plan, pool) = parser::parse(source, &mut tokens, flags & 1 != 0, bundle, &default_name, shake, keep, imports, flags & 128 == 0, jsx.pool)?;
+    let code = print::emit(source, &tokens, flags, &default_name, &pool, original, jsx.ascii);
+    if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
     if !bundle { return Ok(code); }
     // A blank line ends the record stream, including an empty one.
     if plan.is_empty() { plan.push('\n'); }

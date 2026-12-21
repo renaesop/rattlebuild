@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. A small JavaScript host loads the module and links virtual files.
 
-**118,889 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**155,436 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -31,6 +31,20 @@ console.log(code)
 // const greet=(name)=>"Hello, "+name;
 ```
 
+### Try TSX
+
+Choose **TSX component** in the playground to switch between the classic factory, automatic runtime and preserved markup.
+
+```js
+import { transform } from './index.mjs'
+
+const { code } = await transform('const card = <Card<number> count={42} />', {
+  loader: 'tsx',
+  jsx: 'preserve',
+})
+console.log(code) // const card = <Card count={42} />;
+```
+
 ### Bundle two virtual files
 
 ```js
@@ -51,12 +65,12 @@ console.log(outputFiles[0].text) // ES module exporting answer = 42
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.1 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.2 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 269,836 | 13,978,850 |
-| Wasm, gzip | 112,065 | 3,726,180 |
-| Wasm + JS | 291,400 | 14,032,885 |
-| Wasm + JS, gzip | 118,889 | 3,741,507 |
+| Wasm | 356,591 | 13,978,850 |
+| Wasm, gzip | 147,673 | 3,726,180 |
+| Wasm + JS | 381,512 | 14,032,885 |
+| Wasm + JS, gzip | 155,436 | 3,741,507 |
 
 Run `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -64,18 +78,20 @@ Run `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current file
 
 The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar rules to source files and regression tests. The compiler also implements parts of TypeScript and JSX.
 
-- `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. JSX uses the classic React factory. No type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Derived parameter properties currently require a direct `super()` statement. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
-- The CSS loader handles nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Use `charset: "ascii"` to escape non-ASCII CSS text. At EOF, unfinished CSS blocks and functions retain their values and produce a warning with source locations. Some mismatched delimiters and malformed strings still raise syntax errors.
+- `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. Type annotations are erased without type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Type-only imports and exports are erased. Implicit import elision is conservative around shadowed names and preserved JSX. Derived parameter properties currently require a direct `super()` statement. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
+- `jsx` defaults to `"transform"` with configurable `jsxFactory` and `jsxFragment`. Use `"preserve"` for a later JSX pass, or `"automatic"` to import runtime helpers. `jsxDev` emits development locations and `jsxImportSource` selects the runtime package. Set `jsxSideEffects: true` to omit pure annotations. The Rattlebuild option `jsxRuntimeImports: false` uses helpers provided by the caller. The virtual bundler only resolves relative imports, so use a relative runtime path and supply its modules when bundling automatic JSX.
+- The CSS loader handles scope preludes, nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Use `charset: "ascii"` to escape non-ASCII CSS text. At EOF, unfinished CSS blocks and functions retain their values and produce a warning with source locations. An unterminated comment raises a syntax error with the recovered CSS in `partialCode`. Some mismatched delimiters still stop compilation.
 - Formatted output is the default. `minify: true` removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
 - `build` accepts `stdin` or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. Each entry has its own bundle. Choose `esm`, `cjs` or `iife` via `format`. Exports are snapshots.
-- `treeShaking` defaults to true for bundles and false for transforms. The Rattle pass follows references to selected exports. It conservatively keeps calls, property reads and classes. Direct eval and large inputs can disable pruning.
+- `treeShaking` defaults to true for bundles and false for transforms. The Rattle pass follows references to selected exports. It conservatively keeps calls, property reads and classes. Direct eval, preserved JSX and large inputs can disable pruning.
 - `transformSync` and `buildSync` use the same module. Use Node.js 22.22 or initialize with an async call first. `stop()` drops the shared compiled module. Each request has isolated Wasm memory.
-- Source files are limited to 256 KiB each. Use ASCII identifiers. Only modern targets are supported. Older syntax lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, circular dependencies, plugins and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
+- Source files are limited to 256 KiB each. Unicode identifiers use the Unicode 17.0 tables. Some escaped keywords and module names are unsupported. Only modern targets are supported. Older syntax lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, circular dependencies, plugins and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
 
 ## CLI
 
 ```sh
 printf 'const n: number = 42' | node bin/rattlebuild.mjs --loader=ts --minify
+printf '<div>Hello</div>' | node bin/rattlebuild.mjs --loader=jsx --jsx=automatic
 node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js
 ```
 
@@ -83,7 +99,7 @@ The CLI reads stdin or one entry file. Relative imports are restricted to the wo
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev1-linux-test-run) records 3,993 passing and 4,132 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev2-linux-test-run) records 5,090 passing and 3,726 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 
@@ -99,7 +115,7 @@ npm run size
 
 [Setup](scripts/toolchain.sh) checks out the standard library at [3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle), downloads the [community bootstrap](https://github.com/CS21B043/rattle-bench/releases/tag/rattle-3237c1496) and [rattle-wasm v0.1.0](https://github.com/mikamika06/rattle-wasm/releases/tag/v0.1.0), and checks pinned SHA-256 digests. Review the sources before running these third-party tools. Use an isolated build environment.
 
-[Compilation](scripts/compile.sh) uses `rattle mir` on the Rust dialect of Rattle, lowers MIR with the community backend, then runs Binaryen's `wasm-opt -Oz`. The Wasm backend is unverified. The build has no esbuild-wasm dependency.
+[Compilation](scripts/compile.sh) uses `rattle mir` on the Rust dialect of Rattle, lowers MIR with the community backend, then runs Binaryen's `wasm-opt -Oz`. The pre-generated identifier table can be refreshed separately with `node scripts/unicode.mjs` on a Node build using Unicode 17.0. The Wasm backend is unverified. The build has no esbuild-wasm dependency.
 
 ## License
 

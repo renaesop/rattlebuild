@@ -1,0 +1,80 @@
+use crate::data::quote;
+
+// Byte positions refer to the original source, before JSX lowering. A missing
+// note position is distinct from a note at the start of the file.
+pub struct Log {
+    pub records: String,
+    pub failed: bool,
+    count: usize,
+}
+
+impl Log {
+    pub fn new() -> Self { Self { records: String::new(), failed: false, count: 0 } }
+
+    pub fn add(&mut self, error: bool, at: usize, size: usize, text: &str,
+               point: Option<(usize,usize)>, note: &str, suggestion: &str) {
+        if self.count >= 128 && (!error || self.failed) { return; }
+        self.count += 1;
+        self.failed = self.failed || error;
+        let r = &mut self.records;
+        r.push('[');
+        r.push_str(&at.to_string());
+        r.push(',');
+        r.push_str(&size.to_string());
+        r.push(',');
+        quote(text,r);
+        r.push(',');
+        if let Some((prev,n)) = point {
+            r.push_str(&prev.to_string());
+            r.push(',');
+            r.push_str(&n.to_string());
+            r.push(',');
+        } else { r.push_str("-1,0,"); }
+        quote(note,r);
+        r.push(',');
+        quote(suggestion,r);
+        if error { r.push_str(",\"error\",\"\""); }
+        else { r.push_str(",\"warning\",\"\""); }
+        r.push_str("]\n");
+    }
+
+    pub fn comment(&mut self, at: usize, end: usize) -> &'static str {
+        self.add(true,end,0,"Expected \"*/\" to terminate multi-line comment",
+            Some((at,2)),"The multi-line comment starts here:","");
+        ""
+    }
+
+    pub fn closing(&mut self, open: &str, start: usize, close: &str, end: usize, eof: bool) {
+        let mut message = String::from("Unexpected ");
+        if eof {
+            message.push_str("end of file before a closing ");
+        } else {
+            message.push_str("closing ");
+            tag(close,&mut message);
+            message.push_str(" does not match opening ");
+        }
+        tag(open,&mut message);
+        let mut note = String::from("The opening ");
+        tag(open,&mut note);
+        note.push_str(" is here:");
+        self.add(true,end,close.len(),&message,Some((start,open.len())),&note,"");
+    }
+
+    pub fn jsx_text(&mut self, offset: usize, raw: &str) {
+        for (i,b) in raw.as_bytes().iter().enumerate() {
+            if *b == 62 {
+                self.add(false,offset+i,1,"The character \">\" is not valid inside a JSX element",
+                    None,"Did you mean to escape it as \"{'>'}\" instead?","{'>'}");
+            } else if *b == 125 {
+                self.add(false,offset+i,1,"The character \"}\" is not valid inside a JSX element",
+                    None,"Did you mean to escape it as \"{'}'}\" instead?","{'}'}");
+            }
+        }
+    }
+}
+
+fn tag(name: &str, out: &mut String) {
+    if name.is_empty() { out.push_str("fragment"); }
+    else { quote(name,out); }
+    out.push_str(" tag");
+}

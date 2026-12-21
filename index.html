@@ -8,6 +8,7 @@
 <style>
 :root{--ink:#182a26;--muted:#526860;--paper:#f5f5ee;--green:#c1f46d;--rule:#c7cfc6;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
 *{box-sizing:border-box}
+[hidden]{display:none}
 body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 main{max-width:1180px;margin:auto;padding:0 34px 44px}
 header,nav,.row,.bar,footer{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
@@ -54,11 +55,14 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 </header>
 <div class="intro">
   <div><h1>Try the compiler.</h1><p>Edit JS, TS, TSX or CSS and see the output as you type.</p></div>
-  <div class="stamp">WASM + JS · GZIP<b>119 KB</b>v0.3.0-dev.1</div>
+  <div class="stamp">WASM + JS · GZIP<b>155 KB</b>v0.3.0-dev.2</div>
 </div>
 <div class="row">
   <label>Example
     <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option></select>
+  </label>
+  <label id="jsx-mode" hidden>JSX
+    <select id="jsx"><option value="transform">Classic</option><option value="automatic">Automatic</option><option value="preserve">Preserve</option></select>
   </label>
   <div class="controls"><label><input type="checkbox" id="compact" checked>Minify</label><button id="reset">Reset</button></div>
 </div>
@@ -97,16 +101,18 @@ async function update() {
   const code = source.value, minify = el('compact').checked
   const bundle = menu.selectedIndex === 2
   const file = samples[menu.selectedIndex][0]
+  const jsx = file.endsWith('tsx') ? el('jsx').value : undefined
+  el('jsx-mode').hidden = !jsx
   el('before').textContent = bytes(code)
   el('filename').textContent = file
   el('dependency').hidden = !bundle
-  el('output-name').textContent = bundle ? 'bundle.js' : file.endsWith('.css') ? 'output.css' : 'output.js'
+  el('output-name').textContent = bundle ? 'bundle.js' : file.endsWith('.css') ? 'output.css' : jsx === 'preserve' ? 'output.jsx' : 'output.js'
   el('copy').disabled = true
   el('copy').textContent = 'Copy'
   try {
     const result = bundle
       ? (await build({ files: { 'main.ts': code, 'math.ts': 'export function twice(n: number): number {return n * 2}' }, entryPoints: [file], minify })).outputFiles[0].text
-      : (await transform(code, {loader: file.split('.').pop(), minify})).code
+      : (await transform(code, {loader: file.split('.').pop(), minify, jsx})).code
     if (version !== revision) return
     output.textContent = result
     output.className = el('status').className = ''
@@ -123,7 +129,7 @@ async function update() {
 }
 function reset() { source.value = samples[menu.selectedIndex][1]; update() }
 menu.onchange = el('reset').onclick = reset
-el('compact').onchange = source.oninput = update
+el('jsx').onchange = el('compact').onchange = source.oninput = update
 el('copy').onclick = async () => {
   const version = revision
   try {

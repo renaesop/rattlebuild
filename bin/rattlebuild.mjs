@@ -23,13 +23,21 @@ async function main(args) {
   const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--minify] [--loader=ts] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--minify] [--loader=ts] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     if (arg === '--minify' || arg === '--minify-whitespace') opts.minify = true
     else if (arg === '--bundle') bundle = true
     else if (arg === '--tree-shaking=true' || arg === '--tree-shaking=false') opts.treeShaking = arg.endsWith('true')
     else if (arg.startsWith('--outfile=')) outfile = resolve(arg.slice(10))
     else if (arg.startsWith('--metafile=')) metafile = resolve(arg.slice(11))
     else if (arg.startsWith('--target=')) opts.target = arg.slice(9).split(',')
+    else if (arg.startsWith('--jsx=')) opts.jsx = arg.slice(6)
+    else if (arg === '--jsx-dev' || arg === '--jsx-dev=true') opts.jsxDev = true
+    else if (arg === '--jsx-dev=false') opts.jsxDev = false
+    else if (arg.startsWith('--jsx-import-source=')) opts.jsxImportSource = arg.slice(20)
+    else if (arg.startsWith('--jsx-factory=')) opts.jsxFactory = arg.slice(14)
+    else if (arg.startsWith('--jsx-fragment=')) opts.jsxFragment = arg.slice(15)
+    else if (arg === '--jsx-side-effects' || arg === '--jsx-side-effects=true') opts.jsxSideEffects = true
+    else if (arg === '--jsx-side-effects=false') opts.jsxSideEffects = false
     else if (arg.startsWith('--loader=')) loader = arg.slice(9)
     else if (arg.startsWith('--format=')) format = arg.slice(9)
     else if (arg.startsWith('--global-name=')) globalName = arg.slice(14)
@@ -76,7 +84,7 @@ async function main(args) {
       outputs.push({path,text:file.text})
     }
   } else {
-    const {code} = await transform(source,{...opts,loader})
+    const {code} = await transform(source,{...opts,loader,sourcefile:name})
     outputs.push({path:outfile,text:code})
   }
   if (!outfile && outputs.length > 1) throw new Error('Multiple outputs require --outfile')

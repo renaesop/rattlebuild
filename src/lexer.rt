@@ -1,6 +1,8 @@
 #[derive(Clone, Copy)]
 pub struct Token {
     pub start: usize,
+    pub original: usize,
+    pub escaped: bool,
     pub end: usize,
     pub newline: bool,
     pub hidden: bool,
@@ -11,6 +13,10 @@ pub struct Token {
     pub unary: bool,
     pub tight: bool,
     pub pure: bool,
+    pub multiline: bool,
+    pub with_stmt: bool,
+    pub jsx: bool,
+    pub jsx_more: bool,
     pub arrow_close: bool,
     pub single_param: bool,
     pub pad: bool,
@@ -22,8 +28,8 @@ pub struct Token {
     pub properties: usize,
 }
 
-fn token(start: usize, end: usize, newline: bool) -> Token {
-    Token { start, end, newline, hidden: false,
+pub fn token(start: usize, end: usize, newline: bool) -> Token {
+    Token { start, end, original: start, escaped: false, newline, hidden: false,
             semi: false,
             init: false,
             block: false,
@@ -31,6 +37,10 @@ fn token(start: usize, end: usize, newline: bool) -> Token {
             unary: false,
             tight: false,
             pure: false,
+            multiline: false,
+            with_stmt: false,
+            jsx: false,
+            jsx_more: false,
             arrow_close: false,
             single_param: false,
             pad: false,
@@ -54,29 +64,61 @@ pub fn at(bytes: &[u8], i: usize) -> u8 {
     if i < bytes.len() { bytes[i] } else { 0 }
 }
 
-fn separator(bytes: &[u8], i: usize) -> bool {
+pub fn separator(bytes: &[u8], i: usize) -> bool {
     at(bytes, i) == 0xe2 && at(bytes, i + 1) == 0x80 && matches!(at(bytes, i + 2), 0xa8 | 0xa9)
 }
 
-fn number(bytes: &[u8], start: usize) -> usize {
+// ECMA-262 NumericLiteral. Decide the radix and the end of each digit
+// run before removing separators or converting any value to a Number.
+fn number(source: &str, start: usize) -> Result<usize, &'static str> {
+    let b = source.as_bytes();
+    let zero = b[start] == b'0';
+    let radix = if zero {
+        match at(b,start+1) {
+            b'x' | b'X' => 16,
+            b'b' | b'B' => 2,
+            b'o' | b'O' => 8,
+            _ => 10,
+        }
+    } else { 10 };
     let mut i = start;
-    if bytes[i] == b'0' && matches!(at(bytes, i + 1), b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
-        i += 2;
-        while word(at(bytes, i)) { i += 1; }
-        return i;
+    let mut bigint = true;
+    if radix != 10 {
+        i = crate::number::digits(source,i+2,radix)?;
+    } else {
+        let mut octal = false;
+        if zero {
+            i += 1;
+            // LegacyOctalIntegerLiteral ends at the first non-digit.
+            // A run containing 8 or 9 is a NonOctalDecimalIntegerLiteral.
+            if at(b,i).is_ascii_digit() {
+                bigint = false;
+                octal = true;
+                while at(b,i).is_ascii_digit() {
+                    if b[i] > b'7' { octal = false; }
+                    i += 1;
+                }
+            }
+        } else if b[i] != b'.' {
+            i = crate::number::digits(source,i,10)?;
+        }
+        if !octal && at(b,i) == b'.' {
+            i += 1;
+            bigint = false;
+            if at(b,i).is_ascii_digit() { i = crate::number::digits(source,i,10)?; }
+        }
+        if !octal && matches!(at(b,i),b'e' | b'E') {
+            i += 1;
+            bigint = false;
+            if matches!(at(b,i),b'+' | b'-') { i += 1; }
+            i = crate::number::digits(source,i,10)?;
+        }
     }
-    while at(bytes, i).is_ascii_digit() || at(bytes, i) == b'_' { i += 1; }
-    if at(bytes, i) == b'.' {
-        i += 1;
-        while at(bytes, i).is_ascii_digit() || at(bytes, i) == b'_' { i += 1; }
+    if bigint && at(b,i) == b'n' { i += 1; }
+    if at(b,i).is_ascii_digit() || at(b,i) == 92 || crate::unicode::identifier(source,i,true) != 0 {
+        return Err(crate::number::invalid(source,i));
     }
-    if matches!(at(bytes, i), b'e' | b'E') {
-        i += 1;
-        if matches!(at(bytes, i), b'+' | b'-') { i += 1; }
-        while at(bytes, i).is_ascii_digit() || at(bytes, i) == b'_' { i += 1; }
-    }
-    if at(bytes, i) == b'n' { i += 1; }
-    i
+    Ok(i)
 }
 
 fn operator(input: &[u8], i: usize) -> usize {
@@ -109,7 +151,7 @@ fn before_value(prev: &str) -> bool {
         ")" | "]" | "}" | "++" | "--" | "." | "?." => false,
         _ => {
             let first = prev.as_bytes()[0];
-            !word(first) && first != 34 && first != 39 && first != 96 &&
+            first < 128 && first != 35 && !word(first) && first != 34 && first != 39 && first != 96 &&
                 !(first == b'/' && prev.len() > 1) && !(first == b'}' && prev.ends_with("`"))
         }
     }
@@ -137,9 +179,108 @@ fn regex(bytes: &[u8], mut i: usize) -> Result<usize, &'static str> {
 
 pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
     let mut tokens = Vec::new();
-    let end = walk(source, 0, 0, 0, &mut tokens, &mut String::new())?;
+    let end = walk(source, 0, 0, 0, &mut tokens, &mut String::new(), &mut crate::jsx::State::new())?;
     tokens.push(token(end,end,false));
     Ok(tokens)
+}
+
+pub fn hashbang(src: &str) -> usize {
+    if !src.starts_with("#!") { return 0; }
+    let b = src.as_bytes();
+    let mut i = 2;
+    while i < b.len() && !line(b[i]) && !separator(b,i) { i += 1; }
+    i
+}
+
+// ECMA-262 IdentifierName. Escaping a scalar cannot make an otherwise
+// invalid ID_Start or ID_Continue valid in that position.
+fn escaped(src: &str, start: usize, value: &mut String) -> Result<usize,&'static str> {
+    let b = src.as_bytes();
+    let mut i = start;
+    loop {
+        if at(b,i) == 92 {
+            if at(b,i+1) != b'u' { return Err(crate::number::invalid(src,i+1)); }
+            i += 2;
+            let braces = at(b,i) == 123;
+            if braces { i += 1; }
+            let digits = i;
+            let mut cp = 0;
+            loop {
+                if braces && i > digits && at(b,i) == 125 { i += 1; break; }
+                if !braces && i == digits+4 { break; }
+                let Some(digit) = (at(b,i) as char).to_digit(16) else { return Err(crate::number::invalid(src,i)); };
+                cp = cp*16+digit;
+                if cp > 0x10ffff { return Err("Unicode escape sequence is out of range"); }
+                i += 1;
+            }
+            let Some(c) = char::from_u32(cp) else { return Err("Invalid escaped identifier"); };
+            let scalar = value.len();
+            value.push(c);
+            if crate::unicode::identifier(value,scalar,scalar == 0) == 0 { return Err("Invalid escaped identifier"); }
+        } else {
+            let n = crate::unicode::identifier(src,i,i == start);
+            if n == 0 { break; }
+            value.push_str(&src[i..i+n]);
+            i += n;
+        }
+    }
+    Ok(i)
+}
+
+// Canonical spellings must reach binding lookup, type erasure and the
+// linker. Keep original byte positions separately for source mappings.
+pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result<(),&'static str> {
+    let mut copied = 0;
+    let mut shift = 0;
+    for t in tokens {
+        t.original = t.start;
+        if t.escaped {
+            output.push_str(&src[copied..t.start]);
+            let mut value = String::new();
+            let private = at(src.as_bytes(),t.start) == 35;
+            if private { output.push('#'); }
+            escaped(src,t.start+if private { 1 } else { 0 },&mut value)?;
+            if !private && matches!(value.as_str(), "if" | "while" | "for" | "do" | "function" |
+                "class" | "var" | "let" | "const" | "import" | "export" | "with" | "return" | "throw" |
+                "new" | "this" | "super" | "default" | "true" | "false" | "null" | "yield" | "await" |
+                "in" | "instanceof" | "typeof" | "void" | "delete" | "break" | "continue" | "case" |
+                "switch" | "catch" | "try" | "finally" | "else" | "extends" | "debugger" | "enum") {
+                return Err("Unexpected escaped keyword");
+            }
+            output.push_str(&value);
+            copied = t.end;
+        }
+        t.start -= shift;
+        if t.escaped { shift = copied-output.len(); }
+        t.end -= shift;
+    }
+    if copied > 0 { output.push_str(&src[copied..]); }
+    Ok(())
+}
+
+pub fn first(source: &str) -> Result<String, &'static str> {
+    let mut tokens = Vec::new();
+    walk(source, 0, 32, 0, &mut tokens, &mut String::new(), &mut crate::jsx::State::new())?;
+    let Some(t) = tokens.first() else { return Ok(String::from("end")); };
+    let raw = &source[t.start..t.end];
+    let b = raw.as_bytes();
+    if b[0].is_ascii_digit() || (b[0] == b'.' && at(b,1).is_ascii_digit()) {
+        return Ok(crate::number::describe(raw));
+    }
+    if raw.starts_with("#!") {
+        let mut out = String::from("hashbang\n");
+        out.push_str(raw);
+        return Ok(out);
+    }
+    if t.escaped || crate::unicode::identifier(raw,0,true) != 0 {
+        let mut value = String::new();
+        if t.escaped { escaped(raw,0,&mut value)?; }
+        else { value.push_str(raw); }
+        let mut out = String::from("identifier\n");
+        out.push_str(&value);
+        return Ok(out);
+    }
+    Ok(String::from("other"))
 }
 
 // TSX has no prefix angle assertions. A comma, default or constraint
@@ -149,14 +290,14 @@ fn generic_arrow(src: &str, mut i: usize) -> bool {
     loop {
         while at(b,i).is_ascii_whitespace() { i += 1; }
         let start = i;
-        while word(at(b,i)) { i += 1; }
+        i = crate::unicode::name_end(src,i);
         if start == i { return false; }
         let part = &src[start..i];
         while at(b,i).is_ascii_whitespace() { i += 1; }
-        if part != "const" || !word(at(b,i)) { break; }
+        if part != "const" || crate::unicode::identifier(src,i,true) == 0 { break; }
     }
     if matches!(at(b,i), b',' | b'=') { return true; }
-    if !src[i..].starts_with("extends") || word(at(b,i+7)) { return false; }
+    if !src[i..].starts_with("extends") || crate::unicode::identifier(src,i+7,false) != 0 { return false; }
     i += 7;
     while at(b,i).is_ascii_whitespace() { i += 1; }
     !matches!(at(b,i), b'/' | b'>' | b'=' | 0)
@@ -165,10 +306,11 @@ fn generic_arrow(src: &str, mut i: usize) -> bool {
 // In JSX mode only, copy ordinary JS unchanged and lower elements at expression
 // boundaries. Stop at the matching brace when walking an embedded expression.
 pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
-            tokens: &mut Vec<Token>, output: &mut String) -> Result<usize, &'static str> {
+            tokens: &mut Vec<Token>, output: &mut String, state: &mut crate::jsx::State) -> Result<usize, &'static str> {
     if depth > 64 { return Err("JSX nesting limit exceeded"); }
     let jsx = mode & 8 != 0;
     let tsx = mode & 9 == 9;
+    let lower = jsx && !state.preserve;
     let mut type_line = false;
     let mut pure = false;
     let bytes = source.as_bytes();
@@ -186,10 +328,20 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
         let start = i;
         let c = bytes[i];
         let next = at(bytes, i + 1);
+        let mut escaped_name = false;
+        if i == 0 && c == 35 && next == 33 {
+            i = hashbang(source);
+            if mode == 32 { tokens.push(token(0,i,false)); return Ok(i); }
+            continue;
+        }
         if separator(bytes, i) {
             newline = true;
             i += 3;
             continue;
+        }
+        if c >= 128 {
+            let width = crate::unicode::space(source,i);
+            if width != 0 { i += width; continue; }
         }
         if c.is_ascii_whitespace() || c == 11 {
             newline = newline || line(c);
@@ -199,6 +351,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
         if c == b'/' && next == b'/' {
             i += 2;
             while i < bytes.len() && !line(bytes[i]) && !separator(bytes, i) { i += 1; }
+            if jsx { state.comment(&source[start+2..i],start+2); }
             continue;
         }
         if c == b'/' && next == b'*' {
@@ -207,20 +360,33 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
                 newline = newline || line(bytes[i]) || separator(bytes, i);
                 i += 1;
             }
-            if i == bytes.len() { return Err("Unterminated block comment"); }
+            if i == bytes.len() {
+                if mode == 32 || jsx {
+                    state.log.comment(start,i);
+                    if mode == 32 { crate::write_all(2,state.log.records.as_bytes()); }
+                    return Err("");
+                }
+                return Err("Unterminated block comment");
+            }
+            if jsx { state.comment(&source[start+2..i],start+2); }
             i += 2;
             if &source[start..i] == "/* @__PURE__ */" { pure = true; }
             continue;
         }
         let continuation = c == b'}' && templates.last() == Some(&braces);
         if c == b'}' && !continuation && braces == 0 && depth != 0 {
-            output.push_str(&source[copied..i]);
+            if lower { output.push_str(&source[copied..i]); }
             return Ok(i);
         }
         if jsx && c == b'<' && (before_value(prev) || (tsx && newline && type_line)) &&
             !(tsx && generic_arrow(source,i+1)) {
-            output.push_str(&source[copied..i]);
-            i = crate::jsx::element(source, i, output, depth + 1, mode)?;
+            if lower { output.push_str(&source[copied..i]); }
+            state.start = i;
+            state.newline = newline;
+            i = crate::jsx::element(source, i, output, depth + 1, mode, tokens, state)?;
+            if !lower { state.part(tokens,output,i,false); }
+            newline = false;
+            pure = false;
             type_line = false;
             prev = ")";
             copied = i;
@@ -251,10 +417,28 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
                 i += 1;
             }
         } else if c.is_ascii_digit() || (c == b'.' && next.is_ascii_digit()) {
-            i = number(bytes, i);
-        } else if word(c) || (c == b'#' && word(next) && !next.is_ascii_digit()) {
-            i += 1;
-            while word(at(bytes, i)) { i += 1; }
+            i = number(source, i)?;
+        } else if word(c) || c >= 128 || c == b'#' || c == 92 {
+            if c == b'#' { i += 1; }
+            let mut end = crate::unicode::name_end(source,i);
+            if at(bytes,end) == 92 {
+                let mut value = String::new();
+                end = escaped(source,i,&mut value)?;
+                escaped_name = true;
+                if state.collecting {
+                    state.runtime.reserved.push_str(&value);
+                    state.runtime.reserved.push(' ');
+                }
+            } else if state.collecting {
+                state.runtime.reserved.push_str(&source[i..end]);
+                state.runtime.reserved.push(' ');
+            }
+            if end == i {
+                if source[i..].starts_with('\u{200c}') { return Err("Unexpected \"\\u200c\""); }
+                if source[i..].starts_with('\u{200d}') { return Err("Unexpected \"\\u200d\""); }
+                return Err(crate::number::invalid(source,i));
+            }
+            i = end;
         } else if b"{}[]().,;:?+-*/%~!&|^=<>".contains(&c) {
             i += operator(bytes, i);
         } else {
@@ -277,16 +461,18 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
         }
         earlier = prev;
         prev = if statement || ((c == 96 || continuation) && text.ends_with("{")) { "" } else { text };
-        if !jsx {
+        if !lower {
             let mut t = token(start,i,newline);
-            t.pure = pure && text == "React";
+            t.escaped = escaped_name;
+            t.pure = pure;
             tokens.push(t);
+            if mode == 32 { return Ok(i); }
             pure = false;
         }
         newline = false;
     }
     if !templates.is_empty() { return Err("Unterminated template"); }
     if depth != 0 { return Err("Unclosed JSX expression"); }
-    if jsx { output.push_str(&source[copied..]); }
+    if lower { output.push_str(&source[copied..]); }
     Ok(i)
 }

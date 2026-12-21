@@ -4,6 +4,7 @@ package main
 import (
 	"encoding/json"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -14,12 +15,20 @@ import (
 	"unicode/utf8"
 )
 
+type jsxOptions struct {
+	Development            bool
+	ImportSource           string
+	OmitJSXRuntimeForTests bool
+	SideEffects            bool
+}
+
 type check struct {
 	ID       string
 	Helper   string
 	Input    string
 	Expected string
 	Log      string
+	JSX      *jsxOptions `json:",omitempty"`
 }
 
 type inventory struct {
@@ -27,6 +36,39 @@ type inventory struct {
 	Tests         []string
 	Checks        []check
 	UnmappedCalls []string
+}
+
+func qualified(call *ast.CallExpr, pkg, name string) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == pkg
+}
+
+// The expectNumber helper takes a float64. Round its original Go literal
+// once and encode that value as round-trippable text for the JS adapter.
+func numberLiteral(n ast.Expr) (string, bool) {
+	if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 1 {
+		if qualified(call, "math", "Inf") {
+			arg, ok := call.Args[0].(*ast.BasicLit)
+			return "Infinity", ok && arg.Kind == token.INT && arg.Value == "1"
+		}
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "float64" {
+			n = call.Args[0]
+		}
+	}
+	x, ok := n.(*ast.BasicLit)
+	if !ok || (x.Kind != token.INT && x.Kind != token.FLOAT) {
+		return "", false
+	}
+	v := constant.MakeFromLiteral(x.Value, x.Kind, 0)
+	if v.Kind() == constant.Unknown {
+		return "", false
+	}
+	f, _ := constant.Float64Val(v)
+	return strconv.FormatFloat(f, 'g', -1, 64), true
 }
 
 func literal(n ast.Expr) (string, bool) {
@@ -42,10 +84,134 @@ func literal(n ast.Expr) (string, bool) {
 			b, ok2 := literal(x.Y)
 			return a + b, ok && ok2
 		}
+	case *ast.CallExpr:
+		if qualified(x, "strings", "Repeat") && len(x.Args) == 2 {
+			text, ok := literal(x.Args[0])
+			count, ok2 := x.Args[1].(*ast.BasicLit)
+			if ok && ok2 && count.Kind == token.INT {
+				n, err := strconv.ParseUint(count.Value, 0, 32)
+				if err == nil && n <= 262144 && uint64(len(text))*n <= 262144 {
+					return strings.Repeat(text, int(n)), true
+				}
+			}
+		}
 	case *ast.ParenExpr:
 		return literal(x.X)
 	}
 	return "", false
+}
+
+func jsxLiteral(expr ast.Expr) *jsxOptions {
+	value, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return nil
+	}
+	typ, ok := value.Type.(*ast.Ident)
+	if !ok || typ.Name != "JSXAutomaticTestOptions" {
+		return nil
+	}
+	var options jsxOptions
+	seen := make(map[string]bool)
+	for _, item := range value.Elts {
+		pair, ok := item.(*ast.KeyValueExpr)
+		if !ok {
+			return nil
+		}
+		key, ok := pair.Key.(*ast.Ident)
+		if !ok || seen[key.Name] {
+			return nil
+		}
+		seen[key.Name] = true
+		if key.Name == "ImportSource" {
+			options.ImportSource, ok = literal(pair.Value)
+			if !ok {
+				return nil
+			}
+			continue
+		}
+		b, ok := pair.Value.(*ast.Ident)
+		if !ok || b.Obj != nil || (b.Name != "true" && b.Name != "false") {
+			return nil
+		}
+		switch key.Name {
+		case "Development":
+			options.Development = b.Name == "true"
+		case "OmitJSXRuntimeForTests":
+			options.OmitJSXRuntimeForTests = b.Name == "true"
+		case "SideEffects":
+			options.SideEffects = b.Name == "true"
+		default:
+			return nil
+		}
+	}
+	return &options
+}
+
+func automaticJSX(call *ast.CallExpr) bool {
+	id, ok := call.Fun.(*ast.Ident)
+	return ok && (id.Obj == nil || id.Obj.Kind == ast.Fun) && len(call.Args) == 4 &&
+		(id.Name == "expectPrintedJSXAutomatic" || id.Name == "expectParseErrorJSXAutomatic")
+}
+
+// Only count direct, unconditional statements. For a named configuration,
+// resolve its actual local declaration and require every other use of the
+// binding to pass its value to one of the same helpers. This rules out
+// reassignment, field mutation, address-taking, and aliases even in branches.
+func jsxArgument(body *ast.BlockStmt, call *ast.CallExpr) *jsxOptions {
+	var declaration *ast.AssignStmt
+	arg, named := call.Args[1].(*ast.Ident)
+	if named {
+		if arg.Obj == nil {
+			return nil
+		}
+		declaration, _ = arg.Obj.Decl.(*ast.AssignStmt)
+		if declaration == nil || declaration.Tok != token.DEFINE || len(declaration.Lhs) != 1 || len(declaration.Rhs) != 1 {
+			return nil
+		}
+	}
+	declared := !named
+	direct := false
+	for _, stmt := range body.List {
+		if stmt == declaration {
+			declared = true
+		}
+		if expr, ok := stmt.(*ast.ExprStmt); ok && expr.X == call {
+			direct = true
+			break
+		}
+	}
+	if !direct || !declared {
+		return nil
+	}
+	initial := call.Args[1]
+	allowed := make(map[ast.Node]bool)
+	if named {
+		initial = declaration.Rhs[0]
+		allowed[declaration.Lhs[0]] = true
+	}
+	safe := true
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.ReturnStmt:
+			// Even a direct call can be skipped by a guard above it.
+			safe = safe && x.Pos() > call.Pos()
+		case *ast.BranchStmt:
+			safe = safe && x.Tok != token.GOTO
+		case *ast.CallExpr:
+			if automaticJSX(x) {
+				allowed[x.Args[1]] = true
+			}
+		case *ast.Ident:
+			if named && x.Obj == arg.Obj && !allowed[x] {
+				safe = false
+			}
+		}
+		return safe
+	})
+	if !safe {
+		return nil
+	}
+	return jsxLiteral(initial)
 }
 
 func main() {
@@ -92,10 +258,43 @@ func main() {
 				// addition to the emitted CSS. Keep even non-empty logs.
 				take := false
 				switch group {
+				case "js_lexer":
+					switch ident.Name {
+					case "expectLexerError", "expectNumber", "expectBigInteger", "expectHashbang", "expectIdentifier":
+						take = len(call.Args) == 3
+					}
 				case "js_parser", "js_printer":
 					switch ident.Name {
 					case "expectParseError", "expectParseErrorTS", "expectParseErrorJSX", "expectParseErrorTSX":
 						take = group == "js_parser" && len(call.Args) == 3
+					case "expectPrintedJSXAutomatic", "expectParseErrorJSXAutomatic":
+						if group == "js_parser" && automaticJSX(call) {
+							input, a := literal(call.Args[2])
+							expected, b := literal(call.Args[3])
+							if a && b {
+								if options := jsxArgument(fn.Body, call); options != nil {
+									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, JSX: options})
+									return true
+								}
+							}
+						}
+					case "expectPrintedJSX":
+						// The parser helper asserts two distinct outputs for the
+						// same input. The printer helper only asserts preservation.
+						if group == "js_parser" && len(call.Args) == 4 {
+							input, a := literal(call.Args[1])
+							preserve, b := literal(call.Args[2])
+							transform, c := literal(call.Args[3])
+							if a && b && c {
+								result.Checks = append(result.Checks,
+									check{ID: id + ":preserve", Helper: ident.Name, Input: input, Expected: preserve},
+									check{ID: id + ":transform", Helper: ident.Name, Input: input, Expected: transform})
+								return true
+							}
+						}
+						take = group == "js_printer" && len(call.Args) == 3
+					case "expectPrintedJSXMinify", "expectPrintedJSXASCII", "expectPrintedJSXSideEffects":
+						take = len(call.Args) == 3
 					case "expectPrinted", "expectPrintedMinify", "expectPrintedTS", "expectPrintedTSX":
 						take = len(call.Args) == 3
 					}
@@ -110,12 +309,15 @@ func main() {
 				if take {
 					input, ok := literal(call.Args[1])
 					expected, ok2 := literal(call.Args[2])
+					if ident.Name == "expectNumber" {
+						expected, ok2 = numberLiteral(call.Args[2])
+					}
 					log, ok3 := "", true
 					if len(call.Args) == 4 {
 						log, ok3 = literal(call.Args[3])
 					}
 					if ok && ok2 && ok3 {
-						result.Checks = append(result.Checks, check{id, ident.Name, input, expected, log})
+						result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Log: log})
 						return true
 					}
 				}

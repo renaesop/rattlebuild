@@ -1,17 +1,21 @@
 use crate::lexer::{word, Token};
 
+// At a token boundary a non-ASCII leading or trailing byte can be part
+// of an identifier. Literal delimiters and all operators are ASCII.
+fn word_byte(c: u8) -> bool { c >= 128 || word(c) }
+
 // Keep the boundaries where concatenation would form a different token.
 fn space(left: &str, right: &str) -> bool {
     let x = left.as_bytes()[left.len() - 1];
     let y = right.as_bytes()[0];
-    (word(x) && word(y)) ||
-        (x == b'/' && word(y)) ||
+    (word_byte(x) && word_byte(y)) ||
+        (x == b'/' && left.len() > 1 && word_byte(y)) ||
         (x == y && (x == b'+' || x == b'-')) ||
         (x == b'/' && (y == b'/' || y == b'*')) ||
         (x == b'<' && y == b'!') || (x == b'-' && y == b'>') ||
         (x == b'?' && y == b'.') ||
         (left.as_bytes()[0].is_ascii_digit() && y == b'.' && left.as_bytes().iter().all(|c| c.is_ascii_digit())) ||
-        (x == b'.' && word(y) && left.as_bytes()[0].is_ascii_digit())
+        (x == b'.' && word_byte(y) && left.as_bytes()[0].is_ascii_digit())
 }
 
 fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
@@ -21,24 +25,50 @@ fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
     if right == "[" && matches!(left, "var" | "let" | "const") { return true; }
     if matches!(left, "(" | "[" | "." | "?." | "...") ||
         matches!(right, ")" | "]" | "." | "?." | "," | ";" | ":") { return false; }
-    if unary && !word(left.as_bytes()[0]) { return false; }
+    if unary && !word_byte(left.as_bytes()[0]) { return false; }
     if left == "{" && right == "}" { return false; }
     if left.ends_with("\x24{") || (right.starts_with("}") && right.len() > 1) { return false; }
-    if matches!(right, "++" | "--") && (word(left.as_bytes()[0]) || matches!(left, ")" | "]")) { return false; }
-    if matches!(right, "(" | "[") && (word(left.as_bytes()[0]) || left.ends_with("\x60") || matches!(left, ")" | "]")) {
-        return matches!(left, "if" | "for" | "while" | "switch" | "catch" | "return" | "throw" |
+    if matches!(right, "++" | "--") && (word_byte(left.as_bytes()[0]) || matches!(left, ")" | "]")) { return false; }
+    if matches!(right, "(" | "[") && (word_byte(left.as_bytes()[0]) || left.ends_with("\x60") || matches!(left, ")" | "]")) {
+        return matches!(left, "if" | "for" | "while" | "with" | "switch" | "catch" | "return" | "throw" |
             "typeof" | "void" | "in" | "of" | "default" | "await" | "new" | "delete");
     }
     true
 }
 
-pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String]) -> String {
+fn ascii_text(raw: &str, out: &mut String) {
+    let hex = b"0123456789ABCDEF";
+    let string = matches!(raw.as_bytes()[0],34 | 39);
+    let mut slash = false;
+    for c in raw.chars() {
+        if c.is_ascii() { out.push(c); slash = c == '\\' && !slash; continue; }
+        if slash { out.pop(); slash = false; }
+        let n = c as u32;
+        let short = string && n < 256;
+        let large = n > 65535;
+        out.push_str(if short { "\\x" } else if large { "\\u{" } else { "\\u" });
+        let mut shift = if short { 4 } else if !large { 12 } else if n >= 1048576 { 20 } else { 16 };
+        loop {
+            out.push(hex[((n >> shift) & 15) as usize] as char);
+            if shift == 0 { break; }
+            shift -= 4;
+        }
+        if large { out.push('}'); }
+    }
+}
+
+pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool) -> String {
     let compact = flags & 2 != 0;
     let preserve = flags & 128 != 0 && !compact;
     let pretty = !compact && !preserve;
     let mapped = flags & 64 != 0;
     let mut map = crate::map::Map::new();
     let mut out = String::new();
+    let hash = crate::lexer::hashbang(src);
+    if hash > 0 && !preserve && flags & 4 == 0 {
+        out.push_str(&src[..hash]);
+        out.push('\n');
+    }
     let mut previous = "";
     let mut last_number = String::new();
     let mut unary = false;
@@ -61,7 +91,7 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
             previous = "";
             newline = false;
         } else if !t.hidden && !text.is_empty() {
-            if t.block && text == "}" {
+            if (t.block && text == "}") || (t.multiline && matches!(text,")" | "}" | "]")) {
                 if indent > 0 { indent -= 1; }
                 newline = true;
             }
@@ -75,11 +105,13 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
             }
             if pretty && t.pure { out.push_str("/* @__PURE__ */ "); }
             let first = text.as_bytes()[0];
-            if mapped && (word(first) || matches!(first, 34 | 39 | 96 | 35)) {
-                map.mark(src, t.start, &out);
+            if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35)) {
+                map.mark(original, t.original, &out);
             }
             if pretty && t.single_param { out.push('('); }
-            if !preserve && first == 39 && !text.contains('"') && !text.contains('\\') {
+            if ascii && !t.jsx && !text.is_ascii() && !matches!(first,47 | 96 | 125) {
+                ascii_text(text,&mut out);
+            } else if !preserve && first == 39 && !text.contains('"') && !text.contains('\\') {
                 out.push('"');
                 out.push_str(&text[1..text.len() - 1]);
                 out.push('"');
@@ -91,8 +123,9 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
                 previous = last_number.as_str();
             } else { previous = raw; }
             unary = t.unary;
-            newline = t.block && text == "{";
-            if newline { indent += 1; }
+            let opening = (t.block && text == "{") || (t.multiline && matches!(text,"(" | "{" | "["));
+            newline = opening || (t.multiline && text == ",");
+            if opening { indent += 1; }
         } else if preserve && text.is_empty() {
             out.push_str(&src[end..]);
         }
@@ -122,7 +155,7 @@ pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[
         if t.finish { newline = true; }
         end = t.end;
     }
-    if pretty && !out.is_empty() { out.push('\n'); }
+    if pretty && !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
     if mapped {
         map.finish(&out);
         map.mappings.push('\n');

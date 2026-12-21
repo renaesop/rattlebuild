@@ -39,5 +39,5 @@ test('JSX never rewrites a tag inside a string, and checks closing tags', async 
   const {code} = await transform('const s = "<x />"; export const view = <span>{s}</span>', {loader:'jsx'})
   assert.match(code, /React\.createElement/)
   assert.match(code, /"<x \/>"/)
-  await assert.rejects(transform('const x = <p></div>', {loader:'jsx'}), /closing tag/)
+  await assert.rejects(transform('const x = <p></div>', {loader:'jsx'}), {name:'SyntaxError',message:'Unexpected closing "div" tag does not match opening "p" tag'})
 })
