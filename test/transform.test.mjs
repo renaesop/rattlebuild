@@ -13,15 +13,21 @@ const cases = [
   ['type-only imports', 'import type { Item } from "./types"; export const x: Item = data as Item;', 'export const x=data;'],
   ['operator boundaries', 'a + +b; c - -d; ++a + ++b; 1 .toString();', 'a+ +b;c- -d;++a+ ++b;1 .toString();'],
   ['automatic semicolons', 'let n = 1\n++n\nn++\nn', 'let n=1;++n;n++;n;'],
-  ['restricted return', 'function f(){ return /*\n*/ 42 }', 'function f(){return;42}'],
+  ['restricted return', 'function f(){ return /*\n*/ 42 }', 'function f(){return;42}', [{
+    id: 'semicolon-after-return', pluginName: '',
+    text: 'The following expression is not returned because of an automatically-inserted semicolon',
+    location: { file: '<stdin>', namespace: 'file', line: 1, column: 20, length: 0,
+      lineText: 'function f(){ return /*', suggestion: '' },
+    notes: [], detail: undefined,
+  }]],
   ['if and else', 'if (b) ok()\nelse fail()', 'if(b)ok();else fail();'],
   ['loop', 'let a = 0; for(let i: number=0;i<8;i++) { a+=i }', 'let a=0;for(let i=0;i<8;i++){a+=i}'],
   ['non-ASCII data', 'const x: string = "你好 👋";', 'const x="你好 👋";'],
   ['nothing', '', ''],
 ]
-for (const [name, source, expected] of cases) {
+for (const [name, source, expected, warnings = []] of cases) {
   test(name, async () => {
-    assert.deepEqual(await transform(source, compact), { code: expected, warnings: [] })
+    assert.deepEqual(await transform(source, compact), { code: expected, warnings })
   })
 }
 

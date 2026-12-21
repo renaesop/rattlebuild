@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.24'
+export const version = '0.3.0-dev.25'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
@@ -3592,7 +3592,7 @@ export function buildSync(options = {}) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'delete-super-property':11,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'impossible-typeof':21,'private-name-will-throw':23,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'delete-super-property':11,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
   'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {

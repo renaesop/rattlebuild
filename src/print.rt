@@ -136,7 +136,18 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
     let end = open.paren_end;
     if end < i+3 || end >= tokens.len() || end-i > 256 || open.hidden ||
         spelling(src,&tokens[end-1],pool) != ")" || tokens[i+1].hidden || tokens[end-1].hidden ||
-        tokens[i..end].iter().any(|t| t.replacement != 0 || t.jsx || t.init || t.pure) { return false; }
+        tokens[i..end].iter().any(|t| t.replacement != 0 || t.jsx || t.init) { return false; }
+    // A complete call on a grouped function already has its own pair.
+    // Keep the callee group and its pure annotation, dropping only the
+    // outer pair at a statement or assignment boundary.
+    let call=tokens[i+1].group_end;
+    if call>i+3 && call<end-2 && open.group_end==end && !open.pure &&
+        tokens[i+2].function_end==call-1 && tokens[call].left==i+1 && tokens[call].right==end-1 &&
+        spelling(src,&tokens[call],pool)=="(" && spelling(src,&tokens[end-2],pool)==")" &&
+        !tokens[i..end].iter().any(|t|t.hidden) &&
+        matches!(spelling(src,&tokens[end],pool),""|";"|","|"}"|")"|"]"|":") &&
+        (open.expr_stmt || i>0 && spelling(src,&tokens[i-1],pool)=="=") {return true;}
+    if tokens[i..end].iter().any(|t|t.pure) {return false;}
     let first = spelling(src,&tokens[i+1],pool);
     if matches!(first,"let" | "function" | "class" | "{") ||
         first == "async" && spelling(src,&tokens[i+2],pool) == "function" { return false; }
@@ -153,6 +164,11 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
             matches!(spelling(src,&rhs,pool),"("|"class"|"async"|"function") {return false;}
     }
     if end == i+3 && tokens[i+1].atom { return true; }
+    if ts && erased && open.group_end==end && tokens[i+1].atom &&
+        crate::unicode::name_end(first,0)==first.len() &&
+        matches!(spelling(src,&tokens[i+2],pool),"as"|"satisfies") &&
+        tokens[i+2..end-1].iter().all(|t|t.hidden) &&
+        matches!(spelling(src,&tokens[end],pool),"="|"+"|"-"|"*"|"/"|"%"|"=="|"==="|"!="|"!==") {return true;}
     if i>0 && tokens[i-1].unary && spelling(src,&tokens[i-1],pool)=="await" &&
         tokens[i+1].atom && complete_tag(src,tokens,pool,i+2,end-1) {return true;}
     // Reordered statements may carry old parser indices. Check that
@@ -545,7 +561,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             }
             // A line terminator after a control head survives removal
             // of a line comment even when the body has no braces.
-            if pretty && t.newline && !t.in_list && !t.block && t.statement_end > index &&
+            if pretty && (t.newline || previous=="do" && text!=";") && !t.in_list && !t.block && t.statement_end > index &&
                 matches!(previous,")" | ";)" | "else" | "do") {
                 bodies.push(t.statement_end);
                 indent += 1;

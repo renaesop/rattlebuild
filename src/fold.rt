@@ -459,10 +459,41 @@ impl Fold {
     pub fn unary(&mut self, src: &str, tokens: &mut [Token], start: usize, end: usize) {
         if !self.enabled || end - start > 256 { return; }
         let op = word(src,tokens[start]);
-        if !self.syntax && op=="+" && !self.in_delete && self.unbound("undefined") &&
-            end==start+2 && word(src,tokens[start+1])=="undefined" {
-            self.number(tokens,start,end,f64::NAN);
-            return;
+        // Unary + uses ToNumber, not ToNumeric. Preserve BigInt throws
+        // and user conversions. For fresh empty literals with the standard
+        // prototypes, ToPrimitive(number) yields "", "[object Object]", or
+        // the slash-delimited RegExp spelling, respectively.
+        if op=="+" && !self.in_delete && end>=start+2 {
+            let arg=word(src,tokens[start+1]);
+            if end==start+2 && !self.syntax {
+                if arg=="undefined" && self.unbound("undefined") {
+                    self.number(tokens,start,end,f64::NAN);
+                    return;
+                }
+                if arg.starts_with('"') || arg.starts_with('\'') {
+                    if let Some(n)=string_value(arg).and_then(|s|Value::Text(s).numeric()) {
+                        self.number(tokens,start,end,n);
+                        return;
+                    }
+                }
+            }
+            if self.intrinsics && end<=start+3 &&
+                !tokens[start+1..end].iter().any(|t|t.hidden || t.jsx || t.replacement!=0) {
+                if end==start+3 && arg=="[" && word(src,tokens[end-1])=="]" {
+                    self.number(tokens,start,end,0.0);
+                    return;
+                }
+                // The lexer finds RegExp boundaries but does not validate
+                // the full pattern grammar. Keep escapes, groups, classes
+                // and quantifiers for the engine to check.
+                let simple_pattern=end==start+2 && arg.starts_with('/') &&
+                    arg.as_bytes().iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c,b'/'|b'.'|b' '|b'-'|b'_')) &&
+                    Self::regexp_text(arg).is_some();
+                if simple_pattern || end==start+3 && arg=="{" && word(src,tokens[end-1])=="}" {
+                    self.number(tokens,start,end,f64::NAN);
+                    return;
+                }
+            }
         }
         if self.syntax {
             tokens[start].fold_end = end;
@@ -559,12 +590,37 @@ impl Fold {
         if t.fold_end == end && t.unary && t.replacement == 0 && !t.hidden { word(src,t) } else { "" }
     }
 
+    // ApplyStringOrNumericBinaryOperator concatenates when either
+    // primitive is a string. The resulting string is also the value of
+    // +=, even with a setter. The comparison must retain both original
+    // evaluations, including GetValue, ToPrimitive, PutValue and throws.
+    fn string_result(src:&str,t:&[Token],mut a:usize,mut b:usize)->bool {
+        while a<b && t[a].group_end==b {a+=1;b-=1;}
+        if a>=b || t[a..b].iter().any(|x|x.hidden || x.replacement!=0 || x.jsx || x.module_marker) {return false;}
+        let literal=|j:usize| {
+            let raw=word(src,t[j]);
+            raw.starts_with('"') || raw.starts_with('\'')
+        };
+        if b==a+1 {return literal(a);}
+        if t[a].unary && t[a].right==b && word(src,t[a])=="typeof" {return true;}
+        for j in a+1..b {
+            if t[j].left==a && t[j].right==b && matches!(word(src,t[j]),"+"|"+=") {
+                return j+2==b && literal(j+1) || j==a+1 && literal(a);
+            }
+        }
+        false
+    }
+
     // Only relax strict equality when both operands are provably the
     // same primitive type. Unary minus may produce a BigInt, unlike +.
     fn equality(&mut self, src: &str, tokens: &mut [Token], start: usize, mid: usize, end: usize) {
         let op = word(src,tokens[mid]);
         let lhs = Self::unary_op(src,tokens,start,mid);
         let rhs = Self::unary_op(src,tokens,mid+1,end);
+        if op.len()==3 && Self::string_result(src,tokens,start,mid) && Self::string_result(src,tokens,mid+1,end) {
+            self.set(&mut tokens[mid],if op=="===" {"=="} else {"!="});
+            return;
+        }
         if lhs.is_empty() && rhs.is_empty() { return; }
         let left = self.atom(src,tokens,start,mid);
         let right = self.atom(src,tokens,mid+1,end);

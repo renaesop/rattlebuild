@@ -23,6 +23,23 @@ fn clean(tokens: &mut [Token]) {
     }
 }
 
+// A var declaration in the same statement list guarantees that
+// ResolveBinding succeeds, even before the initializer runs. Walk only
+// sibling statements, skipping nested scopes instead of scanning names.
+fn declared_in_list(src:&str,t:&[Token],pool:&[String],at:usize,name:&str)->bool {
+    if at<2 {return false;}
+    let stmt=at-2;
+    if !t[stmt].in_list || !matches!(raw(src,t[stmt],pool),"return"|"throw") {return false;}
+    if recent_binding(src,t,pool,stmt,name,false,true) {return true;}
+    let mut i=t[stmt].statement_end;
+    while i>stmt && i+1<t.len() && i-stmt<128 && t[i].in_list && t[i].statement_end>i {
+        if !t[i].hidden && !t[i+1].hidden && raw(src,t[i],pool)=="var" &&
+            raw(src,t[i+1],pool)==name {return true;}
+        i=t[i].statement_end;
+    }
+    false
+}
+
 // Short-circuit, conditional and comma expressions yield a value. Removing
 // them can turn that value into a Reference Record. Restrict rewrites to
 // simple chains, and keep a comma when the context can observe the change.
@@ -110,7 +127,8 @@ fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bo
     // comma barrier. A property still needs one to discard its receiver.
     if statement_call && (!single || dynamic) {return;}
     let receiver = !single || (name == "eval" && !optional_call) || dynamic;
-    let barrier = selected && !literal && (prev == "delete" || (prev == "typeof" && single) ||
+    let unresolved = prev=="typeof" && single && (dynamic || !declared_in_list(src,tokens,&fold.pool,i,name));
+    let barrier = selected && !literal && (prev == "delete" || unresolved ||
         (call && receiver) || (next == ")" && prev == "("));
     if optional && !barrier && (call || matches!(next,"." | "[")) { return; }
     if barrier {
@@ -283,6 +301,24 @@ fn empty_arrow(src:&str,t:&[Token],pool:&[String],start:usize,end:usize)->bool {
 // during parameter initialization or while evaluating spread arguments.
 fn empty_call(src:&str,t:&mut [Token],fold:&mut Fold,i:usize,minify:bool) {
     let args=t[i].group_end;
+    // A simple parameter list binds values without observing them.
+    // Annotate just the call, never remove its arguments here. A default,
+    // a binding pattern or an async arrow has additional evaluation steps.
+    if !minify && args>=i+6 && args<t.len() && t[i+1].function_end==args-1 &&
+        t[args].left==i && t[args].right>args+1 && t[args].right<t.len() {
+        let text=|j:usize|raw(src,t[j],&fold.pool);
+        let end=t[args].right;
+        if text(args)=="(" && text(args-4)=="=>" && text(args-3)=="{" && text(args-2)=="}" &&
+            (i==0 || !t[i-1].hidden && text(i-1)!="new") &&
+            matches!(text(end),""|";"|","|"}"|")"|"]"|":") &&
+            !t[i..args].iter().any(|x|x.hidden || x.jsx || x.module_marker || x.pure) &&
+            !(args+1..end).any(|j|matches!(text(j),"..."|"=")) {
+            let single=args==i+6 && t[i+1].single_param;
+            let list=args>=i+7 && text(i+1)=="(" && text(args-5)==")" &&
+                (i+2..args-5).all(|j|if (j-i)%2==0 {crate::parser::binding_name(text(j))}else{text(j)==","});
+            if single || list {t[i].pure=true;return;}
+        }
+    }
     let end=args+2;
     if args<i+7 || args>i+9 || end>=t.len() || t[args].left!=i || t[args].right!=end ||
         t[i+1].function_end!=args-1 || t[i..end].iter().any(|x| x.hidden || x.jsx || x.module_marker || x.pure) {return;}
@@ -1018,7 +1054,9 @@ fn type_test(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize) {
     if !backwards && !(b==i+2 && tokens[a].unary && tokens[a].right==i && text(a)=="typeof") { return; }
     let mut literal=if backwards {a} else {i+1};
     let value=text(literal);
-    if !quoted(value) || crate::fold::string_value(value).as_deref()!=Some("undefined") { return; }
+    if !quoted(value) {return;}
+    let undefined=crate::fold::string_value(value).as_deref()==Some("undefined");
+    if !undefined && !backwards {return;}
     let mut op=i;
     // Swap only a single identifier. Larger operands can have internal
     // ranges needed by later passes, so leave them on their original side.
@@ -1037,6 +1075,7 @@ fn type_test(src:&str,tokens:&mut [Token],fold:&mut Fold,i:usize) {
         op=b-2;
         backwards=false;
     }
+    if !undefined {return;}
     fold.pool.push(String::from(if equal!=backwards {">"} else {"<"}));
     tokens[op].replacement=fold.pool.len();
     fold.pool.push(String::from("\"u\""));
@@ -1202,6 +1241,54 @@ fn boolean_result(src:&str,t:&mut [Token],pool:&[String],a:usize,b:usize,depth:u
     false
 }
 
+// ECMA-262 13.16 applies GetValue to each operand of a comma.
+// A complete return/throw expression or expression statement admits
+// a leading sequence. Keep the right operand of binary operators in
+// place: logical operators may skip it. Never move typeof or delete
+// onto the final operand, where a Reference Record is observable.
+fn lift_sequence(src:&str,t:&mut [Token],i:usize) {
+    let exit=i>0 && matches!(&src[t[i-1].start..t[i-1].end],"return"|"throw") && !t[i-1].hidden;
+    if !exit && !t[i].expr_stmt {return;}
+    let stop=if exit {t[i-1].statement_end} else {t[i].statement_end};
+    if stop<i+6 || stop-i>128 {return;}
+    let text=|j:usize| &src[t[j].start..t[j].end];
+    let end=if text(stop-1)==";" {stop-1} else {stop};
+    let unary=t[i].unary;
+    let open=if unary {i+1} else {i};
+    let mid=t[open].paren_end;
+    if mid<open+5 || mid>end || t[open].group_end!=0 ||
+        t[i..mid].iter().any(|x|x.hidden || x.replacement!=0 || x.jsx || x.module_marker || x.multiline || x.newline) {return;}
+    if unary {
+        if !exit || mid!=end || t[i].right!=mid || !matches!(text(i),"!"|"+"|"-"|"~"|"void") {return;}
+    } else if mid==end || t[mid].left!=i || t[mid].right!=end || t[mid].hidden || t[mid].replacement!=0 ||
+        !matches!(text(mid),"&&"|"||"|"??"|"=="|"!="|"==="|"!=="|"+"|"-"|"*"|"/"|"%"|"&"|"|"|"^"|"<"|">"|"<="|">="|"<<"|">>"|">>>") {return;}
+    let Some(span)=src.get(t[i].start..t[mid-1].end) else {return;};
+    if span.contains("/*") || span.contains("//") {return;}
+    // Atomic operands have no nested ranges to rebase. A final numeric
+    // unary operand also binds tighter than the binary operators above.
+    let tail=mid-2;
+    if !t[tail].atom {return;}
+    let last=if !unary && t[tail-1].unary && t[tail-1].right==tail+1 &&
+        matches!(text(tail-1),"-"|"~"|"+"|"!") {tail-1} else {tail};
+    if (last-open)%2!=1 {return;}
+    for j in open+1..last {
+        if (j-open)%2==0 {
+            if text(j)!="," {return;}
+        } else if !t[j].atom {return;}
+    }
+    if unary {
+        let mut value=t[tail];
+        value.finish=t[mid-1].finish;
+        value.semi=t[mid-1].semi;
+        t[tail]=t[i];
+        t[mid-1]=value;
+        t[i].hidden=true;
+    } else {
+        t[mid-1].hidden=true;
+    }
+    t[open].hidden=true;
+}
+
 // GetValue for a sequence precedes ToBoolean. Move the unary prefix to
 // the final read while retaining each earlier read, including TDZ throws.
 // Only move atomic operands, which have no internal expression indices.
@@ -1238,6 +1325,8 @@ fn boolean_calls(src:&str,t:&mut [Token],fold:&mut Fold,dynamic:bool) {
             (t[i].atom && !t[i].key && t[i+1].left==i && t[i+1].right>i+2 && raw(src,t[i+1],&fold.pool)=="("));
     for i in 0..t.len()-2 {
         if t[i].hidden || t[i].replacement!=0 || t[i].jsx {continue;}
+        lift_sequence(src,t,i);
+        if t[i].hidden {continue;}
         negate_sequence(src,t,i);
         let s=raw(src,t[i],&fold.pool);
         let call=builtin && s=="Boolean" && t[i].atom;
