@@ -34,6 +34,12 @@ impl Log {
             "",false,"unsupported-css-nesting");
     }
 
+    pub fn shadow_nesting(&mut self, token: Token) {
+        self.record(token,"Transforming this CSS nesting syntax is not supported in the configured target environment",
+            None,"The parent selector may not match in this compound-only context, even inside \":is(...)\".",
+            "",false,"unsupported-css-nesting");
+    }
+
     pub fn nesting_type(&mut self, t: &[Token], start: usize, end: usize, first: bool) {
         let mut spelling = String::new();
         for item in &t[start..end] { spelling.push_str(item.raw); }

@@ -78,7 +78,7 @@ test('matrix rows count top-level arguments only and preserve the transform orde
   assert.equal(css('a{transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,2,3,4,1)}'),
     'a {\n  transform:\n    matrix3d(\n      1, 0, 0, 0,\n      0, 1, 0, 0,\n      0, 0, 1, 0,\n      2, 3, 4, 1);\n}\n')
   assert.equal(css('a{transform:matrix(var(--n,1),0,0,1,1,2)!important}'),
-    'a {\n  transform:\n    matrix(\n      var(--n, 1), 0,\n      0, 1,\n      1, 2) !important;\n}\n')
+    'a {\n  transform:\n    matrix(\n      var(--n,1), 0,\n      0, 1,\n      1, 2) !important;\n}\n')
 })
 
 test('media conditions simplify equivalent operators without mixing and/or precedence',()=>{

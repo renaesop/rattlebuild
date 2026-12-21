@@ -712,6 +712,22 @@ impl<'a> Printer<'a> {
                 i = t.pair + 1;
                 continue;
             }
+            // A direct fallback has the declaration's range restrictions.
+            // Preserve the calc wrapper for out-of-range results and keep
+            // a token boundary on both sides of a reduced expression.
+            if self.syntax && exact && !verbatim && nesting==1 && prev=="," &&
+                !in_selector && !rule.is_empty() && !rule.starts_with('@') &&
+                s.eq_ignore_ascii_case("calc") && i+1<exact_end && tokens[i+1].pair+1==exact_end {
+                if let Some((next,value))=crate::css_calc::reduce(tokens,begin,i,exact_end,rule,self.compact) {
+                    if !t.space {self.out.push(' ');}
+                    self.out.push_str(&value);
+                    if !tokens[next].space {self.out.push(' ');}
+                    prev=tokens[next-1].raw;
+                    i=next;
+                    hex=false;
+                    continue;
+                }
+            }
             if self.syntax && !exact && !in_selector && s.eq_ignore_ascii_case("calc") &&
                 ((nesting == 0 && !rule.is_empty() && !rule.starts_with('@')) ||
                  (rule == "@media" && nesting == 1 && opaque == 0)) {
@@ -760,8 +776,12 @@ impl<'a> Printer<'a> {
                     !t.space && !t.comment && matches!(prev,"has"|"is"|"where"|"not") {
                     selector_groups.push(nesting);
                 }
-                if !exact && rule == "@supports" && s == "(" && i + 2 < end &&
-                    custom_property(tokens[i+1].raw) && tokens[i+2].raw == ":" {
+                // The comma in var() starts a fallback token list. A
+                // whitespace token in that list is distinct from no token.
+                let variable=s=="(" && !t.space && !t.comment &&
+                    (prev.eq_ignore_ascii_case("var") || prev.contains('\\') && decode(prev).eq_ignore_ascii_case("var"));
+                if !exact && (variable || rule == "@supports" && s == "(" && i + 2 < end &&
+                    custom_property(tokens[i+1].raw) && tokens[i+2].raw == ":") {
                     exact = true;
                     exact_end = t.pair;
                 }

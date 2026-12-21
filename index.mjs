@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.30'
+export const version = '0.3.0-dev.31'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -506,7 +506,7 @@ function jsxConfig(options, c) {
     jsxImportSource:options.jsxImportSource ?? jsxImportSource}
 }
 
-function compilerFeatures({target, supported, keepNames = false}, scope, config, frame) {
+function compilerFeatures({target, supported, keepNames = false, minify, minifyIdentifiers}, scope, config, frame) {
   if (typeof keepNames !== 'boolean') fail(scope,'Expected a boolean "keepNames" option')
   if (keepNames) {
     const targets = Array.isArray(target) ? target : [target]
@@ -526,7 +526,11 @@ function compilerFeatures({target, supported, keepNames = false}, scope, config,
   }
   let mask = targetFeatures({target,supported},false,frame) | (keepNames ? 524288 : 0)
   if (config.verbatimModuleSyntax === true || ['preserve','error'].includes(config.importsNotUsedAsValues)) mask |= 4194304
-  if (config.verbatimModuleSyntax === true || config.preserveValueImports === true) mask |= 8388608
+  // TypeScript can require evaluation of the module even after identifier
+  // minification removes the last unused imported binding.
+  if (config.verbatimModuleSyntax === true || config.preserveValueImports === true) {
+    mask |= (minifyIdentifiers??minify) ? 4194304 : 8388608
+  }
   // The TS target determines the default field policy, independently
   // of the requested JS output target.
   const oldFields = typeof config.target === 'string' && /^es(3|5|6|201[5-9]|202[01])$/i.test(config.target)
@@ -793,6 +797,11 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if(['base64','binary','dataurl','empty'].includes(loader)) {
     const item={loader,path:sourcefile,exports:new Map()}
     projectData({options,features,frame},item,source)
+    if(loader==='dataurl' && scope==='Transform' && format!=='iife') {
+      // First encode the original bytes as a URL, then let the ordinary
+      // text module printer select JS escaping and the module format.
+      return transformWith(module,item.dataURL,{...options,loader:'text'},parserOnly,scope)
+    }
     const value=item.expression
     const code=format==='esm'?'export default '+value:format==='iife'?prefix+
       (features & 134217728?'(function(){return '+value+'})()':'(() => '+value+')()'):'module.exports = '+value
@@ -2400,8 +2409,11 @@ function projectData(env,item,contents) {
   } else if(loader==='dataurl' || loader==='base64' || loader==='binary' && env.options.supported?.['from-base64']===true) {
     const base64=bytesBase64(bytes)
     item.value=loader==='dataurl'?'data:'+projectMime(item.path)+';base64,'+base64:base64
-    if(loader==='dataurl') item.expression=JSON.stringify(projectDataURL(item.path,bytes,base64))
-      .replaceAll('<','\\u003c').replaceAll('\u2028','\\u2028').replaceAll('\u2029','\\u2029')
+    if(loader==='dataurl') {
+      item.dataURL=projectDataURL(item.path,bytes,base64)
+      item.expression=JSON.stringify(item.dataURL)
+        .replaceAll('<','\\u003c').replaceAll('\u2028','\\u2028').replaceAll('\u2029','\\u2029')
+    }
   }
   if(loader==='binary') {
     item.binary=bytes

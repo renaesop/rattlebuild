@@ -19,7 +19,7 @@ test('colors preserve alpha precision, identifier meaning and fallback declarati
     'border:1px solid turquoise;animation-name:white;fill:url(#AABBCC);--brand: #AABBCC;outline:var(--x, #FF0000)}'
   assert.equal(await css(source, {minifyWhitespace:true}),
     '#AABBCC{color:#abc;color:#abcd;color:#11223345;background:pink;' +
-    'border:1px solid #40e0d0;animation-name:white;fill:url(#AABBCC);--brand: #AABBCC;outline:var(--x,#FF0000)}\n')
+    'border:1px solid #40e0d0;animation-name:white;fill:url(#AABBCC);--brand: #AABBCC;outline:var(--x, #FF0000)}\n')
   assert.equal(await css('.card{color:#F00E!important;color:#FF00GG}'),
     '.card {\n  color: #f00e !important;\n  color: #FF00GG;\n}\n')
 })

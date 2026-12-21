@@ -125,9 +125,19 @@ fn degrees_text(n: &Scalar, angle: f64) -> String {
     }
     let mut text = String::new();
     if angle < 0.0 { text.push('-'); }
-    let digits = (angle.abs()*1000.0+0.5) as u64;
-    text.push_str(&shifted(&digits.to_string(),-3));
+    rounded_digits(&mut text,angle.abs()*1000.0,-3);
     text
+}
+
+// Keep at least six significant digits when converting radians or
+// interpolating a channel. Very small values must not collapse to zero.
+fn rounded_digits(out: &mut String, mut scaled: f64, mut places: i32) {
+    while scaled > 0.0 && scaled < 100000.0 {
+        scaled *= 10.0;
+        places -= 1;
+    }
+    let digits = (scaled+0.5) as u64;
+    out.push_str(&shifted(&digits.to_string(),places));
 }
 
 impl<'a> Legacy<'a> {
@@ -178,7 +188,10 @@ impl<'a> Legacy<'a> {
         // The comma-form hsl() alias and percentage alpha still need
         // the existing legacy fallback.
         let legacy = !rgb && commas && args.len()==4 && (name=="hsl" || args[3].unit=="%");
-        if hwb || (self.syntax && legacy) {
+        // An out-of-range HSL value can still use the legacy syntax.
+        // Convert the alias and alpha without first rounding to RGB.
+        let bounded = values[1]>=0.0 && values[1]<=1.0 && values[2]>=0.0 && values[2]<=1.0;
+        if hwb || (self.syntax && legacy && bounded) {
             let mut a = values[1];
             let mut b = values[2];
             let channels = if hwb {
@@ -189,21 +202,20 @@ impl<'a> Legacy<'a> {
                     [grey,grey,grey]
                 } else { hue_rgb(values[0],a,1.0-b) }
             } else {
-                if a < 0.0 || b < 0.0 || a > 1.0 || b > 1.0 { return None; }
                 let half = a*b.min(1.0-b);
                 hue_rgb(values[0],b-half,b+half)
             };
             // Check the authored decimal, since a nonopaque alpha
             // such as 99.99999999999999999% can round to 1 in f64.
             let opaque = args.len()==3 || exact_byte(&args[3],true)==Some(255);
-            let percentages = if hwb { hwb_percentages(&args,values[0]) } else { None };
+            let percentages = if hwb { hwb_percentages(&args,values[0],channels) } else { None };
             let hex = opaque && percentages.is_none();
             let mut out = String::from(if hex { "#" } else if opaque { "rgb(" } else { "rgba(" });
             let digits = b"0123456789abcdef";
             for (j,c) in channels.iter().enumerate() {
                 if !hex && j!=0 {out.push_str(sep);}
-                if let Some(p)=percentages {
-                    out.push_str(&shifted(&p[j].to_string(),-6));
+                if let Some(p)=&percentages {
+                    out.push_str(&p[j]);
                     out.push('%');
                 } else {
                     let byte = (*c*255.0+0.5) as usize;
@@ -796,8 +808,11 @@ pub fn hue_rgb(mut hue: f64, low: f64, high: f64) -> [f64;3] {
     hue %= 360.0;
     if hue < 0.0 { hue += 360.0; }
     let sector = hue/60.0;
-    let x = (sector % 2.0 - 1.0).abs();
-    let mid = high - (high-low)*x;
+    // Interpolate with nonnegative weights so a small white component
+    // survives even when high - low rounds back to high.
+    let phase = sector % 2.0;
+    let weight = phase.min(2.0-phase);
+    let mid = low*(1.0-weight) + high*weight;
     match sector as u8 {
         0 => [high,mid,low], 1 => [mid,high,low], 2 => [low,high,mid],
         3 => [low,mid,high], 4 => [mid,low,high], _ => [high,low,mid],
@@ -845,12 +860,23 @@ fn exact_angle(n: &Scalar, angle: f64) -> Option<u64> {
 // CSS Color 4 §§5,8. Legacy RGB percentages can retain a fractional
 // channel exactly, e.g. 50% gray is 127.5, not 128. Prefer shorter
 // byte values if the components are all representable that way.
-fn hwb_percentages(args: &[Scalar], angle: f64) -> Option<[usize;3]> {
-    let a = millionths(&args[1].number)?;
-    let b = millionths(&args[2].number)?;
-    if a>100000000 || b>100000000 {return None;}
-    let p = exact_hue(true,exact_angle(&args[0],angle),a,b,true)?;
-    if p.iter().all(|&v| (v as u64)*255 % 100000000 == 0) {None} else {Some(p)}
+fn hwb_percentages(args: &[Scalar], angle: f64, channels: [f64;3]) -> Option<[String;3]> {
+    let mut text = [String::new(),String::new(),String::new()];
+    if let (Some(a),Some(b)) = (millionths(&args[1].number),millionths(&args[2].number)) {
+        let hue = exact_angle(&args[0],angle);
+        let a = a.min(100000000);
+        let b = b.min(100000000);
+        if exact_hue(true,hue,a,b,false).is_some() { return None; }
+        if let Some(p) = exact_hue(true,hue,a,b,true) {
+            for j in 0..3 { text[j] = shifted(&p[j].to_string(),-6); }
+            return Some(text);
+        }
+    }
+    // CSS Color 4 §8.1. Normalization and interpolation can produce
+    // repeating decimals. Emit percentages to at least twelve decimal
+    // places instead of quantizing the entire color to eight bits.
+    for j in 0..3 { rounded_digits(&mut text[j],channels[j]*100000000000000.0,-12); }
+    Some(text)
 }
 
 // Test both endpoints and the intermediate channel of the hue sector

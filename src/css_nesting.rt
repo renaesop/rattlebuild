@@ -7,6 +7,7 @@ use crate::css_warn::Log;
 type ResultOf<T> = Result<T,&'static str>;
 const EXPANSION: &str = "CSS nesting is causing too much expansion";
 const LIMIT: usize = 0xff00;
+const SHADOW: &str = "Unrepresentable shadow selector";
 const INVALID: &str = "Invalid CSS nesting selector";
 const SCOPED_ROOT: &str = ":where(:scope)";
 
@@ -125,6 +126,27 @@ struct Parents {
     eligible: Vec<Selector>,
     weight: Option<Weight>,
     unequal: bool,
+    shadow_guard: bool,
+}
+
+// CSS Shadow 1 §3 and Selectors 4 §4. A logical pseudo-class
+// inherits the compound-only restriction on host/slot arguments.
+// Chromium also rejects :has() in these positions.
+fn shadow_guard(t: &[Token], start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end {
+        if combinator(t[i].raw) || (i > start && t[i].space && t[i-1].raw != "," && t[i].raw != ",") {
+            return true;
+        }
+        if t[i].raw == "(" && i >= start+2 && t[i-2].raw == ":" {
+            let name = decode(t[i-1].raw).to_ascii_lowercase();
+            if name == "has" || (matches!(name.as_str(),"is"|"not"|"where") && shadow_guard(t,i+1,t[i].pair)) {
+                return true;
+            }
+        }
+        i = t[i].pair+1;
+    }
+    false
 }
 
 // Each occurrence of '&' selects independently. On a target without
@@ -159,6 +181,7 @@ struct Context<'a,'b> {
     t: &'b [Token<'a>],
     use_is: bool,
     warned: Vec<usize>,
+    shadow: usize,
     log: Log,
 }
 
@@ -258,13 +281,21 @@ impl<'a,'b> Context<'a,'b> {
             if token.raw != "&" {
                 if token.comment && i != start { append(&mut result.text,"/**/")?; }
                 if token.raw == "(" && t[i+1..token.pair].iter().any(|x| x.raw == "&") {
+                    // Selectors 4 §§3.4,4.5. Even without an explicit
+                    // combinator, :has() starts at its own anchor. For
+                    // :has(&), an ancestor of the parent match can be
+                    // outside that anchor.
+                    let name = if i >= start+2 && t[i-2].raw == ":" {
+                        decode(t[i-1].raw).to_ascii_lowercase()
+                    } else { String::new() };
+                    let anchored = name == "has";
                     result.text.push('(');
                     let mut a = i+1;
                     while a < token.pair {
                         let mut b = a;
                         while b < token.pair && t[b].raw != "," { b = t[b].pair+1; }
                         if a != i+1 { result.text.push(','); }
-                        let nested = self.complex(a,b,false,choices)?;
+                        let nested = self.complex(a,b,false,anchored,choices)?;
                         append(&mut result.text,&nested.text)?;
                         a = b+1;
                     }
@@ -276,7 +307,8 @@ impl<'a,'b> Context<'a,'b> {
         Ok(())
     }
 
-    fn complex(&mut self, mut i: usize, end: usize, relative: bool, choices: &mut Choices) -> ResultOf<Selector> {
+    fn complex(&mut self, mut i: usize, end: usize, relative: bool, anchored: bool,
+               choices: &mut Choices) -> ResultOf<Selector> {
         let t = self.t;
         if i == end { return Err(INVALID); }
         let mut result = atom(String::new());
@@ -300,7 +332,7 @@ impl<'a,'b> Context<'a,'b> {
             while stop < end && (stop == i || (!t[stop].space && !combinator(t[stop].raw))) {
                 stop = t[stop].pair+1;
             }
-            self.compound(&mut result,i,stop,first,choices)?;
+            self.compound(&mut result,i,stop,first && !anchored,choices)?;
             i = stop;
         }
         Ok(result)
@@ -308,6 +340,18 @@ impl<'a,'b> Context<'a,'b> {
 
     fn selectors(&mut self, mut start: usize, end: usize, parent: Option<&Parents>, scoped: bool) -> ResultOf<Parents> {
         let t = self.t;
+        let mut guarded = parent.map(|p| p.shadow_guard).unwrap_or(false);
+        if guarded {
+            for i in start+2..end {
+                if t[i].raw == "(" && t[i-2].raw == ":" &&
+                    matches!(decode(t[i-1].raw).to_ascii_lowercase().as_str(),"host"|"host-context"|"slotted") {
+                    if let Some(at) = (i+1..t[i].pair).find(|&j| t[j].raw == "&") {
+                        self.shadow = at;
+                        return Err(SHADOW);
+                    }
+                }
+            }
+        }
         let mut root = Vec::new();
         if parent.is_none() { root.push(atom(String::from(if scoped { SCOPED_ROOT } else { ":scope" }))); }
         let bases = if let Some(p) = parent { &p.eligible[..] } else { &root[..] };
@@ -389,7 +433,7 @@ impl<'a,'b> Context<'a,'b> {
             for &(a,b,relative,variants) in &parts {
                 if index >= variants { continue; }
                 let mut choices = Choices { parents:bases,index,stride:variants };
-                let mut sel = self.complex(a,b,relative,&mut choices)?;
+                let mut sel = self.complex(a,b,relative,false,&mut choices)?;
                 if !all.is_empty() { all.push(','); }
                 let explicit = scoped && has_scope(t,a,b);
                 let simple = &sel.text[sel.scope_prefix..];
@@ -402,7 +446,10 @@ impl<'a,'b> Context<'a,'b> {
                 }
                 // Selectors 4 §4.2 excludes pseudo-elements from :is().
                 // Inherited declarations still use the unfiltered list.
-                if !sel.pseudo { eligible.push(sel); }
+                if !sel.pseudo {
+                    guarded = guarded || sel.tail > sel.leading || shadow_guard(t,a,b);
+                    eligible.push(sel);
+                }
             }
         }
         if eligible.is_empty() { eligible.push(atom(String::from(":is()"))); }
@@ -412,7 +459,7 @@ impl<'a,'b> Context<'a,'b> {
             eligible.push(selector);
         }
         if unknown { weight = None; }
-        Ok(Parents {all,eligible,weight,unequal})
+        Ok(Parents {all,eligible,weight,unequal,shadow_guard:guarded})
     }
 
     // Bound the additional output, not the size of the input's declaration
@@ -559,7 +606,25 @@ impl<'a,'b> Context<'a,'b> {
                 }
             } else {
                 let names = self.selectors(start,i,parent,scoped)?;
-                self.rules(out,i+1,close,Some(&names),scoped)?;
+                // Keep this style rule intact if substitution would
+                // discard a valid shadow selector. Roll back warnings
+                // from any earlier transformations in the same rule.
+                let mark = out.len();
+                let records = self.log.records.len();
+                let count = self.log.count;
+                let warned = self.warned.len();
+                match self.rules(out,i+1,close,Some(&names),scoped) {
+                    Err(SHADOW) if parent.is_none() => {
+                        out.truncate(mark);
+                        self.log.records.truncate(records);
+                        self.log.count = count;
+                        self.warned.truncate(warned);
+                        self.log.shadow_nesting(t[self.shadow]);
+                        self.write(out,raw(self.src,t,start,close+1))?;
+                    }
+                    Err(err) => return Err(err),
+                    Ok(()) => {}
+                }
             }
             start = close+1;
             pending = start;
@@ -572,7 +637,7 @@ pub fn lower(src: &str, use_is: bool) -> ResultOf<String> {
     let mut log = Log::new();
     let t = css::scan(src,&mut log)?;
     if log.count != 0 || (t.len() > 1 && css::synthetic(&t,t.len()-2)) { return Ok(String::from(src)); }
-    let mut ctx = Context { src,t:&t,use_is,warned:Vec::new(),log };
+    let mut ctx = Context { src,t:&t,use_is,shadow:0,warned:Vec::new(),log };
     let mut out = String::new();
     match ctx.rules(&mut out,0,t.len()-1,None,false) {
         Err(INVALID) => return Ok(String::from(src)),

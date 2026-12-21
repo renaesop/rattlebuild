@@ -48,7 +48,7 @@ test('custom properties and variable substitution keep token and expression boun
   const source='a{--ratio: calc(1 + 2);margin:calc(1px - var(--delta) + 2px);top:calc(env(safe-area-inset-top) + 3px)}'
   assert.equal(await css(source,{minifyWhitespace:true}),source+'\n')
   assert.equal(await css('a{width:var(--width,calc(1px + 2px));height:calc((2 + 3) * var(--scale))}'),
-    'a {\n  width: var(--width, calc(1px + 2px));\n  height: calc((2 + 3) * var(--scale));\n}\n')
+    'a {\n  width: var(--width, 3px );\n  height: calc((2 + 3) * var(--scale));\n}\n')
   assert.equal(await css('a{top:calc(1px + 2px)calc(3px + 4px)}'), 'a {\n  top: calc(1px + 2px)calc(3px + 4px);\n}\n')
   assert.equal(await css('a{\\2d -gap: calc(1px + 2px);margin:var(--gap)}',{minifyWhitespace:true}),
     'a{--gap: calc(1px + 2px);margin:var(--gap)}\n')
