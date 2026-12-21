@@ -213,6 +213,61 @@ pub fn ts_end(src: &str, tokens: &mut [Token], pos: usize, statement: bool) -> R
     Ok(p.pos)
 }
 
+// Namespace variables become property assignments. Use BindingPattern
+// and its BoundNames instead of treating keys or defaults as declarations.
+pub struct NamespaceVariable {
+    pub start:usize,
+    pub pattern_end:usize,
+    pub value:usize,
+    pub end:usize,
+    pub names:Vec<usize>,
+}
+
+pub fn namespace_variables(src:&str,tokens:&mut [Token],keyword:usize,ambient:bool)
+    -> Result<(usize,Vec<NamespaceVariable>),&'static str> {
+    let fold=crate::fold::Fold::new("",&tokens[..1],false,false);
+    let mut p=Parser::new(src,tokens,fold,true,0,crate::requests::Graph::new(false));
+    p.pos=keyword+1;
+    p.await_mode=0;
+    let mut vars=Vec::new();
+    loop {
+        let start=p.pos;
+        let mut bindings=Vec::new();
+        p.binding(false,false,&mut bindings)?;
+        let pattern_end=p.pos;
+        if pattern_end==start+1 && !p.tokens[p.pos].newline && p.eat("!") && p.text(0)!=":" {
+            return Err("Expected type annotation");
+        }
+        p.annotation()?;
+        let value=if p.eat("=") {
+            let begin=p.pos;
+            p.expr(1)?;
+            begin
+        } else {
+            if !ambient && (token_text(src,p.tokens,keyword)=="const" || pattern_end>start+1) {
+                return Err("Expected initializer in namespace declaration");
+            }
+            p.pos
+        };
+        let mut names=Vec::new();
+        for (_,index) in bindings {names.push(index);}
+        vars.push(NamespaceVariable { start,pattern_end,value,end:p.pos,names });
+        if !p.eat(",") {break;}
+    }
+    p.end()?;
+    Ok((p.pos,vars))
+}
+
+pub fn export_assignment(src:&str,tokens:&mut [Token],start:usize) -> Result<(usize,usize),&'static str> {
+    let fold=crate::fold::Fold::new("",&tokens[..1],false,false);
+    let mut p=Parser::new(src,tokens,fold,true,0,crate::requests::Graph::new(false));
+    p.pos=start;
+    p.expr(1)?;
+    let end=p.pos;
+    p.end()?;
+    Ok((end,p.pos))
+}
+
 pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool) -> Result<Vec<crate::decorators::Class>,&'static str> {
     let fold=crate::fold::Fold::new(src,tokens,false,false);
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,crate::requests::Graph::new(false));
@@ -1523,7 +1578,13 @@ impl<'a> Parser<'a> {
         self.position=if arrow {Position::Arrow} else {Position::Formal};
         self.await_mode=if asynchronous {1} else if arrow {mode} else {0};
         if !arrow {self.generator=generator;}
+        let open=self.pos;
         let result=self.parameters_with_decorators(constructor,arrow,properties,annotations,asynchronous,(mode,previous,position));
+        // Mark the parsed formal list. Generators must evaluate parameter
+        // bindings at invocation, before entering the suspended body.
+        if result.is_ok() && !generator && self.pos>open+1 && self.tokens[open].start<self.src.len() {
+            self.tokens[open].param_end=self.pos;
+        }
         self.position=position;
         self.generator=previous;
         self.await_mode=mode;
@@ -3238,7 +3299,7 @@ impl<'a> Parser<'a> {
                 if op == "=" && matches!(target,Target::Pattern) {
                     self.assignment_patterns(start);
                 }
-                if op == "**" && unary_left { return Err("Unexpected \"**\""); }
+                if op == "**" && unary_left && suffix!=self.assertion_end { return Err("Unexpected \"**\""); }
                 // ShortCircuitExpression selects one of two grammar branches.
                 // A grouped expression has its own fresh pair of flags.
                 if matches!(op,"??" | "&&" | "||") {

@@ -1754,6 +1754,10 @@ impl<'a> Flow<'a> {
         if !head.expr_stmt || next.hidden || !next.in_list || next.statement_end <= end ||
             next.statement_end-start > 2048 || self.text(start).starts_with("'") ||
             self.text(start).starts_with('"') { return; }
+        // Keep a direct SuperCall at a statement boundary. Field lowering
+        // inserts initializers immediately after it, before the next effect.
+        if self.text(start)=="super" && self.text(start+1)=="(" ||
+            self.text(end)=="super" && self.text(end+1)=="(" {return;}
         if next.if_body > end+3 && self.tokens[next.if_body].statement_end == next.statement_end {
             let arm = self.arm(next.if_body,next.statement_end);
             if matches!(arm.kind,Kind::Throw | Kind::Return) {

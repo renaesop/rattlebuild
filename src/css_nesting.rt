@@ -64,7 +64,7 @@ fn add(a: Weight, b: Weight) -> Weight {
     (a.0+b.0,a.1+b.1,a.2+b.2)
 }
 
-fn specificity(t: &[Token], mut i: usize, end: usize, parent: Option<Weight>) -> Option<Weight> {
+pub fn specificity(t: &[Token], mut i: usize, end: usize, parent: Option<Weight>) -> Option<Weight> {
     let mut best = (0,0,0);
     let mut w = best;
     while i < end {
@@ -92,7 +92,7 @@ fn specificity(t: &[Token], mut i: usize, end: usize, parent: Option<Weight>) ->
                     w.1 += 1;
                     let mut j = i+1;
                     while j < close {
-                        if t[j].raw.eq_ignore_ascii_case("of") {
+                        if decode(t[j].raw).eq_ignore_ascii_case("of") {
                             w = add(w,specificity(t,j+1,close,parent)?);
                             break;
                         }

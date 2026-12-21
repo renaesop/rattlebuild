@@ -6,6 +6,8 @@ use crate::lexer::Token;
 
 type ResultOf<T> = Result<T,&'static str>;
 const ASSIGN_FIELDS: u32 = 16777216;
+// The parser and printer expose helper references before runtime linking.
+const BEFORE_LINK: u32 = 1<<23;
 
 fn join(parts: &[&str]) -> String {
     let mut s = String::new();
@@ -62,6 +64,8 @@ struct Lower<'a> {
     prefix: String,
     features: u32,
     shadow_global: bool,
+    public_field: String,
+    link_field: bool,
     targets: u32,
 }
 
@@ -108,7 +112,7 @@ pub fn constructor_calls(src:&str,t:&[Token],body:usize,end:usize) -> (Vec<usize
 }
 
 // A long source identifier must not multiply the size of every call.
-fn fresh(src:&str,t:&[Token],base:&str) -> String {
+pub(crate) fn fresh(src:&str,t:&[Token],base:&str) -> String {
     let mut taken=Vec::new();
     let mut name=String::from(base);
     let mut used=false;
@@ -199,11 +203,13 @@ impl<'a> Lower<'a> {
     // Literal values have no free references that could be captured by
     // constructor parameters. Emit them directly when the insertion point
     // is unambiguous. All other fields keep their own class environment.
-    fn direct(&self, start:usize, open:usize, elements:&[Element]) -> ResultOf<Option<String>> {
+    fn direct(&mut self, start:usize, open:usize, elements:&[Element]) -> ResultOf<Option<String>> {
         let close=self.pairs[open];
         if self.t[start+1..close].iter().any(|t| t.class_body!=0) {return Ok(None);}
         let derived=self.raw(start+1)=="extends" || self.raw(start+2)=="extends";
+        let assign=self.features & ASSIGN_FIELDS!=0;
         let mut init=String::new();
+        let mut statics=String::new();
         let mut ctor=0;
         let mut private=Vec::new();
         let mut public=false;
@@ -214,7 +220,7 @@ impl<'a> Lower<'a> {
             // native brand. Avoid moving it across observable initializers.
             let native=raw.starts_with('#');
             if native {
-                if !derived || public || e.body!=0 || e.static_ || self.features & 2!=0 ||
+                if !assign || !derived || public || e.body!=0 || e.static_ || self.features & 2!=0 ||
                     raw=="#constructor" || private.contains(&raw) {return Ok(None);}
                 private.push(raw);
                 if self.raw(e.after)!="=" {continue;}
@@ -227,7 +233,41 @@ impl<'a> Lower<'a> {
                 }
                 continue;
             }
-            if constructor || e.static_ || self.raw(e.after)!="=" {return Ok(None);}
+            if constructor {return Ok(None);}
+            if !assign {
+                // Moving a static initializer out of the class is safe for
+                // primitive values or the receiver itself. Do not move a
+                // reference, a call or an expression that captures this.
+                let owner=if e.static_ {
+                    if matches!(self.raw(start+1),"{"|"extends") ||
+                        (self.t[start].statement_end==0 && !(start>0 && matches!(self.raw(start-1),"export"|"default"))) {
+                        return Ok(None);
+                    }
+                    self.raw(start+1)
+                } else {"this"};
+                let key=if raw=="[" {
+                    if e.after!=e.key+3 {return Ok(None);}
+                    let k=self.raw(e.key+1);
+                    if !numeric_key(k) && !k.starts_with('"') && !k.starts_with('\'') {return Ok(None);}
+                    String::from(k)
+                } else if numeric_key(raw) || raw.starts_with('"') || raw.starts_with('\'') {
+                    String::from(raw)
+                } else {quoted(raw)};
+                let code=if e.static_ {&mut statics} else {&mut init};
+                code.push_str(&join(&[&self.public_field,"(",owner,",",&key]));
+                if self.raw(e.after)=="=" {
+                    let end=if self.raw(e.end-1)==";" {e.end-1} else {e.end};
+                    if e.after+2!=end {return Ok(None);}
+                    let v=self.raw(e.after+1);
+                    if !matches!(v,"true"|"false"|"null"|"this") && !v.starts_with('"') &&
+                        !v.starts_with('\'') && !numeric_key(v) {return Ok(None);}
+                    code.push(',');
+                    code.push_str(if v=="this" {owner}else{v});
+                }
+                code.push_str(");");
+                continue;
+            }
+            if e.static_ || self.raw(e.after)!="=" {return Ok(None);}
             if !native {public=true;}
             let end=if self.raw(e.end-1)==";" {e.end-1} else {e.end};
             if e.after+2!=end {return Ok(None);}
@@ -252,10 +292,10 @@ impl<'a> Lower<'a> {
             out.push('}');
         }
         for e in elements {
-            if e.body==0 {continue;}
-            if ctor!=e.start {
-                out.push_str(&self.src[self.t[e.start].start..self.t[e.end-1].end]);
-                continue;
+            if e.body==0 || ctor!=e.start {continue;}
+            if !assign && !derived && !init.is_empty() && (e.after+1..e.body-1).any(|k|matches!(self.raw(k),"="|"["|"{")) {
+                // Base fields precede a constructor's parameter defaults.
+                return Ok(None);
             }
             out.push_str(&self.src[self.t[e.start].start..self.t[e.body].end]);
             let mut set=self.parameters(e)?;
@@ -288,8 +328,15 @@ impl<'a> Lower<'a> {
                 out.push_str(&self.src[copied..last]);
             }
         }
+        for e in elements {
+            if e.body!=0 && ctor!=e.start {
+                out.push_str(&self.src[self.t[e.start].start..self.t[e.end-1].end]);
+            }
+        }
         for key in private {out.push_str(key);out.push(';');}
         out.push('}');
+        out.push_str(&statics);
+        if !assign {self.link_field=true;}
         Ok(Some(out))
     }
 
@@ -352,11 +399,11 @@ impl<'a> Lower<'a> {
     // Render a token interval, preserving ordinary JS verbatim. Private
     // references become real assignment targets through an accessor pair.
     // This also handles postfix updates and nested destructuring patterns.
-    fn emit(&self, start: usize, end: usize, slots: &[Slot<'a>], init: &str, depth: usize) -> ResultOf<String> {
+    fn emit(&mut self, start: usize, end: usize, slots: &[Slot<'a>], init: &str, depth: usize) -> ResultOf<String> {
         self.emit_named(start,end,slots,init,depth,None)
     }
 
-    fn emit_named(&self, start: usize, end: usize, slots: &[Slot<'a>], init: &str, depth: usize,
+    fn emit_named(&mut self, start: usize, end: usize, slots: &[Slot<'a>], init: &str, depth: usize,
                   field: Option<(usize,&str)>) -> ResultOf<String> {
         if start >= end { return Ok(String::new()); }
         if depth > 96 { return Err("Class lowering nesting limit exceeded"); }
@@ -479,7 +526,7 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                 }
-                if self.features & ASSIGN_FIELDS!=0 && slots.is_empty() && init.is_empty() {
+                if (self.features & ASSIGN_FIELDS!=0 || !self.public_field.is_empty()) && slots.is_empty() && init.is_empty() {
                     if let Some(direct)=self.direct(i,open,&elements)? {
                         out.push_str(&self.src[copied..self.t[i].start]);
                         out.push_str(&direct);
@@ -522,7 +569,7 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    fn class(&self, start: usize, open: usize, elements: &[Element], name: &str, default: bool,
+    fn class(&mut self, start: usize, open: usize, elements: &[Element], name: &str, default: bool,
              outer: &[Slot<'a>], parent_init: &str, depth: usize, field_key: &str) -> ResultOf<String> {
         let derived = self.raw(start+1) == "extends" || self.raw(start+2) == "extends";
         let assign = self.features & ASSIGN_FIELDS != 0;
@@ -903,7 +950,10 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         }
     }
     if !stack.is_empty() { return Err("Unclosed class delimiter"); }
-    let pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global,targets };
+    let public_field=if features & 1!=0 && !tokens.iter().any(|t|t.with_stmt) {
+        fresh(src,tokens,"__publicField")
+    } else {String::new()};
+    let mut pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
     let original = &src[tokens[0].start..tokens[end-1].end];
@@ -911,5 +961,15 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     if targets & 8 != 0 && tokens.iter().any(|t| t.with_stmt) {
         return Err("Cannot lower class storage in a dynamic with scope");
     }
-    Ok(Some(join(&[&src[..tokens[0].start],&result,&src[tokens[end-1].end..]])))
+    let mut output=join(&[&src[..tokens[0].start],&result,&src[tokens[end-1].end..]]);
+    if pass.link_field && targets & BEFORE_LINK==0 {
+        // DefineField creates an own data property even for __proto__ or
+        // an inherited setter. Use the intrinsic object constructor so
+        // a local binding named Object cannot capture the helper.
+        let at=crate::defines::prelude_offset(src,tokens);
+        let helper=join(&["function ",&pass.public_field,
+            "(receiver,key,value){({}).constructor.defineProperty(receiver,key,{value:value,writable:true,enumerable:true,configurable:true});}"]);
+        output.insert_str(at,&helper);
+    }
+    Ok(Some(output))
 }

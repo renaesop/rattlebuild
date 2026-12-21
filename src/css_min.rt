@@ -565,6 +565,19 @@ fn read_scalar(t: &[Token], start: usize, end: usize, exponents: bool) -> Option
     Some(Scalar { exponent: j != mantissa, number:shifted(&raw[..mantissa],places), unit:String::from(unit), end:i })
 }
 
+// CSS Syntax 3 §4.3.13. In numeric grammars, normalize a validated
+// exponent only when its decimal form is no longer than the original.
+// Keep compact large exponents and integer-only grammars untouched.
+pub fn compact_scalar(t: &[Token], start: usize, end: usize) -> Option<Scalar> {
+    let n = numeric_scalar(t,start,end)?;
+    if n.exponent {
+        let last = &t[n.end-1];
+        let width = last.offset + last.raw.len() - t[start].offset;
+        if n.number.len()+n.unit.len() > width { return None; }
+    }
+    Some(n)
+}
+
 pub fn length(unit: &str) -> bool {
     matches!(unit, "px" | "pt" | "pc" | "in" | "mm" | "cm" | "q" | "em" | "rem" |
         "ch" | "ex" | "lh" | "rlh" | "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax")
@@ -611,7 +624,7 @@ fn transform(t: &[Token], start: usize, close: usize, compact: bool) -> Option<S
             if t[i].raw != "," { return None; }
             i += 1;
         }
-        let mut n = scalar(t,i,close)?;
+        let mut n = compact_scalar(t,i,close)?;
         i = n.end;
         let arg = if f.starts_with("matrix") || (f == "rotate3d" && index < 3) {
             if !n.unit.is_empty() { return None; }
@@ -889,7 +902,7 @@ fn axis(t: &[Token], start: usize, end: usize, property: &str) -> Option<String>
         if values.len() == 4 || (i != start && !t[i].space) { return None; }
         if auto && t[i].raw == "auto" { values.push(String::from("auto")); i += 1; }
         else {
-            let n = scalar(t,i,end)?;
+            let n = compact_scalar(t,i,end)?;
             if !auto && n.number.starts_with('-') { return None; }
             i = n.end;
             // A percentage can have a different basis from an absolute 0.
@@ -1139,17 +1152,13 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
         "transition" | "transition-delay" | "transition-duration" |
         "animation" | "animation-delay" | "animation-duration" => {
             if i > start && !t[i].space && t[i-1].raw != "," { return None; }
-            let n = numeric_scalar(t,i,end)?;
+            let n = compact_scalar(t,i,end)?;
             next = n.end;
-            // Keep compact scientific notation when normalizing the
-            // decimal in the authored time unit would lengthen it.
-            let width = t[next-1].offset+t[next-1].raw.len()-t[i].offset;
-            if n.exponent && n.number.len()+n.unit.len() > width { return None; }
             time(n)?
         }
         "margin-top"|"margin-right"|"margin-bottom"|"margin-left"|
         "padding-top"|"padding-right"|"padding-bottom"|"padding-left" if i == start => {
-            let n = scalar(t,i,end)?;
+            let n = compact_scalar(t,i,end)?;
             if n.end != end || !matches!(n.unit.to_ascii_lowercase().as_str(),
                 "px"|"em"|"ex"|"in"|"cm"|"mm"|"pt"|"pc") { return None; }
             if property.starts_with("padding-") && n.number.starts_with('-') { return None; }
@@ -1157,7 +1166,7 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
             dimension(n,false,false)?
         }
         "top" | "right" | "bottom" | "left" if i == start => {
-            let n = scalar(t,i,end)?;
+            let n = compact_scalar(t,i,end)?;
             if n.end != end || n.unit == "%" { return None; }
             next = end;
             dimension(n,false,false)?

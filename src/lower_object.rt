@@ -153,7 +153,153 @@ fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut Strin
     Ok(end)
 }
 
-pub fn lower(src: &str,tokens: &[Token],es5:bool) -> Result<Option<String>,&'static str> {
+
+// Lower simple object rest parameters to a fresh argument and a body
+// prologue. Keep all argument slots and visit patterns left to right.
+// Defaults, nested destructuring and generators need a separate parameter
+// environment and are intentionally left to the normal diagnostic path.
+fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> Result<Option<String>,&'static str> {
+    let mut from=0;
+    let mut out=String::new();
+    let helper=crate::lower_class::fresh(src,t,"__objRest");
+    let ignored=crate::lower_class::fresh(src,t,"__unusedBinding");
+    let mut temporaries:Vec<String>=Vec::new();
+    let mut i=0;
+    while i<t.len()-1 {
+        let open=i;
+        i+=1;
+        let end=t[open].param_end;
+        if end<=open+1 || end>=t.len()-1 || raw(src,t,end-1)!=")" {continue;}
+        let arrow=raw(src,t,end)=="=>";
+        let body=if arrow {end+1}else{end};
+        let block=raw(src,t,body)=="{";
+        if !block && !arrow {continue;}
+        let mut stop=if block {t[body].function_end} else {t[open].function_end};
+        if !block && stop==0 && open>0 && raw(src,t,open-1)=="async" {stop=t[open-1].function_end;}
+        if stop<=body || stop>t.len()-1 {continue;}
+        if !(i..end-1).any(|k|links[k]!=0 && t[links[k]].key) {continue;}
+        // Instantiation of body-level functions follows parameter
+        // evaluation. Read every property but do not overwrite a hoisted
+        // function with the same name when inserting the prologue.
+        let mut functions=Vec::new();
+        if block {
+            let mut p=body+1;
+            while p<stop-1 && t[p].statement_end>p {
+                let f=if raw(src,t,p)=="async" {p+1}else{p};
+                if raw(src,t,f)=="function" {
+                    functions.push(raw(src,t,if raw(src,t,f+1)=="*" {f+2}else{f+1}));
+                }
+                p=t[p].statement_end;
+            }
+        }
+        let mut head=String::new();
+        let mut init=String::new();
+        let mut temp=0;
+        let mut simple=false;
+        let mut j=open+1;
+        while j<end-1 {
+            let dots=links[j];
+            if !head.is_empty() {head.push(',');}
+            if raw(src,t,j)=="{" && dots>j && dots+2<end && t[dots].key && raw(src,t,dots+2)=="}" {
+                if temp>=64 {return Err("Object rest parameter limit exceeded");}
+                if temp==temporaries.len() {
+                    let mut base=String::from("_");
+                    base.push((b'a'+(temp%26) as u8) as char);
+                    if temp>=26 {base.push('_');base.push_str(&temp.to_string());}
+                    temporaries.push(crate::lower_class::fresh(src,t,&base));
+                }
+                let name=&temporaries[temp];
+                temp+=1;
+                head.push_str(name);
+                let mut keys=String::from("[");
+                let mut pattern=String::new();
+                let mut k=j+1;
+                while k<dots {
+                    let key=raw(src,t,k);
+                    if crate::unicode::identifier(key,0,true)==0 {break;}
+                    if k>j+1 {keys.push(',');pattern.push(',');}
+                    crate::data::quote(key,&mut keys);
+                    pattern.push_str(key);
+                    k+=1;
+                    let mut binding=key;
+                    if k<dots && raw(src,t,k)==":" {
+                        if k+1>=dots || crate::unicode::identifier(raw(src,t,k+1),0,true)==0 {break;}
+                        binding=raw(src,t,k+1);
+                        k+=2;
+                    }
+                    if functions.contains(&binding) {binding=ignored.as_str();}
+                    if key!=binding {pattern.push(':');pattern.push_str(binding);}
+                    if k>=dots || raw(src,t,k)!="," {k=dots+1;break;}
+                    k+=1;
+                }
+                if k!=dots {break;}
+                keys.push(']');
+                init.push_str("var ");
+                if dots>j+1 {
+                    init.push('{');
+                    init.push_str(&pattern);
+                    init.push_str("}=");
+                    init.push_str(name);
+                    init.push(',');
+                }
+                let binding=raw(src,t,dots+1);
+                init.push_str(if functions.contains(&binding) {ignored.as_str()}else{binding});
+                init.push('=');
+                init.push_str(&helper);
+                init.push('(');
+                init.push_str(name);
+                init.push(',');
+                init.push_str(&keys);
+                init.push_str(");");
+                j=dots+3;
+            } else if crate::unicode::identifier(raw(src,t,j),0,true)!=0 {
+                simple=true;
+                head.push_str(raw(src,t,j));
+                j+=1;
+            } else {break;}
+            if j==end-1 {break;}
+            if raw(src,t,j)!="," {break;}
+            j+=1;
+        }
+        if j!=end-1 || init.is_empty() {continue;}
+        // A non-simple formal list always has an unmapped arguments
+        // object, including for non-strict functions. Keep that property
+        // without changing Function.length when arguments is visible.
+        if simple && !arrow && (body..stop).any(|k|raw(src,t,k)=="arguments") {
+            if es5 {return Err("Unsupported object rest with arguments on this target");}
+            head.push_str(",...");
+            head.push_str(&crate::lower_class::fresh(src,t,"__unused"));
+        }
+        out.push_str(&src[from..t[open].end]);
+        out.push_str(&head);
+        out.push_str(&src[t[end-1].start..t[body].start]);
+        out.push('{');
+        out.push_str(&init);
+        if block {
+            from=t[body].end;
+            i=body+1;
+        } else {
+            out.push_str("return (");
+            out.push_str(&src[t[body].start..t[stop-1].end]);
+            out.push_str(");}");
+            from=t[stop-1].end;
+            i=stop;
+        }
+    }
+    if from==0 {return Ok(None);}
+    out.push_str(&src[from..]);
+    if !before_link {
+        let mut runtime=String::from("function ");
+        runtime.push_str(&helper);
+        runtime.push_str("(source,exclude){if(source===null||source===void 0)({}).constructor.keys(source);return ");
+        runtime.push_str(if es5 {COPY5}else{COPY});
+        runtime.push_str("{},source,exclude);}");
+        out.insert_str(crate::defines::prelude_offset(src,t),&runtime);
+    }
+    Ok(Some(out))
+}
+
+pub fn lower(src: &str,tokens: &[Token],es5:bool,before_link:bool,params:bool) -> Result<Option<String>,&'static str> {
     if !src.contains("...") { return Ok(None); }
     let mut links = Vec::new();
     for _ in tokens { links.push(0usize); }
@@ -178,6 +324,7 @@ pub fn lower(src: &str,tokens: &[Token],es5:bool) -> Result<Option<String>,&'sta
             while prefix.len() <= word.len() { prefix.push('_'); }
         }
     }
+    if params {return parameters(src,tokens,&links,es5,before_link);}
     let mut out = String::new();
     let mut from = 0;
     let mut i = 0;

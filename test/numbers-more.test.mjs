@@ -95,3 +95,13 @@ test('first-token inspection distinguishes rounded Number and unrounded BigInt b
   assert.deepEqual(await scanFirst('1e309'), {kind:'number',value:Infinity,warnings:[]})
   await assert.rejects(scanFirst('0o78'), {name:'SyntaxError',message:'Syntax error "8"'})
 })
+
+test('the standalone esbuild lexer commits to an integer when a leading zero is followed by an octal digit',async()=>{
+  assert.deepEqual(await scanFirst(' /* leading */ 01289.345'),{kind:'number',value:1289,warnings:[]})
+  assert.deepEqual(await scanFirst('008.9'),{kind:'number',value:8,warnings:[]})
+  assert.deepEqual(await scanFirst('0987.6543'),{kind:'number',value:987.6543,warnings:[]})
+  await assert.rejects(scanFirst('018e3'),{name:'SyntaxError',message:'Syntax error "e"'})
+  const source='return [01289.345,008.9,018e3]'
+  assert.deepEqual(Function((await transform(source)).code)(),[1289.345,8.9,18000])
+  await assert.rejects(transform('"use strict"; 018.3'),SyntaxError)
+})

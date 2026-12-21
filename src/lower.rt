@@ -38,11 +38,13 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
             let result = match pass {
                 1 => basic(&code,&tokens,features,targets,&mut bigint)?,
                 2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets)?,
-                3 if features & 384 != 0 => lower_async::lower(&code,&tokens,features,targets)?,
-                4 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features)?,
-                5 if features & 512 != 0 => {
+                4 if features & 384 != 0 => lower_async::lower(&code,&tokens,features,targets)?,
+                5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features)?,
+                // Destructure parameters before async lowering can move
+                // them into a generator. Leave other spreads to pass 6.
+                3 | 6 if features & 512 != 0 => {
                     let value = crate::lower_object::lower(&code,&tokens,
-                        features & crate::es5::TARGET!=0 || targets & (8 | crate::es5::FOR_OF)!=0)?;
+                        features & crate::es5::TARGET!=0 || targets & (8 | crate::es5::FOR_OF)!=0,targets & (1<<23)!=0,pass==3)?;
                     if value.is_some() {
                         groups += 1;
                         if groups > 24 { return Err("Object spread nesting limit exceeded"); }
@@ -50,9 +52,9 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                     }
                     value
                 }
-                6 if features & crate::es5::TARGET!=0 || targets & crate::es5::REWRITE!=0 =>
+                7 if features & crate::es5::TARGET!=0 || targets & crate::es5::REWRITE!=0 =>
                     crate::es5::lower(&code,&tokens,flags & 2!=0,features,targets)?,
-                2 | 3 | 4 | 5 => None,
+                2 | 3 | 4 | 5 | 6 => None,
                 _ => {
                     if features & crate::es5::TARGET!=0 || targets & crate::es5::CHECKS!=0 {
                         crate::es5::check(&code,&tokens,ascii,features,targets)?;

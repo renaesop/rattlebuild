@@ -34,6 +34,8 @@ struct Runtime<'a> {
     floor: usize,
     changed: bool,
     unsupported_lexical: bool,
+    strict: crate::strict::Rules<'a>,
+    module: Option<usize>,
 }
 
 fn id(s: &str) -> bool {
@@ -100,7 +102,10 @@ fn number(n: f64) -> String {
 }
 
 pub fn lower(src: &str, tokens: &[Token], unsupported_lexical:bool) -> Result<Option<String>, &'static str> {
-    if tokens.len()<4 || !(src.contains("enum") || src.contains("namespace") || src.contains("module")) {
+    if tokens.len()<4 {return Ok(None);}
+    if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
+        !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
+            &src[tokens[i+1].start..tokens[i+1].end]=="=") {
         return Ok(None);
     }
     let mut pairs = Vec::new();
@@ -120,11 +125,19 @@ pub fn lower(src: &str, tokens: &[Token], unsupported_lexical:bool) -> Result<Op
     if !stack.is_empty() { return Ok(None); }
     let mut work=Vec::new();
     work.extend_from_slice(tokens);
-    let mut rt = Runtime { src, tokens, work, pairs, members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical };
+    let mut rt = Runtime { src, tokens, work, pairs, members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical, strict:crate::strict::Rules::new(),module:None };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0)?);
     if !rt.changed { return Ok(None); }
+    // Lowering removes BindingIdentifiers and replaces references with
+    // properties, so validate their original names before discarding them.
+    if let Some(marker)=rt.module {
+        rt.work.clear();
+        rt.work.extend_from_slice(tokens);
+        rt.work[marker].in_list=true;
+        rt.strict.validate(src,&rt.work,true,None,false)?;
+    }
     out.push_str(&src[tokens[last-1].end..]);
     Ok(Some(out))
 }
@@ -161,14 +174,39 @@ impl<'a> Runtime<'a> {
         let mark=self.members.len();
         let saved=self.floor;
         self.floor=mark;
-        let mut bound=Vec::new();
+        let mut bound:Vec<(&str,bool)> = Vec::new();
         let mut out=String::new();
         let mut i=start;
+        let mut postlude=String::new();
+        let mut declarations=crate::bindings::Table::new();
+        let mut namespaces=Vec::new();
         let mut cursor=self.tokens[start].start;
         while i<end {
             let raw=self.text(i);
             let at_start=i==start || self.tokens[i].newline || matches!(self.text(i-1),";" | "}");
             if at_start {
+                // TypeScript ExportAssignment is not an ECMAScript export.
+                // Evaluate it after the module body, including later declarations.
+                if depth==0 && raw=="export" && self.text(i+1)=="=" {
+                    let (expr_end,next)=crate::parser::export_assignment(self.src,&mut self.work,i+2)?;
+                    out.push_str(&self.src[cursor..self.tokens[i].start]);
+                    if i>start && !matches!(self.text(i-1),";"|"}") {out.push(';');}
+                    postlude.push_str("module.exports=");
+                    postlude.push_str(&self.src[self.tokens[i+2].start..self.tokens[expr_end-1].end]);
+                    postlude.push(';');
+                    self.changed=true;
+                    i=next;
+                    cursor=self.tokens[i-1].end;
+                    continue;
+                }
+                if depth==0 && self.module.is_none() && (raw=="export" ||
+                    raw=="import" && !matches!(self.text(i+1),"("|".") && self.text(i+2)!="=") {
+                    self.module=Some(i);
+                }
+                let var=if raw=="export" {i+1} else {i};
+                if self.text(var)=="var" && id(self.text(var+1)) {
+                    declarations.bind(self.text(var+1),var+1,true);
+                }
                 if let Some(d)=self.declaration(i,end) {
                     // Preserve ambient declarations for type parsing and
                     // validation. Their contents cannot create runtime code.
@@ -178,7 +216,14 @@ impl<'a> Runtime<'a> {
                     if i>start && self.tokens[i].newline && !matches!(self.text(i-1),";" | "}") {
                         out.push(';');
                     }
-                    out.push_str(&self.object(d,"","",&mut bound,depth)?);
+                    let name=self.text(d.name);
+                    let existing=bound.iter().any(|entry|entry.0==name);
+                    let object=self.object(d,"","",&mut bound,depth)?;
+                    if !d.enumeration && !existing && !object.is_empty() {
+                        namespaces.push(name);
+                        declarations.bind(name,d.name,false);
+                    }
+                    out.push_str(&object);
                     i=self.pairs[d.open]+1;
                     if self.text(i)==";" { i+=1; }
                     cursor=self.tokens[i-1].end;
@@ -191,6 +236,7 @@ impl<'a> Runtime<'a> {
                 if i>start && self.text(i-1)=="async" { p-=1; }
                 let exported=p>start && self.text(p-1)=="export";
                 if id(self.text(j)) && (exported || p==start || self.tokens[p].newline || matches!(self.text(p-1),";" | "}")) {
+                    if namespaces.contains(&self.text(j)) {declarations.bind(self.text(j),j,true);}
                     bound.push((self.text(j),exported));
                 }
             }
@@ -208,6 +254,11 @@ impl<'a> Runtime<'a> {
             i+=1;
         }
         out.push_str(&self.src[cursor..self.tokens[end-1].end]);
+        declarations.validate(self.tokens,false)?;
+        if !postlude.is_empty() {
+            if !out.is_empty() {out.push('\n');}
+            out.push_str(&postlude);
+        }
         self.members.truncate(mark);
         self.floor=saved;
         Ok(out)
@@ -280,6 +331,9 @@ impl<'a> Runtime<'a> {
             if (word==key || (quoted(word) && name(word).ok().as_deref()==Some(key))) &&
                 (if enumeration { i==start || matches!(self.text(i-1),"," | ";") }
                  else { i>start && matches!(self.text(i-1),"var" | "const" | "let" | "class" | "function" | "enum" | "module" | "namespace") }) {
+                if !enumeration && i>=2 && matches!(self.text(i-1),"function"|"class"|"enum"|"module"|"namespace") &&
+                    (self.text(i-2)=="declare" || matches!(self.text(i-1),"module"|"namespace") &&
+                        self.text(i+1)=="{" && self.text(i+2)=="}") {i+=1;continue;}
                 conflict=true;
                 break;
             }
@@ -306,6 +360,7 @@ impl<'a> Runtime<'a> {
             let initialized=self.text(i)=="=";
             let mut dynamic=String::new();
             let mut string=false;
+            let mut template="";
             let value=if initialized {
                 i+=1;
                 let begin=i;
@@ -318,9 +373,11 @@ impl<'a> Runtime<'a> {
                     i=crate::parser::ts_end(self.src,&mut self.work,i,false)?;
                 }
                 if i<=begin || i>end { return Err("Invalid enum initializer"); }
+                if i==begin+1 && self.known(owner,first).is_some() {self.strict.name(begin,first,false);}
+                if i==begin+1 && first.starts_with('`') {template=first;}
                 let val=self.constant(begin,i,owner,0);
                 if matches!(val,Value::Unknown) {
-                    pure=false;
+                    if i!=begin+1 || first!=param {pure=false;}
                     dynamic=self.rewrite(begin,i,owner,param,true)?;
                     string=first.starts_with('\x60') && self.work[begin].template_end==i;
                 }
@@ -336,7 +393,7 @@ impl<'a> Runtime<'a> {
             next=None;
             let expression=match &value {
                 Value::Number(n)=>{next=Some(*n+1.0);number(*n)}
-                Value::Text(text)=>{string=true;property(text)}
+                Value::Text(text)=>{string=true;if template.is_empty() {property(text)} else {String::from(template)}}
                 Value::Unknown=>if initialized {dynamic} else {String::from("void 0")},
             };
             let quoted=property(&key);
@@ -408,7 +465,7 @@ impl<'a> Runtime<'a> {
             }
             if word=="this" && t.atom && i>=ordinary && !(i<class_end && initializer) { return Err("Cannot use \"this\" here:"); }
             if word=="await" && t.unary && i>=function { return Err("\"await\" can only be used inside an \"async\" function"); }
-            let shorthand=t.key && matches!(self.text(i+1),"," | "}");
+            let shorthand=t.key && matches!(self.text(i+1),"," | "}" | "=");
             if !(t.atom || shorthand) || self.locals.iter().any(|entry| entry.0==owner && entry.1==word) {continue;}
             let mut target=param;
             if self.known(owner,word).is_none() {
@@ -502,8 +559,26 @@ impl<'a> Runtime<'a> {
         // hide older properties only within this particular declaration.
         let mark=self.locals.len();
         let mut scan=i;
+        let mut variables=Vec::new();
         while scan<end {
             let kind=self.text(scan);
+            if kind=="export" {
+                let ambient=self.text(scan+1)=="declare";
+                let first=if ambient {scan+2}else{scan+1};
+                if matches!(self.text(first),"let"|"const"|"var") && self.text(first+1)!="enum" {
+                    let (last,vars)=crate::parser::namespace_variables(self.src,&mut self.work,first,ambient)?;
+                    if last>end {return Err("Invalid namespace declaration");}
+                    for var in &vars {
+                        for &k in &var.names {
+                            self.strict.name(k,self.text(k),true);
+                            self.members.push(Member {owner:String::from(path),name:String::from(self.text(k)),value:Value::Unknown});
+                        }
+                    }
+                    variables.push((scan,last,vars));
+                    scan=last;
+                    continue;
+                }
+            }
             let public=scan>i && self.text(scan-1)=="export";
             let alias=kind=="import" && self.text(scan+2)=="=";
             if (alias || matches!(kind,"var" | "let" | "const" | "function" | "class")) &&
@@ -516,6 +591,7 @@ impl<'a> Runtime<'a> {
             if self.pairs[scan]>scan {scan=self.pairs[scan];}
             scan+=1;
         }
+        let mut variable=0;
         while i<end {
             if let Some(child)=self.declaration(i,end) {
                 if !child.ambient {
@@ -523,8 +599,9 @@ impl<'a> Runtime<'a> {
                     let object=self.object(child,param,path,&mut bound,depth+1)?;
                     self.parents.pop();
                     runtime=runtime || !object.is_empty();
+                    if !object.is_empty() {self.locals.push((String::from(path),self.text(child.name)));}
                     body.push_str(&object);
-                }
+                } else if child.exported && child.enumeration {runtime=true;}
                 i=self.pairs[child.open]+1;
                 if self.text(i)==";" {i+=1;}
                 continue;
@@ -542,7 +619,8 @@ impl<'a> Runtime<'a> {
                 }
                 crate::parser::module_error("Expected \"=\" but found ",self.text(first+2),"")?;
             }
-            let last=crate::parser::ts_end(self.src,&mut self.work,i,true)?;
+            let last=if variable<variables.len() && variables[variable].0==i {variables[variable].1}
+                else {crate::parser::ts_end(self.src,&mut self.work,i,true)?};
             if last<=i || last>end {return Err("Invalid namespace statement");}
             if matches!(kind,"type" | "interface") || (import && self.text(first+1)=="type" && self.text(first+2)!="=") {
                 i=last;continue;
@@ -581,22 +659,37 @@ impl<'a> Runtime<'a> {
                     crate::write_all(2,log.records.as_bytes());
                     return Err("");
                 }
-                let mut j=first+1;
-                while j<last && self.text(j)!=";" {
-                    let key=self.text(j);
-                    if !id(key) {return Err("Unsupported namespace binding pattern");}
-                    self.members.push(Member {owner:String::from(path),name:String::from(key),value:Value::Unknown});
-                    j+=1;
-                    while j<last && self.work[j].hidden && !ambient {j+=1;}
-                    if j<last && self.text(j)=="=" && !ambient {
-                        let start=j+1;
-                        j=crate::parser::ts_end(self.src,&mut self.work,start,false)?;
-                        if j<=start || j>last {return Err("Invalid namespace initializer");}
-                        let expr=self.rewrite(start,j,path,param,false)?;
-                        body.push_str(&join(&[param,".",key,"=",&expr,";"]));
+                if variable>=variables.len() || variables[variable].0!=i {return Err("Invalid namespace declaration");}
+                for var in &variables[variable].2 {
+                    if ambient || var.value==var.end {continue;}
+                    // Rewrite binding positions to assignment targets. Keep
+                    // shorthand object keys and let JS evaluate the source,
+                    // computed keys, defaults, iterators and rest in order.
+                    let mut stack=Vec::new();
+                    let mut name=0;
+                    for k in var.start..var.pattern_end {
+                        if name<var.names.len() && k==var.names[name] {
+                            self.work[k].atom=true;
+                            self.work[k].key=stack.last()==Some(&"{") && matches!(self.text(k-1),"{"|",");
+                            name+=1;
+                        }
+                        if self.pairs[k]>k {stack.push(self.text(k));}
+                        else if matches!(self.text(k),"}"|"]"|")") {stack.pop();}
                     }
-                    if j<last && self.text(j)=="," { j+=1; } else { break; }
+                    let end=var.pattern_end;
+                    let target=if end>var.start+2 && self.text(end-2)=="," && !matches!(self.text(end-3),","|"[") {
+                        let mut pattern=self.rewrite(var.start,end-2,path,param,false)?;
+                        pattern.push_str(&self.src[self.tokens[end-2].end..self.tokens[end-1].end]);
+                        pattern
+                    } else {self.rewrite(var.start,end,path,param,false)?};
+                    let expr=self.rewrite(var.value,var.end,path,param,false)?;
+                    let object=self.text(var.start)=="{";
+                    if object {body.push('(');}
+                    body.push_str(&join(&[&target,"=",&expr]));
+                    if object {body.push(')');}
+                    body.push(';');
                 }
+                variable+=1;
             } else if !ambient {
                 let mut p=first;
                 if matches!(kind,"async" | "abstract") {p+=1;}

@@ -27,6 +27,7 @@ pub struct Token {
     pub template_end: usize,
     pub group_end: usize,
     pub function_end: usize,
+    pub param_end: usize,
     // Half-open token ranges for expression operators and lowering passes.
     pub left: usize,
     pub right: usize,
@@ -77,6 +78,7 @@ pub fn token(start: usize, end: usize, newline: bool) -> Token {
             template_end: 0,
             group_end: 0,
             function_end: 0,
+            param_end: 0,
             left: 0,
             right: 0,
             chain_end: 0,
@@ -121,7 +123,7 @@ pub fn separator(bytes: &[u8], i: usize) -> bool {
 
 // ECMA-262 NumericLiteral. Decide the radix and the end of each digit
 // run before removing separators or converting any value to a Number.
-fn number(source: &str, start: usize) -> Result<usize, &'static str> {
+fn number(source: &str, start: usize, first: bool) -> Result<usize, &'static str> {
     let b = source.as_bytes();
     let zero = b[start] == b'0';
     let radix = if zero {
@@ -146,7 +148,11 @@ fn number(source: &str, start: usize) -> Result<usize, &'static str> {
                 bigint = false;
                 octal = true;
                 while at(b,i).is_ascii_digit() {
-                    if b[i] > b'7' { octal = false; }
+                    // The esbuild lexer API selects its integer path
+                    // from the second digit. An 8 or 9 later changes
+                    // the value's base, but not that token's extent.
+                    // Full source parsing uses the ECMA decimal grammar.
+                    if b[i] > b'7' && (!first || i==start+1) { octal = false; }
                     i += 1;
                 }
             }
@@ -316,7 +322,9 @@ fn escaped(src: &str, start: usize, value: &mut String) -> Result<usize,&'static
 pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result<(),&'static str> {
     let mut copied = 0;
     let mut shift = 0;
+    let mut previous="";
     for t in tokens {
+        let spelling=&src[t.start..t.end];
         t.original = t.start;
         if t.escaped {
             output.push_str(&src[copied..t.start]);
@@ -324,16 +332,27 @@ pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result
             let private = at(src.as_bytes(),t.start) == 35;
             if private { output.push('#'); }
             escaped(src,t.start+if private { 1 } else { 0 },&mut value)?;
-            if !private && matches!(value.as_str(), "if" | "while" | "for" | "do" | "function" |
+            // Member access consumes IdentifierName, including reserved
+            // words. Test the preceding token, not the preceding byte
+            // (comments, whitespace and spread all matter here).
+            if !private && !matches!(previous,"."|"?.") &&
+                matches!(value.as_str(), "if" | "while" | "for" | "do" | "function" |
                 "class" | "var" | "let" | "const" | "import" | "export" | "with" | "return" | "throw" |
                 "new" | "this" | "super" | "default" | "true" | "false" | "null" |
                 "in" | "instanceof" | "typeof" | "void" | "delete" | "break" | "continue" | "case" |
                 "switch" | "catch" | "try" | "finally" | "else" | "extends" | "debugger" | "enum") {
-                return Err("Unexpected escaped keyword");
+                let binding=matches!(previous,"let"|"var"|"const"|"class"|"function");
+                let mut msg=String::from(if binding {"Expected identifier but found "}else{"Unexpected "});
+                crate::data::quote(spelling,&mut msg);
+                let mut log=crate::diagnostics::Log::new();
+                log.add(true,t.start,t.end-t.start,&msg,None,"","");
+                crate::write_all(2,log.records.as_bytes());
+                return Err("");
             }
             output.push_str(&value);
             copied = t.end;
         }
+        previous=spelling;
         t.start -= shift;
         if t.escaped { shift = copied-output.len(); }
         t.end -= shift;
@@ -522,7 +541,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
                 crate::js_string::validate(&source[start..i])?;
             }
         } else if c.is_ascii_digit() || (c == b'.' && next.is_ascii_digit()) {
-            i = number(source, i)?;
+            i = number(source, i, mode==32)?;
         } else if word(c) || c >= 128 || c == b'#' || c == 92 {
             if c == b'#' { i += 1; }
             let mut end = crate::unicode::name_end(source,i);

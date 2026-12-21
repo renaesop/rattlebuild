@@ -122,7 +122,9 @@ async function runGo() {
       try {
         result = Helper === 'expectPrintedLocal' ? await compiler.printLocalCSS(Input)
           : json ? await compiler.printJSON(Input) : first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
-          : mangle && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
+          // expectPrintedCommon in the pinned js_parser package sets
+          // OmitRuntimeForTests for every parse, even without MinifySyntax.
+          : !diagnostic && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
           : await compiler.transform(Input,options)
       } catch (error) {
         // expectParseErrorCommon compares the entire diagnostic stream.

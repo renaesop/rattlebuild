@@ -142,35 +142,64 @@ fn legacy(s: &str) -> bool {
         "before" | "after" | "first-line" | "first-letter")
 }
 
-// Selectors 4 §§3.9,17. A single invalid selector invalidates an entire
-// ordinary selector list. Only combine well-understood CSS2 selectors.
-// Count ID, class/attribute/pseudo-class and type selectors separately.
-fn specificity(s: &[Token]) -> Option<(usize,usize,usize)> {
-    if s.is_empty() { return None; }
-    let mut weight=(0,0,0);
+// Selectors 4 §3.9. One unsupported selector can invalidate the whole
+// list. Follow the pinned parser's isSafeSelectors compatibility floor
+// for combining rules, independently of nesting specificity.
+fn safe_selector(s: &[Token]) -> bool {
+    if s.is_empty() { return false; }
     let mut i = 0;
-    if matches!(s[0].raw,"*" | "a" | "b" | "body" | "button" | "div" | "em" | "form" | "h1" | "h2" |
-        "h3" | "h4" | "h5" | "h6" | "html" | "i" | "img" | "input" | "label" | "li" | "ol" |
-        "p" | "pre" | "span" | "strong" | "table" | "td" | "tr" | "ul") {
-        if s[0].raw!="*" { weight.2=1; }
-        i += 1;
-    }
     while i < s.len() {
         let key = s[i].raw;
-        if key.starts_with('#') && plain_ident(&key[1..]) { weight.0+=1; i += 1; continue; }
-        if i+1 >= s.len() || s[i+1].space { return None; }
+        if (i == 0 || s[i].space) && matches!(key,
+            "*"|"a"|"abbr"|"address"|"area"|"b"|"base"|"blockquote"|"body"|"br"|"button"|
+            "caption"|"cite"|"code"|"col"|"colgroup"|"dd"|"del"|"dfn"|"div"|"dl"|"dt"|"em"|
+            "embed"|"fieldset"|"form"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"head"|"hr"|"html"|
+            "i"|"iframe"|"img"|"input"|"ins"|"kbd"|"label"|"legend"|"li"|"link"|"map"|
+            "menu"|"meta"|"noscript"|"object"|"ol"|"optgroup"|"option"|"p"|"param"|"pre"|
+            "q"|"ruby"|"s"|"samp"|"script"|"select"|"small"|"span"|"strong"|"style"|"sub"|
+            "sup"|"table"|"tbody"|"td"|"textarea"|"tfoot"|"th"|"thead"|"title"|"tr"|"u"|"ul"|"var") {
+            i += 1;
+            continue;
+        }
+        if key.starts_with('#') && plain_ident(&key[1..]) { i += 1; continue; }
+        if i+1 >= s.len() || s[i+1].space { return false; }
         if (key == "." && plain_ident(s[i+1].raw)) ||
-           (key == ":" && matches!(s[i+1].raw,"hover" | "active" | "focus" | "link" | "visited" | "first-child")) {
+           (key == ":" && matches!(s[i+1].raw,"hover"|"active"|"link"|"visited"|"first-child")) {
             i += 2;
         } else if key == "[" && plain_ident(s[i+1].raw) {
             i += 2;
+            if i < s.len() && matches!(s[i].raw,"~"|"|"|"^"|"$"|"*") {
+                i += 1;
+                if i >= s.len() || s[i].raw != "=" || s[i].space { return false; }
+            }
             if i+1 < s.len() && s[i].raw == "=" && (plain_ident(s[i+1].raw) || string(s[i+1].raw)) { i += 2; }
-            if i >= s.len() || s[i].raw != "]" { return None; }
+            if i >= s.len() || s[i].raw != "]" { return false; }
             i += 1;
-        } else { return None; }
-        weight.1+=1;
+        } else { return false; }
     }
-    Some(weight)
+    true
+}
+
+// A forgiving :is() list drops unsupported branches. Its maximum
+// specificity can vary between engines, so require each argument to
+// pass the compatibility check before eliding the nesting selector.
+fn inline_weight(t: &[Token], start: usize, end: usize) -> Option<(usize,usize,usize)> {
+    for i in start..end {
+        // Even inside :where(), an explicit '&' suppresses the
+        // implicit ancestor that adds weight to its sibling branches.
+        if t[i].raw == "&" { return None; }
+        if t[i].raw == "(" && i >= start+2 && t[i-2].raw == ":" &&
+            crate::css_text::decode(t[i-1].raw).eq_ignore_ascii_case("is") {
+            let mut first = i+1;
+            for j in first..=t[i].pair {
+                if j == t[i].pair || t[j].raw == "," {
+                    if !safe_selector(&t[first..j]) { return None; }
+                    first = j+1;
+                }
+            }
+        }
+    }
+    crate::css_nesting::specificity(t,start,end,None)
 }
 
 struct Selectors<'a> {
@@ -188,6 +217,7 @@ fn selectors<'a>(t: &[Token<'a>], start: usize, end: usize, nested: bool) -> Opt
     let mut safe = true;
     let mut unwrap = true;
     let mut weight = None;
+    let mut uniform = true;
     let mut swap = 0;
     loop {
         let mut b = a;
@@ -218,10 +248,10 @@ fn selectors<'a>(t: &[Token<'a>], start: usize, end: usize, nested: bool) -> Opt
                 // '&' inherits the maximum specificity of its parent
                 // list. Unwrapping it is safe only if every branch has
                 // that same specificity (CSS Nesting §3).
-                let current = specificity(&t[first..b]);
-                if !items.is_empty() && current!=weight { unwrap=false; }
+                let current = inline_weight(t,first,b);
+                if current.is_none() || (!items.is_empty() && current!=weight) { uniform=false; }
                 weight=current;
-                safe = safe && current.is_some();
+                safe = safe && safe_selector(&t[first..b]);
                 items.push((first,b));
             }
         }
@@ -242,7 +272,7 @@ fn selectors<'a>(t: &[Token<'a>], start: usize, end: usize, nested: bool) -> Opt
             } else { head.push(t[i]); i += 1; }
         }
     }
-    Some(Selectors { head,compatible:safe,unwrap:unwrap && (items.len()==1 || safe) })
+    Some(Selectors { head,compatible:safe,unwrap:unwrap && (items.len()==1 || uniform) })
 }
 
 struct Rule<'a> {
@@ -343,7 +373,7 @@ fn four_sides<'a>(rules: [&Rule<'a>;4]) -> Option<Vec<Token<'a>>> {
         important = priority;
         let mut class = String::new();
         if !(group != 1 && end == 3 && t[2].raw == "auto") {
-            let n = crate::css_min::scalar(t,2,end)?;
+            let n = crate::css_min::compact_scalar(t,2,end)?;
             if n.end != end || (group == 1 && n.number.starts_with('-')) { return None; }
             let unit = n.unit.to_ascii_lowercase();
             if !matches!(unit.as_str(),"px"|"em"|"ex"|"in"|"cm"|"mm"|"pt"|"pc"|"%") &&
@@ -391,7 +421,7 @@ fn expand(t: &[Token], group: u8, slot: usize) -> Option<BoxParts> {
             let start = i;
             if auto && t[i].raw == "auto" { i += 1; }
             else {
-                let n = crate::css_min::scalar(t,i,end)?;
+                let n = crate::css_min::compact_scalar(t,i,end)?;
                 // Preserve fallbacks using newer units (e.g. rem or vw).
                 if (!auto && n.number.starts_with('-')) ||
                     !(matches!(n.unit.as_str(),"px" | "em" | "ex" | "cm" | "mm" | "in" | "pt" | "pc" | "%") ||

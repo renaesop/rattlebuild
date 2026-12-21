@@ -837,8 +837,137 @@ fn guarded_read(src: &str, tokens: &mut [Token], fold: &mut Fold, q: usize, unsu
     tokens[op].replacement = fold.pool.len();
 }
 
+// Only a result in a ToBoolean position may shed its comparison to
+// zero. >>> always produces a Number or throws. Other bitwise operators
+// also admit BigInts, and 0n !== 0 is true.
+fn boolean_result(src:&str,t:&mut [Token],pool:&[String],a:usize,b:usize,depth:usize)->bool {
+    if a>=b || depth>16 {return false;}
+    let head=raw(src,t[a],pool);
+    if a+1==b {return matches!(head,"true"|"false");}
+    if t[a].group_end==b {return boolean_result(src,t,pool,a+1,b-1,depth+1);}
+    if t[a].unary && t[a].right==b && matches!(head,"!"|"delete") {return true;}
+    for op in a+1..b {
+        if t[op].left!=a || t[op].right!=b {continue;}
+        match raw(src,t[op],pool) {
+            "!="|"!==" if op+2==b && raw(src,t[op+1],pool)=="0" && t[a].group_end==op &&
+                (a+2..op-1).any(|i|t[i].left==a+1 && t[i].right==op-1 && raw(src,t[i],pool)==">>>")=>{
+                clean(&mut t[op..b]);
+                t[a].hidden=true;
+                t[op-1].hidden=true;
+                return false;
+            }
+            "!="|"!=="|"=="|"==="|">"|"<"|">="|"<="|"instanceof"|"in"=>return true,
+            "&&"|"||"=>{
+                let left=boolean_result(src,t,pool,a,op,depth+1);
+                let right=boolean_result(src,t,pool,op+1,b,depth+1);
+                return left && right;
+            }
+            "?"=>{
+                let mut colon=0;
+                for j in op+1..b {
+                    if raw(src,t[j],pool)==":" && t[j].pad {
+                        if colon!=0 {return false;}
+                        colon=j;
+                    }
+                }
+                if colon<=op+1 || colon+1>=b {return false;}
+                let yes=boolean_result(src,t,pool,op+1,colon,depth+1);
+                let no=boolean_result(src,t,pool,colon+1,b,depth+1);
+                return yes && no;
+            }
+            _=>return false,
+        }
+    }
+    false
+}
+
+// GetValue for a sequence precedes ToBoolean. Move the unary prefix to
+// the final read while retaining each earlier read, including TDZ throws.
+// Only move atomic operands, which have no internal expression indices.
+fn negate_sequence(src:&str,t:&mut [Token],i:usize) {
+    if i==0 || i+5>=t.len() || !t[i].unary || t[i].expr_stmt || &src[t[i].start..t[i].end]!="!" {return;}
+    let end=t[i].right;
+    if end<=i+5 || end-i>128 {return;}
+    let double=t[i+1].unary && t[i+1].right==end && &src[t[i+1].start..t[i+1].end]=="!";
+    let open=if double {i+2} else {i+1};
+    if t[open].paren_end!=end || (end-open)%2!=1 || end<open+5 ||
+        t[i..end].iter().any(|x|x.hidden || x.replacement!=0 || x.jsx || x.module_marker || x.multiline) {return;}
+    for j in open+1..end-1 {
+        if (j-open)%2==0 {
+            if &src[t[j].start..t[j].end]!="," {return;}
+        } else if !t[j].atom {return;}
+    }
+    let outer=i>=2 && t[i-2].if_body==end+1 && &src[t[i-2].start..t[i-2].end]=="if" && &src[t[i-1].start..t[i-1].end]=="(" &&
+        end<t.len() && &src[t[end].start..t[end].end]==")";
+    let prefix=t[i];
+    let count=open-i;
+    for j in open..end-2 {t[j-count]=t[j];}
+    for j in end-2-count..end-2 {t[j]=prefix; t[j].right=end-1; t[j].fold_end=end-1;}
+    if outer {t[i].hidden=true; t[end-1].hidden=true;}
+}
+
+fn boolean_calls(src:&str,t:&mut [Token],fold:&mut Fold,dynamic:bool) {
+    if t.len()<3 {return;}
+    // Declarations, assignments, indirect writes and escaped bindings
+    // conservatively disable the global optimization for the whole file.
+    let builtin=!dynamic && src.contains("Boolean") && !src.contains("eval") &&
+        !src.contains("global") && !src.contains("window") && !src.contains("self") &&
+        !src.contains("\\u") && !src.contains("definePropert") &&
+        (0..t.len()-1).all(|i| &src[t[i].start..t[i].end]!="Boolean" ||
+            (t[i].atom && !t[i].key && t[i+1].left==i && t[i+1].right>i+2 && raw(src,t[i+1],&fold.pool)=="("));
+    for i in 0..t.len()-2 {
+        if t[i].hidden || t[i].replacement!=0 || t[i].jsx {continue;}
+        negate_sequence(src,t,i);
+        let s=raw(src,t[i],&fold.pool);
+        let call=builtin && s=="Boolean" && t[i].atom;
+        let double=s=="!" && t[i].unary && raw(src,t[i+1],&fold.pool)=="!" && t[i+1].unary &&
+            t[i].right==t[i+1].right && t[i+2].group_end==t[i].right && t[i].right>i+3;
+        if !call && !double {continue;}
+        let prev=if i==0 {""} else {raw(src,t[i-1],&fold.pool)};
+        if matches!(prev,"new"|"."|"?."|"@") || (i>0 && t[i-1].hidden) {continue;}
+        let end=t[i+1].right;
+        if end<=i+2 || end>=t.len() || end-i>128 || t[end].hidden {continue;}
+        let next=raw(src,t[end],&fold.pool);
+        if matches!(next,"."|"?."|"["|"("|"**") || next.starts_with('`') {continue;}
+        let open=if call {i+1} else {i+2};
+        let a=open+1;
+        let b=end-1;
+        if raw(src,t[b],&fold.pool)!=")" ||
+            t[i..end].iter().any(|x|x.hidden || x.module_marker || x.jsx || x.block || x.multiline) {continue;}
+        if a==b && call {
+            fold.pool.push(String::from("false"));
+            t[i].replacement=fold.pool.len();
+            t[i].semi=t[b].semi;
+            t[i].finish=t[b].finish;
+            clean(&mut t[i+1..end]);
+            continue;
+        }
+        // A comma in an argument list can introduce additional side effects.
+        if a>=b || (a..b).any(|j|matches!(raw(src,t[j],&fold.pool),","|"..."|"=>"|"in")) {continue;}
+        let known=boolean_result(src,t,&fold.pool,a,b,0);
+        let simple=b==a+1 && t[a].atom;
+        let bare=simple || (known && matches!(prev,"="|"return"|"throw"|"("|"["|","|"?"|":"|"=>") &&
+            matches!(next,""|";"|"]"|")"|"}"|","|":"));
+        if known {
+            clean(&mut t[i..open]);
+        } else if call {
+            fold.pool.push(String::from("!!"));
+            t[i].replacement=fold.pool.len();
+            t[i].unary=true;
+            t[i].atom=false;
+        }
+        if bare {
+            t[open].hidden=true;
+            t[b-1].semi=t[b].semi;
+            t[b-1].finish=t[b].finish;
+            clean(&mut t[b..end]);
+        }
+    }
+}
+
 pub fn unused(src: &str, tokens: &mut [Token], fold: &mut Fold, unsupported: u32) {
     let dynamic = tokens.iter().any(|t| t.with_stmt);
+    boolean_calls(src,tokens,fold,dynamic);
     let forward=!dynamic && !src.contains("caller") && !src.contains("eval") && !src.contains("/*!") && !src.contains("//!") &&
         !src.contains("@license") && !src.contains("@preserve");
     mark_directives(src,tokens,0);

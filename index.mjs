@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.18'
+export const version = '0.3.0-dev.19'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -589,7 +589,8 @@ export async function scanFirst(source) {
   return {kind,value:kind === 'number' ? Number(value) : kind === 'string' ? JSON.parse(value) : value,warnings}
 }
 
-// Internal parser tests use a normal printer even when parsing with MinifySyntax.
+// The parser/printer interface exposes runtime references before linking
+// and uses the normal printer even when parsing with MinifySyntax.
 export async function printParsed(source, options = {}) {
   const copy = snapshotOptions(options)
   return transformWith(await compile(), source, copy, true)
@@ -641,6 +642,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     loader='css'
   }
   const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
+  // Bit 23 of the extended header is independent of target features.
+  if(parserOnly && !css) frame.extra |= 1<<23
   const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features,definitions,frame.extra)
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8') {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1

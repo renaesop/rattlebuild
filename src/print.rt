@@ -279,6 +279,8 @@ fn switch_layout(src: &str, tokens: &[Token], pool: &[String], i: usize, layout:
 const OMIT_NEW: u8 = 1;
 const ADD_ARGS: u8 = 2;
 const CLOSE_CTOR: u8 = 4;
+const OPEN_POWER: u8 = 8;
+const CLOSE_POWER: u8 = 16;
 
 fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut [u8]) {
     let text=|i:usize| spelling(src,&t[i],pool);
@@ -369,6 +371,18 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
     let mut decorators = Vec::new();
     let mut ctor = vec![0u8;tokens.len()];
     if !preserve && src.contains("new") { constructors(src,tokens,pool,compact,&mut ctor); }
+    // Erasing a TS assertion can expose a unary exponentiation base,
+    // which is not an UpdateExpression (ECMA-262 ExponentiationExpression).
+    if flags & 1!=0 && src.contains("**") {
+        for (i,op) in tokens.iter().enumerate() {
+            if op.hidden || op.left>=i || !tokens[i-1].hidden || spelling(src,op,pool)!="**" {continue;}
+            let left=tokens[op.left];
+            if left.unary && left.right<i && !left.hidden {
+                ctor[op.left]|=OPEN_POWER;
+                ctor[i]|=CLOSE_POWER;
+            }
+        }
+    }
     let mut export_at = 0;
     let mut export_from = 0;
     let mut export_end = 0;
@@ -388,6 +402,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             if indent > 0 { indent -= 1; }
         }
         let raw = spelling(src,t,pool);
+        if ctor[index]&CLOSE_POWER!=0 {out.push(')');previous=")";}
         while nested_ifs.last()==Some(&index) {
             nested_ifs.pop();
             if indent>0 {indent-=1;}
@@ -528,6 +543,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 out.push_str("export ");
                 if export_end == export_from+2 { out.push_str("default "); }
             }
+            if ctor[index]&OPEN_POWER!=0 {out.push('(');}
             if pretty && t.pure { out.push_str("/* @__PURE__ */ "); }
             let first = text.as_bytes()[0];
             if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35)) {

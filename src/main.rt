@@ -204,7 +204,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if tokens.iter().any(|t| t.escaped) { lexer::normalize(source,&mut tokens,&mut normalized)?; }
     let source = if normalized.is_empty() { source } else { normalized.as_str() };
     let runtime = if flags & 1 != 0 && !jsx.preserve &&
-        (source.contains("enum") || source.contains("namespace") || source.contains("module")) {
+        (source.contains("enum") || source.contains("namespace") || source.contains("module") ||
+            source.contains("export") && source.contains('=')) {
         ts_runtime::lower(source,&tokens,extra & 8 != 0)?
     } else { None };
     let source = if let Some(ref js) = runtime {

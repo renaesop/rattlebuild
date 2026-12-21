@@ -116,7 +116,7 @@ pub fn header(mut src: &str) -> Result<(Config,&str),&'static str> {
     }
 }
 
-fn prelude_offset(src: &str,t: &[Token]) -> usize {
+pub(crate) fn prelude_offset(src: &str,t: &[Token]) -> usize {
     let mut i=0;
     while i<t.len()-1 {
         let value=raw(src,t,i);
