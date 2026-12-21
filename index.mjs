@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.36'
+export const version = '0.3.0-dev.37'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -1713,7 +1713,30 @@ function projectSystem(o) {
     if (cache.has(key)) throw new Error('Duplicate module ' + key)
     cache.set(key,text)
   }
+  // Two peer dependency sets may share a physical package. Use the
+  // physical path for I/O only. Keep the virtual name for module identity.
+  function physical(file) {
+    if(!file.includes('__virtual__') && !file.includes('$$virtual')) return file
+    const root=path?path.parse(file).root:'/'
+    const names=file.slice(root.length).split(path?.sep??'/'),out=[]
+    for(let i=0;i<names.length;i++) {
+      const part=names[i]
+      if((part==='__virtual__'||part==='$$virtual') && names[i+1] && /^\d+$/.test(names[i+2]??'')) {
+        const depth=Number(names[i+2])
+        if(depth>out.length) throw new Error('Invalid virtual package location')
+        out.length-=depth
+        i+=2
+      } else out.push(part)
+    }
+    const actual=root+out.join(path?.sep??'/')
+    if(virtual) {
+      const rel=relative(actual)
+      if(rel==='..'||rel.startsWith('../')||path?.isAbsolute(rel)) throw new Error('Path escapes virtual root')
+    }
+    return actual
+  }
   function has(file) {
+    file=physical(file)
     if (cache.has(file)) return true
     if (!fs) {
       const name = relative(file)
@@ -1728,7 +1751,7 @@ function projectSystem(o) {
   }
   let physicalRoot
   function identity(file) {
-    if(o.preserveSymlinks) return file
+    if(o.preserveSymlinks || physical(file)!==file) return file
     if(fs) {
       const real=fs.realpathSync(file)
       // Keep the caller's spelling of the working directory in paths
@@ -1751,6 +1774,7 @@ function projectSystem(o) {
     return real
   }
   function read(file) {
+    file=physical(file)
     if (cache.has(file)) return cache.get(file)
     watch(file)
     if (!fs) throw new Error('Missing module ' + file)
@@ -2087,9 +2111,73 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
 
 const projectDependency=dir=>/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(dir)
 
+// Use one PnP registry for the build. Rebuilds must rediscover it, including
+// when a previous build had no manifest or its contents were invalid.
+function projectPnP(sys,parent,module,o) {
+  const {cwd,absolute,relative,has,read,virtual}=sys
+  let loaded=false,lookup
+  function discover() {
+    // As for tsconfig discovery, a virtual file list defines the
+    // discoverable metadata. Avoid probing a module-only callback.
+    const names=['.pnp.data.json','.pnp.cjs','.pnp.js']
+    if(o.files && !o.readFile?.readDir && !Object.keys(o.files).some(path=>names.includes(path.split(/[\\/]/).pop()))) return
+    for(let dir=cwd;dir;dir=parent(dir)) {
+      const file=names.map(name=>absolute(name,dir)).find(file=>has(file))
+      if(!file) continue
+      const bytes=read(file)
+      try {
+        if((typeof bytes==='string'?encoder.encode(bytes).length:bytes.byteLength)>maxInput) throw new Error()
+        const text=typeof bytes==='string'?bytes:new TextDecoder('utf8',{fatal:true}).decode(bytes)
+        let json=text.replace(/^\uFEFF/,'')
+        if(!file.endsWith('.json')) {
+          const input=encoder.encode(' '+json)
+          input[0]=251
+          json=run(module,input)
+          if(!json) continue
+        }
+        const data=JSON.parse(json)
+        const registry=new Map(),locations=new Map()
+        const pool=new Map(data.fallbackPool),excluded=new Map(data.fallbackExclusionList)
+        for(const [name,records] of data.packageRegistryData) {
+          const packages=new Map()
+          registry.set(name,packages)
+          for(const [ref,entry] of records) {
+            const loc=entry.packageLocation
+            if(typeof loc!=='string' || !loc || /^(?:\/|[a-z]:)|[\\\0]/i.test(loc)) throw new Error()
+            const root=absolute(loc,dir)
+            if(virtual && /^(?:\.\.(?:\/|$)|[a-z]:|\/)/i.test(relative(root))) throw new Error()
+            const pkg={name,ref,root,deps:new Map(entry.packageDependencies)}
+            packages.set(ref,pkg)
+            if(entry.discardFromLookup!==true) locations.set(root,pkg)
+          }
+        }
+        const top=registry.get(null)?.get(null)
+        return (name,issuer)=>{
+          let owner
+          for(let base=issuer;base;base=parent(base)) {
+            owner=locations.get(base)
+            if(owner) break
+          }
+          if(!owner) return
+          let key=owner.deps.get(name)
+          if(key==null && data.enableTopLevelFallback===true && !excluded.get(owner.name)?.includes(owner.ref))
+            key=top?.deps.get(name)??pool.get(name)
+          if(Array.isArray(key)) [name,key]=key
+          if(typeof key!=='string') return null
+          return registry.get(name)?.get(key)?.root??null
+        }
+      } catch {throw new Error('Invalid '+relative(file))}
+    }
+  }
+  return (name,dir)=>{
+    if(!loaded) {lookup=discover();loaded=true}
+    return lookup?.(name,dir)
+  }
+}
+
 // Each build owns a manifest cache so a rebuild sees new package fields.
 // All package candidates go through the same disk or virtual input hooks.
-function projectPackages(sys,o,result,raw) {
+function projectPackages(sys,o,result,raw,module) {
   const {cwd,absolute,relative,dirname,has,read,virtual}=sys
   const platform=o.platform??'browser'
   const browser=platform==='browser'
@@ -2101,6 +2189,7 @@ function projectPackages(sys,o,result,raw) {
     if (dir===dirname(dir) || virtual && dir===cwd) return ''
     return dirname(dir)
   }
+  const pnp=projectPnP(sys,parent,module,o)
   function manifest(dir) {
     if(packages.has(dir)) return packages.get(dir)
     const file=absolute('package.json',dir)
@@ -2368,17 +2457,19 @@ function projectPackages(sys,o,result,raw) {
     if(parts.length<count || parts.some(x=>!x || x==='.' || x==='..' || x.includes('\\'))) return
     const packageName=parts.slice(0,count).join('/')
     const subpath=parts.length===count?'.':'./'+parts.slice(count).join('/')
-    for(let base=dir;base;base=parent(base)) {
-      if(/(?:^|[\\/])node_modules$/.test(base)) continue
+    const location=pnp(packageName,dir)
+    if(location===null) return
+    for(let base=dir;base;base=location?'':parent(base)) {
+      if(!location && /(?:^|[\\/])node_modules$/.test(base)) continue
       const folder=absolute('node_modules',base)
-      const root=absolute(packageName,folder)
+      const root=location??absolute(packageName,folder)
       const pkg=manifest(root)
       if(pkg && Object.hasOwn(pkg.data,'exports')) {
         const exported=packageTarget(pkg,pkg.data.exports,subpath,'require-config',false,0)
         if(exported) return exported
       }
       const target=pkg?.data.tsconfig
-      const file=typeof target==='string' && target?absolute(target,root):absolute(name,folder)
+      const file=typeof target==='string' && target?absolute(target,root):absolute(subpath,root)
       for(const candidate of [absolute('tsconfig.json',file),file,file+'.json']) if(has(candidate)) return candidate
     }
   }
@@ -2431,6 +2522,14 @@ function projectPackages(sys,o,result,raw) {
     const subpath=parts.length===count?'.':'./'+parts.slice(count).join('/')
     if(pkg?.data.name===packageName && Object.hasOwn(pkg.data,'exports')) {
       return packageTarget(pkg,pkg.data.exports,subpath,kind,false,depth)
+    }
+    const location=pnp(packageName,dir)
+    if(location!==undefined) {
+      if(!location) return
+      const installed=manifest(location)
+      if(installed && Object.hasOwn(installed.data,'exports'))
+        return packageTarget(installed,installed.data.exports,subpath,kind,false,depth)
+      return asPath(absolute(subpath,location),kind,depth,undefined,skip,location,subpath==='.')
     }
     const folders=[]
     for(let base=dir;base;base=parent(base)) {
@@ -3038,6 +3137,7 @@ function projectBindings(node,lines) {
       node.exports.set(key,{local})
     } else if(type==='W') (node.indirect??=[]).push({request:{local:key}})
     else if(type==='T') node.topLevelAwait=true
+    else if(type==='G') node.generatedDefault=key
     else if(type==='V') node.importValues=true
     else if(type==='J') node.imports.get(key).unread=true
     else if(type==='P') node.scriptSafe=true
@@ -3696,6 +3796,16 @@ function projectScopeBundle(env,root,modules,graph,out) {
     exports.push({local:origin.name,key})
   }
   const publicNames=new Set(exports.map(e=>e.local))
+  // Allocate names after collecting re-exports. Only rename declarations
+  // synthesized by the parser, and only within a closed static graph.
+  if(!compact && !options.keepNames && !env.renamer?.pairs) for(const [node,part] of schedule) {
+    if(node!==root && !part.local && node.generatedDefault && !publicNames.has(node.generatedDefault))
+      part.allocated=allocate(node)
+  }
+  function emitted(node,name) {
+    const part=schedule.get(node)
+    return part.allocated && name===node.generatedDefault?part.allocated:name
+  }
   // Propagate demand backwards, including through export stars. A binding
   // used by two importers must survive pruning in their shared dependency.
   const shake=env.options.treeShaking!==false,owners=new Map()
@@ -3722,13 +3832,14 @@ function projectScopeBundle(env,root,modules,graph,out) {
       const lines=projectRecords(env,copy,roots,false)
       const used=new Set(lines.filter(line=>line.startsWith('U ')).map(line=>line.slice(2)))
       const aliases=[...part.keep].filter(name=>publicNames.has(name)).map(name=>'!'+name)
+      if(part.allocated) aliases.push('~'+node.generatedDefault+'='+part.allocated)
       for(const [local,{edge,key}] of node.imports) {
         if(shake && !used.has(local)) continue
         const origin=resolve(edge.dep,key)
         if(!origin?.name || !schedule.has(origin.node)) return
         schedule.get(origin.node).keep.add(origin.name)
         part.references.set(local,origin)
-        aliases.push(local+'='+origin.name)
+        aliases.push(local+'='+emitted(origin.node,origin.name))
       }
       const input=encoder.encode('w'+aliases.join(' ')+'\n'+copy.code)
       if(input.length>maxInput) return
@@ -3756,7 +3867,7 @@ function projectScopeBundle(env,root,modules,graph,out) {
   }
   const parts=[]
   for(const [node,{keep,references,names,code}] of schedule) {
-    for(const name of keep) if(owners.get(name)!==node) return
+    for(const name of keep) if(owners.get(emitted(node,name))!==node) return
     // Sharing a scope must not capture a global or an aliased reference
     // inside a function that already binds the target name.
     for(const name of names) {
@@ -4337,7 +4448,7 @@ function projectEnv(module,options,hooks) {
   const write=options.write ?? (!sys.virtual && !!(options.outfile || options.outdir))
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
-  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),styleNames:new Set(),...projectPackages(sys,options,result,config),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
+  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),styleNames:new Set(),...projectPackages(sys,options,result,config,module),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
     frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build',frame),...minification(options)}
 }

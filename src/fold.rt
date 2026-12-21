@@ -11,7 +11,12 @@ enum Value {
 }
 
 pub fn string_value(raw: &str) -> Option<String> {
-    if raw.len() < 2 || raw.len() > 8192 { return None; }
+    if raw.len() > 8192 { return None; }
+    decode_string(raw)
+}
+
+pub fn decode_string(raw:&str)->Option<String> {
+    if raw.len()<2 {return None;}
     let b = raw.as_bytes();
     if b[0] != b[b.len()-1] { return None; }
     let mut result = String::new();

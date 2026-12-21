@@ -1,0 +1,63 @@
+// Extract inline Yarn registry data without evaluating the setup script.
+// Only accept the literal argument of the generated hydration call. JSON
+// validation and package record lookup happen at the configuration boundary.
+use crate::{fold,lexer};
+
+pub fn extract(src:&str)->Result<String,&'static str> {
+    let bad="Invalid inline PnP data";
+    let t=lexer::scan(src)?;
+    let end=t.len()-1;
+    let raw=|i:usize| if i<end {&src[t[i].start..t[i].end]} else {""};
+    let mut setup=0;
+    for i in 0..end {
+        if raw(i)=="function" && raw(i+1)=="$$SETUP_STATE" && raw(i+2)=="(" &&
+            raw(i+3)=="hydrateRuntimeState" {
+            setup=i+4;
+            break;
+        }
+    }
+    if setup==0 {return Ok(String::new());}
+    let mut start=setup;
+    while start<end && raw(start)!="{" {start+=1;}
+    let mut depth=0;
+    for i in start..end {
+        if raw(i)=="{" {depth+=1;}
+        if raw(i)=="}" {
+            if depth<=1 {break;}
+            depth-=1;
+        }
+        if depth!=1 || raw(i)!="return" || raw(i+1)!="hydrateRuntimeState" || raw(i+2)!="(" {continue;}
+        let j=i+3;
+        if raw(j)=="{" {
+            let mut n=0;
+            for k in j..end {
+                if raw(k)=="{" {n+=1;}
+                if raw(k)=="}" {
+                    n-=1;
+                    if n==0 {
+                        if !matches!(raw(k+1),","|")") {return Err(bad);}
+                        return Ok(String::from(&src[t[j].start..t[k].end]));
+                    }
+                }
+            }
+            return Err(bad);
+        }
+        if raw(j)!="JSON" || raw(j+1)!="." || raw(j+2)!="parse" || raw(j+3)!="(" ||
+            raw(j+5)!=")" || !matches!(raw(j+6),","|")") {return Err(bad);}
+        let mut token=raw(j+4);
+        if !matches!(token.as_bytes().first(),Some(34|39)) {
+            let mut value="";
+            for k in 0..i {
+                if raw(k)=="const" && raw(k+1)==token && raw(k+2)=="=" &&
+                    (raw(k+4)==";" || raw(k+4)=="function" || k+4==i) {
+                    if !value.is_empty() {return Err(bad);}
+                    value=raw(k+3);
+                }
+            }
+            token=value;
+        }
+        if !token.starts_with('"') && !token.starts_with('\'') {return Err(bad);}
+        return fold::decode_string(token).ok_or(bad);
+    }
+    Ok(String::new())
+}

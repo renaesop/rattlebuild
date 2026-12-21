@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**699,547 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**703,246 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -242,12 +242,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.36 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.37 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,673,126 | 13,978,850 |
-| Wasm, gzip | 625,566 | 3,726,180 |
-| Wasm + JS | 1,921,800 | 14,032,885 |
-| Wasm + JS, gzip | 699,547 | 3,741,507 |
+| Wasm | 1,679,599 | 13,978,850 |
+| Wasm, gzip | 627,807 | 3,726,180 |
+| Wasm + JS | 1,933,458 | 14,032,885 |
+| Wasm + JS, gzip | 703,246 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -260,6 +260,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - **Data loader migration in dev.21** — `transform` and `transformSync` now return CommonJS by default for `json` and `text`. Pass `format: 'esm'` to keep using a default import. For a JSON object, ordinary binding names are also exported individually. A named member and its property on the default object share the same value. Use the default object for keys that cannot be local bindings.
 - `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. Type annotations are erased without type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Type-only imports and exports are erased. Implicit import elision is conservative around shadowed names and preserved JSX. Derived constructors can initialize parameter properties after a direct, conditional or returned `super()` call. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
 - Choose **Enum and namespace** in the playground for a TypeScript numeric enum with a reverse lookup and a merged namespace. The native transform supports string and computed members, some constant expressions and repeated declarations. Namespace exports can destructure objects and arrays. A top-level `export = value` assigns to `module.exports` after the module body runs. Constant members and the UTF-16 length of string values can be folded. Dynamic initializers, writes or passing an enum object to other code can prevent inlining. Source maps for these expansions remain open.
+- File builds and virtual bundles can resolve dependencies and inherited TypeScript settings using Yarn Plug’n’Play. The resolver reads `.pnp.data.json` and recognizes static registry data in common `.pnp.cjs` and `.pnp.js` files without executing them. Use unpacked packages. Zip archives, `ignorePatternData` and arbitrary initialization code are unsupported. The 256 KiB input limit also applies to manifests. See the [Plug’n’Play tests](test/pnp37.test.mjs).
 - File builds look for the nearest `tsconfig.json` or `jsconfig.json` outside `node_modules`. Use `tsconfig` or `--tsconfig=project.json` to select a file. File configurations can extend relative files, packages or arrays of bases. The resolver supports `baseUrl`, `paths` and `${configDir}`. A virtual `files` map can include configuration files directly. See the [configuration tests](test/tsconfig32.test.mjs).
 - `tsconfigRaw` accepts an object or inline JSON with comments and trailing commas. It supports `useDefineForClassFields`, `alwaysStrict`, `strict`, `importsNotUsedAsValues`, `preserveValueImports`, `verbatimModuleSyntax` and JSX factory and runtime settings. A TypeScript target before ES2022 selects assignment semantics by default. Set the separate `target` option to lower JS syntax. Inline settings skip configuration discovery and `extends`. Inline `paths` use the working directory unless `baseUrl` overrides it. Choose one of `tsconfig` and `tsconfigRaw`.
 - `jsx` defaults to `"transform"` with configurable `jsxFactory` and `jsxFragment`. Use `"preserve"` for a later JSX pass, or `"automatic"` to import runtime helpers. `jsxDev` emits development locations and `jsxImportSource` selects the runtime package. With `minifySyntax`, unused JSX can disappear while component reads and calls in props still run in order. Set `jsxSideEffects: true` to keep factory calls. The Rattlebuild option `jsxRuntimeImports: false` uses helpers provided by the caller. For automatic JSX with a virtual `files` map, supply the runtime modules and set `bundle: true` to enable package resolution.
@@ -320,7 +321,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 575 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev36-linux-test-run) records 15,505 passing and 830 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 575 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev37-linux-test-run) records 15,521 passing and 814 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 
