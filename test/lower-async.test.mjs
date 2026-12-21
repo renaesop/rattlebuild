@@ -142,9 +142,19 @@ test('async generators queue requests, await yielded values and run cleanup',asy
   }
 })
 
+test('a compound super assignment writes to the derived receiver',async()=>{
+  const mod=await lower(`
+    class B{get x(){return 41} set x(v){this.saved=v}}
+    class D extends B{async run(){super.x += 1}}
+    export const d=new D()
+  `)
+  await mod.d.run()
+  assert.equal(mod.d.saved,42)
+})
+
 test('unsupported lexical constructs fail instead of emitting unusable output',async()=>{
   for(const input of [
-    'class D extends B{async run(){super.x += 1}}',
+    'class D extends B{async run(){delete super.x}}',
     'async function f(){return eval("1")}',
     'const Promise=1;async function f(){return await 42}',
   ]) await assert.rejects(transform(input,{target:'es2015'}),/lower|support/i)

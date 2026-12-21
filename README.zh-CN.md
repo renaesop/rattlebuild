@@ -188,6 +188,7 @@ console.log(code)
 - 设置 `supported: { decorators: false }` 可以降级类的自动访问器。简单访问器可用原生私有字段或独立的 WeakMap 存储值。计算属性名只转换一次，[读取和写入共用同一个键](docs/parser-specs.md#template-objects-and-private-field-initialization)。复杂情况会走完整的类转换流程。详见[自动访问器和控制流测试](docs/parser-specs.md#accessors-control-flow-and-undefined-values)。
 - 在示例页选择 **Target ES2015**，可切换输出版本。`target: 'es2015'` 会降级部分公有和私有类成员、静态块、异步函数与生成器、可选链、空值合并、逻辑赋值、幂运算、对象展开、部分剩余属性和可选的 catch 绑定。`supported: { 'optional-chain': false }` 可单独请求降级可选链。部分类特性共用降级步骤。
 - 类声明支持[在计算属性名中暂停执行](docs/parser-specs.md#computed-fields-and-suspended-class-evaluation)。例如，异步函数中的 `class Record { [await key()] = 1 }` 在执行到声明时计算一次属性名，每个实例各自拥有该字段。匿名类表达式中有多个这类属性名时，仍有部分写法不支持。
+- [异步方法](docs/parser-specs.md#super-properties-in-async-methods)降级后，`super.count += await delta()` 和 `super.run?.(await input())` 会使用原接收者。暂不支持在异步方法降级时删除 `super` 属性。
 - 在 **Field decorator** 示例中，切换到 ESNext 会保留装饰器，切换到 ES2022 会生成公开字段的初始化代码。旧版 TypeScript 装饰器可用 `tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }` 启用。
 - 作用域检查区分词法声明、形参和提升的 `var`，类检查会在嵌套作用域中解析私有名称。诊断覆盖重复属性、重复 JSX 属性、写入私有方法，以及未用括号区分的 `??` 与 `&&`、`||` 混用。可以通过 `logOverride` 调整警告级别。
 - 浏览器目标分别判断类、箭头函数、参数、循环和正则表达式等语法。例如 `target: 'chrome49'` 保留类声明并转换私有字段。可用 `supported: { arrow: false }` 单独关闭箭头函数。不受目标支持的正则字面量可能会转换为 `new RegExp(...)`，运行环境仍需具备对应的正则能力。详见[目标版本的支持范围](docs/parser-specs.md#partial-engine-support)。
@@ -251,10 +252,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.45 的 Wasm 为 1,770,795 字节，gzip 后为 659,390 字节。加上单独压缩的 JavaScript 接口共 743,506 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.46 的 Wasm 为 1,771,469 字节，gzip 后为 659,600 字节。加上单独压缩的 JavaScript 接口共 743,716 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev45-linux-test-run)中 15,820 项通过，700 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev46-linux-test-run)中 15,829 项通过，691 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

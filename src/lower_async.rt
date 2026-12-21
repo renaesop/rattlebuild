@@ -174,6 +174,8 @@ struct Lower<'a> {
     generator: bool,
     iterator: bool,
     super_read: bool,
+    super_write: bool,
+    super_bind: bool,
     reflect: bool,
     captures: u8,
     out: String,
@@ -202,7 +204,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         names.sort_unstable();
     }
     let mut pass = Lower {src,tokens,features,targets,module,names,prefix,run:false,generator:false,iterator:false,
-        super_read:false,reflect:false,captures:0,out:String::new()};
+        super_read:false,super_write:false,super_bind:false,reflect:false,captures:0,out:String::new()};
     let end = tokens.len()-1;
     pass.out.push_str(&src[..tokens[0].start]);
     pass.range(0,end,plain())?;
@@ -391,7 +393,9 @@ impl<'a> Lower<'a> {
         let insertion = self.out.len();
         let own = !arrow || !outer.moved;
         let saved = self.super_read;
-        if own { self.super_read = false; }
+        let write = self.super_write;
+        let bind = self.super_bind;
+        if own { self.super_read = false; self.super_write = false; self.super_bind = false; }
         if generator { self.generator = true; self.code("return @gen("); }
         else { self.run = true; self.code("return @run("); }
         if arrow {
@@ -430,10 +434,21 @@ impl<'a> Lower<'a> {
         }
         if own {
             if self.super_read {
-                let helper = self.fragment("const @get=k=>super[k],@call=(f,a)=>Reflect.apply(f,this,a);");
+                let mut helper = self.fragment("const @get=k=>super[k];");
+                if self.super_bind {
+                    helper.push_str(&self.fragment("const @bind=f=>f===null||f===void 0?f:(...a)=>Reflect.apply(f,this,a);"));
+                }
+                if self.super_write {
+                    // A getter and setter preserve the assignment reference
+                    // across suspension. Keep both accesses in lexical arrows
+                    // so the accessor object never becomes the receiver.
+                    helper.push_str(&self.fragment("const @set=(k,v)=>super[k]=v,@ref=k=>({get _(){return @get(k)},set _(v){@set(k,v)}});"));
+                }
                 self.out.insert_str(insertion,&helper);
             }
             self.super_read = saved;
+            self.super_write = write;
+            self.super_bind = bind;
         }
         Ok(())
     }
@@ -444,31 +459,40 @@ impl<'a> Lower<'a> {
     fn base(&mut self, i: usize, end: usize, scope: Scope) -> Result<usize,&'static str> {
         let computed = self.text(i+1) == "[";
         if !computed && self.text(i+1) != "." { return Err("Unsupported super constructor in async lowering"); }
-        let mut after = if computed { self.close(i+1,end)?+1 } else { i+3 };
-        let next = self.text(after);
-        if after > end || matches!(next,"++" | "--" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" |
-            "&&=" | "||=" | "??=" | "|=" | "&=" | "^=" | "<<=" | ">>=" | ">>>=" | "?.") ||
-            next.starts_with('`') || (next == ")" && self.text(after+1) == "(") ||
-            (i > 0 && matches!(self.text(i-1),"++" | "--" | "delete" | "new")) {
+        let after = if computed { self.close(i+1,end)?+1 } else { i+3 };
+        let mut left=i;
+        let mut at=after;
+        while left>0 && self.text(at)==")" && self.tokens[left-1].group_end==at+1 {
+            left-=1;
+            at+=1;
+        }
+        let next=self.text(at);
+        if after>end || left>0 && self.text(left-1)=="delete" {
             return Err("Unsupported super access in async lowering");
         }
-        self.super_read = true;
-        let call = next == "(";
-        if call { self.reflect = true; self.code("@call("); }
-        self.code("(@get(");
+        let call=(next=="(" || next=="?." && self.text(at+1)=="(" || next.starts_with('`')) &&
+            !(left>0 && self.text(left-1)=="new");
+        // A following comma or closing delimiter may end an assignment
+        // pattern. The accessor also supports plain reads in that position.
+        // In ++super.make().x the update targets x, never the method.
+        let write=!call && (matches!(next,"++" | "--" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" |
+            "&&=" | "||=" | "??=" | "|=" | "&=" | "^=" | "<<=" | ">>=" | ">>>=" |
+            "of" | "in" | "]" | "}" | ",") || left>0 && matches!(self.text(left-1),"++"|"--"));
+        self.super_read=true;
+        if call {
+            self.reflect=true;
+            self.super_bind=true;
+            self.code("@bind(@get(");
+        } else if write {
+            self.super_write=true;
+            self.code("@ref(");
+        } else {self.code("(@get(");}
         if computed {
             self.out.push('(');
             self.range(i+2,after-1,scope)?;
             self.out.push(')');
         } else { crate::data::quote(self.text(i+2),&mut self.out); }
-        self.out.push_str("))");
-        if call {
-            let close = self.close(after,end)?;
-            self.out.push_str(",[");
-            self.range(after+1,close,scope)?;
-            self.out.push_str("])");
-            after = close+1;
-        }
+        self.out.push_str(if write {")._"} else {"))"});
         Ok(after)
     }
 
