@@ -29,6 +29,20 @@ Rattlebuild uses the [ECMA-262 draft](https://tc39.es/ecma262/) for JavaScript g
 
 Known gaps include binding checks in nested patterns, strict mode, script versus module restrictions, escaped keywords in property names and lexical goal selection in complex statement contexts. The compiler is not a general-purpose syntax validator.
 
+## JavaScript target lowering
+
+The API converts [target](https://esbuild.github.io/api/#target) and [supported](https://esbuild.github.io/api/#supported) settings into a feature mask. Thresholds for supported transforms follow the pinned [esbuild compatibility data](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/compat/js_table.go). The compiler parses the emitted JavaScript after type erasure, JSX transformation and import processing. A pass that changes the source invalidates the old token ranges. The next pass uses a new parse, including a final validation before printing.
+
+| Rule | Observable behavior | Implementation and tests |
+| --- | --- | --- |
+| [Class evaluation](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#sec-runtime-semantics-classdefinitionevaluation), [instance initialization](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-initializeinstanceelements) and [field definition](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-definefield) | Evaluate computed names once. Install private methods before fields. Use data properties to avoid inherited setters. In derived constructors initialize after a successful `super()`. | [Classes](../src/lower_class.rt) and [class tests](../test/lower-class.test.mjs) |
+| [Optional chains](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-optional-chains), [assignment operators](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-assignment-operators) and [BigInt powers](https://tc39.es/ecma262/multipage/ecmascript-data-types-and-values.html#sec-numeric-types-bigint-exponentiate) | Keep the call receiver and the order of computed keys, property reads, numeric conversions and writes. Skip arguments after a short circuit. | [Expressions](../src/lower_expr.rt) and [expression tests](../test/lower-expr.test.mjs) |
+| [Await](https://tc39.es/ecma262/multipage/control-abstraction-objects.html#await), [async iterator closing](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-asynciteratorclose) and [sync iterator adaptation](https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-asyncfromsynciteratorcontinuation) | Preserve rejection, lexical captures and the order of queued generator requests. Check abrupt exits from loops and generator cleanup. | [Async functions](../src/lower_async.rt) and [async tests](../test/lower-async.test.mjs) |
+| [CopyDataProperties](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-copydataproperties) and [rest assignment](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-runtime-semantics-restdestructuringassignmentevaluation) | Copy enumerable own string and symbol keys in enumeration order. Exclude previously read keys before checking descriptors. Preserve the value returned by destructuring assignments. | [Objects](../src/lower_object.rt) and [target tests](../test/target.test.mjs) |
+| [Template objects](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-gettemplateobject) | For pre-ES2018 output, an invalid tagged escape produces an undefined cooked entry while retaining the raw value and identity at the same site. | [Target passes](../src/lower.rt) and [target tests](../test/target.test.mjs) |
+
+The compatibility runner preserves upstream expected output verbatim. A helper implementation that evaluates correctly can still fail an exact output comparison. Runtime tests use separate hand-written inputs with literal expected values.
+
 ## CSS
 
 | Module | What to check | Implementation |
@@ -66,4 +80,4 @@ Parameter properties in derived constructors currently require a direct `super()
 
 ## Verification
 
-Run the focused tests with `node --test test/arrow-grammar.test.mjs test/using.test.mjs test/js-string.test.mjs test/type-grammar.test.mjs test/minify*.test.mjs test/ecma262.test.mjs test/css*.test.mjs test/types.test.mjs test/ts-imports.test.mjs test/jsx.test.mjs test/numbers-more.test.mjs test/unicode.test.mjs`. Run `npm test` for the project suite. Use the [isolated upstream runner](../test/upstream/README.md) for the separate esbuild compatibility check.
+Run the focused tests with `node --test test/lower*.test.mjs test/target.test.mjs test/arrow-grammar.test.mjs test/using.test.mjs test/js-string.test.mjs test/type-grammar.test.mjs test/minify*.test.mjs test/ecma262.test.mjs test/css*.test.mjs test/types.test.mjs test/ts-imports.test.mjs test/jsx.test.mjs test/numbers-more.test.mjs test/unicode.test.mjs`. Run `npm test` for the project suite. Use the [isolated upstream runner](../test/upstream/README.md) for the separate esbuild compatibility check.

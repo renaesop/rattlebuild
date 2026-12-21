@@ -1,6 +1,6 @@
 {
   "name": "rattlebuild",
-  "version": "0.3.0-dev.4",
+  "version": "0.3.0-dev.5",
   "description": "Small native Rattle and WebAssembly compiler for JS, TS, JSX and CSS",
   "type": "module",
   "exports": "./index.mjs",
@@ -21,6 +21,7 @@
     "optimize": "wasm-opt .tools/raw.wasm -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-multivalue --strip-debug -o dist/rattlebuild.wasm",
     "test": "node --test test/*.test.mjs",
     "size": "node scripts/size.mjs",
+    "size:report": "node scripts/size.mjs --development",
     "demo": "node examples/demo.mjs",
     "test:upstream": "node scripts/upstream.mjs"
   },

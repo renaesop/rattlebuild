@@ -1,0 +1,195 @@
+use crate::lexer::Token;
+
+// CopyDataProperties takes a single snapshot of the own keys, then tests
+// enumerability just before reading each value. Define a data property
+// even when the destination inherits a setter or the key is __proto__.
+const COPY: &str = "((d,s,x)=>{if(s!==null&&s!==void 0){let o=Object(s);for(let k of Reflect.ownKeys(o)){if(x&&x.indexOf(k)>=0)continue;let p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d})(";
+
+// A group of ordinary definitions after a spread is different from
+// another spread. Transfer descriptors without invoking the getters.
+const DEFINE: &str = "((d,s)=>{for(let k of Reflect.ownKeys(s)){let p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){let old=Object.getOwnPropertyDescriptor(d,k);if(old){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d})(";
+
+fn raw<'a>(src: &'a str,tokens: &[Token],i: usize) -> &'a str {
+    &src[tokens[i].start..tokens[i].end]
+}
+
+fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String) -> Result<usize,&'static str> {
+    let equals = tokens[open].object_end;
+    if equals != dots+3 || tokens[equals].right <= equals || raw(src,tokens,equals) != "=" ||
+        open == 0 || !matches!(raw(src,tokens,open-1),"var" | "let" | "const" | ",") ||
+        (open > 1 && raw(src,tokens,open-2) == "export") {
+        return Err("Unsupported object rest binding context for target lowering");
+    }
+    let end = tokens[equals].right;
+    let mut exclusions = String::from("[");
+    let mut i = open+1;
+    while i < dots {
+        let key = raw(src,tokens,i);
+        if crate::unicode::identifier(key,0,true) == 0 {
+            return Err("Unsupported computed or literal object rest binding key");
+        }
+        crate::data::quote(key,&mut exclusions);
+        exclusions.push(',');
+        i += 1;
+        if raw(src,tokens,i) == ":" { i += 2; }
+        if i >= dots || raw(src,tokens,i) != "," {
+            return Err("Unsupported nested or default object rest binding");
+        }
+        i += 1;
+    }
+    exclusions.push(']');
+    out.push_str(name);
+    out.push('=');
+    out.push_str(&src[tokens[equals+1].start..tokens[end-1].end]);
+    out.push(',');
+    out.push_str(&src[tokens[open].start..tokens[dots].start]);
+    out.push_str("}=");
+    out.push_str(name);
+    out.push(',');
+    out.push_str(raw(src,tokens,dots+1));
+    out.push('=');
+    out.push_str(COPY);
+    out.push_str("{},");
+    out.push_str(name);
+    out.push(',');
+    out.push_str(&exclusions);
+    out.push(')');
+    Ok(end)
+}
+
+// A nested assignment pattern must remain an assignment target. An
+// accessor target lets the containing loop/array retain iterator closing,
+// default evaluation and the value of the overall assignment.
+fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String) -> Result<usize,&'static str> {
+    let end = tokens[open].object_end;
+    if tokens[dots].right != end-1 || dots+1 >= end-1 {
+        return Err("Invalid object rest assignment");
+    }
+    let mut excluded = String::from("[");
+    let mut i = open+1;
+    while i < dots {
+        let key = raw(src,tokens,i);
+        if crate::unicode::identifier(key,0,true) == 0 { return Err("Unsupported object rest assignment key"); }
+        crate::data::quote(key,&mut excluded);
+        excluded.push(',');
+        i += 1;
+        while i < dots && raw(src,tokens,i) != "," {
+            let word = raw(src,tokens,i);
+            if matches!(word,"[" | "{" | "await" | "yield" | "eval" | "=") {
+                return Err("Unsupported object rest assignment target");
+            }
+            if word == "(" && tokens[i].right > i { i = tokens[i].right; }
+            else { i += 1; }
+        }
+        i += 1;
+    }
+    for j in open..end {
+        if matches!(raw(src,tokens,j),"await" | "yield" | "eval") { return Err("Unsupported dynamic object rest assignment"); }
+    }
+    excluded.push(']');
+    out.push_str("((f)=>({set v(x){f(x)}}))((");
+    out.push_str(name);
+    out.push_str(")=>{(");
+    out.push_str(&src[tokens[open].start..tokens[dots].start]);
+    out.push_str("}=");
+    out.push_str(name);
+    out.push_str(");");
+    out.push_str(&src[tokens[dots+1].start..tokens[end-2].end]);
+    out.push('=');
+    out.push_str(COPY);
+    out.push_str("{},");
+    out.push_str(name);
+    out.push(',');
+    out.push_str(&excluded);
+    out.push_str(");}).v");
+    Ok(end)
+}
+
+fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut String) -> Result<usize,&'static str> {
+    let end = tokens[open].object_end;
+    if end == 0 || tokens[open].rest_assignment || raw(src,tokens,end) == "of" {
+        return Err("Unsupported object rest assignment for target lowering");
+    }
+    let first = links[open];
+    let mut cur = first;
+    let mut reverse = Vec::new();
+    let mut tail = String::from("{");
+    tail.push_str(&src[tokens[open].end..tokens[first].start]);
+    tail.push('}');
+    while cur != 0 {
+        let after = tokens[cur].right;
+        if after <= cur || after >= end { return Err("Invalid object spread"); }
+        if reverse.len() >= 48 { return Err("Object spread nesting limit exceeded"); }
+        tail.push_str(",(");
+        tail.push_str(&src[tokens[cur+1].start..tokens[after-1].end]);
+        tail.push_str("))");
+        let next = links[cur];
+        let stop = if next == 0 { end-1 } else { next };
+        reverse.push(after+1 < stop);
+        if after+1 < stop {
+            for j in after+1..stop {
+                if raw(src,tokens,j) == "super" { return Err("Unsupported super in object spread method"); }
+                if matches!(raw(src,tokens,j),"__proto__" | "\"__proto__\"" | "'__proto__'") &&
+                    raw(src,tokens,j+1) == ":" { return Err("Unsupported prototype setter after object spread"); }
+            }
+            tail.push_str(",{");
+            tail.push_str(&src[tokens[after+1].start..tokens[stop].start]);
+            tail.push_str("})");
+        }
+        cur = next;
+    }
+    // Prefix the calls in reverse evaluation order. User expressions
+    // remain in the original lexical scope, including yield and await.
+    while let Some(group) = reverse.pop() {
+        if group { out.push_str(DEFINE); }
+        out.push_str(COPY);
+    }
+    out.push_str(&tail);
+    Ok(end)
+}
+
+pub fn lower(src: &str,tokens: &[Token]) -> Result<Option<String>,&'static str> {
+    if !src.contains("...") { return Ok(None); }
+    let mut links = Vec::new();
+    for _ in tokens { links.push(0usize); }
+    let mut needed = false;
+    for i in (0..tokens.len()-1).rev() {
+        let t = tokens[i];
+        if (t.key || t.right != 0) && raw(src,tokens,i) == "..." {
+            links[i] = links[t.left];
+            links[t.left] = i;
+            needed = true;
+        }
+    }
+    if !needed { return Ok(None); }
+    let mut prefix = String::from("__rbRest");
+    for i in 0..tokens.len()-1 {
+        let word = raw(src,tokens,i);
+        if tokens[i].with_stmt || (matches!(word,"Object" | "Reflect") && !tokens[i].key &&
+            !matches!(raw(src,tokens,i+1),"." | "(")) {
+            return Err("Unsupported shadowed intrinsic in object spread lowering");
+        }
+        if word.starts_with("__rbRest") {
+            while prefix.len() <= word.len() { prefix.push('_'); }
+        }
+    }
+    let mut out = String::new();
+    let mut from = 0;
+    let mut i = 0;
+    while i < tokens.len()-1 {
+        let dots = links[i];
+        if dots == 0 || raw(src,tokens,i) != "{" { i += 1; continue; }
+        out.push_str(&src[from..tokens[i].start]);
+        i = if tokens[dots].key || tokens[i].rest_assignment {
+            let mut name = prefix.clone();
+            name.push_str(&i.to_string());
+            if tokens[dots].key { rest(src,tokens,i,dots,&name,&mut out)? }
+            else { assignment(src,tokens,i,dots,&name,&mut out)? }
+        } else { spread(src,tokens,i,&links,&mut out)? };
+        from = tokens[i-1].end;
+        if out.len() > 4194304 { return Err("Object spread output limit exceeded"); }
+    }
+    if from == 0 { return Err("Unsupported object rest or spread"); }
+    out.push_str(&src[from..]);
+    Ok(Some(out))
+}

@@ -1,0 +1,390 @@
+use crate::lexer::Token;
+
+// Ranges are parser token indices, with exclusive ends. Several operators
+// may have the same left edge, e.g. a?.b ?? c ?? d. The latest operator
+// then owns the outermost range and its left operand owns the next one.
+#[derive(Clone, Copy)]
+struct Rewrite {
+    op: usize,
+    end: usize,
+    previous: usize,
+    deleting: bool,
+    pair: bool,
+    base: usize,
+    call: usize,
+}
+
+struct Lower<'a> {
+    src: &'a str,
+    tokens: &'a [Token],
+    features: u32,
+    heads: Vec<usize>,
+    edits: Vec<Rewrite>,
+    object: String,
+    key: String,
+    value: String,
+    math: bool,
+    reflect: bool,
+}
+
+fn cat(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts { out.push_str(part); }
+    out
+}
+
+// A parameter gives every evaluation its own temporary, including
+// recursive calls, default parameters and repeated class initializers.
+// Arrows preserve lexical this, arguments, super and new.target.
+fn bind(names: &str, args: &str, body: &str) -> String {
+    cat(&["((",names,")=>(",body,"))(",args,")"])
+}
+
+// Evaluate both operands before either ToNumeric conversion. Two unary
+// negations preserve signed zero and the Number/BigInt distinction while
+// invoking user-defined conversion only once. Construct zero and one from
+// the operand itself so no BigInt syntax or global binding is required.
+fn power(left: &str, right: &str) -> String {
+    cat(&["((a,b)=>{let x=- -a,y=- -b;",
+        "if(typeof x!==\"bigint\"||typeof y!==\"bigint\")return Math.pow(x,y);",
+        "if(y<0)throw new RangeError(\"Exponent must be positive\");",
+        "let one=x-x;one++;let result=one;",
+        "while(y){if(y&one)result*=x;y>>=one;if(y)x*=x;}",
+        "return result;})(",left,",",right,")"])
+}
+
+fn nullish(name: &str, yes: &str, no: &str) -> String {
+    // Loose comparison would incorrectly match document.all.
+    cat(&[name,"===null||",name,"===void 0?",yes,":",no])
+}
+
+fn required(op: &str, features: u32) -> bool {
+    match op {
+        "**" | "**=" => features & 8 != 0,
+        "??" => features & 16 != 0,
+        "||=" | "&&=" | "??=" => features & 32 != 0,
+        "?." => features & 64 != 0,
+        _ => false,
+    }
+}
+
+// Retain a Reference's base until we know whether the next segment
+// calls it. A call, unlike another property, produces a plain value.
+struct Reference {
+    base: String,
+    access: String,
+}
+
+impl Reference {
+    fn read(mut self) -> String {
+        self.base.push_str(&self.access);
+        self.base
+    }
+}
+
+impl<'a> Lower<'a> {
+    fn text(&self, i: usize) -> &'a str {
+        let t = self.tokens[i];
+        &self.src[t.start..t.end]
+    }
+
+    fn moved(&self, a: usize, b: usize) -> Result<(), &'static str> {
+        for i in a..b {
+            if matches!(self.text(i),"await" | "yield") {
+                return Err("Cannot lower a suspended expression inside a temporary scope");
+            }
+            if self.text(i) == "eval" && !matches!(self.text(i+1),"?." | "." | "[") {
+                return Err("Cannot lower a direct eval inside a temporary scope");
+            }
+        }
+        Ok(())
+    }
+
+    // Re-emit untouched source slices verbatim, including whitespace that
+    // separates tokens at the edges of each replaced expression.
+    fn range(&self, a: usize, b: usize, depth: usize) -> Result<String,&'static str> {
+        if a == b { return Ok(String::new()); }
+        if depth > 32 { return Err("Expression lowering nesting limit exceeded"); }
+        let mut out = String::new();
+        let mut i = a;
+        let mut offset = self.tokens[a].start;
+        while i < b {
+            let mut head = self.heads[i];
+            while head != 0 && self.edits[head-1].end > b {
+                head = self.edits[head-1].previous;
+            }
+            if head == 0 { i += 1; continue; }
+            let edit = self.edits[head-1];
+            out.push_str(&self.src[offset..self.tokens[i].start]);
+            let rewritten = if self.text(edit.op) == "?." {
+                self.optional(edit,depth+1)?
+            } else { self.binary(edit,depth+1)? };
+            out.push_str(&rewritten);
+            i = edit.end;
+            offset = self.tokens[i-1].end;
+        }
+        out.push_str(&self.src[offset..self.tokens[b-1].end]);
+        Ok(out)
+    }
+
+    fn ungroup(&self, mut a: usize, mut b: usize) -> (usize,usize) {
+        while b > a+2 && self.tokens[a].group_end == b { a += 1; b -= 1; }
+        (a,b)
+    }
+
+    fn member(&self, a: usize, b: usize) -> usize {
+        // A suffix on the right of a conditional, logical or arithmetic
+        // operator is not a reference to the whole expression.
+        let base = if self.text(a) == "new" && self.tokens[a].unary { a+1 } else { a };
+        let mut i = b;
+        while i > a+1 {
+            i -= 1;
+            if self.tokens[i].left == base && self.tokens[i].right == b && matches!(self.text(i),"." | "[") {
+                if base == a { return i; }
+                // In (new x.y)?.() the member belongs to the constructor
+                // target. Only (new x().y)?.() calls a method of its result.
+                for j in base..i {
+                    if self.text(j) == "(" && self.tokens[j].left == base && self.tokens[j].right > j {
+                        return i;
+                    }
+                }
+                return 0;
+            }
+        }
+        0
+    }
+
+    fn assign(&self, op: &str, lhs: &str, rhs: &str) -> String {
+        if op == "**=" { return cat(&["(",lhs,"=",&power(lhs,rhs),")"]); }
+        let write = cat(&["(",lhs,"=",rhs,")"]);
+        if op == "??=" && self.features & 16 != 0 {
+            return bind(&self.value,lhs,&nullish(&self.value,&write,&self.value));
+        }
+        cat(&["(",lhs,&op[..2],&write,")"])
+    }
+
+    fn binary(&self, edit: Rewrite, depth: usize) -> Result<String,&'static str> {
+        let op = self.text(edit.op);
+        let a = edit.base;
+        let mid = edit.op;
+        let end = edit.end;
+        let rhs = self.range(mid+1,end,depth)?;
+        if matches!(op,"**" | "**=") && !self.math {
+            return Err("Cannot lower exponentiation with a shadowed Math or RangeError binding");
+        }
+        if op == "**" { return Ok(power(&self.range(a,mid,depth)?,&rhs)); }
+        if op == "??" {
+            self.moved(mid+1,end)?;
+            let lhs = self.range(a,mid,depth)?;
+            return Ok(bind(&self.value,&lhs,&nullish(&self.value,&rhs,&self.value)));
+        }
+        let (left,right) = self.ungroup(a,mid);
+        if right == left+1 && self.tokens[left].atom {
+            if op == "??=" && self.features & 16 != 0 { self.moved(mid+1,end)?; }
+            return Ok(self.assign(op,self.text(left),&rhs));
+        }
+        let key = self.member(left,right);
+        if key == 0 || self.text(left) == "super" {
+            return Err("Unsupported assignment reference during operator lowering");
+        }
+        self.moved(mid+1,end)?;
+        let object = self.range(left,key,depth)?;
+        if self.text(key) == "." {
+            let lhs = cat(&[&self.object,self.text(key),self.text(key+1)]);
+            return Ok(bind(&self.object,&object,&self.assign(op,&lhs,&rhs)));
+        }
+        if !self.reflect { return Err("Cannot lower computed assignment with a shadowed Reflect binding"); }
+        // GetValue performs ToPropertyKey once and retains the converted
+        // key for PutValue. Object literal evaluation handles both symbols
+        // and strings, including "__proto__". A nullish base must throw
+        // before invoking a key object's conversion methods.
+        let index = self.range(key+1,right-1,depth)?;
+        let args = cat(&[&object,",(",&index,")"]);
+        let names = cat(&[&self.object,",",&self.key]);
+        let converted = cat(&["Reflect.ownKeys({[",&self.key,"]:0})[0]"]);
+        let property = nullish(&self.object,&self.key,&converted);
+        let lhs = cat(&[&self.object,"[",&self.key,"]"]);
+        let body = cat(&[&self.key,"=", &property,",",&self.assign(op,&lhs,&rhs)]);
+        Ok(bind(&names,&args,&body))
+    }
+
+    fn optional(&self, edit: Rewrite, depth: usize) -> Result<String,&'static str> {
+        let first = edit.op;
+        let end = self.tokens[first].chain_end;
+        self.moved(first,edit.end)?;
+        let (left,right) = self.ungroup(edit.base,first);
+        let call = self.text(first+1) == "(";
+        let key = if call { self.member(left,right) } else { 0 };
+        // A parenthesized optional chain followed by ?.() has already
+        // retained its function and receiver together, even on the
+        // short-circuit path where both values are absent.
+        let inner = self.heads[left];
+        let paired = call && left != edit.base && inner != 0 &&
+            self.edits[inner-1].pair && self.edits[inner-1].end == right;
+        let reference = if paired {
+            Reference { base:self.range(edit.base,first,depth)?, access:String::from("[0]") }
+        } else if key != 0 {
+            self.moved(key,right)?;
+            Reference { base:self.range(left,key,depth)?, access:self.range(key,right,depth)? }
+        } else {
+            Reference { base:self.range(edit.base,first,depth)?, access:String::new() }
+        };
+        let result = self.chain(reference,first,end,edit,depth,paired)?;
+        if edit.call == 0 { return Ok(result); }
+        // Parentheses end short-circuiting but retain a method Reference.
+        // Evaluate arguments even when attempting to call undefined.
+        if !self.reflect { return Err("Cannot lower grouped method with a shadowed Reflect binding"); }
+        let args = self.range(edit.call+1,edit.end-1,depth)?;
+        let call = cat(&["Reflect.apply(",&self.value,"[0],",&self.value,"[1],[",&args,"])"]);
+        Ok(bind(&self.value,&result,&call))
+    }
+
+    fn chain(&self, reference: Reference, step: usize, end: usize,
+             edit: Rewrite, depth: usize, paired: bool) -> Result<String,&'static str> {
+        if depth > 32 { return Err("Optional chain lowering nesting limit exceeded"); }
+        let mut j = self.tokens[step].right;
+        if j <= step+1 || j > end { return Err("Unsupported optional chain boundary during lowering"); }
+        let call = self.text(step+1) == "(";
+        let method = call && !reference.access.is_empty();
+        let receiver = if paired { cat(&[&self.object,"[1]"]) }
+            else if method && reference.base == "super" { String::from("this") }
+            else { self.object.clone() };
+        let mut current = if call {
+            let args = self.range(step+2,j-1,depth)?;
+            let invocation = if method {
+                if !self.reflect { return Err("Cannot lower optional method with a shadowed Reflect binding"); }
+                cat(&["Reflect.apply(",&self.value,",",&receiver,",[",&args,"])"])
+            } else {
+                // A parameter named differently from eval makes eval?.()
+                // an indirect call, even when its argument is a string.
+                cat(&[&self.value,"(",&args,")"])
+            };
+            Reference { base:invocation, access:String::new() }
+        } else {
+            let access = if self.text(step+1) == "[" { self.range(step+1,j,depth)? }
+                else { cat(&[".",self.text(step+1)]) };
+            Reference { base:self.value.clone(), access }
+        };
+        while j < end && self.text(j) != "?." {
+            let after = self.tokens[j].right;
+            if after <= j || after > end || !matches!(self.text(j),"." | "[" | "(") {
+                return Err("Unsupported optional chain suffix during lowering");
+            }
+            let suffix = self.range(j,after,depth)?;
+            let mut base = current.read();
+            if self.text(j) == "(" {
+                base.push_str(&suffix);
+                current = Reference { base, access:String::new() };
+            } else { current = Reference { base, access:suffix }; }
+            j = after;
+        }
+        let body = if j < end { self.chain(current,j,end,edit,depth+1,false)? }
+            else if edit.deleting { cat(&["delete ",&current.read()]) }
+            else if edit.pair {
+                if current.access.is_empty() { cat(&["[", &current.base,",void 0]"]) }
+                else {
+                    let pair = cat(&["[",&self.object,&current.access,",",&self.object,"]"]);
+                    bind(&self.object,&current.base,&pair)
+                }
+            } else { current.read() };
+        // Both slots must be own properties even on the nullish path.
+        // An empty array could pick up a callable from Array.prototype.
+        let short = if edit.deleting { "true" } else if edit.pair { "[void 0,void 0]" } else { "void 0" };
+        let guard = nullish(&self.value,short,&body);
+        if method && reference.base != "super" {
+            let read = cat(&[&self.object,&reference.access]);
+            let inner = bind(&self.value,&read,&guard);
+            Ok(bind(&self.object,&reference.base,&inner))
+        } else { Ok(bind(&self.value,&reference.read(),&guard)) }
+    }
+
+    fn register(&mut self, op: usize) -> Result<(), &'static str> {
+        let token = self.tokens[op];
+        let mut start = token.left;
+        let mut base = start;
+        let mut end = token.right;
+        let mut deleting = false;
+        let mut call = 0;
+        let mut pair = false;
+        if start >= op || end <= op+1 || end >= self.tokens.len() {
+            return Err("Unsupported operator boundary during lowering");
+        }
+        if self.text(op) == "?." {
+            if token.chain_end == 0 { return Ok(()); }
+            end = token.chain_end;
+            if start > 0 && self.text(start-1) == "new" && self.tokens[start-1].unary {
+                let mut constructed = false;
+                for i in start..op {
+                    if self.text(i) == "(" && self.tokens[i].left == start && self.tokens[i].right > i {
+                        constructed = true;
+                    }
+                }
+                if !constructed || (start > 1 && self.text(start-2) == "new") {
+                    return Err("Unsupported new target with an optional chain during lowering");
+                }
+                start -= 1;
+                base = start;
+            }
+            // delete consumes a Reference instead of its value, even when
+            // the Reference is grouped. Parentheses alone do not dereference.
+            let mut a = start;
+            let mut b = end;
+            while a > 0 && self.tokens[a-1].group_end == b+1 { a -= 1; b += 1; }
+            if a > 0 && self.text(a-1) == "delete" && self.tokens[a-1].right == b {
+                start = a-1;
+                end = b;
+                deleting = true;
+            } else if a < start && self.text(b) == "(" && self.tokens[b].right > b &&
+                !(a > 0 && self.text(a-1) == "new") {
+                start = a;
+                call = b;
+                pair = true;
+                end = self.tokens[b].right;
+            } else if a < start && self.text(b) == "?." && self.text(b+1) == "(" {
+                pair = true;
+            } else if a < start && self.tokens[b].tight && self.text(b).starts_with('\x60') {
+                return Err("Unsupported grouped template tag during optional chain lowering");
+            }
+        }
+        let previous = self.heads[start];
+        self.edits.push(Rewrite { op, end, previous, deleting, pair, base, call });
+        self.heads[start] = self.edits.len();
+        Ok(())
+    }
+}
+
+pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String>, &'static str> {
+    if features & 120 == 0 || !tokens.iter().any(|t| required(&src[t.start..t.end],features)) {
+        return Ok(None);
+    }
+    let mut stem = String::from("__rb");
+    while src.contains(stem.as_str()) {
+        if stem.len() > 64 { return Err("Cannot allocate temporary names for expression lowering"); }
+        let copy = stem.clone();
+        stem.push_str(&copy);
+    }
+    let mut state = Lower {
+        src, tokens, features, heads:Vec::new(), edits:Vec::new(),
+        object:cat(&[&stem,"o"]), key:cat(&[&stem,"k"]), value:cat(&[&stem,"v"]),
+        math:true, reflect:true,
+    };
+    let mut dynamic = false;
+    for i in 0..tokens.len() {
+        state.heads.push(0);
+        let text = state.text(i);
+        if tokens[i].with_stmt { dynamic = true; }
+        if matches!(text,"Math" | "RangeError" | "Reflect") && !tokens[i].key &&
+            !(i > 0 && matches!(state.text(i-1),"." | "?.")) &&
+            !(tokens[i].atom && matches!(state.text(i+1),"." | "[" | "?.")) {
+            if text == "Reflect" { state.reflect = false; } else { state.math = false; }
+        }
+        if required(text,features) { state.register(i)?; }
+    }
+    if state.edits.is_empty() { return Ok(None); }
+    if dynamic { return Err("Cannot lower operators in a dynamic with scope"); }
+    let body = state.range(0,tokens.len()-1,0)?;
+    let mut out = String::from(&src[..tokens[0].start]);
+    out.push_str(&body);
+    out.push_str(&src[tokens[tokens.len()-2].end..]);
+    Ok(Some(out))
+}

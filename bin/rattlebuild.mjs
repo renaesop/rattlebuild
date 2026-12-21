@@ -23,7 +23,7 @@ async function main(args) {
   const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry] [--bundle] [--target=es2015] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
@@ -33,6 +33,12 @@ async function main(args) {
     else if (arg.startsWith('--outfile=')) outfile = resolve(arg.slice(10))
     else if (arg.startsWith('--metafile=')) metafile = resolve(arg.slice(11))
     else if (arg.startsWith('--target=')) opts.target = arg.slice(9).split(',')
+    else if (arg.startsWith('--supported:')) {
+      const match = /^--supported:([\w-]+)=(true|false)$/.exec(arg)
+      if (!match) throw new Error('Expected --supported:feature=true|false')
+      opts.supported ??= Object.create(null)
+      opts.supported[match[1]] = match[2] === 'true'
+    }
     else if (arg.startsWith('--jsx=')) opts.jsx = arg.slice(6)
     else if (arg === '--jsx-dev' || arg === '--jsx-dev=true') opts.jsxDev = true
     else if (arg === '--jsx-dev=false') opts.jsxDev = false

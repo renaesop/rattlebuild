@@ -55,11 +55,14 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 </header>
 <div class="intro">
   <div><h1>Try the compiler.</h1><p>Edit JS, TS, TSX or CSS and see the output as you type.</p></div>
-  <div class="stamp">WASM + JS · GZIP<b>195 KB</b>v0.3.0-dev.4</div>
+  <div class="stamp">WASM + JS · GZIP<b>235 KB</b>v0.3.0-dev.5</div>
 </div>
 <div class="row">
   <label>Example
-    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option></select>
+    <select id="example"><option>Typed functions</option><option>Arrays and arrows</option><option>Two modules</option><option>TSX component</option><option>Style sheet</option><option>JSON data</option><option>Conditional calls</option><option>Resource disposal</option><option>Target ES2015</option></select>
+  </label>
+  <label id="target-mode">Target
+    <select id="target"><option value="esnext">ESNext</option><option value="es2022">ES2022</option><option value="es2020">ES2020</option><option value="es2019">ES2019</option><option value="es2017">ES2017</option><option value="es2015">ES2015</option></select>
   </label>
   <label id="jsx-mode" hidden>JSX
     <select id="jsx"><option value="transform">Classic</option><option value="automatic">Automatic</option><option value="preserve">Preserve</option></select>
@@ -83,7 +86,7 @@ aside{margin-top:38px;border-top:1px solid var(--rule);padding-top:18px;font-siz
 <footer><span id="status" role="status">Loading WebAssembly…</span><span>Runs locally. Your code is never executed or uploaded.</span></footer>
 <aside>
   <p id="dependency" hidden>The second file, <code>math.ts</code>, exports <code>twice(n: number) { return n * 2 }</code>.</p>
-  <p>Supports a <a href="https://github.com/renaesop/rattlebuild#scope">subset of esbuild features</a>. Try <b>Conditional calls</b> or <b>Style sheet</b> to compare syntax changes with whitespace removal. The compiler is experimental.</p>
+  <p>Supports a <a href="https://github.com/renaesop/rattlebuild#scope">subset of esbuild features</a>. Choose <b>Target ES2015</b> and switch to <b>ESNext</b> to compare how the compiler handles private fields, async methods and optional chains. The compiler is experimental.</p>
 </aside>
 </main>
 <script type="module">
@@ -98,6 +101,7 @@ const samples = [
   ['main.json', '{\n  "greeting": "Hello, world!",\n  "count": 42\n}'],
   ['main.js', 'if (ready) {\n  send(6 * 7);\n} else {\n  retry(false);\n}'],
   ['main.ts', 'interface FileHandle {\n  read(): string;\n  [Symbol.dispose](): void;\n}\n\nexport function readText(open: () => FileHandle) {\n  using file = open();\n  return file.read();\n}'],
+  ['main.ts', 'export class Score {\n  #base = 6;\n\n  async compute(options?: { boost?: number }) {\n    const boost = (await options)?.boost ?? 1;\n    return this.#base ** 2 + boost;\n  }\n}', 'es2015'],
 ]
 const source = el('source'), output = el('output'), menu = el('example')
 const bytes = s => new TextEncoder().encode(s).length + ' bytes'
@@ -110,6 +114,8 @@ async function update() {
   const file = samples[menu.selectedIndex][0]
   const jsx = file.endsWith('tsx') ? el('jsx').value : undefined
   el('jsx-mode').hidden = !jsx
+  el('target-mode').hidden = file.endsWith('.json') || file.endsWith('.css') || jsx === 'preserve'
+  const target = el('target-mode').hidden ? undefined : el('target').value
   el('syntax-mode').hidden = file.endsWith('.json')
   el('before').textContent = bytes(code)
   el('filename').textContent = file
@@ -119,8 +125,8 @@ async function update() {
   el('copy').textContent = 'Copy'
   try {
     const result = bundle
-      ? (await build({ files: { 'main.ts': code, 'math.ts': 'export function twice(n: number): number {return n * 2}' }, entryPoints: [file], minifyWhitespace, minifySyntax })).outputFiles[0].text
-      : (await transform(code, {loader: file.split('.').pop(), minifyWhitespace, minifySyntax, jsx})).code
+      ? (await build({ files: { 'main.ts': code, 'math.ts': 'export function twice(n: number): number {return n * 2}' }, entryPoints: [file], target, minifyWhitespace, minifySyntax })).outputFiles[0].text
+      : (await transform(code, {loader: file.split('.').pop(), target, minifyWhitespace, minifySyntax, jsx})).code
     if (version !== revision) return
     output.textContent = result
     output.className = el('status').className = ''
@@ -135,9 +141,14 @@ async function update() {
     el('status').textContent = 'Check the input or supported syntax'
   }
 }
-function reset() { source.value = samples[menu.selectedIndex][1]; update() }
+function reset() {
+  const [,code,target='esnext'] = samples[menu.selectedIndex]
+  source.value = code
+  el('target').value = target
+  update()
+}
 menu.onchange = el('reset').onclick = reset
-el('jsx').onchange = el('syntax').onchange = el('compact').onchange = source.oninput = update
+el('target').onchange = el('jsx').onchange = el('syntax').onchange = el('compact').onchange = source.oninput = update
 el('copy').onclick = async () => {
   const version = revision
   try {

@@ -27,6 +27,7 @@ type check struct {
 	Helper    string
 	Input     string
 	Expected  string
+	Target    int `json:",omitempty"`
 	Log       string
 	Surrogate *uint16     `json:",omitempty"`
 	JSX       *jsxOptions `json:",omitempty"`
@@ -282,6 +283,21 @@ func main() {
 					}
 				case "js_parser", "js_printer":
 					switch ident.Name {
+					case "expectPrintedTarget", "expectPrintedTargetASCII", "expectPrintedTargetMinify", "expectPrintedTargetMangle",
+						"expectPrintedMangleTarget", "expectPrintedTargetTS", "expectParseErrorTarget", "expectParseErrorTargetASCII", "expectParseErrorTargetTS":
+						// The target is a separate integer argument. Preserve every
+						// expected byte, including helper references and diagnostics.
+						if len(call.Args) == 4 {
+							if v, ok := call.Args[1].(*ast.BasicLit); ok && v.Kind == token.INT {
+								version, err := strconv.Atoi(v.Value)
+								input, a := literal(call.Args[2])
+								expected, b := literal(call.Args[3])
+								if err == nil && version > 0 && a && b {
+									result.Checks = append(result.Checks, check{ID: id, Helper: ident.Name, Input: input, Expected: expected, Target: version})
+									return true
+								}
+							}
+						}
 					case "expectParseError", "expectParseErrorTS", "expectParseErrorJSX", "expectParseErrorTSX":
 						take = group == "js_parser" && len(call.Args) == 3
 					case "expectPrintedJSXAutomatic", "expectParseErrorJSXAutomatic":

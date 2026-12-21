@@ -33,8 +33,11 @@ test('sync calls, stdin and an in-flight transform are independent across stop',
   await assert.rejects(build({stdin:{contents:'let x='},write:false}),SyntaxError)
 })
 
-test('modern target preserves fields, unsupported lowering fails explicitly', async () => {
+test('modern targets preserve fields, ES2015 lowers private fields', async () => {
   const src = 'class Foo { #value = 42; read() {return this.#value} } export const result=new Foo().read();'
   assert.equal((await load((await transform(src,{target:['es2022']})).code)).result,42)
-  await assert.rejects(transform(src,{target:'es2015'}),/lowering/)
+  const {code} = await transform(src,{target:'es2015'})
+  assert.doesNotMatch(code,/#value/)
+  assert.equal((await load(code)).result,42)
+  await assert.rejects(transform(src,{target:'es5'}),/lowering/)
 })

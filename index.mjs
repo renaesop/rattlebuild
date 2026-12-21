@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.4'
+export const version = '0.3.0-dev.5'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -161,7 +161,7 @@ function minification(options) {
   return {compact:minifyWhitespace, syntax:minifySyntax}
 }
 
-function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false) {
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false, features = 0) {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
   const data = dataLoaders.indexOf(loader)
   if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
@@ -177,10 +177,15 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
   // The optional prefix leaves all eight legacy JS flags available.
   const extended = (syntax || ascii) && data < 0
-  const input = encoder.encode((extended ? '  ' : ' ') + header + roots + source)
-  input.flagIndex = extended ? 1 : 0
+  const prefix = data < 0 && features ? 5 : 0
+  const input = encoder.encode(' '.repeat(prefix + (extended ? 2 : 1)) + header + roots + source)
+  if (prefix) {
+    input[0] = 120
+    new DataView(input.buffer).setUint32(1, features, true)
+  }
+  input.flagIndex = prefix + (extended ? 1 : 0)
   input.sourceOffset = input.flagIndex + 1 + encoder.encode(header + roots).length
-  if (extended) input[0] = (syntax ? parserOnly ? 59 : 60 : 58) + (ascii ? 3 : 0)
+  if (extended) input[prefix] = (syntax ? parserOnly ? 59 : 60 : 58) + (ascii ? 3 : 0)
   input[input.flagIndex] = flags | (syntax && loader === 'css' ? 64 : 0)
   if (input.length > maxInput + input.sourceOffset) throw new RangeError('Input exceeds 256 KiB')
   return input
@@ -202,16 +207,85 @@ function inlineBase64(text) {
   return btoa(binary)
 }
 
-// This release emits modern syntax directly. Reject targets that require
-// lowering instead of emitting unsupported syntax for older engines.
-function modernTarget(value) {
-  const targets = Array.isArray(value) ? value : [value]
-  const minimum = {es:2022, chrome:94, edge:94, firefox:93, safari:16.4, node:18}
-  for (const target of targets) {
-    if (target === undefined || target === 'esnext') continue
-    const name = typeof target === 'string' && /^(es|chrome|edge|firefox|safari|node)([0-9]+(?:\.[0-9]+)?)$/.exec(target)
-    if (!name || Number(name[2]) < minimum[name[1]]) throw new Error('Unsupported target ' + target + ' requires lowering')
+// The target mask is the union of unavailable features. Keep thresholds
+// as major and minor components, so e.g. Node 16.10 follows 16.9.
+// The rows follow esbuild v0.28.2 internal/compat/js_table.go. The class
+// and async passes handle related features as a group.
+const engines = ['es','chrome','edge','firefox','ios','node','safari','deno','opera']
+const baseTarget = [2015,51,18,53,11,6,11,1,38]
+const featureTargets = [
+  // feature, mask, ES, Chrome, Edge, Firefox, iOS, Node, Safari, Deno, Opera
+  ['class-field',1,2022,73,79,69,14,12,14,1,60],
+  ['class-static-field',1,2022,73,79,75,14.5,12,14.1,1,60],
+  ['class-private-field',2,2022,84,84,90,14.5,14.6,14.1,1,70],
+  ['class-private-method',2,2022,84,84,90,15,14.6,15,1,70],
+  ['class-private-brand-check',2,2022,91,91,90,15,16.9,15,1.9,77],
+  ['class-static-blocks',4,2022,91,94,93,16.4,16.11,16.4,1.14,80],
+  ['exponent-operator',8,2016,52,14,52,10.3,7,10.1,1,39],
+  ['nullish-coalescing',16,2020,80,80,72,13.4,14,13.1,1,67],
+  ['logical-assignment',32,2021,85,85,79,14,15,14,1.2,71],
+  ['optional-chain',64,2020,91,91,74,13.4,16.9,13.1,1.9,77],
+  ['async-await',128,2017,55,15,52,11,7.6,11,1,42],
+  ['async-generator',256,2018,63,79,57,12,10,12,1,50],
+  ['for-await',256,2018,63,79,57,12,10,12,1,50],
+  ['object-rest-spread',512,2018,60,79,55,11.3,8.3,11.1,1,47],
+  ['optional-catch-binding',1024,2019,66,79,58,11.3,10,11.1,1,53],
+  [null,2048,2017,58,14,52,10,8,10,1,45], // trailing commas in calls and parameters
+  ['bigint',4096,2020,67,79,68,14,10.4,14,1,54],
+  ['top-level-await',8192,2022,89,89,89,15,14.8,15,1,75],
+  ['arbitrary-module-namespace-names',16384,2022,90,Infinity,87,14.5,16,14.1,Infinity,Infinity],
+  ['import-meta',131072,2020,64,79,62,12,10.4,11.1,1,51],
+  [null,262144,2018,62,79,53,11,'8.10',11,1,49], // revised tagged template escapes
+  ['using',32768,Infinity,141,141,141,Infinity,25,Infinity,Infinity,Infinity],
+]
+for (const kind of ['accessor','static-accessor','static-field','static-method']) {
+  const from = kind === 'static-field' ? 'field' : 'method'
+  const [, ...row] = featureTargets.find(([name]) => name === 'class-private-' + from)
+  featureTargets.push(['class-private-' + kind,...row])
+}
+
+function targetFeatures({target, supported}) {
+  if (target === undefined && supported === undefined) return 0
+  const versions = new Map()
+  for (const value of target === undefined ? [] : Array.isArray(target) ? target : [target]) {
+    if (typeof value !== 'string') throw new TypeError('Expected target to be a string or array of strings')
+    if (/^es(next|5|6|201[5-9]|202[0-5])$/i.test(value)) {
+      versions.set(0,[/^esnext$/i.test(value) ? Infinity : /^es6$/i.test(value) ? 2015 : Number(value.slice(2)),0])
+      continue
+    }
+    const match = /^([a-z]+)(\d+)(?:\.(\d+)(?:\.(\d+))?)?$/.exec(value)
+    const engine = match && engines.indexOf(match[1])
+    if (!match || engine <= 0 || match.slice(2).some(n => n && !Number.isSafeInteger(+n))) throw new Error('Invalid target ' + value)
+    versions.set(engine,[Number(match[2]),Number(match[3] || 0)])
   }
+  if (supported !== undefined) {
+    if (!supported || typeof supported !== 'object' || Array.isArray(supported)) throw new TypeError('Expected supported to be an object')
+    for (const [name,value] of Object.entries(supported)) {
+      if (!featureTargets.some(row => row[0] === name)) throw new Error('Unknown supported feature ' + name)
+      if (typeof value !== 'boolean') throw new TypeError('Expected boolean for supported feature ' + name)
+    }
+  }
+  let mask = 0
+  for (const [engine,[major,minor]] of versions) {
+    if (major < baseTarget[engine]) throw new Error('Unsupported target ' + engines[engine] + major + ' requires ES5 lowering')
+    if (major === Infinity) continue
+    for (const row of featureTargets) {
+      if (row[0] && supported && Object.hasOwn(supported,row[0])) continue
+      const [first,second=0] = String(row[engine + 2]).split('.').map(Number)
+      if (major < first || major === first && minor < second) mask |= row[1]
+    }
+  }
+  for (const [name,bit] of featureTargets) {
+    if (name && supported && Object.hasOwn(supported,name) && !supported[name]) mask |= bit
+  }
+  return mask
+}
+
+function snapshotOptions(options) {
+  const copy = {...options}
+  if (Array.isArray(copy.target)) copy.target = [...copy.target]
+  if (copy.supported && typeof copy.supported === 'object' && !Array.isArray(copy.supported)) copy.supported = {...copy.supported}
+  return copy
 }
 
 // Quote raw values using the same string printer used for CSS declarations.
@@ -232,20 +306,20 @@ export async function scanFirst(source) {
 
 // Internal parser tests use a normal printer even when parsing with MinifySyntax.
 export async function printParsed(source, options = {}) {
-  const copy = {...options}
+  const copy = snapshotOptions(options)
   return transformWith(await compile(), source, copy, true)
 }
 
 function transformWith(module, source, options, parserOnly = false) {
   const {compact,syntax} = minification(options)
-  modernTarget(options.target)
+  const features = targetFeatures(options)
   const { loader = 'js', treeShaking = false, preserveFormatting = false,
     sourcemap = false, sourcefile = '<stdin>', sourcesContent = true, sourceRoot } = options
   if (source instanceof Uint8Array) source = new TextDecoder('utf-8', {fatal:true}).decode(source)
   if (typeof source !== 'string') fail('Transform','The input to "transform" must be a string or a Uint8Array')
   for (const name of Object.keys(options)) {
     if (options[name] === undefined) continue
-    if (![...jsxKeys,'loader','charset','target','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+    if (![...jsxKeys,'loader','charset','target','supported','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
@@ -255,7 +329,7 @@ function transformWith(module, source, options, parserOnly = false) {
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
   const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
-  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile, syntax, parserOnly, ascii)
+  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(options,'Transform'), sourcefile, syntax, parserOnly, ascii, features)
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8') {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
@@ -278,7 +352,7 @@ function transformWith(module, source, options, parserOnly = false) {
     if (!code.endsWith('\n')) code += '\n'
     code += '//# sourceMappingURL=data:application/json;base64,' + inlineBase64(map) + '\n'
   }
-  return {code, map:sourcemap === 'inline' ? '' : map, warnings:[]}
+  return {code, map:sourcemap === 'inline' ? '' : map, warnings}
 }
 
 function snapshot(input) {
@@ -287,7 +361,7 @@ function snapshot(input) {
 
 export async function transform(source, options = {}) {
   const bytes = snapshot(source)
-  const copy = {...options}
+  const copy = snapshotOptions(options)
   return transformWith(await compile(), bytes, copy)
 }
 
@@ -343,7 +417,7 @@ function origin(binding) {
 // The Rattle parser emits import and export records separately from the code.
 // Link the acyclic graph in dependency order and resolve stars after explicit
 // exports so an explicit alias always wins, independent of source order.
-function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax) {
+function link(module, sources, entry, minify, treeShaking, format, globalName, warnings, jsx, syntax, features) {
   const done = new Map()
   const visiting = new Set()
   const styles = new Map()
@@ -359,7 +433,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
       if (!styles.has(path)) styles.set(path, run(module, inputFor(source, loader, minify, false, false, '', '', path, syntax),warnings,path))
       return {css:true}
     }
-    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax),warnings,path)
+    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features),warnings,path)
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
     visiting.add(path)
@@ -432,7 +506,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     }
     if (treeShaking && !dataLoaders.includes(node.loader)) {
       const roots = [...keep].join(' ') + '\n' + [...node.imports.keys()].join(' ') + '\n'
-      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax))
+      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax, false, false, features))
       const boundary = result.indexOf('\n\n')
       if (boundary < 0) throw new Error('Missing module header')
       const used = new Set()
@@ -476,7 +550,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
 }
 
 function buildWith(module, options) {
-  modernTarget(options.target)
+  const features = targetFeatures(options)
   if (options.stdin !== undefined) {
     const {stdin, write = false, bundle = false, outfile, ...rest} = options
     if (write !== false) throw new Error('Expected write: false')
@@ -498,7 +572,7 @@ function buildWith(module, options) {
   const { files, entryPoints, write = false, bundle = true,
     treeShaking = true, format = 'esm', globalName, outfile, outdir } = options
   for (const key of Object.keys(options)) {
-    if (![...jsxKeys, 'files', 'readFile', 'entryPoints', 'target', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
+    if (![...jsxKeys, 'files', 'readFile', 'entryPoints', 'target', 'supported', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
       throw new TypeError('Unknown option ' + key)
     }
   }
@@ -550,7 +624,7 @@ function buildWith(module, options) {
   }
   const jsx = jsxHeader(options,'Build')
   for (const {entry, path} of entries) {
-    const {js, css} = link(module, sources, entry, compact, treeShaking, format, globalName, warnings, jsx, syntax)
+    const {js, css} = link(module, sources, entry, compact, treeShaking, format, globalName, warnings, jsx, syntax, features)
     if (js !== undefined) emit(path, js)
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path
@@ -562,7 +636,7 @@ function buildWith(module, options) {
 }
 
 export async function build(options = {}) {
-  const copy = {...options}
+  const copy = snapshotOptions(options)
   if (options.files) copy.files = {...options.files}
   if (Array.isArray(options.entryPoints)) copy.entryPoints = [...options.entryPoints]
   if (options.stdin) copy.stdin = {...options.stdin,contents:snapshot(options.stdin.contents)}

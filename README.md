@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. A small JavaScript host loads the module and links virtual files.
 
-**194,693 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**234,991 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -36,6 +36,23 @@ console.log(code)
 Enable `minifySyntax` to simplify expressions and control flow while retaining formatted output. For example, `if (ready) run(6 * 7);` becomes `ready && run(42);`. CSS examples include converting `#ff0000` to `red` and reducing repeated margin or padding values. Choose **Conditional calls** or **Style sheet** in the playground to compare the options.
 
 `minifyWhitespace` controls compact printing independently. `minify: true` enables both passes. Set either individual option to `false` to opt out. The CLI accepts `--minify-syntax`, `--minify-whitespace` and explicit overrides such as `--minify --minify-syntax=false`. Identifier renaming and many syntax rewrites remain unimplemented.
+
+### Try an older target
+
+Choose **Target ES2015** in the playground. Switch to ESNext to see which expressions and class elements need lowering.
+
+```js
+import { transform } from './index.mjs'
+
+const { code } = await transform('async function read(x) { return (await x)?.n ?? 42 }', {
+  target: ['es2015', 'chrome80'],
+})
+console.log(code)
+```
+
+The [native Rattle passes](docs/parser-specs.md#javascript-target-lowering) handle common class fields and private members, static blocks, async functions and generators, optional chaining, nullish and logical assignment, exponentiation, object spread, selected rest patterns and optional catch bindings. Use `supported: { 'optional-chain': false }` to request a single transform. Related class features share passes, so one unsupported member can cause a whole class to be rewritten.
+
+This is partial syntax lowering. ES5, decorators, some computed keys and patterns, dynamic scopes and some `super` accesses remain unsupported. Output that needs rewriting currently cannot retain source maps, preserved JSX or original formatting. Helpers assume standard built-ins and do not supply polyfills. A BigInt literal lowered to a call still requires `BigInt`. Lowered functions can differ under reflection. Engine targets cover selected JavaScript features only.
 
 ### Try TSX
 
@@ -71,14 +88,14 @@ console.log(outputFiles[0].text) // ES module exporting answer = 42
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.4 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.5 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 464,425 | 13,978,850 |
-| Wasm, gzip | 186,566 | 3,726,180 |
-| Wasm + JS | 490,610 | 14,032,885 |
-| Wasm + JS, gzip | 194,693 | 3,741,507 |
+| Wasm | 562,856 | 13,978,850 |
+| Wasm, gzip | 225,379 | 3,726,180 |
+| Wasm + JS | 593,204 | 14,032,885 |
+| Wasm + JS, gzip | 234,991 | 3,741,507 |
 
-Run `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
+This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
 ## Scope
 
@@ -93,13 +110,14 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - `build` accepts `stdin` or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. Each entry has its own bundle. Choose `esm`, `cjs` or `iife` via `format`. Exports are snapshots.
 - `treeShaking` defaults to true for bundles and false for transforms. The Rattle pass follows references to selected exports. It conservatively keeps calls, property reads and classes. Direct eval, preserved JSX and large inputs can disable pruning.
 - `transformSync` and `buildSync` use the same module. Use Node.js 22.22 or initialize with an async call first. `stop()` drops the shared compiled module. Each request has isolated Wasm memory.
-- Source files are limited to 256 KiB each. Unicode identifiers use the Unicode 17.0 tables. Some escaped keywords and module names are unsupported. Only modern targets are supported. Older syntax lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, circular dependencies, plugins and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
+- Source files are limited to 256 KiB each. Unicode identifiers use the Unicode 17.0 tables. Some escaped keywords and module names are unsupported. Complete target lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, circular dependencies, plugins and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
 
 ## CLI
 
 ```sh
 printf 'const n: number = 42' | node bin/rattlebuild.mjs --loader=ts --minify
 printf 'if (ready) run(6 * 7);' | node bin/rattlebuild.mjs --minify-syntax
+printf 'function read(x) { return x?.n ?? 42 }' | node bin/rattlebuild.mjs --target=es2015
 printf '<div>Hello</div>' | node bin/rattlebuild.mjs --loader=jsx --jsx=automatic
 node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js
 ```
@@ -108,7 +126,7 @@ The CLI reads stdin or one entry file. Relative imports are restricted to the wo
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev4-linux-test-run) records 7,526 passing and 4,351 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals. The latest [Linux baseline](test/upstream/README.md#v030-dev5-linux-test-run) records 8,430 passing and 3,957 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

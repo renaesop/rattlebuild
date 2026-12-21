@@ -1,0 +1,561 @@
+use crate::lexer::Token;
+
+type Check = Result<(), &'static str>;
+
+// ECMA-262 AsyncFunctionStart / Await. Start inside the Promise executor
+// so that even an abrupt parameter initialization rejects the promise.
+const RUN: &str = "
+function @run(receiver,args,body){
+  return new Promise((resolve,reject)=>{
+    const gen=body.apply(receiver,args);
+    function resume(verb,input){
+      try{
+        const result=gen[verb](input);
+        if(result.done){resolve(result.value);return}
+        let value;
+        try{value=Promise.resolve(result.value)}
+        catch(error){resume('throw',error);return}
+        Promise.prototype.then.call(value,v=>resume('next',v),e=>resume('throw',e));
+      }catch(error){reject(error)}
+    }
+    resume('next');
+  });
+}
+";
+
+// An async generator has a FIFO request queue. Await leaves the current
+// request pending. Yield publishes a value and starts the next request.
+// A rejected yield or return expression resumes the suspended catch/finally.
+const GENERATOR: &str = "
+function @gen(receiver,args,body){
+  const gen=body.apply(receiver,args),queue=[];
+  let delegate,draining=false;
+  function drain(){
+    if(draining)return;
+    draining=true;
+    while(queue.length){
+      const head=queue[0];
+      start(head);
+      if(head===queue[0])break
+    }
+    draining=false;
+  }
+  function finish(ok,value){
+    const request=queue.shift();
+    if(ok)request.resolve(value);else request.reject(value);
+    if(queue.length)drain();
+  }
+  function resume(verb,input){
+    if(delegate){
+      delegate.send(verb,input,(op,value)=>{
+        if(op==='yield')finish(true,{done:false,value});
+        else{delegate=null;resume(op,value)}
+      });
+      return
+    }
+    let result;
+    try{result=gen[verb](input)}
+    catch(error){finish(false,error);return}
+    if(result.done){finish(true,result);return}
+    const pair=result.value;
+    if(pair[0]===2){delegate=pair[1];resume('next');return}
+    let value;
+    try{value=Promise.resolve(pair[1])}
+    catch(error){resume('throw',error);return}
+    Promise.prototype.then.call(value,v=>{
+      if(pair[0])resume('next',v);
+      else finish(true,{done:false,value:v});
+    },e=>resume('throw',e));
+  }
+  function start(request){
+    if(request.verb==='return'){
+      try{Promise.prototype.then.call(Promise.resolve(request.input),v=>resume('return',v),e=>resume('throw',e))}
+      catch(error){resume('throw',error)}
+    }else resume(request.verb,request.input);
+  }
+  function enqueue(obj,verb,input){
+    return new Promise((resolve,reject)=>{
+      if(obj!==iterator){reject(new TypeError());return}
+      queue.push({verb,input,resolve,reject});
+      if(queue.length===1)drain();
+    });
+  }
+  const iterator={
+    next(value){return enqueue(this,'next',value)},
+    throw(value){return enqueue(this,'throw',value)},
+    return(value){return enqueue(this,'return',value)},
+    [Symbol.asyncIterator||Symbol.for('Symbol.asyncIterator')](){return this}
+  };
+  return iterator;
+}
+";
+
+// GetIterator(async) caches the next method. Only Async-from-Sync
+// iterators unwrap the value of each iterator result.
+const ITERATOR: &str = "
+function @object(value){
+  if(value===null||(typeof value!=='object'&&typeof value!=='function'))throw new TypeError();
+  return value;
+}
+function @iter(source){
+  let method=source[Symbol.asyncIterator||Symbol.for('Symbol.asyncIterator')];
+  const sync=method==null;
+  if(sync)method=source[Symbol.iterator];
+  const it=@object(Reflect.apply(method,source,[])),next=it.next;
+  function invoke(fn,args,closeOnReject){
+    if(!sync)return Reflect.apply(fn,it,args);
+    try{
+      const result=@object(Reflect.apply(fn,it,args)),done=!!result.done,input=result.value;
+      function reject(error){
+        if(!done&&closeOnReject){
+          try{const cleanup=it.return;if(cleanup!=null)Reflect.apply(cleanup,it,[])}catch(ignored){}
+        }
+        throw error
+      }
+      let promise;
+      try{promise=Promise.resolve(input)}catch(error){reject(error)}
+      return Promise.prototype.then.call(promise,value=>({value,done}),reject);
+    }catch(error){return Promise.reject(error)}
+  }
+  return {
+    next(){return invoke(next,[],true)},
+    send(verb,input,accept){
+      const fail=error=>accept('throw',error);
+      try{
+        const method=verb==='next'?next:it[verb];
+        if(verb!=='next'&&method==null){
+          if(verb==='return'){accept('return',input);return}
+          const close=this.close();
+          if(close)Promise.prototype.then.call(Promise.resolve(close()),r=>{try{@object(r);fail(new TypeError())}catch(e){fail(e)}},fail);
+          else fail(new TypeError());
+          return
+        }
+        Promise.prototype.then.call(Promise.resolve(invoke(method,[input],verb!=='return')),result=>{
+          try{
+            const done=@object(result).done;
+            accept(done?(verb==='return'?'return':'next'):'yield',result.value)
+          }catch(e){fail(e)}
+        },fail)
+      }catch(e){fail(e)}
+    },
+    close(){
+      let fn;
+      try{fn=it.return}
+      catch(error){if(!sync)throw error;return ()=>Promise.reject(error)}
+      if(fn==null)return sync?()=>({done:true}):null;
+      return ()=>invoke(fn,[],false)
+    }
+  };
+}
+";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Plain, Native, Task, Generator }
+
+#[derive(Clone, Copy)]
+struct Scope {
+    kind: Kind,
+    // A moved arrow must still access its original lexical environment.
+    capture: bool,
+    moved: bool,
+}
+
+fn plain() -> Scope { Scope { kind:Kind::Plain, capture:false, moved:false } }
+
+struct Lower<'a> {
+    src: &'a str,
+    tokens: &'a [Token],
+    features: u32,
+    prefix: String,
+    run: bool,
+    generator: bool,
+    iterator: bool,
+    super_read: bool,
+    reflect: bool,
+    captures: u8,
+    out: String,
+}
+
+pub fn lower(src: &str, tokens: &[Token], features: u32) -> Result<Option<String>, &'static str> {
+    if features & 384 == 0 || tokens.len() < 2 { return Ok(None); }
+    let mut prefix = String::from("__ra");
+    let mut n = 0;
+    while src.contains(prefix.as_str()) {
+        n += 1;
+        prefix = String::from("__ra");
+        prefix.push_str(&n.to_string());
+    }
+    let mut pass = Lower {src,tokens,features,prefix,run:false,generator:false,iterator:false,
+        super_read:false,reflect:false,captures:0,out:String::new()};
+    let end = tokens.len()-1;
+    pass.out.push_str(&src[..tokens[0].start]);
+    pass.range(0,end,plain())?;
+    if !pass.run && !pass.generator && !pass.iterator { return Ok(None); }
+    for i in 0..end {
+        let t = tokens[i];
+        if t.with_stmt { return Err("Cannot lower async functions in a dynamic with scope"); }
+        if t.atom || t.key || (i > 0 && matches!(pass.text(i-1),"." | "?.")) { continue; }
+        let name = pass.text(i);
+        if matches!(name,"Promise" | "TypeError") || (name == "Symbol" && (pass.generator || pass.iterator)) ||
+            (name == "Reflect" && (pass.iterator || pass.reflect)) {
+            return Err("Cannot lower asynchronous syntax with a shadowed runtime binding");
+        }
+    }
+    pass.out.push_str(&src[tokens[end-1].end..]);
+    // Declarations are hoisted. Appending them preserves the hashbang,
+    // directive prologue and evaluation order of the original program.
+    if pass.run { pass.code(RUN); }
+    if pass.generator { pass.code(GENERATOR); }
+    if pass.iterator { pass.code(ITERATOR); }
+    Ok(Some(pass.out))
+}
+
+impl<'a> Lower<'a> {
+    fn text(&self, i: usize) -> &'a str {
+        if i >= self.tokens.len() { return ""; }
+        let t = self.tokens[i];
+        &self.src[t.start..t.end]
+    }
+
+    fn code(&mut self, fragment: &str) {
+        self.out.push_str(&fragment.replace("@",self.prefix.as_str()));
+    }
+
+    fn close(&self, open: usize, end: usize) -> Result<usize,&'static str> {
+        let left = self.text(open);
+        let right = match left { "(" => ")", "[" => "]", "{" => "}", _ => return Err("Invalid async delimiter") };
+        let mut depth = 1;
+        for i in open+1..end {
+            let t = self.text(i);
+            if t == left { depth += 1; }
+            if t == right {
+                depth -= 1;
+                if depth == 0 { return Ok(i); }
+            }
+        }
+        Err("Unterminated async delimiter")
+    }
+
+    // ExpectedArgumentCount ends at the first initializer or rest element.
+    // Keep those bindings in the generator so they execute exactly once.
+    fn arity(&self, mut i: usize, end: usize) -> Result<usize,&'static str> {
+        let mut n = 0;
+        while i < end && self.text(i) != "..." {
+            if matches!(self.text(i),"{" | "[") { i = self.close(i,end)?; }
+            i += 1;
+            if i < end && self.text(i) == "=" { break; }
+            n += 1;
+            if i < end && self.text(i) != "," { return Err("Unsupported async parameter"); }
+            i += 1;
+        }
+        Ok(n)
+    }
+
+    fn placeholders(&mut self, count: usize, arrow: bool) {
+        for i in 0..count {
+            if i != 0 { self.out.push(','); }
+            self.code("@p");
+            self.out.push_str(&i.to_string());
+        }
+        if arrow {
+            if count != 0 { self.out.push(','); }
+            self.code("...@tail");
+        }
+    }
+
+    fn strict(&self, mut i: usize, end: usize) -> bool {
+        while i < end {
+            let t = self.text(i);
+            if !(t.starts_with('"') || t.starts_with('\'')) || self.text(i+1) != ";" { return false; }
+            if t == "\"use strict\"" || t == "'use strict'" { return true; }
+            i += 2;
+        }
+        false
+    }
+
+    fn function(&mut self, i: usize, end: usize, outer: Scope) -> Check {
+        let function = self.text(i+1) == "function";
+        let mut p = if function { i+2 } else { i+1 };
+        let generator = self.text(p) == "*";
+        if generator { p += 1; }
+        let key = p;
+        let single = !function && !generator && self.text(p+1) == "=>";
+        let arrow = !function && !generator && (single || self.text(p) == "(");
+        if !arrow && self.text(p) != "(" {
+            if self.text(p) == "[" { p = self.close(p,end)?; }
+            p += 1;
+        }
+        let (first,last) = if single { (p,p+1) }
+            else if self.text(p) == "(" { (p+1,self.close(p,end)?) }
+            else { return Err("Unsupported async function header"); };
+        let mut body = if single { last } else { last+1 };
+        if arrow {
+            if self.text(body) != "=>" { return Err("Unsupported async arrow"); }
+            body += 1;
+        }
+        if body >= end { return Err("Missing async function body"); }
+        let block = self.text(body) == "{";
+        let lower = if generator { self.features & 256 != 0 } else { self.features & 128 != 0 };
+        if !lower {
+            self.out.push_str("async ");
+            self.range(i+1,body,outer)?;
+            self.out.push(' ');
+            let scope = Scope {kind:Kind::Native,capture:arrow && outer.capture,moved:arrow && outer.moved};
+            if block {
+                self.out.push('{');
+                self.range(body+1,end-1,scope)?;
+                self.out.push('}');
+            } else { self.range(body,end,scope)?; }
+            return Ok(());
+        }
+        if !block && !arrow { return Err("Unsupported async function body"); }
+        let count = self.arity(first,last)?;
+        if function { self.out.push_str("function "); }
+        if !arrow && p > key { self.range(key,p,outer)?; }
+        self.out.push('(');
+        self.placeholders(count,arrow);
+        if arrow { self.out.push_str(")=>{"); }
+        else {
+            self.out.push_str("){");
+            if self.strict(body+1,end-1) { self.out.push_str("\"use strict\";"); }
+            if function { self.out.push_str("if(new.target)throw new TypeError();"); }
+        }
+        let capture = arrow && !outer.capture;
+        let previous = self.captures;
+        if capture { self.captures = 0; }
+        let insertion = self.out.len();
+        let own = !arrow || !outer.moved;
+        let saved = self.super_read;
+        if own { self.super_read = false; }
+        if generator { self.generator = true; self.code("return @gen("); }
+        else { self.run = true; self.code("return @run("); }
+        if arrow {
+            self.out.push_str("void 0,[");
+            self.placeholders(count,true);
+            self.out.push(']');
+        } else { self.out.push_str("this,arguments"); }
+        self.out.push_str(",function*(");
+        let scope = Scope {kind:if generator { Kind::Generator } else { Kind::Task },capture:arrow,moved:true};
+        self.range(first,last,Scope {kind:Kind::Plain,capture:arrow,moved:true})?;
+        self.out.push_str("){");
+        if block { self.range(body+1,end-1,scope)?; }
+        else {
+            self.out.push_str("return (");
+            self.range(body,end,scope)?;
+            self.out.push_str(");");
+        }
+        self.out.push_str("});}");
+        // An unconditional reference to arguments would itself be illegal
+        // in a class field initializer, even in an unused lexical arrow.
+        if capture {
+            let mut helpers = String::new();
+            if self.captures & 1 != 0 { helpers.push_str("const @self=()=>this;"); }
+            if self.captures & 2 != 0 { helpers.push_str("const @args=()=>arguments;"); }
+            if self.captures & 4 != 0 { helpers.push_str("const @type=()=>typeof arguments;"); }
+            if self.captures & 8 != 0 { helpers.push_str("const @target=()=>new.target;"); }
+            if !helpers.is_empty() {
+                self.out.insert_str(insertion,&helpers.replace("@",self.prefix.as_str()));
+            }
+            self.captures = previous;
+        }
+        if own {
+            if self.super_read {
+                let helper = "const @get=k=>super[k],@call=(f,a)=>Reflect.apply(f,this,a);".replace("@",self.prefix.as_str());
+                self.out.insert_str(insertion,&helper);
+            }
+            self.super_read = saved;
+        }
+        Ok(())
+    }
+
+    // A generator has no [[HomeObject]]. Keep the lookup and call receiver
+    // in lexical arrows in the original method. Resolve the property before
+    // evaluating arguments, which may themselves suspend.
+    fn base(&mut self, i: usize, end: usize, scope: Scope) -> Result<usize,&'static str> {
+        let computed = self.text(i+1) == "[";
+        if !computed && self.text(i+1) != "." { return Err("Unsupported super constructor in async lowering"); }
+        let mut after = if computed { self.close(i+1,end)?+1 } else { i+3 };
+        let next = self.text(after);
+        if after > end || matches!(next,"++" | "--" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" |
+            "&&=" | "||=" | "??=" | "|=" | "&=" | "^=" | "<<=" | ">>=" | ">>>=" | "?.") ||
+            next.starts_with('`') || (next == ")" && self.text(after+1) == "(") ||
+            (i > 0 && matches!(self.text(i-1),"++" | "--" | "delete" | "new")) {
+            return Err("Unsupported super access in async lowering");
+        }
+        self.super_read = true;
+        let call = next == "(";
+        if call { self.reflect = true; self.code("@call("); }
+        self.code("(@get(");
+        if computed {
+            self.out.push('(');
+            self.range(i+2,after-1,scope)?;
+            self.out.push(')');
+        } else { crate::data::quote(self.text(i+2),&mut self.out); }
+        self.out.push_str("))");
+        if call {
+            let close = self.close(after,end)?;
+            self.out.push_str(",[");
+            self.range(after+1,close,scope)?;
+            self.out.push_str("])");
+            after = close+1;
+        }
+        Ok(after)
+    }
+
+    fn suspend(&mut self, kind: Kind, open: bool) {
+        self.out.push_str(match (kind,open) {
+            (Kind::Task,true) => "(yield (",
+            (Kind::Generator,true) => "(yield [1,(",
+            (Kind::Generator,false) => ")])",
+            (_,true) => "(await (",
+            (_,false) => "))",
+        });
+    }
+
+    // ECMA-262 ForIn/OfBodyEvaluation and AsyncIteratorClose. The iterator
+    // becomes eligible for closing only after reading a value. Advancing,
+    // including continue, clears that flag before the next call to next().
+    fn for_await(&mut self, i: usize, end: usize, scope: Scope) -> Check {
+        let of = self.tokens[i].left;
+        let body = self.tokens[i].right;
+        let first = i+3;
+        if scope.kind == Kind::Plain || first >= of || of+2 >= body || body >= end {
+            return Err("Unsupported for-await loop in this context");
+        }
+        let binding = self.text(first);
+        if matches!(binding,"using" | "await") { return Err("Unsupported resource in for-await loop"); }
+        let lexical = matches!(binding,"const" | "let");
+        let declaration = lexical || binding == "var";
+        self.iterator = true;
+        self.code("{let @it,@active=false,@failed=false;");
+        // The RHS sees the uninitialized lexical bindings of the loop.
+        // Exit that environment before initializing each iteration.
+        if lexical { self.out.push_str("do{"); }
+        self.code("@it=@iter(");
+        self.range(of+1,body-1,scope)?;
+        self.out.push_str(");");
+        if lexical {
+            self.out.push_str("break;");
+            self.range(first,of,scope)?;
+            self.out.push_str("=void 0;}while(false);");
+        }
+        self.code("try{for(;;@active=false){const @step=@object(");
+        self.suspend(scope.kind,true);
+        self.code("@it.next()");
+        self.suspend(scope.kind,false);
+        self.code(");if(@step.done)break;const @value=@step.value;@active=true;");
+        if !declaration { self.out.push('('); }
+        self.range(first,of,scope)?;
+        self.code("=@value");
+        if !declaration { self.out.push(')'); }
+        self.out.push(';');
+        self.range(body,end,scope)?;
+        self.code("}}catch(@error){@failed=true;throw @error}finally{if(@active){try{const @close=@it.close();if(@close)@object(");
+        self.suspend(scope.kind,true);
+        self.code("@close()");
+        self.suspend(scope.kind,false);
+        self.code(");}catch(@error){if(!@failed)throw @error}}}}");
+        Ok(())
+    }
+
+    // Every replacement owns an exclusive token interval. Recursing into
+    // operands before closing a yield preserves AwaitExpression precedence.
+    fn range(&mut self, begin: usize, end: usize, scope: Scope) -> Check {
+        if begin >= end { return Ok(()); }
+        let mut i = begin;
+        let mut cursor = self.tokens[begin].start;
+        while i < end {
+            let t = self.tokens[i];
+            let word = self.text(i);
+            let next = self.text(i+1);
+            let member = i > 0 && matches!(self.text(i-1),"." | "?.");
+            let mut after = i+1;
+            self.out.push_str(&self.src[cursor..t.start]);
+            if word == "async" && t.function_end > i && next != "=>" {
+                after = t.function_end;
+                if after > end { return Err("Invalid async function boundary"); }
+                self.function(i,after,scope)?;
+            } else if word == "{" && t.function_end > i {
+                after = t.function_end;
+                if after > end { return Err("Invalid async scope boundary"); }
+                let mut child = plain();
+                if i > 0 && self.text(i-1) == "=>" {
+                    child.capture = scope.capture;
+                    child.moved = scope.moved;
+                }
+                self.out.push('{');
+                self.range(i+1,after-1,child)?;
+                self.out.push('}');
+            } else if word == "(" && scope.capture && t.right == 0 {
+                let close = self.close(i,end)?;
+                if self.text(close+1) == "{" && self.tokens[close+1].function_end != 0 {
+                    self.out.push('(');
+                    self.range(i+1,close,plain())?;
+                    self.out.push(')');
+                    after = close+1;
+                } else { self.out.push('('); }
+            } else if word == "for" && next == "await" && (self.features & 256 != 0 ||
+                       matches!(scope.kind,Kind::Task | Kind::Generator)) {
+                after = t.statement_end;
+                if after > end { return Err("Invalid for-await boundary"); }
+                self.for_await(i,after,scope)?;
+            } else if word == "await" && t.unary && t.right > i && self.features & 128 != 0 &&
+                      scope.kind == Kind::Plain {
+                return Err("Unsupported top-level await lowering");
+            } else if word == "await" && t.unary && t.right > i && matches!(scope.kind,Kind::Task | Kind::Generator) {
+                after = t.right;
+                if after > end { return Err("Invalid await operand"); }
+                self.suspend(scope.kind,true);
+                self.range(i+1,after,scope)?;
+                self.suspend(scope.kind,false);
+            } else if word == "yield" && t.right > i && scope.kind == Kind::Generator {
+                after = t.right;
+                if after > end { return Err("Invalid yield operand"); }
+                if next == "*" {
+                    self.iterator = true;
+                    self.code("(yield [2,@iter(");
+                    self.range(i+2,after,scope)?;
+                } else {
+                    self.out.push_str("(yield [0,(");
+                    if i+1 == after { self.out.push_str("void 0"); }
+                    else { self.range(i+1,after,scope)?; }
+                }
+                self.out.push_str(")])");
+            } else if word == "return" && t.statement_end > i+1 && next != ";" && scope.kind == Kind::Generator {
+                after = t.statement_end;
+                if after > end { return Err("Invalid async generator return"); }
+                let last = if self.text(after-1) == ";" { after-1 } else { after };
+                self.out.push_str("return ");
+                self.suspend(scope.kind,true);
+                self.range(i+1,last,scope)?;
+                self.suspend(scope.kind,false);
+                self.out.push(';');
+            } else if scope.moved && !member && !t.key && word == "super" {
+                after = self.base(i,end,scope)?;
+            } else if scope.moved && !member && !t.key && (
+                        (word == "eval" && t.atom) || t.with_stmt || (word == "await" && next == "using")) {
+                return Err("Unsupported lexical construct in async lowering");
+            } else if scope.capture && word == "this" && t.atom {
+                self.captures |= 1;
+                self.code("(@self())");
+            } else if scope.capture && !member && word == "new" && next == "." {
+                self.captures |= 8;
+                self.code("(@target())");
+                after = i+3;
+            } else if scope.capture && word == "typeof" && next == "arguments" && t.right == i+2 {
+                self.captures |= 4;
+                self.code("@type()");
+                after += 1;
+            } else if scope.capture && word == "arguments" && !member {
+                if t.key && matches!(next,"," | "}") { self.captures |= 2; self.code("arguments:@args()"); }
+                else if t.key || next == "(" && !t.atom { self.out.push_str(word); }
+                else if !t.atom || matches!(next,"=" | "++" | "--" | "+=" | "-=") {
+                    return Err("Unsupported arguments binding in async arrow lowering");
+                } else { self.captures |= 2; self.code("(@args())"); }
+            } else { self.out.push_str(word); }
+            cursor = self.tokens[after-1].end;
+            i = after;
+        }
+        Ok(())
+    }
+}

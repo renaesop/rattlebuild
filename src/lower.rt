@@ -1,0 +1,168 @@
+use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
+
+// Each pass receives plain JS, with erased types, expanded JSX and linker
+// rewrites already applied. Reuse a parse until a pass changes the source.
+// The final parse also validates the generated JavaScript before printing.
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool) -> Result<Option<String>, &'static str> {
+    let features = if code.contains("accessor") { features | 65536 } else { features };
+    let mut changed = false;
+    let mut pass = 0;
+    let mut groups = 0;
+    loop {
+        if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
+        let mut tokens = lexer::scan(&code)?;
+        let (_,pool) = parser::parse(&code,&mut tokens,false,false,"",false,"","",
+            false,false,false,false,Vec::new())?;
+        loop {
+            pass += 1;
+            let result = match pass {
+                1 => basic(&code,&tokens,features)?,
+                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features)?,
+                3 if features & 384 != 0 => lower_async::lower(&code,&tokens,features)?,
+                4 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features)?,
+                5 if features & 512 != 0 => {
+                    let value = crate::lower_object::lower(&code,&tokens)?;
+                    if value.is_some() {
+                        groups += 1;
+                        if groups > 24 { return Err("Object spread nesting limit exceeded"); }
+                        pass -= 1;
+                    }
+                    value
+                }
+                2 | 3 | 4 | 5 => None,
+                _ => {
+                    if !changed { return Ok(None); }
+                    if flags & 64 != 0 { return Err("Source maps for target lowering are unsupported"); }
+                    if flags & 128 != 0 { return Err("Cannot preserve formatting during target lowering"); }
+                    return Ok(Some(print::emit(&code,&tokens,flags,"",&pool,&code,ascii,syntax)));
+                }
+            };
+            if let Some(next) = result {
+                code = next;
+                changed = true;
+                break;
+            }
+        }
+    }
+}
+
+
+fn raw<'a>(src: &'a str, token: lexer::Token) -> &'a str {
+    &src[token.start..token.end]
+}
+
+// GetTemplateObject caches per syntactic site. Keep the receiver of a
+// member tag and evaluate substitutions after creating the frozen arrays.
+fn template(src: &str,tokens: &[lexer::Token],start: usize,name: &str,out: &mut String) {
+    let mut cooked = String::from("[");
+    let mut strings = String::from("[");
+    let mut i = start;
+    loop {
+        let t = tokens[i];
+        let part = raw(src,t);
+        let end = if t.tag_next == 0 { part.len()-1 } else { part.len()-2 };
+        let text = &part[1..end];
+        if crate::js_string::invalid_cooked(part) { cooked.push_str("void 0"); }
+        else {
+            cooked.push('\x60');
+            cooked.push_str(text);
+            cooked.push('\x60');
+        }
+        crate::data::quote(&text.replace("\r\n","\n").replace("\r","\n"),&mut strings);
+        if t.tag_next == 0 { break; }
+        cooked.push(',');
+        strings.push(',');
+        i = t.tag_next;
+    }
+    out.push('(');
+    out.push_str(name);
+    out.push_str("||(");
+    out.push_str(name);
+    out.push_str("=Object.freeze(Object.defineProperty(");
+    out.push_str(&cooked);
+    out.push_str("],\"raw\",{value:Object.freeze(");
+    out.push_str(&strings);
+    out.push_str("])})))");
+}
+
+fn basic(src: &str, tokens: &[lexer::Token], features: u32) -> Result<Option<String>, &'static str> {
+    let mut out = String::new();
+    let mut from = 0;
+    let mut binding = String::new();
+    let mut bigint = false;
+    let mut prefix = String::from("__rbTemplate");
+    let mut cache = String::new();
+    for i in 0..tokens.len()-1 {
+        let token = tokens[i];
+        let word = raw(src,token);
+        let next = raw(src,tokens[i+1]);
+        if features & 8192 != 0 && token.module_marker && word == "await" {
+            return Err("Top-level await is not available in the configured target environment");
+        }
+        if features & 16384 != 0 && token.module_alias {
+            return Err("Arbitrary module namespace names are unsupported for this target");
+        }
+        if features & 131072 != 0 && token.module_marker && word == "import" {
+            return Err("import.meta is unsupported for this target");
+        }
+        if features & 32768 != 0 && token.resource {
+            return Err("Unsupported lowering of using declarations");
+        }
+        if features & 262144 != 0 && token.invalid_tag {
+            out.push_str(&src[from..token.start]);
+            if word.starts_with('\x60') {
+                if cache.is_empty() {
+                    for t in tokens {
+                        let s = raw(src,*t);
+                        if s == "Object" && !t.atom && !t.key { return Err("Unsupported shadowed Object in tagged template lowering"); }
+                        if s.starts_with("__rbTemplate") {
+                            while prefix.len() <= s.len() { prefix.push('_'); }
+                        }
+                    }
+                }
+                let mut name = prefix.clone();
+                name.push_str(&i.to_string());
+                cache.push_str("var ");
+                cache.push_str(&name);
+                cache.push(';');
+                template(src,tokens,i,&name,&mut out);
+            }
+            out.push(if token.tag_next == 0 { ')' } else { ',' });
+        } else if features & 2048 != 0 && word == "," && next == ")" {
+            out.push_str(&src[from..token.start]);
+        } else if features & 1024 != 0 && word == "catch" && next == "{" {
+            // Do not shadow an outer binding used by the catch body.
+            if binding.is_empty() && !tokens.iter().any(|t| raw(src,*t) == "e") { binding.push('e'); }
+            if binding.is_empty() {
+                binding = String::from("__rbCatch");
+                for t in tokens {
+                    let s = raw(src,*t);
+                    if s.starts_with("__rbCatch") {
+                        while binding.len() <= s.len() { binding.push('_'); }
+                    }
+                }
+            }
+            out.push_str(&src[from..token.end]);
+            out.push('(');
+            out.push_str(&binding);
+            out.push(')');
+        } else if features & 4096 != 0 && word.ends_with('n') && word.as_bytes()[0].is_ascii_digit() {
+            bigint = true;
+            out.push_str(&src[from..token.start]);
+            let key = token.key || next == "(" && tokens[i+1].right == 0;
+            if key { out.push('['); }
+            out.push_str("/* @__PURE__ */ BigInt(\"");
+            out.push_str(&word[..word.len()-1].replace("_",""));
+            out.push_str("\")");
+            if key { out.push(']'); }
+        } else { continue; }
+        from = token.end;
+    }
+    if from == 0 { return Ok(None); }
+    if bigint && tokens.iter().any(|t| raw(src,*t) == "BigInt" && !t.key) {
+        return Err("Unsupported BigInt lowering with an explicit BigInt reference");
+    }
+    out.push_str(&src[from..]);
+    if !cache.is_empty() { out.push('\n'); out.push_str(&cache); }
+    Ok(Some(out))
+}

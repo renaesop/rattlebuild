@@ -1,0 +1,505 @@
+// ECMA-262 ClassDefinitionEvaluation, DefineField, InitializeInstanceElements.
+// Lower to an ES2015 class expression in a lexical closure. Temporary methods
+// retain [[HomeObject]], strict mode and the inner immutable class binding.
+// Extract and delete them all before any user initializer can run.
+use crate::lexer::Token;
+
+type ResultOf<T> = Result<T,&'static str>;
+
+fn join(parts: &[&str]) -> String {
+    let mut s = String::new();
+    for part in parts { s.push_str(part); }
+    s
+}
+
+fn quoted(key: &str) -> String {
+    let mut s = String::new();
+    crate::data::quote(key,&mut s);
+    s
+}
+
+#[derive(Clone,Copy)]
+struct Element {
+    start: usize,
+    key: usize,
+    after: usize,
+    body: usize,
+    end: usize,
+    static_: bool,
+    block: bool,
+    accessor: u8,
+}
+
+#[derive(Clone,Copy)]
+struct Slot<'a> {
+    name: &'a str,
+    id: usize,
+    static_: bool,
+    accessor: u8,
+    method: bool,
+}
+
+fn lookup<'a>(slots: &[Slot<'a>], key: &str) -> Option<Slot<'a>> {
+    let mut i = slots.len();
+    while i > 0 {
+        i -= 1;
+        if slots[i].name == key { return Some(slots[i]); }
+    }
+    None
+}
+
+struct Lower<'a> {
+    src: &'a str,
+    t: &'a [Token],
+    pairs: Vec<usize>,
+    // Linked lists of private member suffixes, indexed by receiver start.
+    dots: Vec<usize>,
+    prefix: String,
+    features: u32,
+}
+
+impl<'a> Lower<'a> {
+    fn raw(&self, i: usize) -> &'a str {
+        if i >= self.t.len() { return ""; }
+        &self.src[self.t[i].start..self.t[i].end]
+    }
+
+    fn id(&self, i: usize) -> String {
+        join(&[&self.prefix,&i.to_string(),"_"])
+    }
+
+    fn elements(&self, open: usize) -> ResultOf<Vec<Element>> {
+        let close = self.pairs[open];
+        let mut result = Vec::new();
+        let mut i = open+1;
+        while i < close {
+            if self.raw(i) == ";" { i += 1; continue; }
+            let start = i;
+            let static_ = self.raw(i) == "static" && !matches!(self.raw(i+1),"(" | "=" | ";" | "}");
+            if static_ { i += 1; }
+            if static_ && self.raw(i) == "{" {
+                let end = self.pairs[i]+1;
+                result.push(Element { start,key:i,after:i,body:i,end,static_,block:true,accessor:0 });
+                i = end;
+                continue;
+            }
+            let mut accessor = 0;
+            if matches!(self.raw(i),"get" | "set" | "async" | "accessor") &&
+                !matches!(self.raw(i+1),"(" | "=" | ";" | "}") {
+                accessor = match self.raw(i) { "get" => 1, "set" => 2, "accessor" => 4, _ => 0 };
+                i += 1;
+            }
+            if self.raw(i) == "*" { i += 1; }
+            let key = i;
+            i = if self.raw(i) == "[" { self.pairs[i]+1 } else { i+1 };
+            let after = i;
+            let mut body = 0;
+            if self.raw(i) == "(" {
+                body = self.pairs[i]+1;
+                if self.raw(body) != "{" { return Err("Unsupported class method lowering"); }
+                i = self.pairs[body]+1;
+            } else {
+                if self.raw(i) == "=" {
+                    i += 1;
+                    while i < close && self.raw(i) != ";" {
+                        if self.pairs[i] > i { i = self.pairs[i]; }
+                        i += 1;
+                    }
+                }
+                if self.raw(i) == ";" { i += 1; }
+                else if i != close { return Err("Unsupported class field lowering"); }
+            }
+            if key >= close || i <= start || i > close { return Err("Invalid class element"); }
+            result.push(Element { start,key,after,body,end:i,static_,block:false,accessor });
+        }
+        Ok(result)
+    }
+
+    // Render a token interval, preserving ordinary JS verbatim. Private
+    // references become real assignment targets through an accessor pair.
+    // This also handles postfix updates and nested destructuring patterns.
+    fn emit(&self, start: usize, end: usize, slots: &[Slot<'a>], init: &str, depth: usize) -> ResultOf<String> {
+        if start >= end { return Ok(String::new()); }
+        if depth > 96 { return Err("Class lowering nesting limit exceeded"); }
+        let mut out = String::new();
+        let mut i = start;
+        let mut copied = self.t[i].start;
+        while i < end {
+            let s = self.raw(i);
+            let mut dot = self.dots[i];
+            while dot >= end { dot = self.dots[dot]; }
+            if dot != 0 && dot+1 < end && (self.features & 2 != 0 || lookup(slots,self.raw(dot+1)).is_some()) {
+                let key = self.raw(dot+1);
+                let slot = lookup(slots,key).ok_or("Undeclared private name")?;
+                if i > 0 && self.raw(i-1) == "delete" { return Err("Cannot delete a private name"); }
+                let optional = self.raw(dot) == "?.";
+                let mut first = 0;
+                if !optional {
+                    for j in i+1..dot {
+                        if self.t[j].left == i && self.t[j].chain_end > dot+1 && self.raw(j) == "?." {
+                            first = j;
+                            break;
+                        }
+                    }
+                }
+                // The short circuit belongs to the first optional suffix.
+                // A present receiver whose intervening property evaluates
+                // to undefined must still fail the private brand check.
+                let mut base = String::new();
+                let mut arg = String::new();
+                let receiver = if first != 0 {
+                    if self.t[first].chain_end > end || matches!(self.raw(first+1),"(") ||
+                        self.raw(first+1).starts_with('#') {
+                        return Err("Unsupported optional private chain lowering");
+                    }
+                    arg = self.id(first);
+                    base = self.emit(i,first,slots,init,depth+1)?;
+                    let rest = self.emit(first+1,dot,slots,init,depth+1)?;
+                    join(&[&arg, if self.raw(first+1) == "[" { "" } else { "." }, &rest])
+                } else { self.emit(i,dot,slots,init,depth+1)? };
+                let mut next = dot+2;
+                let mut left = i;
+                while left > 0 && self.raw(next) == ")" && self.t[left-1].group_end == next+1 {
+                    left -= 1;
+                    next += 1;
+                }
+                let call = (self.raw(next) == "(" || (self.raw(next) == "?." && self.raw(next+1) == "(") ||
+                    self.raw(next).starts_with("\x60")) && !(left > 0 && self.raw(left-1) == "new");
+                out.push_str(&self.src[copied..self.t[i].start]);
+                if first != 0 { out.push_str(&join(&["((",&arg,")=>",&arg,"==null?void 0:"])); }
+                out.push_str(&join(&[&self.prefix,"ref(",&receiver,",",&self.id(slot.id),
+                    if optional { ",true)?." } else { ")." }, if call { "f" } else { "v" }]));
+                i = dot+2;
+                if first != 0 {
+                    let close = self.t[first].chain_end;
+                    out.push_str(&self.emit(i,close,slots,init,depth+1)?);
+                    out.push_str(&join(&[")(",&base,")"]));
+                    i = close;
+                }
+            } else if s.starts_with('#') && self.raw(i+1) == "in" &&
+                (self.features & 2 != 0 || lookup(slots,s).is_some()) {
+                let slot = lookup(slots,s).ok_or("Undeclared private name")?;
+                let right = self.t[i+1].right;
+                if right <= i+2 || right > end { return Err("Unsupported private brand check lowering"); }
+                let obj = self.emit(i+2,right,slots,init,depth+1)?;
+                out.push_str(&self.src[copied..self.t[i].start]);
+                out.push_str(&join(&[" ",&self.prefix,"has(",&obj,",",&self.id(slot.id),")"]));
+                i = right;
+            } else if s.starts_with('#') && self.features & 2 != 0 {
+                return Err("Undeclared private name");
+            } else if !init.is_empty() && s == "super" && self.raw(i+1) == "(" {
+                let close = self.pairs[i+1];
+                if close >= end { return Err("Unsupported super call lowering"); }
+                let args = self.emit(i+2,close,slots,init,depth+1)?;
+                out.push_str(&self.src[copied..self.t[i].start]);
+                out.push_str(&join(&["(super(",&args,"),",init,",this)"]));
+                i = close+1;
+            } else if self.t[i].class_body != 0 {
+                let open = self.t[i].class_body;
+                let elements = self.elements(open)?;
+                let mut lower = false;
+                for e in &elements {
+                    let feature = if self.raw(e.key).starts_with('#') { 2 }
+                        else if e.block { 4 } else if e.body == 0 { 1 } else { 0 };
+                    if self.features & feature != 0 || e.accessor == 4 { lower = true; }
+                }
+                if !lower { i += 1; continue; }
+                let default = i >= 2 && self.raw(i-2) == "export" && self.raw(i-1) == "default";
+                let named = !matches!(self.raw(i+1),"{" | "extends");
+                let decl = named && (default || self.t[i].statement_end != 0 || (i != 0 && self.raw(i-1) == "export"));
+                let from = if default && named { i-2 } else { i };
+                if from < start || self.t[from].start < copied { return Err("Unsupported default class lowering"); }
+                out.push_str(&self.src[copied..self.t[from].start]);
+                let name = if named { self.raw(i+1) } else { "" };
+                if decl { out.push_str(&join(&["let ",name,"="])); }
+                out.push_str(&self.class(i,open,&elements,name,default,slots,init,depth+1)?);
+                if decl || default { out.push(';'); }
+                if decl && default { out.push_str(&join(&["export {",name," as default};"])); }
+                i = self.pairs[open]+1;
+            } else { i += 1; continue; }
+            copied = self.t[i-1].end;
+        }
+        out.push_str(&self.src[copied..self.t[end-1].end]);
+        Ok(out)
+    }
+
+    fn class(&self, start: usize, open: usize, elements: &[Element], name: &str, default: bool,
+             outer: &[Slot<'a>], parent_init: &str, depth: usize) -> ResultOf<String> {
+        let derived = self.raw(start+1) == "extends" || self.raw(start+2) == "extends";
+        let p = self.id(start);
+        let c = join(&[&p,"class"]);
+        let proto = join(&[&c,".prototype"]);
+        let mut local: Vec<Slot> = Vec::new();
+        let mut has_instance = false;
+        let mut has_static = false;
+        let mut computed = false;
+        let mut auto = false;
+        let mut keys = 0;
+        for e in elements {
+            let key = self.raw(e.key);
+            let private = key.starts_with('#');
+            if private || e.body == 0 || e.block {
+                if e.static_ { has_static = true; } else { has_instance = true; }
+            }
+            if key == "[" && e.body == 0 { computed = true; }
+            if key == "[" { keys += 1; }
+            if e.accessor == 4 { auto = true; }
+            if !private { continue; }
+            if key == "#constructor" { return Err("Invalid private name #constructor"); }
+            if let Some(old) = lookup(&local,key) {
+                if old.static_ != e.static_ || old.accessor == 0 || e.accessor == 0 || old.accessor == 4 || e.accessor == 4 ||
+                    old.accessor & e.accessor != 0 { return Err("Duplicate private name"); }
+                for slot in &mut local {
+                    if slot.id == old.id { slot.accessor |= e.accessor; }
+                }
+            } else {
+                local.push(Slot { name:key,id:e.key,static_:e.static_,accessor:e.accessor,method:e.body != 0 });
+            }
+        }
+        let mut slots = Vec::new();
+        for s in outer { slots.push(*s); }
+        for s in &local { slots.push(*s); }
+        // Keep the generated built-in accesses outside the class's name
+        // environment. Older ES2015 hosts may not expose globalThis.
+        let g = join(&[&self.prefix,"g"]);
+        let mut before = join(&["const ",&g,
+            "=typeof globalThis==='undefined'?{Object:({}).constructor,Symbol,Reflect,WeakMap,TypeError}:globalThis;"]);
+        let mut argument = String::new();
+        let mut after = String::new();
+        let mut body = String::new();
+        let mut instance = String::new();
+        let mut statics = String::new();
+        let mut ctor = false;
+        let invoke = join(&[&p,"init.call(this)"]);
+        if !local.is_empty() || auto { before.push_str(&private_helpers(&self.prefix)); }
+        for s in &local {
+            let id = self.id(s.id);
+            before.push_str(&join(&["const ",&id,"=new ",&g,".WeakMap();"]));
+            if !s.method { continue; }
+            let target = if s.static_ { &c } else { &proto };
+            before.push_str(&join(&["const ",&id,"key=",&g,".Symbol();"]));
+            after.push_str(&join(&["const ",&id,"method=",&g,".Object.getOwnPropertyDescriptor(",target,",",&id,
+                "key);delete ",target,"[",&id,"key];"]));
+            if s.accessor == 0 {
+                after.push_str(&join(&[&g,".Object.defineProperty(",&id,"method.value,'name',{value:",&quoted(s.name),
+                    ",configurable:true});"]));
+            }
+            let set = join(&[&self.prefix,"add(this,",&id,",{method:",&id,"method});"]);
+            if s.static_ { statics.push_str(&set); } else { instance.push_str(&set); }
+        }
+        if computed {
+            before.push_str(&join(&["const ",&p,"key=",&g,".Symbol();"]));
+            after.push_str(&join(&["delete ",&proto,"[",&p,"key];"]));
+        }
+        if has_instance {
+            before.push_str(&join(&["const ",&p,"i=",&g,".Symbol();"]));
+            after.push_str(&join(&["const ",&p,"init=",&proto,"[",&p,"i];delete ",&proto,"[",&p,"i];"]));
+        }
+        if has_static {
+            before.push_str(&join(&["const ",&p,"s=",&g,".Symbol();"]));
+            after.push_str(&join(&["const ",&p,"static=",&c,"[",&p,"s];delete ",&c,"[",&p,"s];"]));
+        }
+        for e in elements {
+            let raw = self.raw(e.key);
+            if e.block {
+                // Each block has a separate var scope. An arrow retains
+                // the initializer method's this and super bindings.
+                let block = self.emit(e.body,e.end,&slots,"",depth)?;
+                statics.push_str(&join(&["(()=>", &block,")();"]));
+                continue;
+            }
+            if e.body != 0 {
+                let constructor = !e.static_ && matches!(raw,"constructor" | "\"constructor\"" | "'constructor'");
+                if constructor && ctor { return Err("Duplicate constructor"); }
+                if constructor { ctor = true; }
+                if constructor && has_instance {
+                    if derived {
+                        body.push_str(&self.emit(e.start,e.end,&slots,&invoke,depth)?);
+                    } else {
+                        // Base instance elements precede evaluation of default
+                        // parameter expressions. Keep them in the same order.
+                        let params = self.emit(e.after,e.body,&slots,"",depth)?;
+                        let block = self.emit(e.body,e.end,&slots,"",depth)?;
+                        let mut complex = false;
+                        let mut length = 0;
+                        let mut j = e.after+1;
+                        while j < e.body-1 {
+                            if matches!(self.raw(j),"=" | "...") { complex = true; break; }
+                            if self.raw(j) == "," { length += 1; }
+                            if matches!(self.raw(j),"[" | "{") { complex = true; j = self.pairs[j]; }
+                            j += 1;
+                        }
+                        if complex {
+                            body.push_str("constructor(");
+                            for n in 0..length {
+                                if n > 0 { body.push(','); }
+                                body.push_str(&self.id(n));
+                                body.push('a');
+                            }
+                            body.push_str(&join(&["){",&invoke,";return (",&params,"=>",&block,")(...arguments);}"]));
+                        } else {
+                            body.push_str(&join(&["constructor",&params,"{",&invoke,";",&block[1..]]));
+                        }
+                    }
+                } else if raw.starts_with('#') {
+                    let slot = lookup(&slots,raw).ok_or("Undeclared private method")?;
+                    body.push_str(&self.src[self.t[e.start].start..self.t[e.key].start]);
+                    body.push_str(&join(&["[",&self.id(slot.id),"key]"]));
+                    body.push_str(&self.emit(e.after,e.end,&slots,"",depth)?);
+                } else {
+                    body.push_str(&self.emit(e.start,e.end,&slots,"",depth)?);
+                }
+                continue;
+            }
+            if matches!(raw,"constructor" | "\"constructor\"" | "'constructor'") ||
+               (e.static_ && matches!(raw,"prototype" | "\"prototype\"" | "'prototype'")) {
+                return Err("Invalid class field name");
+            }
+            let key = if raw == "[" {
+                // Perform ToPropertyKey at class definition time, interleaved
+                // with computed method names, even for uninitialized fields.
+                let key = self.id(e.key);
+                let mut expr = self.emit(e.key+1,e.after-1,&slots,parent_init,depth)?;
+                // Keep suspension points in the surrounding function. A
+                // sole computed key with no heritage expression has no
+                // earlier class evaluation effects to reorder.
+                if (e.key+1..e.after-1).any(|k| matches!(self.raw(k),"await" | "yield")) {
+                    if keys != 1 || derived { return Err("Unsupported suspended computed class name"); }
+                    argument = expr;
+                    expr = join(&[&p,"arg"]);
+                }
+                before.push_str(&join(&["let ",&key,";"]));
+                body.push_str(&join(&["[(",&key,"=",&g,".Reflect.ownKeys({[",&expr,"]:0})[0],",&p,"key)](){}"]));
+                key
+            } else if raw.starts_with('"') || raw.starts_with('\'') || raw.as_bytes()[0].is_ascii_digit() {
+                String::from(raw)
+            } else { quoted(raw) };
+            let end = if self.raw(e.end-1) == ";" { e.end-1 } else { e.end };
+            let mut value = String::from("void 0");
+            if e.after < end {
+                let first = e.after+1;
+                value = self.emit(first,end,&slots,"",depth)?;
+                // NamedEvaluation for anonymous function initializers.
+                if self.t[first].function_end == end || (self.t[first].class_body != 0 &&
+                    self.pairs[self.t[first].class_body]+1 == end) {
+                    value = join(&["({[",&key,"]:",&value,"})[",&key,"]"]);
+                }
+            }
+            let statement = if e.accessor == 4 && !raw.starts_with('#') {
+                // A public auto-accessor is a non-enumerable pair of
+                // methods with a private per-receiver backing field.
+                let store = join(&[&self.id(e.key),"store"]);
+                let modifier = if e.static_ { "static " } else { "" };
+                before.push_str(&join(&["const ",&store,"=new ",&g,".WeakMap();"]));
+                body.push_str(&join(&[modifier,"get [",&key,"](){return ",&self.prefix,"ref(this,",&store,").v;}",
+                    modifier,"set [",&key,"](x){",&self.prefix,"ref(this,",&store,").v=x;}"]));
+                join(&[&self.prefix,"add(this,",&store,",{v:",&value,"});"])
+            } else if raw.starts_with('#') {
+                join(&[&self.prefix,"add(this,",&self.id(e.key),",{v:",&value,"});"])
+            } else {
+                join(&[&g,".Object.defineProperty(this,",&key,
+                    ",{enumerable:true,writable:true,configurable:true,value:",&value,"});"])
+            };
+            if e.static_ { statics.push_str(&statement); } else { instance.push_str(&statement); }
+        }
+        if has_instance {
+            if !ctor {
+                if derived { body.push_str(&join(&["constructor(...args){super(...args);",&invoke,";}"])); }
+                else { body.push_str(&join(&["constructor(){",&invoke,";}"])); }
+            }
+            body.push_str(&join(&["[",&p,"i](){",&instance,"}"]));
+        }
+        if has_static { body.push_str(&join(&["static [",&p,"s](){",&statics,"}"])); }
+        let header = self.emit(start+1,open,outer,parent_init,depth)?;
+        before.push_str(&join(&["const ",&c,"=(0,class ",&header,"{",&body,"});",&after]));
+        if name.is_empty() {
+            let inferred = if default { "default" } else if start >= 2 && self.raw(start-1) == "=" &&
+                (start == 2 || !matches!(self.raw(start-3),"." | "?.")) {
+                self.raw(start-2)
+            } else { "" };
+            if !inferred.is_empty() {
+                before.push_str(&join(&["if(",&c,".name===\"\")",&g,".Object.defineProperty(",&c,",\"name\",{value:",
+                    &quoted(inferred),",configurable:true});"]));
+            }
+        }
+        if has_static { before.push_str(&join(&[&p,"static.call(",&c,");"])); }
+        let param = if argument.is_empty() { String::new() } else { join(&[&p,"arg"]) };
+        Ok(join(&["(((",&param,")=>{\"use strict\";",&before,"return ",&c,";})(",&argument,"))"]))
+    }
+}
+
+// Keep private state external to the receiver. The wrapper is created
+// before the RHS, while the brand check happens on get or set. Extracting
+// a method returns its stable identity. A call also needs its receiver.
+fn private_helpers(prefix: &str) -> String {
+    "function $add(o,m,d){
+        if(m.has(o))throw new $g.TypeError('Cannot add the same private member more than once');
+        m.set(o,d);
+    }
+    function $has(o,m){
+        if($g.Object(o)!==o)throw new $g.TypeError('Expected an object');
+        return m.has(o);
+    }
+    function $ref(o,m,opt){
+        if(opt&&o==null)return;
+        return {
+            get v(){
+                const d=m.get(o);
+                if(!d)throw new $g.TypeError('Cannot read from private field');
+                if(!d.method)return d.v;
+                if(d.method.value)return d.method.value;
+                return $g.Reflect.apply(d.method.get,o,[]);
+            },
+            set v(x){
+                const d=m.get(o);
+                if(!d)throw new $g.TypeError('Cannot write to private field');
+                if(d.method)$g.Reflect.apply(d.method.set,o,[x]);else d.v=x;
+            },
+            get f(){
+                const fn=this.v;
+                return fn==null?fn:(...args)=>$g.Reflect.apply(fn,o,args);
+            }
+        };
+    }".replace("$",prefix)
+}
+
+pub fn lower(src: &str, tokens: &[Token], features: u32) -> ResultOf<Option<String>> {
+    if features & 65543 == 0 || !tokens.iter().any(|t| t.class_body != 0) { return Ok(None); }
+    let mut stack = Vec::new();
+    let mut pairs = Vec::new();
+    let mut dots = Vec::new();
+    let mut prefix = String::from("__rbC");
+    for (i,t) in tokens.iter().enumerate() {
+        let raw = &src[t.start..t.end];
+        pairs.push(0usize);
+        dots.push(0usize);
+        if raw.starts_with("__rbC") {
+            while prefix.len() <= raw.len() { prefix.push('_'); }
+        }
+        if matches!(raw,"(" | "[" | "{") { stack.push(i); }
+        if matches!(raw,")" | "]" | "}") {
+            let start = stack.pop().ok_or("Unexpected class delimiter")?;
+            pairs[start] = i;
+            pairs[i] = start;
+        }
+        if raw.starts_with('#') && i > 1 {
+            let dot = tokens[i-1];
+            if matches!(&src[dot.start..dot.end],"." | "?.") && dot.right != 0 && dot.left < i-1 {
+                let mut left = dot.left;
+                if left > 0 && &src[tokens[left-1].start..tokens[left-1].end] == "new" &&
+                    tokens[left..i-1].iter().any(|t| t.left == left && t.right != 0 && &src[t.start..t.end] == "(") {
+                    left -= 1;
+                }
+                dots[i-1] = dots[left];
+                dots[left] = i-1;
+            }
+        }
+    }
+    if !stack.is_empty() { return Err("Unclosed class delimiter"); }
+    let pass = Lower { src,t:tokens,pairs,dots,prefix,features };
+    let end = tokens.len()-1;
+    let result = pass.emit(0,end,&[],"",0)?;
+    let original = &src[tokens[0].start..tokens[end-1].end];
+    if result == original { return Ok(None); }
+    Ok(Some(join(&[&src[..tokens[0].start],&result,&src[tokens[end-1].end..]])))
+}

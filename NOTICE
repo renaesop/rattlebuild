@@ -13,8 +13,9 @@ The compiler and backend executables are not included.
 
 The repository includes a separate MIT-licensed archive of esbuild v0.28.2
 for compatibility testing. Copyright (c) 2020 Evan Wallace.
-See test/upstream/LICENSE.md in the source repository. The archive is
-excluded from the runtime package and the playground.
+JavaScript target thresholds in index.mjs use version data from the same
+release. See licenses/esbuild-MIT. The test archive is excluded from the
+runtime package and the playground.
 
 The identifier tables use Unicode 17.0 character properties.
 Copyright © 1991-2026 Unicode, Inc. See licenses/unicode for Unicode License v3.

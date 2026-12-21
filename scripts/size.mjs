@@ -22,5 +22,8 @@ const base = { wasm: 13978850, wasmGzip: 3726180, withJS: 14032885, withJSGzip: 
 console.table({ rattlebuild: ours, 'esbuild-wasm 0.28.2 (historical)': base })
 console.log('Subset of esbuild functionality. Bytes, with gzip level 9 applied per file.')
 console.log((100 * (1 - ours.wasm / base.wasm)).toFixed(2) + '% smaller Wasm')
-checkBudget(ours)
-console.log('Compressed browser payload uses ' + ours.withJSGzip + ' of < ' + limit + ' bytes')
+console.log('Compressed browser payload uses ' + ours.withJSGzip + ' bytes. Goal < ' + limit + ' bytes.')
+const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version
+if (process.argv.includes('--development') && /-dev\.\d+$/.test(version)) {
+  if (ours.withJSGzip >= limit) console.warn('::warning::Development payload exceeds the release budget by ' + (ours.withJSGzip - limit + 1) + ' bytes')
+} else checkBudget(ours)

@@ -2,7 +2,7 @@ use crate::lexer::at;
 
 // ECMA-262 StringLiteral and TemplateCharacter. An escape may denote a
 // UTF-16 surrogate, so don't require it to be a Unicode scalar here.
-fn hex(raw: &str, start: usize) -> Result<(u32,usize), &'static str> {
+fn hex(raw: &str, start: usize, report: bool) -> Result<(u32,usize), &'static str> {
     let b = raw.as_bytes();
     let unicode = b[start] == b'u';
     let mut i = start+1;
@@ -14,7 +14,9 @@ fn hex(raw: &str, start: usize) -> Result<(u32,usize), &'static str> {
     loop {
         if braced && i > first && at(b,i) == b'}' { return Ok((cp,i+1)); }
         if !braced && i == limit { return Ok((cp,i)); }
-        let Some(n) = (at(b,i) as char).to_digit(16) else { return Err(crate::number::invalid(raw,i)); };
+        let Some(n) = (at(b,i) as char).to_digit(16) else {
+            return Err(if report { crate::number::invalid(raw,i) } else { "Invalid escape" });
+        };
         cp = cp*16+n;
         if cp > 0x10ffff { return Err("Unicode escape sequence is out of range"); }
         i += 1;
@@ -40,7 +42,13 @@ pub fn legacy(raw: &str) -> bool {
 
 // Validate even when a later pass discards a literal. For template parts
 // the parser calls this only after distinguishing tagged templates.
-pub fn validate(raw: &str) -> Result<(), &'static str> {
+pub fn validate(raw: &str) -> Result<(), &'static str> { check(raw,true) }
+
+// Invalid escapes in a tagged template yield an undefined cooked value.
+// They must not write an error to the diagnostics stream.
+pub fn invalid_cooked(raw: &str) -> bool { check(raw,false).is_err() }
+
+fn check(raw: &str, report: bool) -> Result<(), &'static str> {
     let b = raw.as_bytes();
     let template = matches!(b[0],96 | 125);
     let mut i = 1;
@@ -48,7 +56,7 @@ pub fn validate(raw: &str) -> Result<(), &'static str> {
         if b[i] != b'\\' { i += 1; continue; }
         i += 1;
         if matches!(at(b,i), b'u' | b'x') {
-            i = hex(raw,i)?.1;
+            i = hex(raw,i,report)?.1;
         } else {
             if template && legacy_digit(b,i) { return Err("Legacy octal escape sequences cannot be used in template literals"); }
             i += 1;
@@ -73,7 +81,7 @@ fn decode(body: &str) -> Option<Vec<u32>> {
         if escaped {
             match c {
                 'x' | 'u' => {
-                    let (value,end) = hex(body,i-1).ok()?;
+                    let (value,end) = hex(body,i-1,false).ok()?;
                     cp = value;
                     i = end;
                 }

@@ -96,11 +96,11 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,9024)
-  assert.equal(UnmappedCalls.length,2033)
+  assert.equal(Checks.length,9534)
+  assert.equal(UnmappedCalls.length,1523)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
-  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate} of Checks) {
+  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target} of Checks) {
     const first = ID.startsWith('internal/js_lexer/')
     const diagnostic = Helper === 'expectLexerError' || Helper === 'expectLexerErrorString' || Helper.startsWith('expectParseError')
     const jsx = Helper.startsWith('expectPrintedJSX')
@@ -113,11 +113,12 @@ async function runGo() {
     const cssQuote = Helper === 'expectPrintedString'
     const ascii = Helper.endsWith('ASCII')
     const parser = ID.startsWith('internal/css_parser/')
-    const group = mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
+    const group = Target ? loader + '-target' : mangle ? loader + '-syntax' : ID.endsWith(':normal') ? 'js-normal' : first ? 'js-lexer' : JSX ? 'jsx-automatic' : jsx ? preserve ? 'jsx-preserve' : 'jsx-transform'
       : diagnostic ? loader + '-diagnostic' : cssQuote ? 'css-quote' : ascii ? loader + '-ascii' : parser ? 'css-parser'
       : loader + (minify ? '-compact' : '-print')
     try {
       const options = ascii ? {loader,charset:'ascii',minifyWhitespace:minify} : {loader,minifyWhitespace:minify}
+      if (Target) options.target = 'es' + Target
       if (mangle) options.minifySyntax = true
       if (JSX) Object.assign(options,{jsx:'automatic',jsxDev:JSX.Development,jsxSideEffects:JSX.SideEffects,
         jsxImportSource:JSX.ImportSource || undefined,jsxRuntimeImports:!JSX.OmitJSXRuntimeForTests})
