@@ -508,7 +508,7 @@ impl<'a> Printer<'a> {
         if !self.compact { self.out.push('\n'); }
     }
 
-    fn token(&mut self, raw: &str, selector: bool, import: bool) -> bool {
+    fn token(&mut self, raw: &str, selector: bool, import: bool, compound_end: bool) -> bool {
         let c = raw.as_bytes()[0];
         if string(raw) {
             quote_for_target(&decode(&raw[1..raw.len()-1]), false, self.ascii, self.features & NO_INLINE_STYLE == 0, &mut self.out);
@@ -524,7 +524,7 @@ impl<'a> Printer<'a> {
             quote_for_target(&url_value(raw), !import, self.ascii, self.features & NO_INLINE_STYLE == 0, &mut self.out);
             if !import { self.out.push(')'); }
         } else if raw.contains('\\') || raw.contains('\0') || !raw.is_ascii() {
-            return ident(raw, selector, self.ascii, &mut self.out);
+            return ident(raw, selector, self.ascii, compound_end, &mut self.out);
         } else if c == b'@' && raw.eq_ignore_ascii_case("@charset") { self.out.push_str("@charset"); }
         else { self.out.push_str(raw); }
         false
@@ -552,10 +552,10 @@ impl<'a> Printer<'a> {
             if flag { self.out.push(' '); }
             if value {
                 let decoded = if string(raw) { decode(&raw[1..raw.len()-1]) } else { decode(raw) };
-                if plain_ident(&decoded) { ident(&decoded, true, self.ascii, &mut self.out); }
+                if plain_ident(&decoded) { ident(&decoded, true, self.ascii, false, &mut self.out); }
                 else { quote_for_target(&decoded, false, self.ascii, self.features & NO_INLINE_STYLE == 0, &mut self.out); }
                 flag = true;
-            } else { self.token(raw, true, false); }
+            } else { self.token(raw, true, false, false); }
             value = raw == "=";
         }
         self.out.push(']');
@@ -742,9 +742,17 @@ impl<'a> Printer<'a> {
                 let keyword = animation_reserved(&lower) || (animation == Some(true) && animation_slot(&lower) != 0);
                 if !decoded.is_empty() && !keyword && !decoded.starts_with('@') && !decoded.starts_with('#')
                     && !decoded.as_bytes()[0].is_ascii_digit() {
-                    hex = ident(raw, false, self.ascii, &mut self.out);
-                } else { hex = self.token(s, false, false); }
-            } else { hex = self.token(s, in_selector, import); }
+                    hex = ident(raw, false, self.ascii, false, &mut self.out);
+                } else { hex = self.token(s, false, false, false); }
+            } else {
+                // Descendant whitespace is handled when printing the
+                // next token. Do not terminate between subclasses, e.g.
+                // .π:hover, or in non-selector function arguments.
+                let after = if i+1 == moved && moved < end { i+2 } else { i+1 };
+                let compound_end = combines && (after == end || combinator(tokens[after].raw) ||
+                    matches!(tokens[after].raw,","|")"));
+                hex = self.token(s,in_selector,import,compound_end);
+            }
             if i == opaque { opaque = 0; }
             if matches!(s, "(" | "[" | "{") {
                 nesting += 1;
@@ -879,7 +887,7 @@ impl<'a> Printer<'a> {
             return;
         }
         self.log.property(tokens[begin]);
-        self.token(tokens[begin].raw, false, false);
+        self.token(tokens[begin].raw, false, false, false);
         self.out.push(':');
         let mut start = begin + 2;
         let important = end >= start + 2 && tokens[end-2].raw == "!" &&

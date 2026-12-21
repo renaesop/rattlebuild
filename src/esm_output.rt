@@ -1,0 +1,144 @@
+// Make indirect exports explicit without taking a snapshot of a live
+// binding. Module requests stay at their original statement positions.
+use crate::{fold,lexer,parser,requests,unicode};
+
+fn quoted(s:&str)->bool {s.starts_with('"') || s.starts_with('\'')}
+
+fn key(s:&str)->Option<String> {
+    if quoted(s) {fold::string_value(s)} else {Some(String::from(s))}
+}
+
+fn local_name(s:&str)->bool {
+    parser::binding_name(s) && s!="arguments" && s!="eval" && unicode::name_end(s,0)==s.len()
+}
+
+fn allocate(base:&str,taken:&[&str],used:&mut Vec<String>)->String {
+    let base=if base.is_empty() || unicode::name_end(base,0)!=base.len() {"imported"} else {base};
+    let mut s=String::from(base);
+    let mut n=1;
+    while !local_name(&s) || taken.binary_search(&s.as_str()).is_ok() || used.contains(&s) {
+        n+=1;
+        s=String::from(base);
+        s.push_str(&n.to_string());
+    }
+    used.push(s.clone());
+    s
+}
+
+pub fn convert(src:&str,compact:bool)->Option<String> {
+    let mut t=lexer::scan(src).ok()?;
+    let (_,decls,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(false)).ok()?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut taken=Vec::new();
+    let mut generated=Vec::new();
+    let mut exports=Vec::new();
+    let mut indirect=false;
+    for &(a,end) in &ranges {
+        let is_export=word(a)=="export";
+        if is_export && (word(a+1)=="{" || word(a+1)=="*") {
+            let mut close=a+2;
+            if word(a+1)=="{" {
+                while close<end && word(close)!="}" {close+=1;}
+                if close==end {return None;}
+            } else if word(a+2)=="as" {close=a+3;}
+            if close+1<end && word(close+1)=="from" {indirect=true;continue;}
+        }
+        for i in a..end {taken.push(word(i));}
+    }
+    // An added import binding could capture a direct eval or a reference
+    // with an escaped spelling. Leave the native form intact in that case.
+    if indirect && (src.contains("eval") || t.iter().any(|v|v.escaped)) {return None;}
+    taken.sort_unstable();
+    let mut out=String::new();
+    let mut offset=0;
+    let sep=if compact {","} else {", "};
+    for &(a,end) in &ranges {
+        if word(a)!="export" {continue;}
+        let op=word(a+1);
+        if op=="default" || op=="*" && word(a+2)!="as" {continue;}
+        let namespace=op=="*";
+        if !namespace && op!="{" {
+            // Use BoundNames instead of looking for commas in a binding
+            // pattern or a declaration's initializer.
+            let mut found=false;
+            for (name,i) in &decls {
+                if *i>a && *i<end {
+                    exports.push((name.clone(),name.clone(),name.clone()));
+                    found=true;
+                }
+            }
+            if !found {return None;}
+            out.push_str(&src[offset..t[a].start]);
+            offset=t[a+1].start;
+            continue;
+        }
+        let mut close=a+3;
+        if !namespace {
+            close=a+2;
+            while close<end && word(close)!="}" {close+=1;}
+        }
+        if close>=end {return None;}
+        let from=close+1<end && word(close+1)=="from";
+        out.push_str(&src[offset..t[a].start]);
+        if namespace {
+            let alias=word(close);
+            if !from || quoted(alias) {return None;}
+            let local=allocate(alias,&taken,&mut generated);
+            out.push_str(if compact {"import*as "} else {"import * as "});
+            out.push_str(&local);
+            out.push(' ');
+            exports.push((key(alias)?,local,String::from(alias)));
+        } else {
+            let mut i=a+2;
+            if from {out.push_str(if compact {"import{"} else if i==close {"import {"} else {"import { "});}
+            while i<close {
+                let name=word(i);
+                let first=i==a+2;
+                i+=1;
+                let alias=if i<close && word(i)=="as" {
+                    i+=2;
+                    if i>close {return None;}
+                    word(i-1)
+                } else {name};
+                let local=if from {
+                    let base=if quoted(name) {"imported"} else {name};
+                    let local=allocate(base,&taken,&mut generated);
+                    if !first {out.push_str(sep);}
+                    out.push_str(name);
+                    if local!=name {out.push_str(" as ");out.push_str(&local);}
+                    local
+                } else {String::from(name)};
+                exports.push((key(alias)?,local,String::from(alias)));
+                if i<close && word(i)!="," {return None;}
+                i+=1;
+            }
+            if from {
+                if compact {out.push('}');}
+                else if close==a+2 {out.push_str("} ");}
+                else {out.push_str(" } ");}
+            }
+        }
+        if from {offset=t[close+1].start;}
+        else {
+            offset=t[end-1].end;
+            if src[offset..].starts_with('\n') {offset+=1;}
+        }
+    }
+    if offset==0 {return None;}
+    out.push_str(&src[offset..]);
+    if !exports.is_empty() {
+        exports.sort_unstable();
+        if !compact && !out.is_empty() && !out.ends_with('\n') {out.push('\n');}
+        out.push_str(if compact {"export{"} else {"export {\n  "});
+        for (i,(_,local,alias)) in exports.iter().enumerate() {
+            if i!=0 {out.push_str(if compact {","} else {",\n  "});}
+            out.push_str(local);
+            if local!=alias {
+                out.push_str(if compact && quoted(alias) {" as"} else {" as "});
+                out.push_str(alias);
+            }
+        }
+        out.push_str(if compact {"};"} else {"\n};\n"});
+    }
+    Some(out)
+}

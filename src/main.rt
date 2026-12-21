@@ -56,11 +56,14 @@ mod css_warn;
 mod map;
 mod global_name;
 mod module_format;
+mod esm_output;
+mod js_output;
 
 // A one-byte header selects TS, compaction, bundling, JSX, pruning,
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 249 { return js_output::finish(source); }
     if flags == 248 { return rename::run(source); }
     if flags == 119 { return scope_link::prepare(source); }
     if flags == 126 { return chunks::partition(source); }
@@ -116,7 +119,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let extra=targets as u8;
     let features=features & !65536;
     let mut definitions = if features & 1073741824 != 0 {
-        let (options,tail) = defines::header(source)?;
+        let (options,tail) = defines::header(source,features,extra)?;
         source = tail;
         Some(options)
     } else { None };
@@ -379,6 +382,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets)?.unwrap_or(converted)
         } else {converted};
         return if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) {es5::ascii(result)} else {Ok(result)};
+    }
+    if to_esm && !bundle && flags & 192==0 && !jsx.preserve && code.contains("export") {
+        if let Some(result)=esm_output::convert(&code,flags & 2!=0) {return Ok(result);}
     }
     if !bundle { return Ok(code); }
     if let Some(ref config)=definitions {config.injected_plan(&mut plan);}

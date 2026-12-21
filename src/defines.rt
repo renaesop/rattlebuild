@@ -17,6 +17,9 @@ struct Entry {
 pub struct Config {
     entries: Vec<Entry>,
     drop: u8,
+    lower_meta: bool,
+    var: bool,
+    arrow: bool,
     initializer: String,
     // Generated start/end and original start/end of each changed span.
     spans: Vec<(usize,usize,usize,usize)>,
@@ -78,7 +81,7 @@ fn replacement(src: &str) -> Result<String,&'static str> {
     Ok(out)
 }
 
-pub fn header(mut src: &str) -> Result<(Config,&str),&'static str> {
+pub fn header(mut src: &str,features:u32,extra:u8) -> Result<(Config,&str),&'static str> {
     let bad="Invalid define header";
     if src.is_empty() || !matches!(src.as_bytes()[0],48..=55) { return Err(bad); }
     let drop=(src.as_bytes()[0]-48)&3;
@@ -97,7 +100,9 @@ pub fn header(mut src: &str) -> Result<(Config,&str),&'static str> {
         let (key,tail)=src.split_once('\0').ok_or(bad)?;
         if key.is_empty() {
             if injecting { injecting=false; src=tail; continue; }
-            return Ok((Config { entries, drop, initializer, spans:Vec::new() },tail));
+            let lower_meta=features & 131072!=0 || matches!(features & 3145728,1048576|2097152);
+            return Ok((Config { entries, drop, lower_meta, var:extra & 8!=0,
+                arrow:features & crate::es5::TARGET==0, initializer, spans:Vec::new() },tail));
         }
         let (value,tail)=tail.split_once('\0').ok_or(bad)?;
         let inject=if injecting {entries.len()+1} else {0};
@@ -156,14 +161,50 @@ fn name_for(entry: &Entry, occupied: &[&str], generated: &[String]) -> String {
 
 // Erasing a statement can make the next line a continuation of the
 // previous expression or expose a string as a new strict-mode directive.
-fn empty_statement(src: &str, t: &[Token], start: usize, end: usize) -> bool {
+fn empty_statement(src: &str, t: &[Token], start: usize, end: usize, removed:usize) -> bool {
     let next=raw(src,t,end);
-    !t[start].in_list || start>0 && t[start-1].semi || next.starts_with('"') || next.starts_with('\'')
+    !t[start].in_list || start>0 && start!=removed && t[start-1].semi || next.starts_with('"') || next.starts_with('\'')
 }
 
 fn whole_statement(src: &str, t: &[Token], start: usize, end: usize) -> bool {
     t[start].statement_end==end ||
         t[start].statement_end==end+1 && raw(src,t,end)==";"
+}
+
+// A grouped MemberExpression still denotes the same method. Leave
+// dynamic property expressions, constructors, and user bindings alone.
+// The returned range is either a whole call or a method value used as
+// the receiver of a subsequent dot access (such as Function#bind).
+fn console_access(src:&str,t:&[Token],start:usize)->Option<(usize,usize,bool)> {
+    let mut first=start;
+    let mut key=start+1;
+    while first>0 && t[first-1].group_end==key+1 {first-=1;key+=1;}
+    let mut next=if raw(src,t,key)=="?." {
+        if identifier(raw(src,t,key+1)) {key+2}
+        else if raw(src,t,key+1)=="[" {property(src,t,key+1)?.1}
+        else {return None;}
+    } else {property(src,t,key)?.1};
+    while first>0 && t[first-1].group_end==next+1 {first-=1;next+=1;}
+    if first>0 && raw(src,t,first-1)=="new" {return None;}
+    if let Some((method,end))=property(src,t,next) {
+        if matches!(method.as_str(),"call"|"apply") {
+            next=end;
+            while first>0 && t[first-1].group_end==next+1 {first-=1;next+=1;}
+        } else if raw(src,t,next)=="." {
+            return Some((first,next,false));
+        } else {return None;}
+    }
+    if first>0 && raw(src,t,first-1)=="new" {return None;}
+    if !(raw(src,t,next)=="(" || raw(src,t,next)=="?." && raw(src,t,next+1)=="(") ||
+        t[next].left!=first || t[next].right<=next {return None;}
+    Some((first,t[next].right,true))
+}
+
+// PutValue protects the final reference, not GetValue of its base.
+// Parentheses around the base do not change that distinction.
+fn member_base(src:&str,t:&[Token],mut start:usize,mut end:usize)->bool {
+    while start>0 && t[start-1].group_end==end+1 {start-=1;end+=1;}
+    matches!(raw(src,t,end),"."|"["|"("|"?.") && t[end].left==start && t[end].right>end
 }
 
 impl Config {
@@ -219,6 +260,13 @@ impl Config {
         occupied.sort_unstable();
         let mut generated=Vec::new();
         let mut prelude=String::new();
+        let mut meta_name=String::new();
+        // A define value can refer to an identifier absent from the
+        // input. Never capture it with another define's generated name.
+        for entry in &self.entries {
+            let end=unicode::name_end(&entry.value,0);
+            if end>0 {generated.push(String::from(&entry.value[..end]));}
+        }
         let mut namespace=String::new();
         if !self.initializer.is_empty() {
             namespace=fresh("__inject",&occupied,&generated);
@@ -231,24 +279,25 @@ impl Config {
         }
         let offset=prelude_offset(src,t);
         let mut changes=Vec::new();
-        let injections=self.entries.first().map_or(false,|e| e.inject!=0);
         let mut errors=crate::diagnostics::Log::new();
         let mut i=0;
         let mut total=0;
+        let mut removed=0;
         while i<t.len()-1 {
             graph.advance(&mut scope,i,&mut shadow);
-            let start=i;
+            let mut start=i;
             let token=t[i];
             let word=raw(src,t,i);
             i+=1;
             if token.hidden { continue; }
             if self.drop & 1 != 0 && word=="debugger" && whole_statement(src,t,start,i) {
                 i=token.statement_end;
-                changes.push((token.start,t[i-1].end,String::from(if empty_statement(src,t,start,i) { ";" } else { "" })));
+                changes.push((token.start,t[i-1].end,String::from(if empty_statement(src,t,start,i,removed) { ";" } else { "" })));
+                removed=i;
                 continue;
             }
             let meta=word=="import" && token.module_marker;
-            let write=injections && !token.atom && graph.writes.binary_search(&start).is_ok();
+            let write=!token.atom && graph.writes.binary_search(&start).is_ok();
             if !meta && !write && (!token.atom || token.single_param) { continue; }
             let root=if meta { "import.meta" } else { word };
             let Ok(slot)=graph.names.binary_search(&String::from(root)) else { continue; };
@@ -267,7 +316,11 @@ impl Config {
                     next=end;
                     part+=1;
                 }
-                if part==parts.len() && next>=best { best=next; selected=k; }
+                if part==parts.len() && next>=best {
+                    if write && self.entries[k].inject==0 && self.entries[k].forward==0 && !member_base(src,t,start,next) {continue;}
+                    best=next;
+                    selected=k;
+                }
             }
             let mut text=String::new();
             if write && best==0 {continue;}
@@ -276,9 +329,8 @@ impl Config {
                 // exactly one hop, without recursively evaluating defines.
                 let forward=self.entries[selected].forward;
                 if forward!=0 {selected=forward-1;}
-                if write {
+                if write && self.entries[selected].inject!=0 {
                     let entry=&self.entries[selected];
-                    if entry.inject==0 {continue;}
                     // Updating an imported object's property is legal.
                     // Updating the imported binding itself is not.
                     let mut left=start;
@@ -298,7 +350,8 @@ impl Config {
                 i=best;
                 let entry=&mut self.entries[selected];
                 if token.key {
-                    text.push_str(root);
+                    if root=="__proto__" {text.push_str("[\"__proto__\"]");}
+                    else {text.push_str(root);}
                     text.push(':');
                 }
                 if entry.inject!=0 && !namespace.is_empty() {
@@ -336,7 +389,24 @@ impl Config {
                         value.starts_with('"') && whole_statement(src,t,start,i);
                     if wrap { text.push('('); }
                     let module_this=module && this_slot.map_or(false,|index| start>=shadow[index]);
-                    if module_this && value=="this" {
+                    if self.lower_meta && (value=="import.meta" || value.starts_with("import.meta.") ||
+                        value.starts_with("import.meta[")) {
+                        // There is no host-provided ImportMeta in IIFE or
+                        // CommonJS output. All reads in this module share
+                        // one mutable object, even across nested functions.
+                        if meta_name.is_empty() {
+                            meta_name=String::from("import_meta");
+                            if occupied.binary_search(&"import_meta").is_ok() || generated.contains(&meta_name) {
+                                meta_name=fresh("import_meta",&occupied,&generated);
+                            }
+                            generated.push(meta_name.clone());
+                            prelude.push_str(if self.var {"var "} else {"const "});
+                            prelude.push_str(&meta_name);
+                            prelude.push_str("={};");
+                        }
+                        text.push_str(&meta_name);
+                        text.push_str(&value["import.meta".len()..]);
+                    } else if module_this && value=="this" {
                         text.push_str(if matches!(raw(src,t,i),"."|"["|"("|"?."|"**") {"(void 0)"} else {"void 0"});
                     }
                     else if module_this && (value.starts_with("this.") || value.starts_with("this[")) {
@@ -346,24 +416,24 @@ impl Config {
                     if wrap { text.push(')'); }
                 }
             } else if self.drop & 2 != 0 && root=="console" && !token.key {
-                if start>0 && raw(src,t,start-1)=="new" { continue; }
-                let Some((_,mut call))=property(src,t,i) else { continue; };
-                if let Some((method,end))=property(src,t,call) {
-                    if matches!(method.as_str(),"call" | "apply") { call=end; }
-                }
-                if raw(src,t,call)!="(" || t[call].left!=start || t[call].right<=call { continue; }
-                i=t[call].right;
-                if whole_statement(src,t,start,i) {
-                    i=token.statement_end;
-                    if empty_statement(src,t,start,i) { text.push(';'); }
-                } else if matches!(raw(src,t,i),"." | "[" | "(" | "?." | "**") {
+                let Some((first,end,call))=console_access(src,t,start) else {continue;};
+                start=first;
+                i=end;
+                if !call {
+                    text.push_str(if self.arrow {"(()=>{})"} else if t[start].expr_stmt {"(function(){})"}
+                        else {"function(){}"});
+                } else if whole_statement(src,t,start,i) {
+                    i=t[start].statement_end;
+                    if empty_statement(src,t,start,i,removed) {text.push(';');}
+                    removed=i;
+                } else if matches!(raw(src,t,i),"." | "[" | "(" | "?." | "**") || raw(src,t,i).starts_with('`') {
                     text.push_str("(void 0)");
                 } else { text.push_str("void 0"); }
             } else { continue; }
-            if start>0 && t[start-1].semi && text.starts_with('(') { text.insert(0,';'); }
+            if start>0 && start!=removed && t[start-1].semi && text.starts_with('(') { text.insert(0,';'); }
             total+=text.len();
             if total>1048576 { return Err("Expanded define data exceeds limit"); }
-            changes.push((token.start,t[i-1].end,text));
+            changes.push((t[start].start,t[i-1].end,text));
         }
         if errors.failed {
             crate::write_all(2,errors.records.as_bytes());

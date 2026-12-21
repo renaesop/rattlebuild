@@ -27,7 +27,7 @@ test('keyword slots take precedence over animation names independently in each s
     '1s ease-in-out -20ms infinite alternate-reverse both paused pulse!important}'
   assert.equal(animationCSS(source).code,
     'a{animation:1s linear motion_linear,2s 3 motion_infinite,reverse motion_reverse,forwards motion_both,'+
-    'running motion_paused,1s ease-in-out -20ms infinite alternate-reverse both paused motion_pulse!important}')
+    'running motion_paused,1s ease-in-out -20ms infinite alternate-reverse both paused motion_pulse!important}\n')
 })
 
 test('nested function commas and decimals never split the list or create a class selector',()=>{
@@ -35,7 +35,7 @@ test('nested function commas and decimals never split the list or create a class
     '2s linear(0,1) wobble,var(--duration,2s) spin;animation-name:var(--name,slide),pop}'
   assert.equal(animationCSS(source).code,
     'a{animation:.5s steps(4,end) motion_linear,1s cubic-bezier(.1,.2,.3,1) motion_ease,'+
-    '2s linear(0,1) motion_wobble,var(--duration,2s) motion_spin;animation-name:var(--name,slide),motion_pop}')
+    '2s linear(0,1) motion_wobble,var(--duration,2s) motion_spin;animation-name:var(--name,slide),motion_pop}\n')
 })
 
 test('quoted names, escaped names and CSS-wide values stay distinct',()=>{
@@ -43,7 +43,7 @@ test('quoted names, escaped names and CSS-wide values stay distinct',()=>{
     'div{animation-name:none,"none",spin,"fade out",Inherit,INITIAL,unset,revert,revert-layer;animation:1s "linear"}'
   assert.equal(animationCSS(source).code,
     '@keyframes motion_none{}@keyframes motion_spin{}@keyframes motion_fade\\ out{}'+
-    'div{animation-name:none,motion_none,motion_spin,motion_fade\\ out,Inherit,INITIAL,unset,revert,revert-layer;animation:1s motion_linear}')
+    'div{animation-name:none,motion_none,motion_spin,motion_fade\\ out,Inherit,INITIAL,unset,revert,revert-layer;animation:1s motion_linear}\n')
 })
 
 test('bare scopes on selectors and explicit scopes on keyframes override the loader',()=>{
@@ -53,7 +53,7 @@ test('bare scopes on selectors and explicit scopes on keyframes override the loa
   for(const loader of ['local-css','global-css']) {
     assert.equal(animationCSS(source,loader).code,
       '@keyframes shared{}@keyframes motion_private{}div{animation-name:shared,"none"}'+
-      'div{animation-name:motion_private,motion_none}span{animation:1s shared,2s motion_private}')
+      'div{animation-name:motion_private,motion_none}span{animation:1s shared,2s motion_private}\n')
   }
 })
 
@@ -64,9 +64,9 @@ test('nested and prefixed animation declarations share scope without touching un
   assert.equal(animationCSS(source).code,
     '@media screen{@-webkit-keyframes motion_reveal{to{opacity:1}}.motion_card{'+
     '-webkit-animation:motion_reveal 1s;animation-delay:1s;animation-timing-function:linear;'+
-    '--animation:reveal;content:"animation:reveal";&:hover{animation-name:motion_reveal}}}')
-  assert.equal(animationCSS(source,'global-css').code,source)
-  assert.equal(animationCSS(source,'css').code,source)
+    '--animation:reveal;content:"animation:reveal";&:hover{animation-name:motion_reveal}}}\n')
+  assert.equal(animationCSS(source,'global-css').code,source+'\n')
+  assert.equal(animationCSS(source,'css').code,source+'\n')
 })
 
 test('invalid explicit scopes fail instead of capturing an adjacent animation',()=>{
@@ -78,28 +78,28 @@ test('invalid explicit scopes fail instead of capturing an adjacent animation',(
 test('time dimensions, iteration numbers and nested timing functions fill distinct slots',()=>{
   const input='a{animation:1e3ms pop,+.5s blink,2s 1e+2 infinite,1s auto spin,1s steps(2,jump-start) step-start}'
   assert.equal(animationCSS(input).code,
-    'a{animation:1e3ms motion_pop,+.5s motion_blink,2s 1e+2 motion_infinite,1s auto motion_spin,1s steps(2,jump-start) motion_step-start}')
+    'a{animation:1e3ms motion_pop,+.5s motion_blink,2s 1e+2 motion_infinite,1s auto motion_spin,1s steps(2,jump-start) motion_step-start}\n')
 })
 
 test('removing a scope cannot join a duration or at-keyword to a name',()=>{
   const source='@keyframes:local(fade){}a{animation:1s:local(fade),2s :global(linear),3s :global(step-start)}'
-  assert.equal(animationCSS(source).code,'@keyframes motion_fade{}a{animation:1s motion_fade,2s "linear",3s "step-start"}')
+  assert.equal(animationCSS(source).code,'@keyframes motion_fade{}a{animation:1s motion_fade,2s "linear",3s "step-start"}\n')
 })
 
 test('module scopes honor escaped and case-insensitive property names while names keep their case',()=>{
   const source='@KEYFRAMES B\\6f unce{}a{ANIM\\41 TION-NAME:Bounce,bounce;Animation:1s EASE Bounce}'
   assert.equal(animationCSS(source).code,
-    '@KEYFRAMES motion_Bounce{}a{ANIMATION-NAME:motion_Bounce,motion_bounce;Animation:1s EASE motion_Bounce}')
+    '@KEYFRAMES motion_Bounce{}a{ANIMATION-NAME:motion_Bounce,motion_bounce;Animation:1s EASE motion_Bounce}\n')
 })
 
 test('a reserved animation keyword is a name only when quoted',()=>{
   const invalid=animationCSS('@keyframes \\6e one{}a{animation-name:none,default,revert-layer}')
-  assert.equal(invalid.code,'@keyframes none{}a{animation-name:none,default,revert-layer}')
+  assert.equal(invalid.code,'@keyframes none{}a{animation-name:none,default,revert-layer}\n')
   assert.deepEqual(invalid.warnings.map(w=>[w.text,w.location.column,w.location.length]),[
     ['Cannot use "none" as a name for "@keyframes" without quotes',11,7],
   ])
   assert.equal(animationCSS('a{animation:1s "step-start",1s "auto";animation-name:"default"}','css').code,
-    'a{animation:1s "step-start",1s "auto";animation-name:"default"}')
+    'a{animation:1s "step-start",1s "auto";animation-name:"default"}\n')
 })
 
 test('explicit global animations do not collide with prefixed local definitions or references',()=>{
@@ -107,5 +107,5 @@ test('explicit global animations do not collide with prefixed local definitions 
     'a{animation-name:spin,:global(motion_spin);--raw:spin;animation:var(--raw,spin)}'
   assert.equal(animationCSS(source).code,
     '@keyframes motion__spin{}@keyframes motion_spin{}'+
-    'a{animation-name:motion__spin,motion_spin;--raw:spin;animation:var(--raw,spin)}')
+    'a{animation-name:motion__spin,motion_spin;--raw:spin;animation:var(--raw,spin)}\n')
 })

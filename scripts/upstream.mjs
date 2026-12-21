@@ -140,6 +140,8 @@ async function runGo() {
       try {
         result = Helper === 'expectPrintedLocal' ? await compiler.printLocalCSS(Input)
           : json ? await compiler.printJSON(Input) : first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
+          // Both CSS helpers compare css_printer.Print(...).CSS directly.
+          : loader === 'css' ? await compiler.printParsed(Input,options)
           // expectPrintedCommon in the pinned js_parser package sets
           // OmitRuntimeForTests for every parse, even without MinifySyntax.
           : noAmbiguousLessThan ? await compiler.printParsed(Input,options,{noAmbiguousLessThan:true})

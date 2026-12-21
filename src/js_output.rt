@@ -1,0 +1,77 @@
+// Read only lexer trivia for notices. Never interpret text inside a
+// regular expression, string, template chunk or hashbang as a comment.
+use crate::{data,js_string,lexer};
+
+fn gap(s:&str,out:&mut String,notices:&mut String) {
+    let bytes=s.as_bytes();
+    let mut start=0;
+    let mut i=if s.starts_with("#!") {lexer::line_end(bytes,2)} else {0};
+    while i+1<bytes.len() {
+        if bytes[i]!=b'/' || !matches!(bytes[i+1],b'/'|b'*') {i+=1;continue;}
+        let begin=i;
+        i+=2;
+        if bytes[begin+1]==b'/' {i=lexer::line_end(bytes,i);}
+        else {
+            while i+1<bytes.len() && !(bytes[i]==b'*' && bytes[i+1]==b'/') {i+=1;}
+            if i+1>=bytes.len() {break;}
+            i+=2;
+        }
+        let comment=&s[begin..i];
+        if comment.as_bytes().get(2)!=Some(&33) && !comment.contains("@license") &&
+            !comment.contains("@preserve") {continue;}
+        if !notices.is_empty() {notices.push(',');}
+        data::quote(comment,notices);
+        // Remove a dedicated comment line with its indentation. Preserve
+        // the preceding line break, which may be significant for ASI.
+        let mut left=begin;
+        while left>start && matches!(bytes[left-1],b' '|b'\t') {left-=1;}
+        if (left>0 && bytes[left-1]==10 || left==0 && (out.is_empty() || out.ends_with('\n'))) &&
+            (i==bytes.len() || bytes[i]==10) {
+            out.push_str(&s[start..left]);
+            if i<bytes.len() {i+=1;}
+        } else {
+            out.push_str(&s[start..begin]);
+            if i==bytes.len() && !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        start=i;
+    }
+    out.push_str(&s[start..]);
+}
+
+fn literal(raw:&str,out:&mut String) {
+    // The string printer inserts a single backslash between '<' and
+    // '/script'. Removing just this escape preserves the cooked value.
+    let b=raw.as_bytes();
+    let mut offset=0;
+    for i in 1..b.len()-1 {
+        if b[i]==b'\\' && b[i-1]==b'<' && js_string::slash_script(&b[i+1..]) {
+            out.push_str(&raw[offset..i]);
+            offset=i+1;
+        }
+    }
+    out.push_str(&raw[offset..]);
+}
+
+pub fn finish(input:&str)->Result<String,&'static str> {
+    let (mode,src)=input.split_once('\n').ok_or("Missing script output mode")?;
+    let options=mode.parse::<usize>().map_err(|_|"Invalid script output mode")?;
+    let mut offset=0;
+    let mut notices=String::new();
+    let mut code=String::new();
+    let tokens=lexer::scan(src)?;
+    for t in &tokens {
+        let before=&src[offset..t.start];
+        if options&1!=0 {gap(before,&mut code,&mut notices);}
+        else {code.push_str(before);}
+        let raw=&src[t.start..t.end];
+        if options&2!=0 && (raw.starts_with('"') || raw.starts_with('\'')) && raw.len()>=2 {
+            literal(raw,&mut code);
+        } else {code.push_str(raw);}
+        offset=t.end;
+    }
+    notices.push('\n');
+    notices.push_str(&code);
+    Ok(notices)
+}

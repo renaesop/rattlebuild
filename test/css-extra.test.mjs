@@ -35,7 +35,7 @@ test('recovering the final nested layer semicolon preserves the source warning',
   assert.equal(warnings.length,1)
   assert.equal(warnings[0].text,'Expected ";"')
   assert.equal(warnings[0].location.column,20)
-  assert.equal(css('@layer a.b { @layer c.d }',{minifyWhitespace:true}).code,'@layer a.b.c.d;')
+  assert.equal(css('@layer a.b { @layer c.d }',{minifyWhitespace:true}).code,'@layer a.b.c.d;\n')
   assert.equal(css('@layer a { @layer b }',{minifySyntax:false}).code,'@layer a {\n  @layer b;\n}\n')
   assert.equal(css('@layer a { @layer }').code,'@layer a {\n  @layer;\n}\n')
   assert.equal(css('@layer a { @layer b } .bad,{}').code,'@layer a {\n  @layer b;\n}\n.bad, {\n}\n')
@@ -76,7 +76,7 @@ test('a missing scope parenthesis reports the misplaced block before the unbalan
 
 test('trailing separators in malformed family lists preserve quotes and print a gap',()=>{
   assert.equal(css("a {font-family: 'aaa bbb', }").code,'a {\n  font-family: "aaa bbb", ;\n}\n')
-  assert.equal(css("a {font-family: 'aaa bbb', }",{minifyWhitespace:true}).code,'a{font-family:"aaa bbb",}')
+  assert.equal(css("a {font-family: 'aaa bbb', }",{minifyWhitespace:true}).code,'a{font-family:"aaa bbb",}\n')
   assert.equal(css("a {font-family: 'aaa bbb', !important}").code,'a {\n  font-family: "aaa bbb", !important;\n}\n')
   assert.equal(css('a{--x:1,}').code,'a {\n  --x:1,;\n}\n')
 })

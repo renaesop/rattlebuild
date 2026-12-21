@@ -204,7 +204,9 @@ console.log(code)
 - `minifyWhitespace` 控制紧凑排版，`minifyIdentifiers` 缩短局部变量名和标签。`minify: true` 请求同时启用三项。单项可显式关闭，例如 `--minify --minify-identifiers=false`。涉及 `eval`、`with`、`keepNames`、公开声明和转义名称时会保守处理。显式改名暂不能与源码映射、保留排版或保留 JSX 同时使用。
 - `mangleProps: /_$/` 适合只在项目内使用的属性。用 `reserveProps` 排除名称，用 `mangleQuoted: true` 纳入支持的字符串键。目前只处理符合标识符语法的名称。传入 `mangleCache: {}`，下次转换可复用返回的缓存。值为 `false` 的名称不会改动。外部代码或动态拼接的键仍可能依赖原名。
 - `pure: ['trace']` 可删除结果未使用的调用，并保留实参中的副作用。`ignoreAnnotations` 忽略纯调用注解和包的副作用提示。命令行可用 `--pure:trace` 和 `--ignore-annotations`。
-- CSS 转换支持 `legalComments` 的 `inline`、`eof`、`external` 和 `none` 模式。`external` 模式可从返回的 `legalComments` 读取声明。浏览器目标会转义 CSS 文本中的样式结束标签，可用 `inline-style` 单独控制。
+- JavaScript 与 CSS 转换支持 `legalComments` 的 `inline`、`eof`、`external` 和 `none` 模式。`external` 模式可从返回的 `legalComments` 读取声明。JavaScript 提取注释暂不能与源码映射、保留排版或保留 JSX 同时使用。`inline-style` 和 `inline-script` 分别控制 CSS 和普通 JS 字符串中结束标签的转义。
+- 单文件 CSS 转换默认采用 ASCII 转义，非空输出即使压缩也以换行结束。需要原样输出 Unicode 字符时可设 `charset: 'utf8'`。保留排版模式下保留源文本。
+- 显式指定 `format: 'esm'` 可以把具名重导出和命名空间重导出写成静态导入与排序后的导出列表。打包时，部分 JSON、文本和文件导入可与入口共享作用域。文件 URL 保留查询参数和片段。JavaScript 的数据 URL 可在百分号编码和 base64 间选择，CSS 资源继续使用 base64。
 - 打包和 IIFE 转换默认开启保守的 Tree Shaking。转换单个文件时可设置 `treeShaking: true`。压缩可能移除部分注释，请保留必要的许可声明。
 - 浏览器及 Node.js 共用一份 Wasm。提供 `transformSync`、`buildSync` 和 `stop()`。命令行支持标准输入或多个文件入口。多个入口需指定 `--outdir`。依赖和包描述文件的读取范围限制在工作目录内，符号链接指向的文件也受此限制。文件构建默认按真实路径识别模块。使用 `--preserve-symlinks` 或 `preserveSymlinks: true` 时保留链接路径，并相对链接所在目录解析依赖。命令行优先查找本地依赖，然后查找 `NODE_PATH` 中位于工作目录内的目录。
 
@@ -228,10 +230,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.29 的 Wasm 为 1,634,611 字节，gzip 后为 610,174 字节。加上单独压缩的 JavaScript 接口共 673,277 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.30 的 Wasm 为 1,651,329 字节，gzip 后为 618,689 字节。加上单独压缩的 JavaScript 接口共 684,135 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev29-linux-test-run)中 15,352 项通过，983 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev30-linux-test-run)中 15,392 项通过，943 项失败，其中含 575 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

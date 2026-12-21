@@ -47,7 +47,7 @@ test('local-css transform reports original byte offsets and honors logOverride',
   const source='.外 {\n  .child { composes: a; color: red }\n}'
   const options={loader:'local-css',sourcefile:'demo.css'}
   const {code,warnings}=await transform(source,options)
-  assert.equal(code,'.demo_外 {\n  .demo_child {\n    color: red;\n  }\n}\n')
+  assert.equal(code,'.demo_\\5916  {\n  .demo_child {\n    color: red;\n  }\n}\n')
   assert.equal(warnings.length,1)
   const [w]=warnings
   assert.equal(w.text,invalid)

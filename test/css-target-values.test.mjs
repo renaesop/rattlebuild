@@ -11,38 +11,38 @@ function legacy(css, options={}) {
 
 test('inset expands only when all four resulting sides are known and valid',()=>{
   assert.equal(legacy('a{left:auto;inset:1px 2% auto!important;top:4px}'),
-    'a{left:auto;top:1px!important;right:2%!important;bottom:auto!important;left:2%!important;top:4px}')
-  assert.equal(legacy('a{inset:-2em auto 1px 0}'),'a{top:-2em;right:auto;bottom:1px;left:0}')
-  assert.equal(legacy('a{inset:inherit}'),'a{top:inherit;right:inherit;bottom:inherit;left:inherit}')
-  assert.equal(legacy('a{inset:0px}',{minifySyntax:true}),'a{top:0;right:0;bottom:0;left:0}')
+    'a{left:auto;top:1px!important;right:2%!important;bottom:auto!important;left:2%!important;top:4px}\n')
+  assert.equal(legacy('a{inset:-2em auto 1px 0}'),'a{top:-2em;right:auto;bottom:1px;left:0}\n')
+  assert.equal(legacy('a{inset:inherit}'),'a{top:inherit;right:inherit;bottom:inherit;left:inherit}\n')
+  assert.equal(legacy('a{inset:0px}',{minifySyntax:true}),'a{top:0;right:0;bottom:0;left:0}\n')
   const invalid='a{--inset:1px;inset:var(--box);inset:0 invalid;inset:1px 2px 3px 4px 5px}'
-  assert.equal(legacy(invalid),invalid)
+  assert.equal(legacy(invalid),invalid+'\n')
 })
 
 test('color identifiers lower within shorthands and gradients but not unrelated names',()=>{
   const css='.rebeccapurple{--paint:rebeccapurple;animation:rebeccapurple 1s;border:solid Rebeccapurple;background:linear-gradient(rebeccapurple,#123)}'
-  assert.equal(legacy(css),'.rebeccapurple{--paint:rebeccapurple;animation:rebeccapurple 1s;border:solid #663399;background:linear-gradient(#663399,#123)}')
+  assert.equal(legacy(css),'.rebeccapurple{--paint:rebeccapurple;animation:rebeccapurple 1s;border:solid #663399;background:linear-gradient(#663399,#123)}\n')
   assert.equal(legacy('a{color:rebeccapurple;background:#1234}',{supported:{'rebecca-purple':false}}),
-    'a{color:#663399;background:#1234}')
+    'a{color:#663399;background:#1234}\n')
   const opaque='a{--some-color:#abcd;unknown-color:rebeccapurple;fill:url(#abcd);color:var(--x,rebeccapurple)}'
-  assert.equal(legacy(opaque),opaque)
+  assert.equal(legacy(opaque),opaque+'\n')
 })
 
 test('convert literal modern RGB and HSL channels without splitting a substitution',()=>{
   assert.equal(legacy('a{color:rgb(1 2 3 / 25%);background:hsla(.5turn 40% 30%);border:1px solid hsl(1deg 20% 30%/0.4)}'),
-    'a{color:rgba(1,2,3,0.25);background:hsl(180,40%,30%);border:1px solid hsla(1,20%,30%,0.4)}')
+    'a{color:rgba(1,2,3,0.25);background:hsl(180,40%,30%);border:1px solid hsla(1,20%,30%,0.4)}\n')
   assert.equal(legacy('a{color:rgb(100% 0 0);background:rgb(1%,2%,3%,0.4%)}'),
-    'a{color:rgb(255,0,0);background:rgba(1%,2%,3%,0.004)}')
+    'a{color:rgb(255,0,0);background:rgba(1%,2%,3%,0.004)}\n')
   const dynamic='a{color:hsl(var(--channels));color:rgb(1 2 var(--b));color:rgb(none 0 0)}'
-  assert.equal(legacy(dynamic),dynamic)
+  assert.equal(legacy(dynamic),dynamic+'\n')
 })
 
 test('HWB hues wrap, neutral channels normalize, and missing components stay intact',()=>{
   assert.equal(legacy('a{color:hwb(450deg 20% 40%);background:hwb(1 40% 80%);border-color:hwb(.75turn 20% 40% / 75%)}'),
-    'a{color:#669933;background:#555555;border-color:rgba(102,51,153,.75)}')
-  assert.equal(legacy('a{color:color(srgb 1 0 50% / 0.5)}'),'a{color:rgba(255,0,128,.5)}')
+    'a{color:#669933;background:#555555;border-color:rgba(102,51,153,.75)}\n')
+  assert.equal(legacy('a{color:color(srgb 1 0 50% / 0.5)}'),'a{color:rgba(255,0,128,.5)}\n')
   const invalid='a{color:hwb(1deg,20%,40%);color:hwb(none 20% 40%);color:hwb(1deg var(--x) 40%)}'
-  assert.equal(legacy(invalid),invalid)
+  assert.equal(legacy(invalid),invalid+'\n')
 })
 
 test('media ranges preserve inclusive and strict boundaries, including import conditions',()=>{

@@ -8,18 +8,18 @@ const legacy=source=>transformSync(source,{loader:'css',minifyWhitespace:true,
 
 test('CSS numeric exponents work in exact RGB, HSL, HWB and Lab channels',()=>{
   assert.equal(min('a{color:rgb(2.55E+2 0 0/2E-1);background:hsl(1.2e+2deg 1e2% 5e1%)}'),
-    'a{color:#f003;background:#0f0}')
-  assert.equal(min('a{color:hwb(-2.7E2deg 2e1% 4e1%/2e-1)}'),'a{color:#6933}')
+    'a{color:#f003;background:#0f0}\n')
+  assert.equal(min('a{color:hwb(-2.7E2deg 2e1% 4e1%/2e-1)}'),'a{color:#6933}\n')
   assert.equal(legacy('a{color:lab(5E+1% 0 0 / 2.5e1%);background:color(srgb 1e0 0 0/.5)}'),
-    'a{color:rgba(119,119,119,.25);background:rgba(255,0,0,.5)}')
+    'a{color:rgba(119,119,119,.25);background:rgba(255,0,0,.5)}\n')
 })
 
 test('legacy mixed RGB and hue unit conversion preserve exact decimals',()=>{
   assert.equal(legacy('a{color:rgb(0.000001% 255 0/50%);background:rgb(1.23456789% 0 255 / 5e-1)}'),
-    'a{color:rgba(0.00000255,255,0,0.5);background:rgba(3.1481481195,0,255,0.5)}')
+    'a{color:rgba(0.00000255,255,0,0.5);background:rgba(3.1481481195,0,255,0.5)}\n')
   assert.equal(legacy('a{color:hsl(0.123456789deg 50% 50% / 25%);background:hsl(0.000001turn 50% 50% / 0.01%)}'),
-    'a{color:hsla(.123456789,50%,50%,0.25);background:hsla(.00036,50%,50%,0.0001)}')
-  assert.equal(legacy('a{color:hsl(-.05006grad 50% 50%)}'),'a{color:hsl(-.045054,50%,50%)}')
+    'a{color:hsla(.123456789,50%,50%,0.25);background:hsla(.00036,50%,50%,0.0001)}\n')
+  assert.equal(legacy('a{color:hsl(-.05006grad 50% 50%)}'),'a{color:hsl(-.045054,50%,50%)}\n')
 })
 
 test('literal alpha and RGB byte conversion never tolerates authored rounding errors',()=>{
@@ -28,15 +28,15 @@ test('literal alpha and RGB byte conversion never tolerates authored rounding er
     'a{color:hsl(0 100% 50%/99.99999999999999%)}',
     'a{color:rgb(254.99999999999999 0 0)}',
     'a{color:rgb(0.000000000000001% 0% 0%)}',
-  ]) assert.equal(min(source),source)
+  ]) assert.equal(min(source),source+'\n')
 })
 
 test('bounded numeric exponents distinguish dimensions and malformed tokens',()=>{
   assert.equal(min('a{transition:opacity 5e-3s;animation-delay:1E-3s}'),
-    'a{transition:opacity 5ms;animation-delay:1ms}')
+    'a{transition:opacity 5ms;animation-delay:1ms}\n')
   assert.equal(min('a{width:1e+2px;opacity:2E-1;height:1.0e2px}'),
-    'a{width:100px;opacity:.2;height:100px}')
-  assert.equal(min('a{height:-0e4px;opacity:-5e-1}'),'a{height:-0px;opacity:-.5}')
+    'a{width:100px;opacity:.2;height:100px}\n')
+  assert.equal(min('a{height:-0e4px;opacity:-5e-1}'),'a{height:-0px;opacity:-.5}\n')
   for(const source of [
     'a{color:rgb(1e/**/2 0 0);background:rgb(1/**/e2 0 0)}',
     'a{color:rgb(0 0 0/);background:color(srgb 1 2 3/)}',
@@ -45,5 +45,5 @@ test('bounded numeric exponents distinguish dimensions and malformed tokens',()=
     'a{--size:1e2px;width:1em;height:1ex;z-index:1e0}',
     'a{width:1e-;color:rgb(0 0 0/1e-500);animation-delay:1e20s}',
     'a{color:rgb(1e 2 0);background:rgb(var(--red) 0 0)}',
-  ]) assert.equal(min(source),source)
+  ]) assert.equal(min(source),source+'\n')
 })

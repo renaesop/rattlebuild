@@ -9,24 +9,24 @@ async function css(source,options) {
 test('rules, nested selectors and declarations print in source order',async()=>{
   const source = '.card{padding:1rem;&:hover{color:teal}margin:0}'
   assert.equal(await css(source),'.card {\n  padding: 1rem;\n  &:hover {\n    color: teal;\n  }\n  margin: 0;\n}\n')
-  assert.equal(await css(source,{minify:true}),source)
+  assert.equal(await css(source,{minify:true}),source+'\n')
   assert.equal(await css('.item :focus > a + b ~ p { margin: 0 ! IMPORTANT; }',{minify:true}),
-    '.item :focus>a+b~p{margin:0!important}')
+    '.item :focus>a+b~p{margin:0!important}\n')
 })
 
 test('custom values retain whitespace and balanced blocks, including fallback tokens',async()=>{
   const src = '.a { --a: { x; y } ; --b:var(--v, ); --c: ! important ; }'
   assert.equal(await css(src),'.a {\n  --a: { x; y } ;\n  --b:var(--v, );\n  --c: !important;\n}\n')
-  assert.equal(await css(src,{minify:true}),'.a{--a: { x; y } ;--b:var(--v, );--c: !important}')
-  assert.equal(await css('@supports (--a: ) { a { color: red } }',{minify:true}),'@supports (--a: ){a{color:red}}')
+  assert.equal(await css(src,{minify:true}),'.a{--a: { x; y } ;--b:var(--v, );--c: !important}\n')
+  assert.equal(await css('@supports (--a: ) { a { color: red } }',{minify:true}),'@supports (--a: ){a{color:red}}\n')
 })
 
 test('conditionals, math, URL quoting and CSS string escapes', async()=>{
   assert.equal(await css('@import url("theme.css") layer(ui); @media (1px < width < 2px) { a { width:calc(1px + 2%); } }',{minify:true}),
-    '@import"theme.css"layer(ui);@media(1px<width<2px){a{width:calc(1px + 2%)}}')
+    '@import"theme.css"layer(ui);@media(1px<width<2px){a{width:calc(1px + 2%)}}\n')
   assert.equal(await css('a{src:url("a b");content:"\\41 b"}'),'a {\n  src: url(a\\ b);\n  content: "Ab";\n}\n')
   assert.equal(await css('a{background:url(data:image/png;base64,QQ==);color:red}',{minify:true}),
-    'a{background:url(data:image/png;base64,QQ==);color:red}')
+    'a{background:url(data:image/png;base64,QQ==);color:red}\n')
   assert.equal(await css('a{--v:calc(1 + 2);color:var(--color, red)}',{preserveFormatting:true}),
     'a{--v:calc(1 + 2);color:var(--color, red)}')
 })
@@ -66,8 +66,8 @@ test('CSS warnings identify original UTF-8 byte locations, notes and virtual pat
 test('CSS string escaping, keyframe percentages and attribute selector boundaries',async()=>{
   assert.equal(await css('@keyframes slide{0%,50%{opacity:0}to{opacity:1}}'),
     '@keyframes slide {\n  0%, 50% {\n    opacity: 0;\n  }\n  to {\n    opacity: 1;\n  }\n}\n')
-  assert.equal(await css('[data-x *= "sample" i] > a {display:block}',{minify:true}),'[data-x*=sample i]>a{display:block}')
-  assert.equal(await css('a{content:"</style>"}',{minify:true}),'a{content:"<\\/style>"}')
+  assert.equal(await css('[data-x *= "sample" i] > a {display:block}',{minify:true}),'[data-x*=sample i]>a{display:block}\n')
+  assert.equal(await css('a{content:"</style>"}',{minify:true}),'a{content:"<\\/style>"}\n')
   assert.equal(await css('@media (width<=48em){a+b{color:red}}'),'@media (width <= 48em) {\n  a + b {\n    color: red;\n  }\n}\n')
 })
 
@@ -83,7 +83,7 @@ test('CSS Syntax 3 returns incomplete blocks and functions at EOF with a source 
   assert.equal(warning.notes[0].text,'The unbalanced "(" is here:')
   assert.equal(warning.notes[0].location.column,12)
   assert.equal(warning.notes[0].location.file,'a.css')
-  assert.equal(await css('a{color:red',{minify:true}),'a{color:red}')
+  assert.equal(await css('a{color:red',{minify:true}),'a{color:red}\n')
   const custom=await compiler.transform('a{--x:{broken;}',{loader:'css'})
   assert.equal(custom.code,'a {\n  --x:{broken;};\n}\n')
   assert.equal(custom.warnings[0].text,'Expected "}" to go with "{"')
@@ -91,7 +91,7 @@ test('CSS Syntax 3 returns incomplete blocks and functions at EOF with a source 
 })
 
 test('Selectors 4 treats descendant spaces, attribute namespaces, operators and flags separately',async()=>{
-  assert.equal(await css('section :hover > [ns|attr ~= "value" i]{}',{minify:true}),'section :hover>[ns|attr~=value i]{}')
+  assert.equal(await css('section :hover > [ns|attr ~= "value" i]{}',{minify:true}),'section :hover>[ns|attr~=value i]{}\n')
   for (const [input,message] of [
     ['[] {}','Expected identifier but found "]"'],
     ['[x i] {}','Expected "]" to go with "["'],
@@ -102,14 +102,14 @@ test('Selectors 4 treats descendant spaces, attribute namespaces, operators and 
     const {warnings}=await compiler.transform(input,{loader:'css'})
     assert.equal(warnings[0]?.text,message,input)
   }
-  assert.equal(await css('[x ~ = "v"] {}',{minify:true}),'[x ~ = "v"]{}')
+  assert.equal(await css('[x ~ = "v"] {}',{minify:true}),'[x ~ = "v"]{}\n')
 })
 
 test('CSS serialization keeps distinct tokens across comments and allows empty var fallbacks',async()=>{
   const input='x{--list:10/**/% ./**/5 +/**/2 #/**/id @/**/name fn/**/(x) //**/*; color:var(--none,)}'
-  assert.equal(await css(input,{minify:true}),'x{--list:10/**/% ./**/5 +/**/2 #/**/id @/**/name fn/**/(x) //**/*;color:var(--none,)}')
+  assert.equal(await css(input,{minify:true}),'x{--list:10/**/% ./**/5 +/**/2 #/**/id @/**/name fn/**/(x) //**/*;color:var(--none,)}\n')
   const math='x{width:calc(1px + 2px);height:calc(100% - 1rem)}'
-  assert.equal(await css(math,{minifyWhitespace:true}),math)
-  assert.equal(await css(math,{minify:true}),'x{width:3px;height:calc(100% - 1rem)}')
+  assert.equal(await css(math,{minifyWhitespace:true}),math+'\n')
+  assert.equal(await css(math,{minify:true}),'x{width:3px;height:calc(100% - 1rem)}\n')
   assert.equal((await compiler.transform(math,{loader:'css'})).warnings.length,0)
 })

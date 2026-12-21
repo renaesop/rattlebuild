@@ -3197,7 +3197,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.requests.defining {
-                if t.atom {self.requests.writes.push(i);}
+                if t.atom || t.module_marker && name=="import" {self.requests.writes.push(i);}
                 self.tokens[i].atom = false;
             } else if t.atom {
                 // Keep write targets distinct from TS enum value reads.

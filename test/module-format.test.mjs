@@ -118,7 +118,7 @@ test('format conversion keeps data values, protects computed JSON keys and leave
       }
     }
     const style=transformSync('a{color:red}',{...options,loader:'css'})
-    assert.equal(style.code,minify?'a{color:red}':'a {\n  color: red;\n}\n')
+    assert.equal(style.code,minify?'a{color:red}\n':'a {\n  color: red;\n}\n')
   }
 })
 

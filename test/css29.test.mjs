@@ -29,9 +29,9 @@ test('inline-style follows the platform unless explicitly overridden',()=>{
 test('CSS escapes closing tags in attribute strings, URLs, and inline comments',()=>{
   const input='/*! </style> */a[title="</style>"]{content:"</Style>";background:url("</style>")}'
   assert.equal(css(input,{minify:true}).code,
-    '/*! <\\/style> */a[title="<\\/style>"]{content:"<\\/Style>";background:url(<\\/style>)}')
+    '/*! <\\/style> */a[title="<\\/style>"]{content:"<\\/Style>";background:url(<\\/style>)}\n')
   assert.equal(css(input,{minify:true,supported:{'inline-style':false}}).code,
-    '/*! </style> */a[title="</style>"]{content:"</Style>";background:url(</style>)}')
+    '/*! </style> */a[title="</style>"]{content:"</Style>";background:url(</style>)}\n')
   assert.equal(css('a{content:"<\\2f style>"}',{platform:'neutral'}).code,
     'a {\n  content: "</style>";\n}\n')
 })
@@ -57,7 +57,7 @@ test('extraction follows rule boundaries and deduplicates in first-seen order',(
     '/* @license C */b{mask:url(x/*!inside*/y)}/*! A *//* ordinary *//* @preserve D */'
   const result=css(input,{legalComments:'external',minify:true})
   assert.equal(result.legalComments,'/*! A */\n/*! B */\n/* @license C */\n/* @preserve D */\n')
-  assert.equal(result.code,'a{content:"/*! string */";color:red}b{mask:url(x/*!inside*/y)}')
+  assert.equal(result.code,'a{content:"/*! string */";color:red}b{mask:url(x/*!inside*/y)}\n')
   assert.equal(css('/*! only */',{legalComments:'eof'}).code,'/*! only */\n')
   assert.equal(css('/*! only */',{legalComments:'external'}).code,'')
 })
@@ -105,7 +105,7 @@ test('opaque blocks and preserved input cannot leak comment framing into CSS',()
   const result=css(input,{legalComments:'external',preserveFormatting:true})
   assert.equal(result.code,'a{--text: {/*! data */a:b}; color:red;}')
   assert.equal(result.legalComments,'/*! A */\n/*! end */\n')
-  assert.equal(css('a{color:red;/*! end */}',{legalComments:'none',minify:true}).code,'a{color:red}')
+  assert.equal(css('a{color:red;/*! end */}',{legalComments:'none',minify:true}).code,'a{color:red}\n')
 })
 
 test('raw recovery tokens and opaque comments retain inline closing-tag protection',()=>{

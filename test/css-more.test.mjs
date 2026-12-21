@@ -9,7 +9,7 @@ test('scope roots and limits use selector spacing, including descendant pseudo-c
   const result = await css(source)
   assert.equal(result.code, '@scope (.post :hover) to (.limit :is(.x, .y)) {\n  p {\n    color: red;\n  }\n}\n')
   assert.deepEqual(result.warnings, [])
-  assert.equal((await css(source, {minify:true})).code, '@scope(.post :hover)to (.limit :is(.x,.y)){p{color:red}}')
+  assert.equal((await css(source, {minify:true})).code, '@scope(.post :hover)to (.limit :is(.x,.y)){p{color:red}}\n')
   assert.equal((await css('@scope (.box > .link:hover) to (.end) {}')).code,
     '@scope (.box > .link:hover) to (.end) {\n}\n')
   for (const [input, message] of [
@@ -34,7 +34,7 @@ test('declarations recover at the next top-level semicolon without consuming nes
 
 test('selector recovery keeps adjacent tokens distinct and preserves following rules', async () => {
   const result=await css('a/**/b{} .broken,{} .ok{margin:0}',{minify:true})
-  assert.equal(result.code,'a/**/b{}.broken,{}.ok{margin:0}')
+  assert.equal(result.code,'a/**/b{}.broken,{}.ok{margin:0}\n')
   assert.deepEqual(result.warnings.map(w => w.text),['Unexpected "b"','Unexpected "{"'])
   assert.equal((await css('a/**/.x {}')).warnings.length,0)
   assert.deepEqual((await css('a{custom() {}}')).warnings.map(w=>w.text),['Unexpected "custom("'])
@@ -77,7 +77,7 @@ test('a bad CSS string ends at a newline and preserves the next declaration in b
     const {code,warnings}=await css(source)
     assert.equal(code,'a {\n  content: "broken\n  color: teal;\n  width: 1px;\n}\n')
     assert.deepEqual(warnings.map(w=>w.text),['Unterminated string token'])
-    assert.equal((await css(source,{minify:true})).code,'a{content:"broken\ncolor: teal;width:1px}')
+    assert.equal((await css(source,{minify:true})).code,'a{content:"broken\ncolor: teal;width:1px}\n')
   }
   assert.equal((await css('a{content:"a\\\nb"}')).code,'a {\n  content: "ab";\n}\n')
   await assert.rejects(css('a{src:url("missing)}'),SyntaxError)

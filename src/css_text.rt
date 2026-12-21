@@ -152,7 +152,7 @@ pub fn comment(source: &str, start: usize, text: &str, indent: usize, inline: bo
 
 // Return whether a following significant space needs another space to
 // terminate the final hexadecimal escape.
-pub fn ident(raw: &str, selector: bool, ascii: bool, out: &mut String) -> bool {
+pub fn ident(raw: &str, selector: bool, ascii: bool, compound_end: bool, out: &mut String) -> bool {
     let prefix = raw.starts_with('#') || raw.starts_with('@');
     if prefix { out.push(raw.as_bytes()[0] as char); }
     let name = if prefix { &raw[1..] } else { raw };
@@ -174,8 +174,16 @@ pub fn ident(raw: &str, selector: bool, ascii: bool, out: &mut String) -> bool {
             (next == b'-' && at(value.as_bytes(), i + 2).is_ascii_digit()));
         ended_hex = (unit && i == boundary && (exponent || c.is_ascii_digit())) || c == '\u{feff}' || (ascii && !c.is_ascii()) ||
             (i == 0 && escaped_start && c.is_ascii_digit()) || matches!(c, '\n' | '\r' | '\u{c}');
-        if ended_hex { hex(out, c, next); }
-        else {
+        if ended_hex {
+            hex(out, c, next);
+            // CSS Syntax 3 §4.3.7. At a compound selector boundary,
+            // reserve a terminator for short hexadecimal escapes before
+            // the printer inserts any selector or layout whitespace.
+            if compound_end && i+c.len_utf8() == value.len() && (c as u32) < 0x100000 {
+                out.push(' ');
+                ended_hex = false;
+            }
+        } else {
             if (c.is_ascii() && !name_byte(c as u8)) ||
                 (i == 0 && c == '-' && (value.len() == 1 || next.is_ascii_digit()) &&
                     (escaped_start || name.starts_with("-\\"))) {

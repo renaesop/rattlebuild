@@ -7,10 +7,10 @@ const css=async (source, options={}) => (await transform(source,{loader:'css',mi
 test('calc sums are typed and products are evaluated before sums', async () => {
   const input='x{width:calc(2px * 3 + 4px * 5);margin:calc(2 * 3px - 4 * 5px);opacity:calc(calc((2 + 1))/4)}'
   assert.equal(await css(input), 'x {\n  width: 26px;\n  margin: -14px;\n  opacity: .75;\n}\n')
-  assert.equal(await css(input,{minifyWhitespace:true}), 'x{width:26px;margin:-14px;opacity:.75}')
+  assert.equal(await css(input,{minifyWhitespace:true}), 'x{width:26px;margin:-14px;opacity:.75}\n')
   assert.equal(await css('a{padding:calc(2PX + 3px)}'), 'a {\n  padding: 5PX;\n}\n')
   assert.equal(await css('a{width:calc(1px + 2px)}',{minifySyntax:false,minifyWhitespace:true}),
-    'a{width:calc(1px + 2px)}')
+    'a{width:calc(1px + 2px)}\n')
 })
 
 test('calc keeps unresolved units and preserves grouping on the right of subtraction or division', async () => {
@@ -39,25 +39,25 @@ test('calc retains range checking and integer rounding in constrained contexts',
   assert.equal(await css('x{z-index:calc(5 / 2);order:calc(3 / 2);opacity:calc(1 / 2)}'),
     'x {\n  z-index: calc(2.5);\n  order: calc(1.5);\n  opacity: .5;\n}\n')
   assert.equal(await css('x{left:7px;left:calc(5 - 5);margin:calc(5px - 5px)}',{minifyWhitespace:true}),
-    'x{left:7px;left:calc(0);margin:0px}')
+    'x{left:7px;left:calc(0);margin:0px}\n')
   assert.equal(await css('x{stroke-width:calc(5 / 2);scroll-padding:calc(2px - 3px);outline:calc(2px - 3px) solid}',{minifyWhitespace:true}),
-    'x{stroke-width:calc(2.5);scroll-padding:calc(-1px);outline:calc(-1px) solid}')
+    'x{stroke-width:calc(2.5);scroll-padding:calc(-1px);outline:calc(-1px) solid}\n')
 })
 
 test('custom properties and variable substitution keep token and expression boundaries', async () => {
   const source='a{--ratio: calc(1 + 2);margin:calc(1px - var(--delta) + 2px);top:calc(env(safe-area-inset-top) + 3px)}'
-  assert.equal(await css(source,{minifyWhitespace:true}),source)
+  assert.equal(await css(source,{minifyWhitespace:true}),source+'\n')
   assert.equal(await css('a{width:var(--width,calc(1px + 2px));height:calc((2 + 3) * var(--scale))}'),
     'a {\n  width: var(--width, calc(1px + 2px));\n  height: calc((2 + 3) * var(--scale));\n}\n')
   assert.equal(await css('a{top:calc(1px + 2px)calc(3px + 4px)}'), 'a {\n  top: calc(1px + 2px)calc(3px + 4px);\n}\n')
   assert.equal(await css('a{\\2d -gap: calc(1px + 2px);margin:var(--gap)}',{minifyWhitespace:true}),
-    'a{--gap: calc(1px + 2px);margin:var(--gap)}')
+    'a{--gap: calc(1px + 2px);margin:var(--gap)}\n')
 })
 
 test('calc grammar requires whitespace around plus and minus and reports the original position',async () => {
   const input='a{width:calc(1px+ 2px);left:calc(1px + 2px)}'
   const result=await transform(input,{loader:'css',minify:true})
-  assert.equal(result.code,'a{width:calc(1px+ 2px);left:3px}')
+  assert.equal(result.code,'a{width:calc(1px+ 2px);left:3px}\n')
   assert.equal(result.warnings[0].location.column,16)
   assert.equal(result.warnings[0].text,'The "+" operator only works if there is whitespace on both sides')
   await assert.rejects(css('a{width:calc(2px + 3px]}'),SyntaxError)
