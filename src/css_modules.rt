@@ -26,6 +26,109 @@ fn finish(t: Token) -> usize { t.offset+t.raw.len() }
 
 fn ident(raw: &str) -> bool { css::ident_token(raw) && !css::url(raw) }
 
+struct AnimationName {
+    start: usize,
+    token: usize,
+    end: usize,
+    local: bool,
+}
+
+// CSS Modules permits explicit scopes such as @keyframes :global(spin).
+// Require exactly one name; a broken wrapper must not consume another
+// list item or the next declaration.
+fn animation_name(t: &[Token], start: usize, end: usize, mut local: bool)
+    -> Result<Option<AnimationName>,&'static str> {
+    if start == end { return Ok(None); }
+    let mut token = start;
+    let mut next = start+1;
+    if t[start].raw == ":" && start+1 < end && !t[start+1].space {
+        let scope = decode(t[start+1].raw);
+        if !matches!(scope.as_str(),"local"|"global") { return Ok(None); }
+        if start+4 >= end || t[start+2].raw != "(" || t[start+2].space || t[start+2].comment ||
+            t[start+2].pair != start+4 || css::synthetic(t,start+4) {
+            return Err("Expected a single scoped animation name");
+        }
+        local = scope == "local";
+        token = start+3;
+        next = start+5;
+    }
+    let raw = t[token].raw;
+    if !css::string(raw) && (!ident(raw) || css::animation_reserved(&decode(raw).to_ascii_lowercase())) {
+        if token != start { return Err("Invalid scoped animation name"); }
+        return Ok(None);
+    }
+    Ok(Some(AnimationName {start,token,end:next,local}))
+}
+
+// CSS Syntax §4.3.13. A decimal point or '+' in an exponent is a
+// separate scanner token. Classify numbers without changing the spelling
+// or converting an arbitrarily large magnitude to a machine number.
+fn animation_number(t: &[Token], start: usize, end: usize) -> Option<(usize,bool)> {
+    let mut i = start;
+    let mut raw = String::new();
+    while i < end && (i == start || t[i].offset == finish(t[i-1])) {
+        let word = t[i].raw;
+        if !matches!(word,"."|"+"|"-") && !word.as_bytes()[0].is_ascii_digit() &&
+            !(word.starts_with('-') && crate::lexer::at(word.as_bytes(),1).is_ascii_digit()) { break; }
+        raw.push_str(word);
+        i += 1;
+    }
+    let b = raw.as_bytes();
+    let mut j = if matches!(crate::lexer::at(b,0),b'+'|b'-') { 1 } else { 0 };
+    let digits = j;
+    while crate::lexer::at(b,j).is_ascii_digit() { j += 1; }
+    if crate::lexer::at(b,j) == b'.' && crate::lexer::at(b,j+1).is_ascii_digit() {
+        j += 1;
+        while crate::lexer::at(b,j).is_ascii_digit() { j += 1; }
+    }
+    if j == digits { return None; }
+    if matches!(crate::lexer::at(b,j),b'e'|b'E') {
+        j += 1;
+        if matches!(crate::lexer::at(b,j),b'+'|b'-') { j += 1; }
+        if !crate::lexer::at(b,j).is_ascii_digit() { return None; }
+        while crate::lexer::at(b,j).is_ascii_digit() { j += 1; }
+    }
+    if j == b.len() { return Some((i,true)); }
+    let unit = decode(&raw[j..]);
+    if unit.eq_ignore_ascii_case("s") || unit.eq_ignore_ascii_case("ms") { Some((i,false)) }
+    else { None }
+}
+
+// CSS Animations 1 §3.10: the first matching keyword fills its longhand.
+// A repeated keyword may then be a keyframes name. Use a fresh set of
+// slots for each comma-separated animation and skip opaque function bodies.
+fn shorthand_name(t: &[Token], mut i: usize, end: usize, mode: bool)
+    -> Result<Option<AnimationName>,&'static str> {
+    let mut used = 0u8;
+    let mut name = None;
+    while i < end {
+        let raw = t[i].raw;
+        if ident(raw) {
+            let lower = decode(raw).to_ascii_lowercase();
+            if i+1 < end && t[i+1].raw == "(" && !t[i+1].space && !t[i+1].comment {
+                if matches!(lower.as_str(),"steps"|"cubic-bezier"|"linear") { used |= 1; }
+                i = t[i+1].pair+1;
+                continue;
+            }
+            let slot = css::animation_slot(&lower);
+            if slot != 0 && used & slot == 0 {
+                used |= slot;
+                i += 1;
+                continue;
+            }
+        } else if let Some((next,count)) = animation_number(t,i,end) {
+            if count { used |= 2; }
+            i = next;
+            continue;
+        }
+        let Some(candidate) = animation_name(t,i,end,mode)? else { return Ok(None); };
+        if name.is_some() { return Ok(None); }
+        i = candidate.end;
+        name = Some(candidate);
+    }
+    Ok(name)
+}
+
 impl Sheet {
     fn bucket(&self, text: &str) -> usize {
         let mut slot = 0;
@@ -68,6 +171,49 @@ impl Sheet {
         let mut result = String::from(prefix);
         if conflict { for _ in 0..count+1 { result.push('_'); } }
         result
+    }
+
+    fn bind_animation(&mut self, t: &[Token], name: AnimationName, shorthand: bool) {
+        let token = t[name.token];
+        let quoted = css::string(token.raw);
+        let value = if quoted { decode(&token.raw[1..token.raw.len()-1]) } else { decode(token.raw) };
+        let explicit = name.start != name.token;
+        // An explicitly global name can still be a shorthand keyword.
+        // Preserve quotes around that name when removing the scope.
+        let quote_name = explicit && !name.local && shorthand && !quoted &&
+            css::animation_slot(&value.to_ascii_lowercase()) != 0;
+        self.symbol(value,name.local);
+        if explicit {
+            let before = if quote_name { "\"" } else if t[name.start].space { "" } else { " " };
+            self.edits.push((t[name.start].offset,token.offset,Some(before)));
+        }
+        if name.local {
+            let at = token.offset + if quoted { 1 } else { 0 };
+            self.edits.push((at,at,None));
+        }
+        if explicit {
+            let after = if quote_name { "\"" } else if t[name.end].space { "" } else { " " };
+            self.edits.push((finish(token),finish(t[name.end-1]),Some(after)));
+        }
+    }
+
+    fn animations(&mut self, t: &[Token], mut start: usize, mut end: usize, mode: bool, shorthand: bool) -> Check {
+        if end >= start+2 && t[end-2].raw == "!" && decode(t[end-1].raw).eq_ignore_ascii_case("important") {
+            end -= 2;
+        }
+        while start < end {
+            let mut stop = start;
+            while stop < end && t[stop].raw != "," { stop = t[stop].pair+1; }
+            if shorthand {
+                if let Some(name) = shorthand_name(t,start,stop,mode)? {
+                    self.bind_animation(t,name,true);
+                }
+            } else if let Some(name) = animation_name(t,start,stop,mode)? {
+                if name.end == stop { self.bind_animation(t,name,false); }
+            }
+            start = stop+1;
+        }
+        Ok(())
     }
 
     fn selector(&mut self, t: &[Token], mut i: usize, end: usize, initial: bool,
@@ -179,6 +325,10 @@ impl Sheet {
                             else if first == "&" { owners } else { &names[..] };
                         self.rules(t,i+1,close,child,inner,refs)?;
                     }
+                } else if css::keyframes(&name) {
+                    if let Some(symbol) = animation_name(t,start+1,i,mode)? {
+                        if symbol.end == i { self.bind_animation(t,symbol,false); }
+                    }
                 } else if matches!(name.as_str(),"@media"|"@supports"|"@layer"|"@container"|"@scope"|"@starting-style") {
                     if name == "@scope" || name == "@supports" {
                         let mut j = start+1;
@@ -193,8 +343,13 @@ impl Sheet {
                     }
                     self.rules(t,i+1,close,mode,inner,&[])?;
                 }
-            } else if decl && !owners.is_empty() && decode(first).eq_ignore_ascii_case("composes") {
-                self.compose(t,start,i,next,owners)?;
+            } else if decl && !custom && scope != ModuleScope::Rules {
+                let property = decode(first).to_ascii_lowercase();
+                if !owners.is_empty() && property == "composes" {
+                    self.compose(t,start,i,next,owners)?;
+                } else if let Some(shorthand) = css::animation_property(&property) {
+                    self.animations(t,start+2,i,mode,shorthand)?;
+                }
             }
             start = next;
         }

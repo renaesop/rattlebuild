@@ -71,7 +71,7 @@ async function main(args) {
   const opts = {}
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--platform=browser|node|neutral] [--external:package] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--loader=ts] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : 'minify'
@@ -94,7 +94,8 @@ async function main(args) {
     else if (/^--sources-content=(?:true|false)$/.test(arg)) opts.sourcesContent=arg.endsWith('true')
     else if (arg==='--sourcemap') opts.sourcemap=true
     else if (arg.startsWith('--sourcemap=')) opts.sourcemap=arg.slice(12)
-    else if (/^--(?:loader|alias|banner|footer|out-extension):/.test(arg)) {
+    else if (arg.startsWith('--drop:')) (opts.drop??=[]).push(arg.slice(7))
+    else if (/^--(?:define|loader|alias|banner|footer|out-extension):/.test(arg)) {
       const parts=/^--([\w-]+):([^=]*)=([\s\S]*)$/.exec(arg)
       if(!parts) throw new Error('Expected --option:key=value')
       const [,key,name,value]=parts

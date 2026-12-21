@@ -10,6 +10,7 @@ struct Scope {
     parent: usize,
     var: usize,
     mask: u8,
+    declared: Vec<usize>,
 }
 
 // Keep the parser's scopes in source order. Resolve only once all names
@@ -17,13 +18,15 @@ struct Scope {
 // an inner block. Parameter defaults precede the body var environment.
 pub struct Graph {
     pub active: bool,
+    pub defining: bool,
+    pub names: Vec<String>,
     scopes: Vec<Scope>,
     current: usize,
 }
 
 impl Graph {
     pub fn new(active: bool) -> Self {
-        let mut g = Self { active, scopes: Vec::new(), current: 0 };
+        let mut g = Self { active, defining:false, names:Vec::new(), scopes: Vec::new(), current: 0 };
         g.enter(0, true);
         g
     }
@@ -34,7 +37,7 @@ impl Graph {
         }
         let index = self.scopes.len();
         let var = if function { index } else { self.scopes[self.current].var };
-        self.scopes.push(Scope { start, end: 0, parent: self.current, var, mask: 0 });
+        self.scopes.push(Scope { start, end: 0, parent: self.current, var, mask: 0, declared:Vec::new() });
         self.current = index;
     }
 
@@ -50,6 +53,13 @@ impl Graph {
         if !self.active {
             return;
         }
+        if self.defining {
+            if let Ok(key) = self.names.binary_search(&String::from(name)) {
+                let index = if hoist { self.scopes[self.current].var } else { self.current };
+                self.scopes[index].declared.push(key);
+            }
+            return;
+        }
         let bit = match name {
             "require" => 1,
             "module" => 2,
@@ -58,6 +68,18 @@ impl Graph {
         };
         let index = if hoist { self.scopes[self.current].var } else { self.current };
         self.scopes[index].mask |= bit;
+    }
+
+    // Declarations apply to the entire scope, including the temporal dead
+    // zone. Nested scopes can only extend the interval for a shadowed name.
+    pub fn advance(&self, next: &mut usize, i: usize, shadow: &mut [usize]) {
+        while *next < self.scopes.len() && self.scopes[*next].start <= i {
+            let scope = &self.scopes[*next];
+            for &key in &scope.declared {
+                if scope.end > shadow[key] { shadow[key] = scope.end; }
+            }
+            *next += 1;
+        }
     }
 
     pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>) -> Check {

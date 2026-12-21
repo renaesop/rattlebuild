@@ -439,10 +439,35 @@ pub fn keyframes(rule: &str) -> bool {
     matches!(rule, "@keyframes" | "@-webkit-keyframes" | "@-moz-keyframes" | "@-o-keyframes" | "@-ms-keyframes")
 }
 
-fn animation_keyword(s: &str) -> bool {
-    matches!(s.to_ascii_lowercase().as_str(), "none" | "unset" | "inherit" | "initial" | "revert" | "revert-layer" |
-        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "infinite" | "reverse" | "normal" |
-        "alternate" | "alternate-reverse" | "forwards" | "backwards" | "both" | "running" | "paused")
+// CSS Animations 1 §§3, 3.10. Only CSS-wide keywords, "default" and
+// "none" are reserved as bare keyframe names. More keywords become
+// ambiguous inside a shorthand, where they can set other longhands.
+pub fn animation_reserved(lower: &str) -> bool {
+    matches!(lower,"none"|"unset"|"inherit"|"initial"|"revert"|"revert-layer"|"default")
+}
+
+pub fn animation_slot(lower: &str) -> u8 {
+    match lower {
+        "linear"|"ease"|"ease-in"|"ease-out"|"ease-in-out"|"step-start"|"step-end" => 1,
+        "infinite" => 2,
+        "normal"|"reverse"|"alternate"|"alternate-reverse" => 4,
+        "none"|"forwards"|"backwards"|"both" => 8,
+        "running"|"paused" => 16,
+        "auto" => 32,
+        _ => 0,
+    }
+}
+
+pub fn animation_property(lower: &str) -> Option<bool> {
+    let mut property = lower;
+    for prefix in ["-webkit-","-moz-","-ms-","-o-"] {
+        if let Some(name) = lower.strip_prefix(prefix) { property = name; break; }
+    }
+    match property {
+        "animation" => Some(true),
+        "animation-name" => Some(false),
+        _ => None,
+    }
 }
 
 fn known_rule(s: &str) -> bool {
@@ -538,6 +563,7 @@ impl Printer {
         let mut exact_end = end;
         let media = matches!(rule, "@media" | "@import");
         let scope = rule == "@scope";
+        let animation = animation_property(rule);
         let mut opaque = 0;
         let mut moved = end;
         let mut extra_parens = 0;
@@ -669,10 +695,12 @@ impl Printer {
             if t.bad_url {
                 self.out.push_str(s);
                 hex = false;
-            } else if string(s) && (keyframes(rule) || rule == "animation" || rule == "animation-name") && nesting == 0 {
+            } else if string(s) && (keyframes(rule) || animation.is_some()) && nesting == 0 {
                 let raw = &s[1..s.len()-1];
                 let decoded = decode(raw);
-                if !decoded.is_empty() && !animation_keyword(&decoded) && !decoded.starts_with('@') && !decoded.starts_with('#')
+                let lower = decoded.to_ascii_lowercase();
+                let keyword = animation_reserved(&lower) || (animation == Some(true) && animation_slot(&lower) != 0);
+                if !decoded.is_empty() && !keyword && !decoded.starts_with('@') && !decoded.starts_with('#')
                     && !decoded.as_bytes()[0].is_ascii_digit() {
                     hex = ident(raw, false, self.ascii, &mut self.out);
                 } else { hex = self.token(s, false, false); }
@@ -887,7 +915,7 @@ impl Printer {
                     self.out.push('{');
                     let close = if block { tokens[i].pair } else { i };
                     let reserved = keyframes(rule) && begin + 1 < i && string(tokens[begin+1].raw) &&
-                        animation_keyword(&tokens[begin+1].raw[1..tokens[begin+1].raw.len()-1]);
+                        animation_reserved(&decode(&tokens[begin+1].raw[1..tokens[begin+1].raw.len()-1]).to_ascii_lowercase());
                     let invalid = keyframes(rule) && !self.log.keyframes(tokens, begin, i);
                     if at_rule && (!known_rule(rule) || reserved || invalid) {
                         if i + 1 < close {

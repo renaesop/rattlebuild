@@ -73,13 +73,31 @@ const { outputFiles } = await build({
 console.log(outputFiles.map(file => file.path))
 ```
 
-`local-css` 和 `global-css` 分别指定默认作用域。文件名以 `.module.css` 结尾时自动采用局部作用域。支持在一个文件中组合类名和引用全局类名。跨文件组合、局部动画和容器名尚未完全支持。
+`local-css` 和 `global-css` 分别指定默认作用域。文件名以 `.module.css` 结尾时自动采用局部作用域。支持在一个文件中组合类名和引用全局类名。局部 `@keyframes` 的名称会与 `animation-name` 和 `animation` 中的引用一起改写。`var()` 和 `env()` 内的名称保持原样。跨文件组合和局部容器名仍待实现。
+
+## 构建时替换常量
+
+在示例页选择 **Build constants**，切换 **Simplify syntax** 查看调试分支是否被移除。下面的代码导出字符串 `production`，函数的同名参数 `DEBUG` 保持不变。
+
+```js
+import { transform } from './index.mjs'
+
+const { code } = await transform(
+  'if (DEBUG) trace(); export const mode = process.env.NODE_ENV; export function local(DEBUG) { return DEBUG }',
+  { define: { DEBUG: 'false', 'process.env.NODE_ENV': '"production"' }, minifySyntax: true },
+)
+console.log(code)
+```
+
+每个替换值用字符串表示，可写 JSON 或 `config.mode` 这类引用。原生解析器根据作用域识别全局读取，同一模块内共享对象和数组常量。启用替换时不支持 `with` 语句或保留 JSX。`drop: ['debugger', 'console']` 会移除调试语句和常见的直接控制台方法调用，也会移除参数中的副作用。间接调用和动态属性访问仍有限制。
+
+`formatMessages(messages, { kind: 'warning' })` 可格式化诊断和源码位置，加上 `logStyle: 'visualstudio'` 可生成 Visual Studio 格式。在构建时启用 `metafile: true`，再调用 `analyzeMetafile(result.metafile, { verbose: true })` 查看字节数和导入路径。两个接口都提供以 `Sync` 结尾的同步版本。各输入文件的体积贡献为估算值，部分终端排版和诊断编号仍有差异。
 
 ## 支持范围
 
 [解析器规范对照表](docs/parser-specs.md)列出 ECMA-262 与 W3C CSS 规范的具体条款、对应的 Rattle 源码及回归测试。
 
-- `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。采用定义字段语义时，派生类的参数属性目前要求构造函数内有直接的 `super()` 调用。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
+- `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。完整的枚举内联、命名空间内的解构导出和这些变换后的源码映射仍待实现。
 - `tsconfigRaw` 接收对象或含注释、末尾逗号的 JSON 字符串。支持 `useDefineForClassFields`、`alwaysStrict`、`strict`、`importsNotUsedAsValues`、`preserveValueImports`、`verbatimModuleSyntax` 和 JSX 工厂与运行时设置。TS 配置中早于 ES2022 的目标默认使用字段赋值语义。JS 语法降级由独立的 `target` 控制。内联配置不读取文件，也不加载 `extends`。
 - 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **TSX component**，可切换经典转换、自动运行时和保留 JSX 三种模式。经典模式支持 `jsxFactory` 和 `jsxFragment`。设置 `jsx: "preserve"` 可保留 JSX 并擦除类型。设置 `jsx: "automatic"` 可自动导入运行时，`jsxDev` 附加源码位置，`jsxImportSource` 指定来源。设置 `jsxSideEffects: true` 可关闭纯函数标记。Rattlebuild 扩展选项 `jsxRuntimeImports: false` 由调用者提供辅助函数。虚拟打包只解析相对路径，打包自动运行时需提供对应的相对路径和模块。
@@ -104,6 +122,7 @@ printf 'const n: number = 42' | node bin/rattlebuild.mjs --loader=ts --minify
 printf 'function read(x) { return x?.n ?? 42 }' | node bin/rattlebuild.mjs --target=es2015
 printf '<div>Hello</div>' | node bin/rattlebuild.mjs --loader=jsx --jsx=automatic
 node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js
+node bin/rattlebuild.mjs app.ts --define:DEBUG=false --drop:debugger --minify-syntax
 node bin/rattlebuild.mjs app.ts worker.ts --bundle --platform=node --conditions=development --outdir=out --out-extension:.js=.cjs --sourcemap
 node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"compilerOptions":{"useDefineForClassFields":false}}'
 ```
@@ -112,10 +131,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.8 的 Wasm 为 769,817 字节，gzip 后为 301,299 字节。加上单独压缩的 JavaScript 接口共 336,533 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.9 的 Wasm 为 823,136 字节，gzip 后为 321,677 字节。加上单独压缩的 JavaScript 接口共 360,133 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev8-linux-test-run)中 9,672 项通过，2,796 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对，报告缺失的用例和新增回归。在两者清零前，严格检查保持失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev9-linux-test-run)中 9,890 项通过，2,578 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对，报告缺失的用例和新增回归。在两者清零前，严格检查保持失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

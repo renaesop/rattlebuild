@@ -119,6 +119,12 @@ fn global_mask(s: &str) -> u8 {
     match s { "undefined" => 1, "NaN" => 2, "Infinity" => 4, _ => 0 }
 }
 
+// CaseClauseIsSelected uses IsStrictlyEqual. No identifier (including
+// undefined and NaN) is a safe constant in an arbitrary CaseBlock.
+pub fn case_equal(a: &str, b: &str) -> Option<bool> {
+    Value::read(a,0)?.equal(&Value::read(b,0)?,true)
+}
+
 impl Value {
     fn read(raw: &str, mask: u8) -> Option<Value> {
         let value = match raw {

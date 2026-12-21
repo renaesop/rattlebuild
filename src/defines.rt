@@ -1,0 +1,287 @@
+// Define and drop run on references in the parsed source. Never substitute
+// text in comments, regular expressions, binding patterns or TypeScript types.
+use crate::{data, fold, lexer, parser, requests, unicode};
+use crate::lexer::Token;
+
+struct Entry {
+    path: Vec<String>,
+    value: String,
+    shared: bool,
+    local: String,
+}
+
+pub struct Config {
+    entries: Vec<Entry>,
+    drop: u8,
+    // Generated start/end and original start/end of each changed span.
+    spans: Vec<(usize,usize,usize,usize)>,
+}
+
+fn raw<'a>(src: &'a str, t: &[Token], i: usize) -> &'a str {
+    if i >= t.len() { return ""; }
+    &src[t[i].start..t[i].end]
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty() && unicode::name_end(s,0) == s.len()
+}
+
+fn property(src: &str, t: &[Token], i: usize) -> Option<(String,usize)> {
+    let value = raw(src,t,i+1);
+    match raw(src,t,i) {
+        "." if identifier(value) => Some((String::from(value),i+2)),
+        "[" if raw(src,t,i+2) == "]" && (value.starts_with('"') || value.starts_with('\'')) =>
+            Some((fold::string_value(value)?,i+3)),
+        _ => None,
+    }
+}
+
+// Reconstruct validated paths from tokens so no trivia in the option can
+// swallow adjacent source or introduce an additional statement.
+fn path(src: &str) -> Result<Vec<String>,&'static str> {
+    let bad = "Invalid define path";
+    let t = lexer::scan(src).map_err(|_| bad)?;
+    let root = raw(src,&t,0);
+    let mut i=1;
+    if root == "import" && raw(src,&t,1)=="." && raw(src,&t,2)=="meta" { i=3; }
+    else if !identifier(root) || !(parser::binding_name(root) || root=="this") { return Err(bad); }
+    let mut result=Vec::new();
+    result.push(String::from(if i==3 { "import.meta" } else { root }));
+    while i<t.len()-1 {
+        let (name,end)=property(src,&t,i).ok_or(bad)?;
+        if result.len()>=64 { return Err("Define nesting limit exceeded"); }
+        result.push(name);
+        i=end;
+    }
+    Ok(result)
+}
+
+fn replacement(src: &str) -> Result<String,&'static str> {
+    if let Ok(value)=data::constant(src) { return Ok(value); }
+    let parts=path(src)?;
+    let mut out=String::from(parts[0].as_str());
+    for i in 1..parts.len() {
+        if identifier(&parts[i]) {
+            out.push('.');
+            out.push_str(&parts[i]);
+        } else {
+            out.push('[');
+            data::quote(&parts[i],&mut out);
+            out.push(']');
+        }
+    }
+    Ok(out)
+}
+
+pub fn header(mut src: &str) -> Result<(Config,&str),&'static str> {
+    let bad="Invalid define header";
+    if src.is_empty() || !matches!(src.as_bytes()[0],48..=51) { return Err(bad); }
+    let drop=src.as_bytes()[0]-48;
+    let mut entries=Vec::new();
+    src=&src[1..];
+    loop {
+        let (key,tail)=src.split_once('\0').ok_or(bad)?;
+        if key.is_empty() {
+            return Ok((Config { entries, drop, spans:Vec::new() },tail));
+        }
+        let (value,tail)=tail.split_once('\0').ok_or(bad)?;
+        let value=replacement(value)?;
+        let shared=value.starts_with('[') || value.starts_with('{');
+        entries.push(Entry { path:path(key)?, value, shared, local:String::new() });
+        src=tail;
+    }
+}
+
+fn prelude_offset(src: &str,t: &[Token]) -> usize {
+    let mut i=0;
+    while i<t.len()-1 {
+        let value=raw(src,t,i);
+        let end=t[i].statement_end;
+        if !(value.starts_with('"') || value.starts_with('\'')) ||
+            !(end==i+1 || end==i+2 && raw(src,t,i+1)==";") { break; }
+        i=end;
+    }
+    t[i].start
+}
+
+fn name_for(entry: &Entry, occupied: &[&str], generated: &[String]) -> String {
+    let mut name=String::from("define");
+    for part in &entry.path {
+        name.push('_');
+        for c in part.chars() {
+            name.push(if c.is_ascii_alphanumeric() || c=='$' { c } else { '_' });
+        }
+    }
+    name.push_str("_default");
+    while occupied.binary_search(&name.as_str()).is_ok() || generated.contains(&name) {
+        name.push('_');
+    }
+    name
+}
+
+// Erasing a statement can make the next line a continuation of the
+// previous expression or expose a string as a new strict-mode directive.
+fn empty_statement(src: &str, t: &[Token], start: usize, end: usize) -> bool {
+    let next=raw(src,t,end);
+    !t[start].in_list || start>0 && t[start-1].semi || next.starts_with('"') || next.starts_with('\'')
+}
+
+fn whole_statement(src: &str, t: &[Token], start: usize, end: usize) -> bool {
+    t[start].statement_end==end ||
+        t[start].statement_end==end+1 && raw(src,t,end)==";"
+}
+
+impl Config {
+    pub fn roots(&self) -> Vec<String> {
+        let mut roots=Vec::new();
+        if self.drop & 2 != 0 { roots.push(String::from("console")); }
+        for entry in &self.entries { roots.push(String::from(entry.path[0].as_str())); }
+        if self.entries.iter().any(|e| e.value=="this" || e.value.starts_with("this.") || e.value.starts_with("this[")) {
+            roots.push(String::from("this"));
+        }
+        roots.sort_unstable();
+        roots
+    }
+
+    // After rescanning, restore token offsets for the source map writer.
+    pub fn positions(&self, before: &[Token], after: &mut [Token]) {
+        let mut index=0;
+        let mut token=0;
+        let mut generated=0;
+        let mut original=0;
+        for t in after {
+            while index<self.spans.len() && t.start>=self.spans[index].1 {
+                generated=self.spans[index].1;
+                original=self.spans[index].3;
+                index+=1;
+            }
+            let pos=if index<self.spans.len() && t.start>=self.spans[index].0 {
+                self.spans[index].2
+            } else { original+(t.start-generated) };
+            while token+1<before.len() && before[token+1].start<=pos { token+=1; }
+            t.original=before[token].original;
+        }
+    }
+
+    pub fn apply(&mut self, src: &str, t: &[Token], graph: &requests::Graph, module: bool)
+            -> Result<String,&'static str> {
+        let mut shadow=vec![0usize;graph.names.len()];
+        let this_slot=graph.names.binary_search(&String::from("this")).ok();
+        let mut scope=0;
+        let mut occupied=Vec::new();
+        for token in t { occupied.push(&src[token.start..token.end]); }
+        occupied.sort_unstable();
+        let mut generated=Vec::new();
+        let mut prelude=String::new();
+        let offset=prelude_offset(src,t);
+        let mut changes=Vec::new();
+        let mut i=0;
+        let mut total=0;
+        while i<t.len()-1 {
+            graph.advance(&mut scope,i,&mut shadow);
+            let start=i;
+            let token=t[i];
+            let word=raw(src,t,i);
+            i+=1;
+            if token.hidden { continue; }
+            if self.drop & 1 != 0 && word=="debugger" && whole_statement(src,t,start,i) {
+                i=token.statement_end;
+                changes.push((token.start,t[i-1].end,String::from(if empty_statement(src,t,start,i) { ";" } else { "" })));
+                continue;
+            }
+            let meta=word=="import" && token.module_marker;
+            if !meta && (!token.atom || token.single_param) { continue; }
+            let root=if meta { "import.meta" } else { word };
+            let Ok(slot)=graph.names.binary_search(&String::from(root)) else { continue; };
+            if start<shadow[slot] { continue; }
+            let base=if meta { start+3 } else { i };
+            let mut best=0;
+            let mut selected=0;
+            for k in 0..self.entries.len() {
+                let parts=&self.entries[k].path;
+                if parts[0]!=root { continue; }
+                let mut next=base;
+                let mut part=1;
+                while part<parts.len() && next<t.len() && t[next].left==start {
+                    let Some((name,end))=property(src,t,next) else { break; };
+                    if parts[part]!=name { break; }
+                    next=end;
+                    part+=1;
+                }
+                if part==parts.len() && next>=best { best=next; selected=k; }
+            }
+            let mut text=String::new();
+            if best!=0 {
+                i=best;
+                let entry=&mut self.entries[selected];
+                if token.key {
+                    text.push_str(root);
+                    text.push(':');
+                }
+                if entry.shared {
+                    if entry.local.is_empty() {
+                        entry.local=name_for(entry,&occupied,&generated);
+                        generated.push(String::from(entry.local.as_str()));
+                        prelude.push_str("var ");
+                        prelude.push_str(&entry.local);
+                        prelude.push('=');
+                        prelude.push_str(&entry.value);
+                        prelude.push(';');
+                    }
+                    text.push_str(&entry.local);
+                } else {
+                    let value=entry.value.as_str();
+                    let wrap=value.starts_with('-') || value.as_bytes()[0].is_ascii_digit() && raw(src,t,i)=="." ||
+                        value.starts_with('"') && whole_statement(src,t,start,i);
+                    if wrap { text.push('('); }
+                    let module_this=module && this_slot.map_or(false,|index| start>=shadow[index]);
+                    if module_this && value=="this" {
+                        text.push_str(if matches!(raw(src,t,i),"."|"["|"("|"?."|"**") {"(void 0)"} else {"void 0"});
+                    }
+                    else if module_this && (value.starts_with("this.") || value.starts_with("this[")) {
+                        text.push_str("(void 0)");
+                        text.push_str(&value[4..]);
+                    } else { text.push_str(value); }
+                    if wrap { text.push(')'); }
+                }
+            } else if self.drop & 2 != 0 && root=="console" && !token.key {
+                if start>0 && raw(src,t,start-1)=="new" { continue; }
+                let Some((_,mut call))=property(src,t,i) else { continue; };
+                if let Some((method,end))=property(src,t,call) {
+                    if matches!(method.as_str(),"call" | "apply") { call=end; }
+                }
+                if raw(src,t,call)!="(" || t[call].left!=start || t[call].right<=call { continue; }
+                i=t[call].right;
+                if whole_statement(src,t,start,i) {
+                    i=token.statement_end;
+                    if empty_statement(src,t,start,i) { text.push(';'); }
+                } else if matches!(raw(src,t,i),"." | "[" | "(" | "?." | "**") {
+                    text.push_str("(void 0)");
+                } else { text.push_str("void 0"); }
+            } else { continue; }
+            if start>0 && t[start-1].semi && text.starts_with('(') { text.insert(0,';'); }
+            total+=text.len();
+            if total>1048576 { return Err("Expanded define data exceeds limit"); }
+            changes.push((token.start,t[i-1].end,text));
+        }
+        let mut out=String::new();
+        let mut copied=0;
+        if !prelude.is_empty() {
+            out.push_str(&src[..offset]);
+            copied=offset;
+            out.push_str(&prelude);
+            self.spans.push((offset,out.len(),offset,offset));
+        }
+        for (start,end,value) in changes {
+            out.push_str(&src[copied..start]);
+            let pos=out.len();
+            out.push(' ');
+            out.push_str(&value);
+            out.push(' ');
+            self.spans.push((pos,out.len(),start,end));
+            copied=end;
+        }
+        out.push_str(&src[copied..]);
+        Ok(out)
+    }
+}

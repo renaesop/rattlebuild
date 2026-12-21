@@ -25,6 +25,7 @@ pub fn quote(value: &str, out: &mut String) {
 struct Json<'a> {
     src: &'a str,
     pos: usize,
+    define: bool,
 }
 
 impl<'a> Json<'a> {
@@ -82,11 +83,23 @@ impl<'a> Json<'a> {
                 loop {
                     if object {
                         // Computed keys also preserve an escaped "__proto__".
-                        out.push('[');
-                        self.string(out)?;
+                        let start = self.pos;
+                        if self.define {
+                            self.string(&mut String::new())?;
+                            let raw = &self.src[start..self.pos];
+                            // Never turn a literal "__proto__" into a prototype setter.
+                            let simple = raw.len() > 2 && !raw.contains('\\') && raw != "\"__proto__\"" &&
+                                crate::unicode::name_end(&raw[1..raw.len()-1],0) == raw.len()-2;
+                            if simple { out.push_str(&raw[1..raw.len()-1]); }
+                            else { out.push('['); out.push_str(raw); out.push(']'); }
+                        } else {
+                            out.push('[');
+                            self.string(out)?;
+                            out.push(']');
+                        }
                         self.space();
                         if !self.eat(b':') { return Err("Expected colon after JSON key"); }
-                        out.push_str("]:");
+                        out.push(':');
                     }
                     self.value(out, depth + 1)?;
                     self.space();
@@ -107,6 +120,10 @@ impl<'a> Json<'a> {
             } else {
                 self.eat(b'-');
                 if !self.eat(b'0') { self.digits()?; }
+                if self.define && self.eat(b'n') {
+                    out.push_str(&self.src[start..self.pos]);
+                    return Ok(());
+                }
                 if self.eat(b'.') { self.digits()?; }
                 if self.eat(b'e') || self.eat(b'E') {
                     if !self.eat(b'-') { self.eat(b'+'); }
@@ -119,13 +136,22 @@ impl<'a> Json<'a> {
     }
 }
 
+pub fn constant(src: &str) -> Result<String,&'static str> {
+    let mut parser = Json { src, pos:0, define:true };
+    let mut out = String::new();
+    parser.value(&mut out,0)?;
+    parser.space();
+    if parser.pos != src.len() { return Err("Invalid define value"); }
+    Ok(out)
+}
+
 pub fn emit(src: &str, json: bool, bundle: bool, format: u32) -> Result<String, &'static str> {
     let mut out = String::from(if bundle { "E __rb_data default\n\nconst __rb_data=" }
         else if format == 1048576 { "module.exports=" }
         else if format == 2097152 { "(() => (" }
         else { "export default " });
     if json {
-        let mut parser = Json { src, pos: 0 };
+        let mut parser = Json { src, pos: 0, define:false };
         parser.value(&mut out, 0)?;
         parser.space();
         if parser.pos != src.len() { return Err("Unexpected data after JSON value"); }

@@ -290,8 +290,9 @@ impl Log {
             self.found(t[open], "Expected identifier but found ");
             return false;
         }
-        let name = t[begin+1].raw;
-        if matches!(name.to_ascii_lowercase().as_str(), "inherit" | "initial" | "none" | "unset" | "revert" | "revert-layer") {
+        let decoded = crate::css_text::decode(t[begin+1].raw);
+        let name = decoded.as_str();
+        if crate::css::animation_reserved(&name.to_ascii_lowercase()) {
             let mut msg = String::from("Cannot use \"");
             msg.push_str(name);
             msg.push_str("\" as a name for \"@keyframes\" without quotes");

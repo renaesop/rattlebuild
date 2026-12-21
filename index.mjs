@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.8'
+export const version = '0.3.0-dev.9'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['bigint','impossible-typeof','css-syntax-error','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['bigint','impossible-typeof','suspicious-define','css-syntax-error','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides}
@@ -182,7 +182,21 @@ function minification(options) {
   return {compact:minifyWhitespace, syntax:minifySyntax}
 }
 
-function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false, features = 0) {
+function defineHeader({define,drop},scope) {
+  if (define!==undefined && !pluginObject(define)) fail(scope,'Invalid define option')
+  if (drop!==undefined && (!Array.isArray(drop) || drop.some(x=>x!=='debugger' && x!=='console'))) fail(scope,'Invalid drop option')
+  let text=''
+  for (const [name,value] of Object.entries(define ?? {})) {
+    if (!name || typeof value!=='string' || !value || name.includes('\0') || value.includes('\0')) fail(scope,'Invalid define entry')
+    text+=name+'\0'+value+'\0'
+    if (text.length>maxInput) fail(scope,'Too much define data')
+  }
+  if(!text && !drop?.length) return ''
+  if (encoder.encode(text).length>maxInput) fail(scope,'Too much define data')
+  return String.fromCharCode(48+Number(!!drop?.includes('debugger'))+2*Number(!!drop?.includes('console')))+text+'\0'
+}
+
+function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '', header = '', file = '<stdin>', syntax = false, parserOnly = false, ascii = false, features = 0, definitions = '') {
   if (typeof source !== 'string') throw new TypeError('Expected a source string')
   const data = dataLoaders.indexOf(loader)
   if (data < 0 && !['js', 'ts', 'jsx', 'tsx'].includes(loader)) throw new TypeError('Unsupported loader')
@@ -194,7 +208,12 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     if (/[\r\n\0]/.test(file) || file.length > 4096) throw new TypeError('Invalid JSX sourcefile')
     header += file + '\n'
   }
-  const flags = mode + 64 * Number(!!header) + 2 * Number(minify) + 4 * Number(bundle)
+  const jsxSettings=!!header
+  if (definitions && data < 0) {
+    header=definitions+header
+    features|=1073741824
+  }
+  const flags = mode + 64 * Number(jsxSettings) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
   // The optional prefix leaves all eight legacy JS flags available.
   const extended = (syntax || ascii) && data < 0
@@ -403,6 +422,8 @@ function targetFeatures({target, supported}) {
 
 function snapshotOptions(options) {
   const copy = {...options}
+  if (pluginObject(copy.define)) copy.define={...copy.define}
+  if (Array.isArray(copy.drop)) copy.drop=[...copy.drop]
   if (copy.logOverride && typeof copy.logOverride === 'object' && !Array.isArray(copy.logOverride)) copy.logOverride = {...copy.logOverride}
   if (copy.tsconfigRaw && typeof copy.tsconfigRaw === 'object' && !Array.isArray(copy.tsconfigRaw)) {
     const {compilerOptions} = {...copy.tsconfigRaw}
@@ -440,6 +461,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   const policy = logPolicy(options,scope)
   const {compact,syntax} = minification(options)
   const config = rawConfig(options.tsconfigRaw,'Transform')
+  if(options.platform!==undefined && !['browser','node','neutral'].includes(options.platform)) fail(scope,'Invalid platform')
+  const definitions=defineHeader(options,scope)
   let features = compilerFeatures(options,'Transform',config)
   const {format,globalName} = options
   if (format !== undefined && !['cjs','esm','iife'].includes(format)) fail('Transform','Invalid format')
@@ -451,7 +474,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if (typeof source !== 'string' && !(source instanceof Uint8Array)) fail('Transform','The input to "transform" must be a string or a Uint8Array')
   for (const name of Object.keys(options)) {
     if (options[name] === undefined) continue
-    if (![...jsxKeys,'banner','footer','tsconfigRaw','logOverride','loader','charset','target','supported','keepNames','format','globalName','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+    if (![...jsxKeys,'define','drop','platform','banner','footer','tsconfigRaw','logOverride','loader','charset','target','supported','keepNames','format','globalName','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
@@ -476,7 +499,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     loader='css'
   }
   const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
-  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features)
+  const input = inputFor(source, loader, compact, false, treeShaking, '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features,definitions)
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8') {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
@@ -484,6 +507,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if (sourcemap) input[input.flagIndex] |= 64
   if (preserveFormatting) input[input.flagIndex] |= 128
   const warnings = []
+  if(scope==='Transform') defineWarnings(options,policy,warnings)
   let result = run(module, input, warnings, sourcefile, policy)
   if (prefix && loader !== 'css') {
     const offset = result.startsWith('#!') ? result.indexOf('\n') + 1 : 0
@@ -912,8 +936,8 @@ function pluginException(pluginName, detail) {
   return message
 }
 
-function pluginFailure({errors,warnings}) {
-  let summary = 'Build failed with ' + errors.length + (errors.length === 1 ? ' error:' : ' errors:')
+function pluginFailure({errors,warnings},scope='Build') {
+  let summary = scope+' failed with ' + errors.length + (errors.length === 1 ? ' error:' : ' errors:')
   for (const message of errors.slice(0,5)) {
     const {location,pluginName,text} = message
     const prefix = location ? location.file + ':' + location.line + ':' + location.column + ': ' : ''
@@ -1141,7 +1165,7 @@ function projectSnapshot(options) {
 
 function projectRequired(o) {
   return ['local-css','global-css','base64','dataurl','binary','empty'].includes(o.stdin?.loader) ||
-    o.files && Object.keys(o.files).some(name=>name.endsWith('.module.css')) || ['alias','mainFields','conditions','packages','banner','footer','publicPath'].some(key=>o[key]!==undefined) ||
+    o.files && Object.keys(o.files).some(name=>name.endsWith('.module.css')) || ['define','drop','alias','mainFields','conditions','packages','banner','footer','publicPath'].some(key=>o[key]!==undefined) ||
     o.logLevel!==undefined && !!o.stdin || o.write===true || o.metafile!==undefined || o.nodePaths!==undefined || o.outExtension!==undefined ||
     o.stdin && o.outfile!==undefined && !o.files || o.plugins !== undefined || o.absWorkingDir !== undefined || o.stdin?.resolveDir !== undefined ||
     (!o.files && !o.readFile && o.entryPoints !== undefined) || o.bundle === false && o.entryPoints !== undefined ||
@@ -1318,7 +1342,7 @@ function projectSystem(o) {
 }
 
 function projectOptions(o) {
-  const keys = [...jsxKeys,'plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
+  const keys = [...jsxKeys,'define','drop','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
     'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
     'logLevel','logOverride','target','supported','keepNames','charset','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveFormatting']
@@ -1638,7 +1662,7 @@ function projectLoader(o,file) {
 
 function projectTransformOptions(options,loader,sourcefile) {
   const result={loader,sourcefile}
-  for(const name of [...jsxKeys,'target','supported','charset','keepNames','tsconfigRaw','logOverride',
+  for(const name of [...jsxKeys,'define','drop','target','supported','charset','keepNames','tsconfigRaw','logOverride',
     'minify','minifySyntax','minifyWhitespace','treeShaking','format','globalName','sourcemap','sourcesContent',
     'sourceRoot','preserveFormatting']) {
     if (options[name] !== undefined) result[name]=options[name]
@@ -1830,7 +1854,7 @@ function projectCSS(env,node) {
 
 function projectRecords(env,node,roots='') {
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,env.jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864,env.definitions)
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
@@ -2273,7 +2297,7 @@ function projectEnv(module,options,hooks) {
   const write=options.write ?? (!sys.virtual && !!(options.outfile || options.outdir))
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
-  return {module,options,hooks,sys,styleNames:new Set(),resolve:projectPackages(sys,options),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),
+  return {module,options,hooks,sys,definitions:defineHeader(options,'Build'),styleNames:new Set(),resolve:projectPackages(sys,options),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),
     features:compilerFeatures(options,'Build',config),jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build'),...minification(options)}
 }
@@ -2342,6 +2366,7 @@ function projectMetadata(env,root,graph,file) {
 
 function* projectBuild(env) {
   const {options:o,sys,state,files,result}=env
+  defineWarnings(o,env.policy,result.warnings)
   const paths=new Set(),assets=new Set()
   function add(path,contents) {
     if(paths.has(path)) throw new Error('Two output files share the same path: '+path)
@@ -2514,5 +2539,181 @@ export function buildSync(options = {}) {
   return env.result
 }
 
+// The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
+// Clamp the drawn range to the available line, keeping the reported position.
+const diagnosticNumbers={'bigint':6,'impossible-typeof':21,'suspicious-define':26,
+  'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
+
+function sourceExcerpt(loc,terminalWidth,color) {
+  if (!loc) return ''
+  const {file,line,column,length,lineText,suggestion}=loc
+  const newline=lineText.indexOf('\n')
+  const raw=encoder.encode(newline<0?lineText:lineText.slice(0,newline))
+  const expand=size=>{
+    let result='',width=0
+    for(const ch of new TextDecoder().decode(raw.subarray(0,size))) {
+      if(ch==='\t') {
+        const padding=2-width%2
+        result+=' '.repeat(padding)
+        width+=padding
+      } else {result+=ch;width++}
+    }
+    return result
+  }
+  const a=Math.max(0,column),b=a+Math.max(0,length)
+  const margin=' '.repeat(String(line).length+7)
+  const width=Math.max(8,(terminalWidth||80)-margin.length-2)
+  const chars=Array.from(expand(raw.length))
+  const start=Array.from(expand(a)).length
+  const end=Array.from(expand(b)).length
+  const first=Math.max(0,Math.min(start-Math.floor(width/5),chars.length-width))
+  const last=first+width
+  const before=(first?'...':'')+chars.slice(first+(first?3:0),start).join('')
+  const marked=chars.slice(start,Math.min(end,last)).join('')
+  const after=chars.slice(end,chars.length>last?last-3:last).join('')+(chars.length>last?'...':'')
+  const indent=' '.repeat(Array.from(before).length)
+  const marker=Array.from(marked).length>1?'~'.repeat(Array.from(marked).length):'^'
+  const green=value=>color?'\x1b[32m'+value+'\x1b[0m':value
+  let message='\n    '+file+':'+line+':'+column+':\n      '+line+' │ '+before+green(marked)+after+'\n'
+  if(suggestion) message+=margin+'│ '+indent+green(marker)+'\n'
+  message+=margin+'╵ '+indent+green(suggestion||marker)+'\n'
+  if(newline>=0) message+=lineText.slice(newline)+(lineText.endsWith('\n')?'':'\n')
+  return message
+}
+
+export function formatMessagesSync(messages,options) {
+  const {kind,logStyle='default',color=false,terminalWidth=0}=pluginFields(options,
+    {kind:'string',logStyle:'string',color:'boolean',terminalWidth:'integer'},'in formatMessages()')
+  if(!Array.isArray(messages)) throw new TypeError('Expected an array of messages')
+  if(!['error','warning'].includes(kind)) throw new TypeError('Expected kind to be "error" or "warning"')
+  if(!['default','visualstudio'].includes(logStyle)) throw new TypeError('Invalid logStyle')
+  if(terminalWidth<0) throw new TypeError('Invalid terminalWidth')
+  const windows=typeof process!=='undefined' && process.platform==='win32'
+  return pluginMessages(messages,'messages','',true).map(({id,location:loc,pluginName,text,notes})=>{
+    const number=Object.hasOwn(diagnosticNumbers,id)?diagnosticNumbers[id]:0
+    if(logStyle==='visualstudio') {
+      const origin=loc?loc.file+(loc.line>0?'('+loc.line+','+(loc.column+1)+')':''):'esbuild'
+      return origin+': '+kind+' ES'+String(number).padStart(4,'0')+': '+text+'\n'
+    }
+    const icon=kind==='error'?(windows?'X':'✘'):'▲'
+    const label=icon+' ['+kind.toUpperCase()+']'
+    let message=(color?(kind==='error'?'\x1b[31m':'\x1b[33m')+label+'\x1b[0m':label)+' '+text
+    if(pluginName) message+=' [plugin '+pluginName+']'
+    if(id) message+=' ['+id+']'
+    message+='\n'+sourceExcerpt(loc,terminalWidth,color)
+    let space=true
+    for(const note of notes) {
+      if(space) message+='\n'
+      message+='  '+note.text.replaceAll('\n','\n  ')+'\n'+sourceExcerpt(note.location,terminalWidth,color)
+      space=note.location || note.text.includes('\n')
+    }
+    return message+'\n'
+  })
+}
+
+export async function formatMessages(messages,options) {
+  return formatMessagesSync(messages,options)
+}
+
+function byteLabel(n) {
+  if(n<1024) return n+'b '
+  const power=n<1024**2?1:n<1024**3?2:3
+  return (n/1024**power).toFixed(1)+['','kb','mb','gb'][power]
+}
+
+// A breadth-first traversal selects a shortest path for each input. Use a
+// separate predecessor map per entry point, including for cyclic graphs.
+function importPaths(inputs,roots) {
+  const parent=new Map()
+  const queue=[]
+  for(const path of roots) if(path && !parent.has(path)) {
+    parent.set(path,null)
+    queue.push(path)
+  }
+  for(const path of queue) {
+    const edges=inputs.get(path)?.imports
+    if(!Array.isArray(edges)) continue
+    for(const edge of edges) if(edge && !edge.external && inputs.has(edge.path) && !parent.has(edge.path)) {
+      parent.set(edge.path,path)
+      queue.push(edge.path)
+    }
+  }
+  return parent
+}
+
+export function analyzeMetafileSync(metafile,options={}) {
+  const {verbose=false,color=false}=pluginFields(options,{verbose:'boolean',color:'boolean'},'in analyzeMetafile()')
+  let data=metafile
+  if(typeof data==='string') {
+    try { data=JSON.parse(data) } catch { return '' }
+  }
+  if(!pluginObject(data?.outputs)) return ''
+  function sorted(obj,field) {
+    return Object.entries(obj??{}).filter(([,info])=>Number.isFinite(info?.[field]))
+      .sort(([a,x],[b,y])=>y[field]-x[field] || (a<b?-1:a>b?1:0))
+  }
+  const inputs=new Map(Object.entries(data.inputs??{}))
+  const outputs=sorted(data.outputs,'bytes').filter(([file])=>!file.endsWith('.map'))
+  const roots=outputs.map(([,out])=>out.entryPoint)
+  const rows=[]
+  let w1=0,w2=0,w3=0
+  function row(name,size,percent,top=false) {
+    const label=byteLabel(size),width=Array.from(name).length
+    w1=Math.max(w1,width)
+    w2=Math.max(w2,label.length)
+    w3=Math.max(w3,percent.length)
+    rows.push({name,width,label,percent,top})
+  }
+  for(const [file,out] of outputs) {
+    row(file,out.bytes,'100.0%',true)
+    const parents=verbose && importPaths(inputs,out.entryPoint?[out.entryPoint]:roots)
+    const parts=sorted(out.inputs,'bytesInOutput').filter(([,info])=>info.bytesInOutput>0)
+    for(const [i,[name,part]] of parts.entries()) {
+      const last=i===parts.length-1
+      row((last?' └ ':' ├ ')+name,part.bytesInOutput,(100*part.bytesInOutput/out.bytes).toFixed(1)+'%')
+      if(verbose) {
+        let indent=last?'   ':' │ '
+        for(let from=parents.get(name);from!=null;from=parents.get(from)) {
+          rows.push({name:indent+' └ '+from})
+          indent+='   '
+        }
+      }
+    }
+  }
+  function gap(n) {
+    const text=verbose?'─'.repeat(n+1):' '.repeat(n)
+    return ' '+(color?'\x1b[2m'+text+'\x1b[0m':text)+' '
+  }
+  let result=''
+  for(const {name,width,label,percent,top} of rows) {
+    if(!label) {result+='  '+name+'\n'; continue}
+    const paint=value=>color && top?'\x1b[1m'+value+'\x1b[0m':value
+    const size=label.trimEnd()
+    result+=(top?'\n':'')+'  '+paint(name)+gap(w1-width+w2-label.length)+paint(size)+gap(w3-percent.length+label.length-size.length)+paint(percent)+'\n'
+  }
+  return result
+}
+
+export async function analyzeMetafile(metafile,options) {
+  return analyzeMetafileSync(metafile,options)
+}
+
+function defineWarnings({define},policy,warnings) {
+  const value=define?.['process.env.NODE_ENV']
+  const id='suspicious-define'
+  const level=policy?.overrides.get(id)??'warning'
+  if(!['error','warning'].includes(level) || !value || !/^[a-z_$][\w$]*$/i.test(value) ||
+     ['true','false','null','undefined','NaN','Infinity','this'].includes(value)) return
+  const prefix="define: { 'process.env.NODE_ENV': "
+  const text='"process.env.NODE_ENV" is defined as an identifier instead of a string (surround "'+value+'" with quotes to get a string)'
+  const location={file:'<js>',namespace:'',line:1,column:prefix.length,length:value.length+2,
+    lineText:prefix+"'"+value+"' }",suggestion:"'"+JSON.stringify(value)+"'"}
+  const item={id,pluginName:'',text,location,notes:[],detail:undefined}
+  if(level==='error') throw pluginFailure({errors:[item],warnings},policy.scope)
+  warnings.push(item)
+}
+
 const projectAPI=Object.freeze({build,buildSync,context,transform,transformSync,version,stop,
-  scanFirst,quoteCSSString,printParsed,ESBUILD_PACKAGE_PATH})
+  scanFirst,quoteCSSString,printParsed,ESBUILD_PACKAGE_PATH,formatMessages,formatMessagesSync,
+  analyzeMetafile,analyzeMetafileSync,get default(){return projectAPI}})
+export default projectAPI

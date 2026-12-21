@@ -723,6 +723,161 @@ impl<'a> Flow<'a> {
         self.commit(body,end,false);
     }
 
+    // A single case and default may share an equality test if both
+    // arms are expressions and the first cannot fall through.
+    fn switch_pair(&mut self, start: usize, end: usize, clauses: &[(usize,usize,usize)]) {
+        if clauses.len() != 2 || !self.tokens[start+2].atom { return; }
+        let (left,x,stop) = clauses[0];
+        let (right,y,close) = clauses[1];
+        if (left == 0) == (right == 0) || x == stop || y == close { return; }
+        let a = self.tokens[x].statement_end;
+        let b = self.tokens[y].statement_end;
+        if a <= x || a >= stop || b <= y || b > close || !self.jump(a,stop,"break") ||
+            (b != close && !self.jump(b,close,"break")) { return; }
+        let mut yes = self.arm(x,a);
+        let mut no = self.arm(y,b);
+        if yes.kind != Kind::Expr || no.kind != Kind::Expr { return; }
+        let key = if left == 0 { let t = yes; yes = no; no = t; right } else { left };
+        if !self.tokens[key].atom || !self.value(start+2,start+3,6) { return; }
+        self.put(start,"===");
+        if !self.value(key,key+1,6) { return; }
+        self.put(key,"?");
+        if !self.value(yes.value,yes.stop,1) { return; }
+        self.put(y,":");
+        if !self.value(no.value,no.stop,1) { return; }
+        self.commit(start,end,true);
+    }
+
+    // A continue at the end of a switch is redundant only when the
+    // switch is itself the complete, direct body of its enclosing loop.
+    fn loop_body(&self, start: usize, end: usize) -> bool {
+        if self.tokens[start].in_list || start == 0 || self.text(start-1) != ")" { return false; }
+        let mut i = start;
+        while i > 0 && start-i < 256 {
+            i -= 1;
+            if self.tokens[i].statement_end >= end {
+                return self.tokens[i].statement_end == end && matches!(self.text(i),"for" | "while");
+            }
+        }
+        false
+    }
+
+    // Preserve the lexical scope of a case's explicit block when
+    // removing a single unconditional break at its end.
+    fn switch_block(&mut self, start: usize, end: usize, open: usize, close: usize) {
+        let first = open+1;
+        if first >= close || self.text(close) != "}" { return; }
+        let stop = self.tokens[first].statement_end;
+        if stop <= first || stop >= close || !self.jump(stop,close,"break") { return; }
+        let word = self.text(first);
+        if matches!(word,"let" | "const") {
+            hide(&mut self.tokens[start..open]);
+            hide(&mut self.tokens[stop..close]);
+            hide(&mut self.tokens[close+1..end]);
+        } else if (self.tokens[first].expr_stmt && !word.starts_with("'") && !word.starts_with('"')) || word == "var" {
+            hide(&mut self.tokens[start..first]);
+            hide(&mut self.tokens[stop..end]);
+            self.terminate(first,stop);
+        }
+    }
+
+    // ECMA-262 CaseBlockEvaluation searches both sides of the default
+    // before selecting it, then runs successive statements without
+    // evaluating the remaining selectors. Use only literal selectors.
+    fn selection(&mut self, start: usize, end: usize) {
+        if end-start < 6 || end-start > 512 || self.text(start+3) != ")" || self.text(start+4) != "{" ||
+            self.tokens[start..end].iter().any(|t| t.hidden || t.jsx || t.module_marker || t.resource || t.properties != 0) { return; }
+        let input = start+2;
+        let known = crate::fold::case_equal(self.text(input),self.text(input)).is_some();
+        let mut clauses = Vec::new();
+        let mut i = start+5;
+        let mut found = None;
+        let mut fallback = None;
+        let mut lexical = false;
+        while i < end-1 {
+            let mut key = 0;
+            if self.text(i) == "case" && i+2 < end-1 && self.text(i+2) == ":" {
+                key = i+1;
+                if known {
+                    let Some(equal) = crate::fold::case_equal(self.text(input),self.text(key)) else { return; };
+                    if equal && found.is_none() { found = Some(clauses.len()); }
+                }
+                i += 3;
+            } else if self.text(i) == "default" && self.text(i+1) == ":" {
+                if fallback.is_some() { return; }
+                fallback = Some(clauses.len());
+                i += 2;
+            } else { return; }
+            let body = i;
+            while i < end-1 && self.tokens[i].in_list {
+                let next = self.tokens[i].statement_end;
+                if next <= i || next > end-1 { return; }
+                // A lexical declaration may shadow a reference in another
+                // clause, even in an unreachable part of the switch.
+                if matches!(self.text(i),"let" | "const" | "class") { lexical = true; }
+                i = next;
+            }
+            clauses.push((key,body,i));
+        }
+        if clauses.is_empty() {
+            if known { self.remove(start,end); }
+            else if self.value(input,input+1,0) { self.commit(start,end,true); }
+            return;
+        }
+        if !known {
+            if !lexical { self.switch_pair(start,end,&clauses); }
+            return;
+        }
+        let selected = found.or(fallback);
+        let mut hoisted = false;
+        for j in start+5..end-1 {
+            if self.text(j) == "function" { return; }
+            if self.text(j) == "var" { hoisted = true; }
+        }
+        let Some(index) = selected else {
+            if !hoisted { self.remove(start,end); }
+            return;
+        };
+        if lexical { return; }
+        let (_,first,stop) = clauses[index];
+        if first < stop && self.tokens[first].block && self.text(first) == "{" &&
+            self.tokens[first].statement_end == stop {
+            for j in start+5..end-1 {
+                if (j < first || j >= stop) && self.text(j) == "var" { return; }
+            }
+            self.switch_block(start,end,first,stop-1);
+            return;
+        }
+        if hoisted { return; }
+        let mut expr = true;
+        for &(_,body,close) in &clauses[index..] {
+            let mut j = body;
+            while j < close {
+                let next = self.tokens[j].statement_end;
+                if self.jump(j,next,"break") || (self.jump(j,next,"continue") && self.loop_body(start,end)) {
+                    if self.out.is_empty() { self.remove(start,end); }
+                    else { self.commit(start,end,true); }
+                    return;
+                }
+                if self.text(j) == ";" { j = next; continue; }
+                if self.tokens[j].block { return; }
+                let part = self.arm(j,next);
+                if matches!(part.kind,Kind::Return | Kind::Throw) && self.out.is_empty() {
+                    expr = false;
+                    self.put(j,if part.kind == Kind::Return { "return" } else { "throw" });
+                } else if part.kind == Kind::Expr {
+                    if self.text(j).starts_with("'") || self.text(j).starts_with('"') { return; }
+                    if !self.out.is_empty() { self.put(j,","); }
+                } else { return; }
+                if part.value < part.stop && !self.value(part.value,part.stop,0) { return; }
+                if !expr { self.commit(start,end,false); return; }
+                j = next;
+            }
+        }
+        if self.out.is_empty() { self.remove(start,end); }
+        else { self.commit(start,end,true); }
+    }
+
     fn statement(&mut self, start: usize) {
         let head = self.tokens[start];
         let end = head.statement_end;
@@ -730,6 +885,7 @@ impl<'a> Flow<'a> {
         self.out.clear();
         if head.if_body != 0 { self.conditional(start,end); return; }
         if self.text(start) == "try" { self.simplify_try(start,end); return; }
+        if self.text(start) == "switch" { self.selection(start,end); return; }
         if matches!(self.text(start),"while" | "for") { self.iteration(start,end); return; }
         if matches!(self.text(start),"(" | "return") {
             self.immediate(start,end);

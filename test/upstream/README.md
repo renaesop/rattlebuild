@@ -38,6 +38,30 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.9 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 12,468 checks. All 12,468 previously tracked IDs ran again. Of these, 218 changed from failing to passing. No previous pass regressed. This version adds scoped constant substitution, switch simplification, conditional constructor initializers, animation names, diagnostic rendering and metafile reports.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go CSS printer and parser comparisons | 1,001 | 1 |
+| Go CSS syntax minification | 591 | 27 |
+| Go JS lexer comparisons | 289 | 1 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 3,317 | 578 |
+| Go JS, TS and JSX syntax minification | 942 | 478 |
+| Go JSX output comparisons | 442 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 903 | 431 |
+| Go automatic JSX output and diagnostic comparisons | 40 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 100 | 410 |
+| Go TS assignment semantics | 54 | 10 |
+| JS API test tables | 1,057 | 216 |
+| Plugin test tables | 90 | 7 |
+| Wasm CLI tests | 6 | 7 |
+| End-to-end CLI tests | 1,058 | 412 |
+| **Executed** | **9,890** | **2,578** |
+
+The strict runner exited with status 1. The 1,400 parent Go functions, 1,442 unmapped helper calls and 33 Make targets still overlap. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive, adapter selections and outstanding coverage inventory are unchanged.
+
 ## v0.3.0-dev.8 Linux test run
 
 Linux x64 with Node.js 22.22.0 executed 12,468 checks. All 12,468 previously tracked IDs ran again. Of these, 393 changed from failing to passing. No previous pass regressed. The CLI now uses the same module request records and package resolution as the JavaScript file API.

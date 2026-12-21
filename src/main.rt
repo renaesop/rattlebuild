@@ -10,6 +10,7 @@ mod jsx_runtime;
 mod entities;
 mod parser;
 mod requests;
+mod defines;
 mod type_warnings;
 mod lower;
 mod lower_class;
@@ -44,6 +45,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if flags == 121 { return global_name::emit(source,features); }
     if flags == 124 || flags == 125 { return css_modules::emit(source,flags == 124); }
     if flags == 122 || flags == 123 { return css::requests(source,flags == 123); }
+    let mut definitions = if features & 1073741824 != 0 {
+        let (options,tail) = defines::header(source)?;
+        source = tail;
+        Some(options)
+    } else { None };
     let format = features & 3145728;
     let records = bundle || format != 0;
     let keep_names = features & 524288 != 0 || format != 0;
@@ -160,6 +166,16 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering TypeScript runtime declarations"); }
         tokens = lexer::scan(js)?;
         js.as_str()
+    } else { source };
+    let replaced;
+    let source = if let Some(ref mut config) = definitions {
+        if jsx.preserve { return Err("Cannot use define or drop with preserved JSX"); }
+        let options = if flags & 9 == 9 { ts_options | 268435456 } else { ts_options };
+        replaced=parser::substitutions(source,&mut tokens,flags & 1 != 0,options,config)?;
+        let mut after=lexer::scan(&replaced)?;
+        config.positions(&tokens,&mut after);
+        tokens=after;
+        replaced.as_str()
     } else { source };
     let mut default_name = String::from("__rb_default");
     if records {
