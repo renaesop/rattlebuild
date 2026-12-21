@@ -523,6 +523,9 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             match regex(bytes,i) {
                 Ok(end)=>i=end,
                 Err(error)=>{
+                    // The restricted TS parser needs earlier diagnostics
+                    // from the prefix before this fatal lexical error.
+                    if mode==16 {return Ok(i);}
                     if let Some(head)=generic {crate::jsx::check_arrow(source,head,i,state);}
                     return Err(error);
                 }

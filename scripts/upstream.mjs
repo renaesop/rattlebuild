@@ -74,8 +74,9 @@ async function runGo() {
   const {Files, Tests, Checks, UnmappedCalls} = JSON.parse(output)
   assert.equal(Files,34)
   assert.equal(Tests.length,1400)
-  assert.equal(Checks.length,12739)
-  assert.equal(UnmappedCalls.length,67)
+  assert.equal(Checks.length,12907)
+  assert.equal(new Set(Checks.map(item=>item.ID)).size,Checks.length)
+  assert.equal(UnmappedCalls.length,0)
   pending.push(...Tests.map(test => 'go-function/' + test))
   pending.push(...UnmappedCalls.map(id => 'go-helper/' + id))
   // Mirror ^compat.CSSFeature(0) from the pinned helpers, including inline-style.
@@ -86,13 +87,29 @@ async function runGo() {
   // independently of grammar lowering. It leaves the latter disabled.
   const prefixes={target:['chrome0','edge0','firefox0','ie0','ios0','opera0','safari0'],
     supported:Object.fromEntries(Object.keys(lowerAll).map(name=>[name,true]))}
-  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target,CSS,Unsupported} of Checks) {
+  for (const {ID,Helper,Input,Expected,Log,JSX,Surrogate,Target,CSS,Unsupported,Path} of Checks) {
+    if (Path) {
+      const relative = Path.Kind === 'relative'
+      assert.ok(relative || Path.Kind === 'strip')
+      assert.equal(typeof Path.OK,'boolean')
+      const group = relative ? 'fs-relative' : 'api-strip-prefix'
+      try {
+        const actual = relative
+          ? compiler.relativePath(Path.Base,Input,Path.Windows,Path.Cwd)
+          : compiler.stripDirPrefix(Input,Path.Base,Path.Slashes)
+        // A successful empty string is distinct from an unsuccessful
+        // lookup. Throwing does not count as the expected false flag.
+        record(group,ID,actual === (Path.OK ? Expected : undefined) ? undefined : 'Path or success flag differs')
+      } catch (error) { record(group,ID,String(error)) }
+      continue
+    }
     const first = ID.startsWith('internal/js_lexer/')
     const diagnostic = Helper === 'expectLexerError' || Helper === 'expectLexerErrorString' || Helper.startsWith('expectParseError')
     const jsx = Helper.startsWith('expectPrintedJSX')
     const effects = Helper === 'expectPrintedJSXSideEffects'
     const preserve = jsx && !JSX && !effects && !ID.endsWith(':transform')
-    const loader = Helper.endsWith('TS') ? 'ts' : Helper.endsWith('TSX') ? 'tsx' : JSX || jsx || Helper.endsWith('JSX') ? 'jsx'
+    const noAmbiguousLessThan = Helper.endsWith('TSNoAmbiguousLessThan')
+    const loader = noAmbiguousLessThan || Helper.endsWith('TS') ? 'ts' : Helper.endsWith('TSX') ? 'tsx' : JSX || jsx || Helper.endsWith('JSX') ? 'jsx'
       : ID.startsWith('internal/css_') ? 'css' : 'js'
     const mangle = Helper.includes('Mangle')
     const minify = Helper.endsWith('Minify') || Helper.endsWith('MinifyASCII')
@@ -124,6 +141,7 @@ async function runGo() {
           : json ? await compiler.printJSON(Input) : first ? await compiler.scanFirst(Input) : cssQuote ? {code:await compiler.quoteCSSString(Input),warnings:[]}
           // expectPrintedCommon in the pinned js_parser package sets
           // OmitRuntimeForTests for every parse, even without MinifySyntax.
+          : noAmbiguousLessThan ? await compiler.printParsed(Input,options,{noAmbiguousLessThan:true})
           : !diagnostic && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
           : await compiler.transform(Input,options)
       } catch (error) {

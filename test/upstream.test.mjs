@@ -45,3 +45,16 @@ test('failure summaries count variants separately without publishing arbitrary t
     {area:'JavaScript API',count:1,tests:[]},
   ])
 })
+
+test('path failures report only the recognized upstream path suites',()=>{
+  assert.deepEqual(failureGroups([
+    'internal/fs/fs_mock_test.go/TestMockFSRelWindows:227:2',
+    'pkg/api/api_impl_test.go/TestStripDirPrefix:37:2',
+    'pkg/other/api_impl_test.go/TestIgnored:38:2',
+    'internal/other/fs_mock_test.go/TestIgnored:2:3',
+  ]),[
+    {area:'Other',count:2,tests:[]},
+    {area:'Directory prefixes',count:1,tests:[['TestStripDirPrefix',1]]},
+    {area:'Virtual paths',count:1,tests:[['TestMockFSRelWindows',1]]},
+  ])
+})

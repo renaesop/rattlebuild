@@ -266,3 +266,134 @@ func TestProduct(t *testing.T) {
   assert.equal((Checks??[]).length,0)
   assert.equal(UnmappedCalls.length,1)
 })
+
+test('operator fixtures use the imported table, branch predicates and literal expected strings',t=>{
+  const root=mkdtempSync(join(tmpdir(),'operators-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  for(const name of ['js_parser','js_ast']) mkdirSync(join(root,'internal',name),{recursive:true})
+  const table=`package js_ast
+type OpCode uint8
+type OpTableEntry struct { Text string; Level L; IsKeyword bool }
+type AssignTarget uint8
+const (AssignTargetNone AssignTarget=iota; AssignTargetReplace; AssignTargetUpdate)
+const (UnOpPos OpCode=iota; BinOpAdd; BinOpPow; BinOpIn; BinOpComma; BinOpAssign; BinOpSubAssign)
+var OpTable=[]OpTableEntry{{"+",LPrefix,false},{"+",LAdd,false},{"**",LExponentiation,false},
+  {"in",LCompare,true},{",",LComma,false},{"=",LAssign,false},{"-=",LAssign,false}}
+func (op OpCode) IsLeftAssociative() bool {
+  return op >= BinOpAdd && op < BinOpComma && op != BinOpPow
+}
+func (op OpCode) IsRightAssociative() bool {
+  return op >= BinOpAssign || op == BinOpPow
+}
+func (op OpCode) BinaryAssignTarget() AssignTarget {
+  if op == BinOpAssign {return AssignTargetReplace}
+  if op > BinOpAssign {return AssignTargetUpdate}
+  return AssignTargetNone
+}`
+  const source=String.raw`package js_parser
+import "github.com/evanw/esbuild/internal/js_ast"
+func TestOperators(t *testing.T){
+  for code,entry:=range js_ast.OpTable {
+    opCode:=js_ast.OpCode(code)
+    if opCode.IsLeftAssociative(){
+      op:=entry.Text
+      expectPrinted(t,"("+op+")",op+";\n")
+    }
+    if opCode.IsRightAssociative(){
+      op:=entry.Text
+      expectPrinted(t,"x"+op,op+"y")
+      if opCode.BinaryAssignTarget()==js_ast.AssignTargetNone {
+        expectPrinted(t,"only "+op,"power")
+      }
+      expectPrinted(t,op+"z","tail")
+    }
+  }
+}`
+  function read(ast,text) {
+    writeFileSync(join(root,'internal/js_ast/js_ast.go'),ast)
+    writeFileSync(join(root,'internal/js_parser/ops_test.go'),text)
+    const file=fileURLToPath(new URL('./upstream-cases.go',import.meta.url))
+    return JSON.parse(execFileSync('go',['run',file,root]))
+  }
+  const {Checks,UnmappedCalls}=read(table,source)
+  assert.deepEqual((Checks??[]).map(c=>[c.Input,c.Expected]),[
+    ['(+)','+;\n'],['(in)','in;\n'],['x**','**y'],['x=','=y'],['x-=','-=y'],['only **','power'],
+    ['**z','tail'],['=z','tail'],['-=z','tail']
+  ])
+  assert.deepEqual(UnmappedCalls,[])
+  assert.match(Checks[4].ID,/:range-2$/)
+  for(const [ast,text] of [
+    [table.replace('op != BinOpPow','op == BinOpPow'),source],
+    [table.replace('Text string; Level L','Level L; Text string'),source],
+    [table.replace('AssignTargetReplace;', 'AssignTargetReplace=0;'),source],
+    [table+'\nfunc init(){OpTable[1].Text="-"}',source],
+    [table.replace('"in"', 'other'),source],
+    [table,source.replace('op:=entry.Text','op:=lookup(entry)')],
+    [table,source.replace('github.com/evanw/esbuild','example.org/other')],
+    [table,source.replace('==js_ast','!=js_ast')],
+    [table,source.replace('for code','js_ast:=custom; for code')],
+  ]) {
+    const res=read(ast,text)
+    assert.equal(res.Checks,null)
+    assert.equal(res.UnmappedCalls.length,4)
+  }
+})
+
+test('path helper literals retain empty successes, failures and the mock volume',t=>{
+  const root=mkdtempSync(join(tmpdir(),'path-fixture-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const archive=fileURLToPath(new URL('../test/upstream/esbuild-0.28.2.tar.gz',import.meta.url))
+  const mock='internal/fs/fs_mock_test.go',strip='pkg/api/api_impl_test.go'
+  const source=name=>execFileSync('tar',['-xOf',archive,name],{encoding:'utf8'})
+  const read=(fs,api)=>{
+    for(const [name,body] of [[mock,fs],[strip,api]]){
+      mkdirSync(join(root,name,'..'),{recursive:true})
+      writeFileSync(join(root,name),body)
+    }
+    const file=fileURLToPath(new URL('./upstream-cases.go',import.meta.url))
+    return JSON.parse(execFileSync('go',['run',file,root]))
+  }
+  const fs=source(mock),api=source(strip)
+  const {Checks,UnmappedCalls}=read(fs,api)
+  assert.equal(Checks?.length,52)
+  assert.equal(UnmappedCalls?.length??0,0)
+  assert.equal(Checks.filter(c=>c.Path.Kind==='relative'&&!c.Path.Windows).length,15)
+  assert.equal(Checks.filter(c=>c.Path.Windows).length,18)
+  assert.equal(Checks.filter(c=>c.Path.Kind==='strip'&&!c.Path.OK).length,5)
+  const drive=Checks.find(c=>c.Path.Windows&&!c.Path.OK)
+  assert.equal(drive.Path.Cwd,'C:\\')
+  assert.equal(drive.Path.Base,'C:\\a')
+  assert.equal(drive.Input,'D:\\a')
+  assert.equal(Checks.filter(c=>c.Path.OK&&c.Expected==='').length,2)
+  // Neither an altered assertion nor an overwritten helper is safe.
+  const changed=read(fs.replaceAll('fs.Rel(a, b)','fs.Rel(b, a)'),
+    api.replace('observed, expected','expected, observed').replace('if ok {','if !ok {'))
+  assert.equal(changed.Checks?.length??0,0)
+  assert.equal(changed.UnmappedCalls.length,52)
+  const shadowed=read(fs+'\nvar MockFS = other\n',api+'\nvar stripDirPrefix = other\n')
+  assert.equal(shadowed.Checks?.length??0,0)
+  assert.equal(shadowed.UnmappedCalls.length,52)
+  const altered=read(fs.replaceAll('expect("/a/b", "/a/b", ".")','expect = other'),
+    api.replace('expectSuccess(`/foo/bar/baz`, ``,','expectSuccess(dynamic(), ``,'))
+  assert.equal(altered.Checks.filter(c=>c.ID.includes('TestMockFSRelUnix')).length,0)
+  assert.ok(altered.UnmappedCalls.some(id=>id.includes('TestStripDirPrefix')))
+})
+
+test('TypeScript module assertions retain the parse mode and all diagnostics',t=>{
+  const {Checks,UnmappedCalls}=readFixtures(t,String.raw`
+func TestTypeScriptModule(t *testing.T){
+  expectPrintedTSNoAmbiguousLessThan(t,"<T,>(a:T)=>a","(a) => a;\n")
+  expectParseErrorTSNoAmbiguousLessThan(t,"<X></X>","first\n"+"second\n")
+  if condition {expectPrintedTSNoAmbiguousLessThan(t,"bad","should skip")}
+  expectParseErrorTSNoAmbiguousLessThan(t,"<X>y",makeLog())
+}
+func TestShadow(t *testing.T){
+  expectPrintedTSNoAmbiguousLessThan:=other
+  expectPrintedTSNoAmbiguousLessThan(t,"bad","should skip")
+}`)
+  assert.deepEqual(Checks.map(x=>[x.Helper,x.Input,x.Expected]),[
+    ['expectPrintedTSNoAmbiguousLessThan','<T,>(a:T)=>a','(a) => a;\n'],
+    ['expectParseErrorTSNoAmbiguousLessThan','<X></X>','first\nsecond\n'],
+  ])
+  assert.equal(UnmappedCalls.length,3)
+})

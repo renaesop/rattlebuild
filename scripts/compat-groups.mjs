@@ -2,20 +2,22 @@
 // Raw diagnostics can contain machine-local file paths or input text.
 export function failureGroups(ids) {
   const files = {
-    'js_parser_test.go':'JavaScript parser',
-    'js_parser_lower_test.go':'JavaScript lowering',
-    'js_lexer_test.go':'JavaScript lexer',
-    'js_printer_test.go':'JavaScript printer',
-    'ts_parser_test.go':'TypeScript parser',
-    'json_parser_test.go':'JSON parser',
-    'css_parser_test.go':'CSS parser',
-    'css_printer_test.go':'CSS printer',
+    'internal/fs/fs_mock_test.go':'Virtual paths',
+    'pkg/api/api_impl_test.go':'Directory prefixes',
+    'internal/js_parser/js_parser_test.go':'JavaScript parser',
+    'internal/js_parser/js_parser_lower_test.go':'JavaScript lowering',
+    'internal/js_lexer/js_lexer_test.go':'JavaScript lexer',
+    'internal/js_printer/js_printer_test.go':'JavaScript printer',
+    'internal/js_parser/ts_parser_test.go':'TypeScript parser',
+    'internal/js_parser/json_parser_test.go':'JSON parser',
+    'internal/css_parser/css_parser_test.go':'CSS parser',
+    'internal/css_printer/css_printer_test.go':'CSS printer',
   }
   const suites = {'js-api-tests':'JavaScript API','plugin-tests':'Plugins',
     'end-to-end-tests':'CLI','wasm-tests':'Wasm CLI'}
   const areas=new Map()
   for(const id of ids) {
-    const match=/^internal\/\w+\/(\w+_test\.go)\/(Test\w+):\d+:\d+(?::[\w-]+)*$/.exec(id)
+    const match=/^((?:internal|pkg)\/\w+\/\w+_test\.go)\/(Test\w+):\d+:\d+(?::[\w-]+)*$/.exec(id)
     const suite=id.split('/',1)[0]
     const area=match?files[match[1]]:Object.hasOwn(suites,suite)?suites[suite]:undefined
     const key=area??'Other'

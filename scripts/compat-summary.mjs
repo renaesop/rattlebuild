@@ -25,6 +25,9 @@ if (failed.length) {
   }
 }
 if (pending.length) {
-  console.log('\nCoverage is incomplete. Unadapted Go functions, helpers and suite targets overlap and are excluded from both columns.')
+  const count = prefix => pending.filter(id=>id.startsWith(prefix)).length
+  console.log('\nCoverage is incomplete. Tracked separately are ' + count('go-function/') +
+    ' Go functions, ' + count('go-helper/') + ' unmapped helper calls and ' + count('make/') +
+    ' Make targets. These groups overlap and are excluded from both columns.')
 }
 console.log('\nThe strict check fails for any failed assertion or pending integration.')

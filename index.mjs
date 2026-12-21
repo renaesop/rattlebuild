@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.21'
+export const version = '0.3.0-dev.22'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -591,12 +591,22 @@ export async function scanFirst(source) {
 
 // The parser/printer interface exposes runtime references before linking
 // and uses the normal printer even when parsing with MinifySyntax.
-export async function printParsed(source, options = {}) {
+export async function printParsed(source, options = {}, parser = {}) {
   const copy = snapshotOptions(options)
-  return transformWith(await compile(), source, copy, true)
+  return transformWith(await compile(), source, copy, true, 'Transform', undefined, parser.noAmbiguousLessThan === true)
 }
 
-function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions) {
+// The extension chooses this TS dialect only for an inferred loader.
+// An explicit "ts" loader always keeps the regular TS grammar.
+const tsModuleLoader=Symbol('ts-module')
+const noAmbiguousLessThan=1<<22
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false) {
+  if (options.loader==='default' && typeof (options.sourcefile??'')==='string') {
+    const loader=projectLoader({},options.sourcefile??'')
+    if(!loader) fail(scope,'No loader is configured for this file type')
+    tsModule=loader===tsModuleLoader
+    options={...options,loader:tsModule?'ts':loader}
+  }
   const frame={}
   const policy = logPolicy(options,scope,frame)
   const {compact,syntax} = minification(options)
@@ -647,6 +657,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
   // Bit 23 of the extended header is independent of target features.
   if(parserOnly && !css) frame.extra |= 1<<23
+  if(tsModule && loader==='ts') frame.extra |= noAmbiguousLessThan
   const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features,definitions,frame.extra)
   if(dataModule && options.charset==='utf8') input[input.flagIndex]|=1
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8' && !(dataModule && options.charset==='ascii')) {
@@ -690,6 +701,46 @@ export async function transform(source, options = {}) {
 
 export function transformSync(source, options = {}) {
   return transformWith(compileSync(), source, options)
+}
+
+// Lexical paths for the virtual file system. Do not use the process
+// working directory, or confuse an unavailable relative path with ".".
+export function relativePath(base,target,windows=false,cwd='') {
+  if(windows) {
+    const drive=name=>/^[a-z]:\\/i.test(name)?name[0].toUpperCase():''
+    const fallback=drive(cwd)
+    const a=drive(base),b=drive(target)
+    if((a||fallback)!==(b||fallback)) return
+    base=base.slice(a?2:0).replaceAll('\\','/')
+    target=target.slice(b?2:0).replaceAll('\\','/')
+  }
+  const rooted=base.startsWith('/')
+  if(rooted!==target.startsWith('/')) return
+  function clean(path) {
+    const parts=[]
+    for(const part of path.split('/')) {
+      if(!part || part==='.') continue
+      if(part==='..') {
+        if(parts.length && parts.at(-1)!=='..') {parts.pop();continue}
+        if(rooted) continue
+      }
+      parts.push(part)
+    }
+    return parts
+  }
+  const from=clean(base),to=clean(target)
+  if(!rooted && from.length && !to.length) to.push('.')
+  let i=0
+  while(i<from.length && from[i]===to[i]) i++
+  return [...from.slice(i).map(()=>'..'),...to.slice(i)].join(windows?'\\':'/')||'.'
+}
+
+// The prefix itself must match literally. Only the directory boundary
+// accepts alternate separators, and repeated separators are significant.
+export function stripDirPrefix(path,prefix,allowedSlashes='/') {
+  if(!path.startsWith(prefix)) return
+  if(!prefix || path===prefix || allowedSlashes.includes(prefix.at(-1))) return path.slice(prefix.length)
+  if(allowedSlashes.includes(path[prefix.length])) return path.slice(prefix.length+1)
 }
 
 // Paths are keys in a virtual file map. Never resolve them on the host.
@@ -749,8 +800,9 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     if (visiting.has(path)) throw new Error('Circular import at ' + path)
     if (visiting.size >= 64) throw new Error('Module depth limit exceeded')
     const ext = path.slice(path.lastIndexOf('.'))
-    if (!extensions.includes(ext)) throw new Error('Unknown loader for ' + path)
-    const loader = ext === '.txt' ? 'text' : ext.replace(/^\.m?/, '')
+    if (ext!=='.cts' && !extensions.includes(ext)) throw new Error('Unknown loader for ' + path)
+    const tsModule=ext==='.cts' || ext==='.mts'
+    const loader = tsModule ? 'ts' : ext === '.txt' ? 'text' : ext.replace(/^\.m?/, '')
     const source = sources.get(path)
     if (loader === 'css') {
       if (!styles.has(path)) {
@@ -760,7 +812,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
       }
       return {css:true}
     }
-    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features,'',extra),warnings,path,policy)
+    const result = run(module, inputFor(source, loader, minify, true, false, '', jsx, path, syntax, false, false, features,'',tsModule?extra|noAmbiguousLessThan:extra),warnings,path,policy)
     const boundary = result.indexOf('\n\n')
     if (boundary < 0) throw new Error('Missing module header')
     visiting.add(path)
@@ -808,7 +860,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
       }
     }
     visiting.delete(path)
-    const node = { path, source, loader, exports, imports, esm: boundary > 0,
+    const node = { path, source, loader, tsModule, exports, imports, esm: boundary > 0,
       needed: new Set(), code: result.slice(boundary + 2) }
     done.set(path, node)
     return node
@@ -838,7 +890,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
     }
     if (treeShaking && !dataLoaders.includes(node.loader)) {
       const roots = [...keep].join(' ') + '\n' + [...node.imports.keys()].join(' ') + '\n'
-      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax, false, false, features,'',extra))
+      const result = run(module, inputFor(node.source, node.loader, minify, true, true, roots, jsx, node.path, syntax, false, false, features,'',node.tsModule?extra|noAmbiguousLessThan:extra))
       const boundary = result.indexOf('\n\n')
       if (boundary < 0) throw new Error('Missing module header')
       const used = new Set()
@@ -1330,7 +1382,7 @@ function projectSnapshot(options) {
 }
 
 function projectRequired(o) {
-  return o.inject!==undefined || ['local-css','global-css','base64','dataurl','binary','empty'].includes(o.stdin?.loader) ||
+  return o.inject!==undefined || ['default','local-css','global-css','base64','dataurl','binary','empty'].includes(o.stdin?.loader) ||
     o.files && (o.bundle===true || Object.keys(o.files).some(name=>name.endsWith('.module.css'))) ||
     Object.values(o.entryPoints??{}).some(item=>typeof (item?.in??item)==='string' && (item?.in??item).includes('*')) || ['splitting','entryNames','chunkNames','define','drop','alias','mainFields','conditions','packages','banner','footer','publicPath'].some(key=>o[key]!==undefined) ||
     o.logLevel!==undefined && !!o.stdin || o.write===true || o.metafile!==undefined || o.nodePaths!==undefined || o.outExtension!==undefined ||
@@ -1373,11 +1425,15 @@ function projectSystem(o) {
   if (typeof cwd !== 'string' || !(path ? path.isAbsolute(cwd) : cwd.startsWith('/'))) fail('Build','The working directory '+JSON.stringify(cwd)+' is not an absolute path')
   const absolute = (name,dir=cwd) => path ? path.resolve(dir,name) : '/' + normalize(name.startsWith('/') ? name : dir+'/'+name)
   function relative(name,dir=cwd) {
-    if(path) return path.relative(dir,name).split(path.sep).join('/')
-    const from=dir.split('/').filter(Boolean),to=name.split('/').filter(Boolean)
-    let i=0
-    while(i<from.length && from[i]===to[i]) i++
-    return [...from.slice(i).map(()=>'..'),...to.slice(i)].join('/')
+    // Disk and UNC paths keep the host's native volume semantics.
+    if(!virtual || path?.sep==='\\' && (/^[/\\]{2}/.test(name) || /^[/\\]{2}/.test(dir)))
+      return path.relative(dir,name).split(path.sep).join('/')
+    const windows=path?.sep==='\\'
+    // A virtual cwd of "/" on Windows has an implicit drive. Resolve it
+    // exactly as absolute() does before comparing it with a file key.
+    const result=windows?relativePath(path.resolve(dir),path.resolve(name),true,path.resolve(cwd)):relativePath(dir,name)
+    if(result===undefined) throw new Error('Cannot make paths relative across roots')
+    return result==='.'?'':windows?result.replaceAll('\\','/'):result
   }
   const dirname = name => path ? path.dirname(name) : name.slice(0,name.lastIndexOf('/')) || '/'
   const cache = new Map()
@@ -1925,7 +1981,7 @@ function projectLoader(o,file) {
     if(match!==undefined) return o.loader[match]==='default'?undefined:o.loader[match]
   }
   if(file.endsWith('.module.css')) return 'local-css'
-  return ({'':'js','.mjs':'js','.cjs':'js','.mts':'ts','.cts':'ts','.txt':'text'})[ext] ??
+  return ({'':'js','.mjs':'js','.cjs':'js','.mts':tsModuleLoader,'.cts':tsModuleLoader,'.txt':'text'})[ext] ??
     (extensions.includes(ext) ? ext.slice(1) : undefined)
 }
 
@@ -2136,7 +2192,7 @@ function projectCSS(env,node) {
 
 function projectRecords(env,node,roots='',live=true) {
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,env.jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864 | (live?268435456:0),env.definitions,env.frame.extra)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864 | (live?268435456:0),env.definitions,node.tsModule?env.frame.extra|noAmbiguousLessThan:env.frame.extra)
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
@@ -2386,6 +2442,7 @@ function* projectVisit(env,ref,depth=0) {
   if (typeof contents!=='string' && !(contents instanceof Uint8Array)) throw new Error('Expected text or bytes for '+node.label)
   node.loader=custom?.loader ?? (fromFile ? projectLoader(o,ref.path) : 'js')
   if(node.loader==='default') node.loader=projectLoader(o,ref.path)
+  if(node.loader===tsModuleLoader) {node.tsModule=true;node.loader='ts'}
   if(!node.loader) throw new Error('Do not know how to load path: '+node.label)
   node.resolveDir=custom?.resolveDir ? sys.absolute(custom.resolveDir) :
     ref.namespace==='file' && !ref.stdin ? sys.dirname(ref.path) : ''
@@ -2402,7 +2459,7 @@ function* projectVisit(env,ref,depth=0) {
   if (node.css && o.sourcemap) throw new Error('CSS source maps are unsupported')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
-    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label),false,'Build',env.definitions)
+    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label),false,'Build',env.definitions,node.tsModule)
     node.code=transformed.code
     node.map=transformed.map
     result.warnings.push(...transformed.warnings)
@@ -2656,7 +2713,7 @@ function projectJS(env,root,out,graph) {
         e.dep.external && spec(e.dep)===JSON.stringify(e.path))) {
     const options=projectTransformOptions(o,root.loader,root.label)
     delete options.format
-    const code=transformWith(env.module,root.source,options,false,'Build').code
+    const code=transformWith(env.module,root.source,options,false,'Build',undefined,root.tsModule).code
     return (compact?'':projectComment(root))+code
   }
   const modules=[],seen=new Set()
@@ -3602,6 +3659,7 @@ function defineWarnings({define},policy,warnings) {
 }
 
 const projectAPI=Object.freeze({build,buildSync,context,transform,transformSync,version,stop,
-  scanFirst,quoteCSSString,printLocalCSS,printJSON,printParsed,ESBUILD_PACKAGE_PATH,formatMessages,formatMessagesSync,
+  scanFirst,quoteCSSString,printLocalCSS,printJSON,printParsed,relativePath,stripDirPrefix,
+  ESBUILD_PACKAGE_PATH,formatMessages,formatMessagesSync,
   analyzeMetafile,analyzeMetafileSync,get default(){return projectAPI}})
 export default projectAPI

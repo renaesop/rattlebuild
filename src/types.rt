@@ -12,6 +12,7 @@ pub struct Reader<'a> {
     offset: usize,
     depth: usize,
     report: bool,
+    preceding: &'a str,
     definite: bool,
     log: crate::diagnostics::Log,
 }
@@ -36,7 +37,7 @@ fn reserved(text: &str) -> bool {
         "switch" | "throw" | "try" | "var" | "while" | "with")
 }
 
-fn binding_name(text: &str) -> bool {
+pub fn binding_name(text: &str) -> bool {
     name(text) && !reserved(text) && !matches!(text, "function" | "new" | "import" | "typeof" |
         "true" | "false" | "null" | "this" | "void" | "const")
 }
@@ -51,7 +52,7 @@ fn numeric(text: &str) -> bool {
 
 impl<'a> Reader<'a> {
     pub fn new(source: &'a str, tokens: &'a [Token], pos: usize) -> Self {
-        Self { source, tokens, pos, offset: 0, depth: 0, report: false, definite: false,
+        Self { source, tokens, pos, offset: 0, depth: 0, report: false, preceding:"", definite: false,
             log: crate::diagnostics::Log::new() }
     }
 
@@ -62,6 +63,8 @@ impl<'a> Reader<'a> {
         reader.report = true;
         reader
     }
+
+    pub fn preceding(&mut self,records:&'a str) { self.preceding=records; }
 
     pub fn definite_arrow(&self) -> bool { self.definite }
 
@@ -79,6 +82,7 @@ impl<'a> Reader<'a> {
 
     fn fail(&self) -> Check {
         if !self.report { return Err("Unexpected token in type"); }
+        if !self.preceding.is_empty() {crate::write_all(2,self.preceding.as_bytes());}
         crate::write_all(2, self.log.records.as_bytes());
         Err("")
     }

@@ -78,6 +78,10 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             (tag-48) as u32
         }
     } else {0};
+    // Header bit 22 is a per-file TS loader option. Release it before
+    // target checks reuse the bit internally for unknown regexp flags.
+    let restricted=flags & 9==1 && targets & (1<<22)!=0;
+    let targets=targets & !(1<<22);
     let extra=targets as u8;
     let features=features & !65536;
     let mut definitions = if features & 1073741824 != 0 {
@@ -184,6 +188,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     let source = if flags & 8 != 0 && !jsx.preserve { lowered.as_str() } else { source };
     if jsx.preserve { tokens.push(lexer::token(source.len(),source.len(),jsx.trailing_newline)); }
+    else if restricted {
+        let end=lexer::walk(source,0,16,0,&mut tokens,&mut String::new(),&mut jsx)?;
+        tokens.push(lexer::token(end,end,jsx.trailing_newline));
+        if end<source.len() {return Err(parser::ts_regex_error(source,&mut tokens,ts_options,end));}
+    }
     else if flags & 8==0 {tokens=lexer::scan_with_state(source,&mut jsx)?;}
     else { tokens = lexer::scan(source)?; }
     let targets=if source.contains('/') {
@@ -206,7 +215,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let runtime = if flags & 1 != 0 && !jsx.preserve &&
         (source.contains("enum") || source.contains("namespace") || source.contains("module") ||
             source.contains("export") && source.contains('=')) {
-        ts_runtime::lower(source,&tokens,extra & 8 != 0)?
+        ts_runtime::lower(source,&tokens,extra & 8 != 0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
     } else { None };
     let source = if let Some(ref js) = runtime {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering TypeScript runtime declarations"); }
@@ -214,7 +223,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         js.as_str()
     } else { source };
     let ts_options = ts_options | (if extra & 8 != 0 { 1048576 } else { 0 });
-    let ts_options = if flags & 9 == 9 { ts_options | 268435456 } else { ts_options };
+    let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
+        else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
     let decorated = if !jsx.preserve && source.contains('@') {
         decorators::lower(source,&tokens,ts_options,flags & 1 != 0)?
     } else { None };

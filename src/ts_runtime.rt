@@ -34,6 +34,8 @@ struct Runtime<'a> {
     floor: usize,
     changed: bool,
     unsupported_lexical: bool,
+    options:u32,
+    angles:Vec<(usize,usize,usize)>,
     strict: crate::strict::Rules<'a>,
     module: Option<usize>,
 }
@@ -101,7 +103,7 @@ fn number(n: f64) -> String {
     n.to_string()
 }
 
-pub fn lower(src: &str, tokens: &[Token], unsupported_lexical:bool) -> Result<Option<String>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], unsupported_lexical:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>) -> Result<Option<String>, &'static str> {
     if tokens.len()<4 {return Ok(None);}
     if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
         !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
@@ -125,11 +127,12 @@ pub fn lower(src: &str, tokens: &[Token], unsupported_lexical:bool) -> Result<Op
     if !stack.is_empty() { return Ok(None); }
     let mut work=Vec::new();
     work.extend_from_slice(tokens);
-    let mut rt = Runtime { src, tokens, work, pairs, members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical, strict:crate::strict::Rules::new(),module:None };
+    let mut rt = Runtime { src, tokens, work, pairs, members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
-    out.push_str(&rt.scope(0,last,0)?);
+    out.push_str(&rt.scope(0,last,0,tokens[0].start)?);
     if !rt.changed { return Ok(None); }
+    if options!=0 {*angles=rt.angles;}
     // Lowering removes BindingIdentifiers and replaces references with
     // properties, so validate their original names before discarding them.
     if let Some(marker)=rt.module {
@@ -168,7 +171,7 @@ impl<'a> Runtime<'a> {
         Some(Decl {name,open,exported,ambient,enumeration})
     }
 
-    fn scope(&mut self, start:usize, end:usize, depth:usize) -> Output {
+    fn scope(&mut self, start:usize, end:usize, depth:usize, offset:usize) -> Output {
         if depth>96 { return Err("Nesting limit exceeded in TypeScript declaration"); }
         if start>=end { return Ok(String::new()); }
         let mark=self.members.len();
@@ -183,12 +186,17 @@ impl<'a> Runtime<'a> {
         let mut cursor=self.tokens[start].start;
         while i<end {
             let raw=self.text(i);
+            // Member expressions are checked while still in the original
+            // token stream. Track copied angles across declaration edits.
+            if self.options!=0 && raw=="<" {
+                self.angles.push((offset+out.len()+self.tokens[i].start-cursor,self.tokens[i].original,1));
+            }
             let at_start=i==start || self.tokens[i].newline || matches!(self.text(i-1),";" | "}");
             if at_start {
                 // TypeScript ExportAssignment is not an ECMAScript export.
                 // Evaluate it after the module body, including later declarations.
                 if depth==0 && raw=="export" && self.text(i+1)=="=" {
-                    let (expr_end,next)=crate::parser::export_assignment(self.src,&mut self.work,i+2)?;
+                    let (expr_end,next)=crate::parser::export_assignment(self.src,&mut self.work,i+2,self.options)?;
                     out.push_str(&self.src[cursor..self.tokens[i].start]);
                     if i>start && !matches!(self.text(i-1),";"|"}") {out.push(';');}
                     postlude.push_str("module.exports=");
@@ -246,7 +254,8 @@ impl<'a> Runtime<'a> {
                 out.push_str(&self.src[cursor..self.tokens[i].end]);
                 if i+1<close {
                     out.push_str(&self.src[self.tokens[i].end..self.tokens[i+1].start]);
-                    out.push_str(&self.scope(i+1,close,depth+1)?);
+                    let position=offset+out.len();
+                    out.push_str(&self.scope(i+1,close,depth+1,position)?);
                     cursor=self.tokens[close-1].end;
                 } else { cursor=self.tokens[i].end; }
                 i=close;
@@ -370,7 +379,7 @@ impl<'a> Runtime<'a> {
                 else {
                     if first=="await" { return Err("\"await\" can only be used inside an \"async\" function"); }
                     if first=="yield" { return Err("Cannot use \"yield\" outside a generator function"); }
-                    i=crate::parser::ts_end(self.src,&mut self.work,i,false)?;
+                    i=crate::parser::ts_end(self.src,&mut self.work,i,false,self.options)?;
                 }
                 if i<=begin || i>end { return Err("Invalid enum initializer"); }
                 if i==begin+1 && self.known(owner,first).is_some() {self.strict.name(begin,first,false);}
@@ -566,7 +575,7 @@ impl<'a> Runtime<'a> {
                 let ambient=self.text(scan+1)=="declare";
                 let first=if ambient {scan+2}else{scan+1};
                 if matches!(self.text(first),"let"|"const"|"var") && self.text(first+1)!="enum" {
-                    let (last,vars)=crate::parser::namespace_variables(self.src,&mut self.work,first,ambient)?;
+                    let (last,vars)=crate::parser::namespace_variables(self.src,&mut self.work,first,ambient,self.options)?;
                     if last>end {return Err("Invalid namespace declaration");}
                     for var in &vars {
                         for &k in &var.names {
@@ -620,7 +629,7 @@ impl<'a> Runtime<'a> {
                 crate::parser::module_error("Expected \"=\" but found ",self.text(first+2),"")?;
             }
             let last=if variable<variables.len() && variables[variable].0==i {variables[variable].1}
-                else {crate::parser::ts_end(self.src,&mut self.work,i,true)?};
+                else {crate::parser::ts_end(self.src,&mut self.work,i,true,self.options)?};
             if last<=i || last>end {return Err("Invalid namespace statement");}
             if matches!(kind,"type" | "interface") || (import && self.text(first+1)=="type" && self.text(first+2)!="=") {
                 i=last;continue;

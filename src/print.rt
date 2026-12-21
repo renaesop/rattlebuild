@@ -197,13 +197,22 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
     if open.group_end != end { return false; }
     let op = if tokens[end].left == i && tokens[end].right > end { end }
         else if i > 0 && tokens[i-1].right == end { i-1 } else { return false; };
-    // Keep a grouped right operand. For the left operand the same
-    // logical operator already associates to the left at this boundary.
+    // Preserve the exact parse tree, not just the mathematical result.
+    // Coercion and short circuiting make even addition and logical chains
+    // sensitive to regrouping. The inner operator must span the entire
+    // group and be on the side selected by the grammar.
     let outer=spelling(src,&tokens[op],pool);
-    if op==end && matches!(outer,"&&"|"||"|"??") &&
-        (i==0 || matches!(spelling(src,&tokens[i-1],pool),"("|"["|"="|"return"|"throw"|","|"?"|":"|"=>"|";")) {
-        return (i+2..end-1).any(|j|tokens[j].left==i+1 && tokens[j].right==end-1 &&
-            spelling(src,&tokens[j],pool)==outer);
+    let left=matches!(outer,"+"|"-"|"*"|"/"|"%"|"<"|"<="|">"|">="|"in"|"instanceof"|
+        "<<"|">>"|">>>"|"=="|"!="|"==="|"!=="|"??"|"||"|"&&"|"|"|"&"|"^");
+    let right=matches!(outer,"**"|"="|"+="|"-="|"*="|"/="|"%="|"**="|"<<="|">>="|">>>="|
+        "|="|"&="|"^="|"??="|"||="|"&&=");
+    // A group in a for initializer can be the only thing permitting
+    // an 'in' operator on the right hand side (AssignmentExpression[+In]).
+    if (op==end && left && (i==0 || matches!(spelling(src,&tokens[i-1],pool),
+        "("|"["|"="|"return"|"throw"|","|"?"|":"|"=>"|";"))) ||
+        (op<end && right && !(i+1..end-1).any(|j|spelling(src,&tokens[j],pool)=="in")) {
+        if (i+2..end-1).any(|j|tokens[j].left==i+1 && tokens[j].right==end-1 &&
+            spelling(src,&tokens[j],pool)==outer) {return true;}
     }
     if !matches!(outer,"==" | "===" | "!=" | "!==") { return false; }
     for j in i+2..end-1 {
@@ -551,7 +560,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             } else if pretty && newline {
                 if !out.ends_with('\n') { out.push('\n'); }
                 for _ in 0..indent { out.push_str("  "); }
-            } else if !previous.is_empty() && !t.tight && (if compact { space(previous, text) } else { t.pad || pretty_space(previous, text, unary) }) {
+            } else if !previous.is_empty() && !t.tight && (if compact { space(previous, text) } else { t.pad ||
+                (previous=="instanceof" && index>0 && tokens[index-1].right>index && matches!(text,"("|"[")) ||
+                pretty_space(previous, text, unary) }) {
                 out.push(' ');
             }
             if index == export_at && export_at != 0 {

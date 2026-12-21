@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"go/ast"
 	"go/constant"
+	"go/format"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"io/fs"
 	"os"
@@ -24,6 +26,7 @@ type jsxOptions struct {
 }
 
 type check struct {
+	Path        *pathOptions `json:",omitempty"`
 	ID          string
 	Helper      string
 	Input       string
@@ -886,9 +889,440 @@ func fixtureImports(file *ast.File) bool {
 	return true
 }
 
+// Match only the pinned, side-effect-free Go predicates. The AST is
+// printed without comments or source formatting. No upstream Go is run.
+func syntax(n ast.Node) string {
+	var buf strings.Builder
+	if format.Node(&buf, token.NewFileSet(), n) != nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(buf.String()), " ")
+}
+
+type operatorRow struct {
+	text                   string
+	left, right, nonAssign bool
+}
+
+// Use the same table index as the OpCode conversion in the fixture.
+// In particular, unary + and - share their text with binary operators.
+func operatorTable(root string) []operatorRow {
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, "internal", "js_ast", "js_ast.go"), nil, 0)
+	if err != nil || file.Name.Name != "js_ast" {
+		return nil
+	}
+	// Text must be the first field, the index conversion must not
+	// truncate, and neither assignment target can equal None.
+	schema := map[string]bool{
+		"type OpCode uint8": true,
+		"type OpTableEntry struct { Text string Level L IsKeyword bool }": true,
+		"type AssignTarget uint8": true,
+		"const ( AssignTargetNone AssignTarget = iota AssignTargetReplace AssignTargetUpdate )": true,
+	}
+	methods := map[string]string{
+		"IsLeftAssociative":  "func (op OpCode) IsLeftAssociative() bool { return op >= BinOpAdd && op < BinOpComma && op != BinOpPow }",
+		"IsRightAssociative": "func (op OpCode) IsRightAssociative() bool { return op >= BinOpAssign || op == BinOpPow }",
+		"BinaryAssignTarget": "func (op OpCode) BinaryAssignTarget() AssignTarget { if op == BinOpAssign { return AssignTargetReplace } if op > BinOpAssign { return AssignTargetUpdate } return AssignTargetNone }",
+	}
+	codes := make(map[string]int)
+	var entries []ast.Expr
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if want, ok := methods[d.Name.Name]; ok && syntax(d) == want {
+				delete(methods, d.Name.Name)
+			}
+		case *ast.GenDecl:
+			if len(d.Specs) == 0 {
+				continue
+			}
+			if (d.Tok == token.TYPE || d.Tok == token.CONST) && len(schema) > 0 {
+				delete(schema, syntax(d))
+			}
+			if d.Tok == token.CONST && syntax(d.Specs[0]) == "UnOpPos OpCode = iota" {
+				if len(d.Specs) > 256 {
+					return nil
+				}
+				for i, spec := range d.Specs {
+					item := spec.(*ast.ValueSpec)
+					if len(item.Names) != 1 || i > 0 && (item.Type != nil || len(item.Values) != 0) {
+						return nil
+					}
+					codes[item.Names[0].Name] = i
+				}
+			}
+			if d.Tok == token.VAR && len(d.Specs) == 1 {
+				item := d.Specs[0].(*ast.ValueSpec)
+				if len(item.Names) == 1 && item.Names[0].Name == "OpTable" && len(item.Values) == 1 {
+					lit, ok := item.Values[0].(*ast.CompositeLit)
+					if !ok || lit.Type == nil || syntax(lit.Type) != "[]OpTableEntry" {
+						return nil
+					}
+					entries = lit.Elts
+				}
+			}
+		}
+	}
+	add, pow, comma, assign := codes["BinOpAdd"], codes["BinOpPow"], codes["BinOpComma"], codes["BinOpAssign"]
+	// The pinned file only declares the table. A second reference could
+	// mutate or alias it and would require a different analysis.
+	refs := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == "OpTable" {
+			refs++
+		}
+		return refs < 2
+	})
+	if refs != 1 || len(schema) != 0 || len(methods) != 0 || len(entries) != len(codes) || !(0 < add && add < pow && pow < comma && comma < assign) {
+		return nil
+	}
+	rows := make([]operatorRow, len(entries))
+	for i, expr := range entries {
+		row, ok := expr.(*ast.CompositeLit)
+		if !ok || row.Type != nil || len(row.Elts) != 3 {
+			return nil
+		}
+		text, ok := row.Elts[0].(*ast.BasicLit)
+		if !ok || text.Kind != token.STRING || len(text.Value) > 64 {
+			return nil
+		}
+		word, err := strconv.Unquote(text.Value)
+		if err != nil || word == "" {
+			return nil
+		}
+		rows[i] = operatorRow{word, i >= add && i < comma && i != pow, i >= assign || i == pow, i < assign}
+	}
+	return rows
+}
+
+func usesOperatorTable(file *ast.File) bool {
+	for _, imp := range file.Imports {
+		if imp.Name == nil && imp.Path.Value == `"github.com/evanw/esbuild/internal/js_ast"` {
+			return true
+		}
+	}
+	return false
+}
+
+// Both branches bind a fresh local to entry.Text. Evaluate the literal
+// input and expected expressions separately at each original call site.
+// Reject the whole loop on any unrecognized control flow or mutation.
+func operatorFixtures(body *ast.BlockStmt, rows []operatorRow) map[*ast.CallExpr][]*ast.CallExpr {
+	if len(rows) == 0 || len(body.List) != 1 {
+		return nil
+	}
+	loop, ok := body.List[0].(*ast.RangeStmt)
+	if !ok || loop.Tok != token.DEFINE || loop.Key == nil || loop.Value == nil ||
+		syntax(loop.Key) != "code" || syntax(loop.Value) != "entry" || syntax(loop.X) != "js_ast.OpTable" {
+		return nil
+	}
+	sel, ok := loop.X.(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Obj != nil {
+		return nil
+	}
+	stmts := loop.Body.List
+	if len(stmts) != 3 || syntax(stmts[0]) != "opCode := js_ast.OpCode(code)" {
+		return nil
+	}
+	out := make(map[*ast.CallExpr][]*ast.CallExpr)
+	remaining := 4 << 20
+	for index, predicate := range []string{"opCode.IsLeftAssociative()", "opCode.IsRightAssociative()"} {
+		branch, ok := stmts[index+1].(*ast.IfStmt)
+		if !ok || branch.Init != nil || branch.Else != nil || syntax(branch.Cond) != predicate {
+			return nil
+		}
+		list := branch.Body.List
+		if len(list) < 2 || syntax(list[0]) != "op := entry.Text" {
+			return nil
+		}
+		bind, ok := list[0].(*ast.AssignStmt)
+		if !ok || len(bind.Lhs) != 1 {
+			return nil
+		}
+		op, ok := bind.Lhs[0].(*ast.Ident)
+		if !ok || op.Obj == nil {
+			return nil
+		}
+		for _, stmt := range list[1:] {
+			guard, nested := stmt.(*ast.IfStmt)
+			if nested {
+				if index != 1 || guard.Init != nil || guard.Else != nil || len(guard.Body.List) != 1 ||
+					syntax(guard.Cond) != "opCode.BinaryAssignTarget() == js_ast.AssignTargetNone" {
+					return nil
+				}
+				stmt = guard.Body.List[0]
+			}
+			expr, ok := stmt.(*ast.ExprStmt)
+			if !ok {
+				return nil
+			}
+			call, ok := expr.X.(*ast.CallExpr)
+			if !ok || len(call.Args) != 3 || call.Ellipsis.IsValid() || syntax(call.Args[0]) != "t" {
+				return nil
+			}
+			fn, ok := call.Fun.(*ast.Ident)
+			if !ok || fn.Name != "expectPrinted" || fn.Obj != nil && fn.Obj.Kind != ast.Fun {
+				return nil
+			}
+			for _, row := range rows {
+				if index == 0 && !row.left || index == 1 && !row.right || nested && !row.nonAssign {
+					continue
+				}
+				env := bindings{op.Obj: {text: row.text}}
+				variant := *call
+				variant.Args = []ast.Expr{call.Args[0]}
+				for _, arg := range call.Args[1:] {
+					v, ok := env.text(arg)
+					if !ok {
+						return nil
+					}
+					value := strconv.Quote(v)
+					remaining -= len(value)
+					if remaining < 0 {
+						return nil
+					}
+					variant.Args = append(variant.Args, &ast.BasicLit{Kind: token.STRING, Value: value})
+				}
+				out[call] = append(out[call], &variant)
+			}
+			if len(out[call]) == 0 {
+				return nil
+			}
+		}
+	}
+	return out
+}
+
+// The path tests use local closures with a different signature from the
+// top-level parser helpers. Verify their call and assertion order before
+// reading any argument. Never derive an expected string from a path.
+type pathOptions struct {
+	Kind    string
+	Base    string
+	Slashes string
+	Windows bool
+	Cwd     string
+	OK      bool
+}
+
+func pathSyntax(n ast.Node) string {
+	var text strings.Builder
+	if printer.Fprint(&text, token.NewFileSet(), n) != nil {
+		return ""
+	}
+	return text.String()
+}
+
+func pathCall(stmt ast.Stmt) *ast.CallExpr {
+	if expr, ok := stmt.(*ast.ExprStmt); ok {
+		call, _ := expr.X.(*ast.CallExpr)
+		return call
+	}
+	return nil
+}
+
+func pathFailure(stmt ast.Stmt, condition string) bool {
+	branch, ok := stmt.(*ast.IfStmt)
+	if !ok || branch.Init != nil || branch.Else != nil || pathSyntax(branch.Cond) != condition || len(branch.Body.List) != 1 {
+		return false
+	}
+	fail := pathCall(branch.Body.List[0])
+	if fail == nil || pathSyntax(fail.Fun) != "t.Fatalf" || len(fail.Args) == 0 {
+		return false
+	}
+	for _, arg := range fail.Args {
+		switch arg.(type) {
+		case *ast.BasicLit, *ast.Ident:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func pathHelper(stmt ast.Stmt, name, signature string) (*ast.Object, []ast.Stmt) {
+	assign, ok := stmt.(*ast.AssignStmt)
+	if !ok || assign.Tok != token.DEFINE || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+		return nil, nil
+	}
+	id, ok := assign.Lhs[0].(*ast.Ident)
+	if !ok || id.Name != name || id.Obj == nil {
+		return nil, nil
+	}
+	helper, ok := assign.Rhs[0].(*ast.FuncLit)
+	if !ok || pathSyntax(helper.Type) != signature || len(helper.Body.List) != 2 || pathSyntax(helper.Body.List[0]) != "t.Helper()" {
+		return nil, nil
+	}
+	run := pathCall(helper.Body.List[1])
+	if run == nil || pathSyntax(run.Fun) != "t.Run" || len(run.Args) != 2 {
+		return nil, nil
+	}
+	label, ok := run.Args[0].(*ast.CallExpr)
+	if !ok || !qualified(label, "fmt", "Sprintf") || len(label.Args) < 1 {
+		return nil, nil
+	}
+	for _, arg := range label.Args {
+		switch arg.(type) {
+		case *ast.BasicLit, *ast.Ident:
+		default:
+			return nil, nil
+		}
+	}
+	inner, ok := run.Args[1].(*ast.FuncLit)
+	if !ok || pathSyntax(inner.Type) != "func(t *testing.T)" || len(inner.Body.List) < 2 || pathSyntax(inner.Body.List[0]) != "t.Helper()" {
+		return nil, nil
+	}
+	return id.Obj, inner.Body.List[1:]
+}
+
+func pathChecks(file *ast.File, filename string, fn *ast.FuncDecl) map[*ast.CallExpr]check {
+	if filename != "internal/fs/fs_mock_test.go" && filename != "pkg/api/api_impl_test.go" {
+		return nil
+	}
+	if !fixtureImports(file) || pathSyntax(fn.Type) != "func(t *testing.T)" || len(fn.Body.List) < 3 {
+		return nil
+	}
+	// These symbols must refer to their original package declarations,
+	// never to local stand-ins or renamed imports in a fixture.
+	if file.Name.Name != filepath.Base(filepath.Dir(filename)) {
+		return nil
+	}
+	for _, name := range []string{"MockFS", "stripDirPrefix", "fmt", "test", "testing", "string", "bool", "true", "false"} {
+		if file.Scope.Lookup(name) != nil {
+			return nil
+		}
+	}
+	for _, imp := range file.Imports {
+		if imp.Name != nil {
+			return nil
+		}
+	}
+	body := fn.Body.List
+	var mode pathOptions
+	var yes, no *ast.Object
+	var checks []ast.Stmt
+	switch {
+	case filename == "internal/fs/fs_mock_test.go" && (fn.Name.Name == "TestMockFSRelUnix" || fn.Name.Name == "TestMockFSRelWindows"):
+		init, ok := body[0].(*ast.AssignStmt)
+		if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 1 || pathSyntax(init.Lhs[0]) != "fs" || len(init.Rhs) != 1 {
+			return nil
+		}
+		mock, ok := init.Rhs[0].(*ast.CallExpr)
+		if !ok || pathSyntax(mock.Fun) != "MockFS" || len(mock.Args) != 3 || pathSyntax(mock.Args[0]) != "map[string]string{}" {
+			return nil
+		}
+		kind, ok := mock.Args[1].(*ast.Ident)
+		if !ok || kind.Obj != nil || (kind.Name != "MockUnix" && kind.Name != "MockWindows") {
+			return nil
+		}
+		mode.Kind = "relative"
+		mode.Windows = kind.Name == "MockWindows"
+		if _, ok := mock.Args[2].(*ast.BasicLit); !ok {
+			return nil
+		}
+		mode.Cwd, ok = literal(mock.Args[2])
+		if !ok {
+			return nil
+		}
+		if mode.Windows {
+			yes, checks = pathHelper(body[1], "expect", "func(a string, b string, works bool, c string)")
+			if len(checks) != 2 {
+				return nil
+			}
+			branch, ok := checks[1].(*ast.IfStmt)
+			if !ok || branch.Init != nil || pathSyntax(branch.Cond) != "works" || len(branch.Body.List) != 2 {
+				return nil
+			}
+			other, ok := branch.Else.(*ast.BlockStmt)
+			if !ok || len(other.List) != 1 || !pathFailure(other.List[0], "ok") {
+				return nil
+			}
+			checks = append([]ast.Stmt{checks[0]}, branch.Body.List...)
+		} else {
+			yes, checks = pathHelper(body[1], "expect", "func(a string, b string, c string)")
+		}
+		if len(checks) != 3 || pathSyntax(checks[0]) != "rel, ok := fs.Rel(a, b)" || !pathFailure(checks[1], "!ok") || !pathFailure(checks[2], "rel != c") {
+			return nil
+		}
+	case filename == "pkg/api/api_impl_test.go" && fn.Name.Name == "TestStripDirPrefix":
+		mode.Kind = "strip"
+		assertion := false
+		for _, imp := range file.Imports {
+			if imp.Name == nil && imp.Path.Value == `"github.com/evanw/esbuild/internal/test"` {
+				assertion = true
+			}
+		}
+		if !assertion {
+			return nil
+		}
+		yes, checks = pathHelper(body[0], "expectSuccess", "func(path string, prefix string, allowedSlashes string, expected string)")
+		if len(checks) != 3 || pathSyntax(checks[0]) != "observed, ok := stripDirPrefix(path, prefix, allowedSlashes)" || !pathFailure(checks[1], "!ok") || pathSyntax(checks[2]) != "test.AssertEqualWithDiff(t, observed, expected)" {
+			return nil
+		}
+		no, checks = pathHelper(body[1], "expectFailure", "func(path string, prefix string, allowedSlashes string)")
+		if len(checks) != 2 || pathSyntax(checks[0]) != "_, ok := stripDirPrefix(path, prefix, allowedSlashes)" || !pathFailure(checks[1], "ok") {
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	// Only direct, literal invocations may follow the declarations. This
+	// excludes reassignment, aliasing, branches and mutations of fs.
+	result := map[*ast.CallExpr]check{}
+	for _, stmt := range body[2:] {
+		call := pathCall(stmt)
+		if call == nil || call.Ellipsis.IsValid() {
+			return nil
+		}
+		id, ok := call.Fun.(*ast.Ident)
+		if !ok || id.Obj == nil || (id.Obj != yes && id.Obj != no) {
+			return nil
+		}
+		options := mode
+		options.OK = id.Obj == yes
+		arity := 3
+		if mode.Windows || mode.Kind == "strip" && options.OK {
+			arity = 4
+		}
+		if len(call.Args) != arity {
+			return nil
+		}
+		var args [4]string
+		for i, arg := range call.Args {
+			if mode.Windows && i == 2 {
+				value, ok := arg.(*ast.Ident)
+				if !ok || value.Obj != nil || (value.Name != "true" && value.Name != "false") {
+					return nil
+				}
+				options.OK = value.Name == "true"
+				continue
+			}
+			if _, ok := arg.(*ast.BasicLit); !ok {
+				return nil
+			}
+			args[i], ok = literal(arg)
+			if !ok {
+				return nil
+			}
+		}
+		c := check{Helper: id.Name, Path: &options}
+		if mode.Kind == "strip" {
+			c.Input, options.Base, options.Slashes, c.Expected = args[0], args[1], args[2], args[3]
+		} else {
+			options.Base, c.Input, c.Expected = args[0], args[1], args[arity-1]
+		}
+		result[call] = c
+	}
+	return result
+}
+
 func main() {
 	root := os.Args[1]
-	var result inventory
+	result := inventory{UnmappedCalls: []string{}}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -908,6 +1342,10 @@ func main() {
 		}
 		result.Files++
 		safeImports := fixtureImports(f)
+		var rows []operatorRow
+		if safeImports && f.Name.Name == "js_parser" && usesOperatorTable(f) {
+			rows = operatorTable(root)
+		}
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") {
@@ -915,9 +1353,13 @@ func main() {
 			}
 			test := name + "/" + fn.Name.Name
 			result.Tests = append(result.Tests, test)
+			paths := pathChecks(f, name, fn)
 			var variants map[*ast.CallExpr][]*ast.CallExpr
-			if safeImports {
+			if safeImports && fn.Body != nil {
 				variants, _ = fixtures(fn.Body, bindings{}, false)
+				if len(variants) == 0 {
+					variants = operatorFixtures(fn.Body, rows)
+				}
 			}
 			direct := make(map[*ast.CallExpr]bool)
 			for _, stmt := range fn.Body.List {
@@ -938,6 +1380,11 @@ func main() {
 				}
 				pos := files.Position(call.Pos())
 				id := test + ":" + strconv.Itoa(pos.Line) + ":" + strconv.Itoa(pos.Column)
+				if c, ok := paths[call]; ok {
+					c.ID = id
+					result.Checks = append(result.Checks, c)
+					return true
+				}
 				if ident.Obj != nil && ident.Obj.Kind != ast.Fun {
 					result.UnmappedCalls = append(result.UnmappedCalls, id)
 					return true
@@ -991,7 +1438,8 @@ func main() {
 									return true
 								}
 							}
-						case "expectPrintedJSON", "expectParseErrorJSON", "expectPrintedExperimentalDecoratorTS", "expectParseErrorExperimentalDecoratorTS", "expectParseError", "expectParseErrorTS", "expectParseErrorJSX", "expectParseErrorTSX":
+						case "expectPrintedTSNoAmbiguousLessThan", "expectParseErrorTSNoAmbiguousLessThan",
+							"expectPrintedJSON", "expectParseErrorJSON", "expectPrintedExperimentalDecoratorTS", "expectParseErrorExperimentalDecoratorTS", "expectParseError", "expectParseErrorTS", "expectParseErrorJSX", "expectParseErrorTSX":
 							take = group == "js_parser" && len(call.Args) == 3
 						case "expectPrintedJSXAutomatic", "expectParseErrorJSXAutomatic":
 							if group == "js_parser" && automaticJSX(call) {

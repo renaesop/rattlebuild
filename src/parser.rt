@@ -182,6 +182,7 @@ struct Parser<'a> {
     await_mode: u8, // 0 disallowed, 1 async function, 2 module
     ts: bool,
     ts_options: u32,
+    angles: crate::diagnostics::Log,
     decorated: Vec<crate::decorators::Class>,
     position: Position,
     generator: bool,
@@ -208,14 +209,15 @@ struct Parser<'a> {
 
 // Parse a TS runtime member on the caller's scratch tokens. Do not
 // rescan the full module to discover intrinsic references for each member.
-pub fn ts_end(src: &str, tokens: &mut [Token], pos: usize, statement: bool) -> Result<usize,&'static str> {
+pub fn ts_end(src: &str, tokens: &mut [Token], pos: usize, statement: bool, options:u32) -> Result<usize,&'static str> {
     if pos+1 >= tokens.len() { return Err("Unexpected end of TypeScript member"); }
     let fold = crate::fold::Fold::new("",&tokens[..1],false,false);
-    let mut p=Parser::new(src,tokens,fold,true,0,crate::requests::Graph::new(false));
+    let mut p=Parser::new(src,tokens,fold,true,options,crate::requests::Graph::new(false));
     p.pos=pos;
     // Namespace members are a statement list even when parsed singly
     // to locate the next member on the scratch token stream.
     if statement { p.statement_at(StatementSite::List)?; } else { p.expr(1)?; }
+    p.check_angles()?;
     Ok(p.pos)
 }
 
@@ -229,10 +231,10 @@ pub struct NamespaceVariable {
     pub names:Vec<usize>,
 }
 
-pub fn namespace_variables(src:&str,tokens:&mut [Token],keyword:usize,ambient:bool)
+pub fn namespace_variables(src:&str,tokens:&mut [Token],keyword:usize,ambient:bool,options:u32)
     -> Result<(usize,Vec<NamespaceVariable>),&'static str> {
     let fold=crate::fold::Fold::new("",&tokens[..1],false,false);
-    let mut p=Parser::new(src,tokens,fold,true,0,crate::requests::Graph::new(false));
+    let mut p=Parser::new(src,tokens,fold,true,options,crate::requests::Graph::new(false));
     p.pos=keyword+1;
     p.await_mode=0;
     let mut vars=Vec::new();
@@ -261,16 +263,18 @@ pub fn namespace_variables(src:&str,tokens:&mut [Token],keyword:usize,ambient:bo
         if !p.eat(",") {break;}
     }
     p.end()?;
+    p.check_angles()?;
     Ok((p.pos,vars))
 }
 
-pub fn export_assignment(src:&str,tokens:&mut [Token],start:usize) -> Result<(usize,usize),&'static str> {
+pub fn export_assignment(src:&str,tokens:&mut [Token],start:usize,options:u32) -> Result<(usize,usize),&'static str> {
     let fold=crate::fold::Fold::new("",&tokens[..1],false,false);
-    let mut p=Parser::new(src,tokens,fold,true,0,crate::requests::Graph::new(false));
+    let mut p=Parser::new(src,tokens,fold,true,options,crate::requests::Graph::new(false));
     p.pos=start;
     p.expr(1)?;
     let end=p.pos;
     p.end()?;
+    p.check_angles()?;
     Ok((end,p.pos))
 }
 
@@ -279,6 +283,21 @@ pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool) ->
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,crate::requests::Graph::new(false));
     program(&mut p,false)?;
     Ok(p.decorated)
+}
+
+pub const NO_AMBIGUOUS:u32=4;
+const INCOMPLETE_REGEX:u32=8;
+
+// An eager scanner may hit a malformed regexp after a TS syntax
+// error. Parse the available prefix first. An earlier fatal diagnostic
+// replaces the scanner error, otherwise keep all preceding diagnostics.
+pub fn ts_regex_error(src:&str,tokens:&mut [Token],options:u32,slash:usize)->&'static str {
+    let fold=crate::fold::Fold::new(src,tokens,false,false);
+    let mut p=Parser::new(src,tokens,fold,true,options|NO_AMBIGUOUS|INCOMPLETE_REGEX,crate::requests::Graph::new(false));
+    if let Err("")=program(&mut p,false) {return "";}
+    p.angles.add(true,crate::lexer::line_end(src.as_bytes(),slash),0,"Unterminated regular expression",None,"","");
+    crate::write_all(2,p.angles.records.as_bytes());
+    ""
 }
 
 fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static str> {
@@ -291,6 +310,7 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
         p.statement()?;
         if shake { ranges.push((start, p.pos)); }
     }
+    p.check_angles()?;
     if let Some(i)=p.tokens.iter().position(|t| t.cover_name && !t.rest_assignment) {
         p.error_at(i,"Unexpected \"=\"")?;
     }
@@ -467,7 +487,7 @@ impl<'a> Parser<'a> {
         Self {
             src,original:src,origins:Origins::empty(),legacy_loops:Vec::new(),cases:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
-            jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
+            angles:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
             properties:crate::properties::Keys::new(),bundle:false,module:false,default_name:"",
             plan:String::new(),imports:Vec::new(),exported:Vec::new(),module_bindings:Vec::new(),
@@ -568,7 +588,9 @@ impl<'a> Parser<'a> {
     }
 
     fn reader(&self) -> crate::types::Reader<'_> {
-        crate::types::Reader::required(self.src, self.tokens, self.pos)
+        let mut reader=crate::types::Reader::required(self.src, self.tokens, self.pos);
+        if self.angles.failed {reader.preceding(&self.angles.records);}
+        reader
     }
 
     // Only commit a successful parse. Split >>= and >=> at the end of an
@@ -615,6 +637,23 @@ impl<'a> Parser<'a> {
         if r.arguments(true).is_err() || !r.can_follow_arguments() { return false; }
         let end = r.end();
         self.erase(end).is_ok()
+    }
+
+    fn check_angles(&self)->Check {
+        if self.angles.failed && self.ts_options & INCOMPLETE_REGEX==0 {
+            crate::write_all(2,self.angles.records.as_bytes());
+            return Err("");
+        }
+        Ok(())
+    }
+
+    // Match TSX lookahead without enabling JSX markup. Only expression
+    // prefixes participate, not type declarations or instantiation suffixes.
+    fn tsx_parameter_head(&self)->bool {
+        let i=if self.text(1)=="const" {2} else {1};
+        crate::types::binding_name(self.text(i)) &&
+            (matches!(self.text(i+1),","|"=") ||
+            self.text(i+1)=="extends" && !matches!(self.text(i+2),"="|">"|"/"))
     }
 
     fn generic_arrow(&self, ahead: usize) -> bool {
@@ -2978,6 +3017,7 @@ impl<'a> Parser<'a> {
         let mut unary_left = false;
         let mut chain = false;
         let mut updated = false;
+        if first.is_empty() && self.ts_options & INCOMPLETE_REGEX!=0 {return Err("Unterminated regular expression");}
         if first=="in" {return self.error_at(start,"Unexpected \"in\"");}
         if first == "import" && self.text(1) == "." && self.text(2) == "meta" {
             self.module = true;
@@ -3057,6 +3097,10 @@ impl<'a> Parser<'a> {
             self.pos += 2;
             self.arrow_body(start,min,allow_in,before_colon)?; self.tokens[start].function_end = self.pos;
         } else if self.ts && first == "<" {
+            if self.ts_options & NO_AMBIGUOUS!=0 && !self.tsx_parameter_head() {
+                self.angles.add(true,self.origins.offset(self.tokens[start]),1,
+                    "This syntax is not allowed in files with the \".mts\" or \".cts\" extension",None,"","");
+            }
             if self.generic_arrow(0) {
                 self.generics()?;
                 self.arrow_parameters(false)?;
