@@ -121,6 +121,7 @@ console.log(code)
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。完整的枚举内联、命名空间内的解构导出和这些变换后的源码映射仍待实现。
 - `tsconfigRaw` 接收对象或含注释、末尾逗号的 JSON 字符串。支持 `useDefineForClassFields`、`alwaysStrict`、`strict`、`importsNotUsedAsValues`、`preserveValueImports`、`verbatimModuleSyntax` 和 JSX 工厂与运行时设置。TS 配置中早于 ES2022 的目标默认使用字段赋值语义。JS 语法降级由独立的 `target` 控制。内联配置不读取文件，也不加载 `extends`。
 - 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **TSX component**，可切换经典转换、自动运行时和保留 JSX 三种模式。经典模式支持 `jsxFactory` 和 `jsxFragment`。设置 `jsx: "preserve"` 可保留 JSX 并擦除类型。设置 `jsx: "automatic"` 可自动导入运行时，`jsxDev` 附加源码位置，`jsxImportSource` 指定来源。启用 `minifySyntax` 后，未使用的 JSX 可以被移除，组件读取和属性里的调用仍按顺序执行。设置 `jsxSideEffects: true` 可保留工厂调用。Rattlebuild 扩展选项 `jsxRuntimeImports: false` 由调用者提供辅助函数。虚拟打包只解析相对路径，打包自动运行时需提供对应的相对路径和模块。
+- 设置 `supported: { decorators: false }` 可以降级类的自动访问器。目标环境支持私有字段时，简单访问器可以直接使用私有字段存储值。复杂情况会走完整的类转换流程。详见[自动访问器和控制流测试](docs/parser-specs.md#accessors-control-flow-and-undefined-values)。
 - 在示例页选择 **Target ES2015**，可切换输出版本。`target: 'es2015'` 会降级部分公有和私有类成员、静态块、异步函数与生成器、可选链、空值合并、逻辑赋值、幂运算、对象展开、部分剩余属性和可选的 catch 绑定。`supported: { 'optional-chain': false }` 可单独请求降级可选链。部分类特性共用降级步骤。
 - 在 **Field decorator** 示例中，切换到 ESNext 会保留装饰器，切换到 ES2022 会生成公开字段的初始化代码。旧版 TypeScript 装饰器可用 `tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }` 启用。
 - 作用域检查区分词法声明、形参和提升的 `var`，类检查会在嵌套作用域中解析私有名称。诊断覆盖重复属性、重复 JSX 属性、写入私有方法，以及未用括号区分的 `??` 与 `&&`、`||` 混用。可以通过 `logOverride` 调整警告级别。
@@ -161,10 +162,10 @@ node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"co
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.14 的 Wasm 为 1,229,681 字节，gzip 后为 470,291 字节。加上单独压缩的 JavaScript 接口共 513,826 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.15 的 Wasm 为 1,251,428 字节，gzip 后为 477,090 字节。加上单独压缩的 JavaScript 接口共 520,625 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行和开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev14-linux-test-run)中 13,875 项通过，1,436 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev15-linux-test-run)中 13,959 项通过，1,352 项失败，还有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

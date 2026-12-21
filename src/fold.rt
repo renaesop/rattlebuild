@@ -328,6 +328,7 @@ pub struct Fold {
     pub in_delete: bool,
     mask: u8,
     intrinsics: bool,
+    pub global_undefined: bool,
     lone_undefined: bool,
     lone_string: bool,
 }
@@ -336,7 +337,7 @@ impl Fold {
     pub fn new(src: &str, tokens: &[Token], enabled: bool, syntax: bool) -> Fold {
         // Only assume a built-in when every occurrence is unambiguously a
         // read. An uncertain binding anywhere disables it for this module.
-        let mut mask = if src.contains("eval") || src.contains("with") { 0 } else { 7 };
+        let mut mask = if src.contains("eval") { 0 } else { 7 };
         let mut undefined_reads = 0;
         let mut strings = 0;
         for i in 0..tokens.len()-1 {
@@ -366,12 +367,16 @@ impl Fold {
                 mask &= !bit;
             }
         }
+        // The printer can exclude complete with statements after parsing.
+        // Earlier folds cannot yet tell where the dynamic scope ends.
+        let global_undefined=mask & 1!=0 && undefined_reads!=0;
+        if src.contains("with") {mask=0;}
         // As in esbuild, assume standard built-in prototypes for literal
         // conversions. Bail out for visible hooks and dynamic scope.
         let intrinsics = enabled && !src.contains("eval") && !src.contains("with") &&
             !src.contains("prototype") && !src.contains("Prototype") && !src.contains("__proto__") &&
             !src.contains("definePropert") && !src.contains("Symbol") && !src.contains("\\u");
-        Fold {pool: Vec::new(),enabled,syntax,mask,in_delete:false,intrinsics,
+        Fold {pool: Vec::new(),enabled,syntax,mask,in_delete:false,intrinsics,global_undefined,
             lone_undefined:undefined_reads==1,lone_string:strings==1}
     }
 
@@ -454,6 +459,11 @@ impl Fold {
     pub fn unary(&mut self, src: &str, tokens: &mut [Token], start: usize, end: usize) {
         if !self.enabled || end - start > 256 { return; }
         let op = word(src,tokens[start]);
+        if !self.syntax && op=="+" && !self.in_delete && self.unbound("undefined") &&
+            end==start+2 && word(src,tokens[start+1])=="undefined" {
+            self.number(tokens,start,end,f64::NAN);
+            return;
+        }
         if self.syntax {
             tokens[start].fold_end = end;
             if matches!(op,"+" | "-" | "~" | "void") {

@@ -610,9 +610,32 @@ fn media_header<'a>(t: &[Token<'a>], start: usize, end: usize) -> Vec<Token<'a>>
     part(&t[start..end])
 }
 
+// CSS Cascade 5 §6.1. Put parent declarations before declarations
+// from an inlined '&' only across disjoint longhands. Unknown names,
+// logical counterparts, shorthands (including 'all'), and custom
+// properties are barriers. Retain the original order within each run.
+fn longhand(name: &str) -> u32 {
+    match name {
+        "color" => 1, "background-color" => 2, "opacity" => 4, "visibility" => 8,
+        "width" => 16, "height" => 32, "min-width" => 64, "min-height" => 128,
+        "max-width" => 256, "max-height" => 512, "display" => 1024, "position" => 2048,
+        "z-index" => 4096, "zoom" => 8192, "transform" => 16384, "pointer-events" => 32768,
+        _ => 0,
+    }
+}
+
+fn flush<'a>(out: &mut Vec<Rule<'a>>, delayed: &mut Vec<Rule<'a>>, fields: &mut u32) {
+    if *fields != 0 {
+        for rule in std::mem::take(delayed) { append(out,rule); }
+        *fields = 0;
+    }
+}
+
 fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap: bool,
              steps: bool, guards: &mut Vec<(usize,usize)>) -> Option<Vec<Rule<'a>>> {
     let mut out = Vec::new();
+    let mut delayed = Vec::new();
+    let mut fields = 0;
     while start < end {
         let first = t[start].raw;
         if first == ";" { start += 1; continue; }
@@ -627,6 +650,10 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             }
         }
         if i >= end || t[i].raw != "{" {
+            if fields != 0 {
+                let property = if i >= start+3 && t[start+1].raw == ":" { longhand(first) } else { 0 };
+                if property == 0 || fields & property != 0 { flush(&mut out,&mut delayed,&mut fields); }
+            }
             let mut head = part(&t[start..i]);
             let mut tail = t[i];
             if !comment { tail.raw = ";"; }
@@ -672,7 +699,24 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             if media { guards.pop(); }
             let flat = children.iter().all(|c| c.declaration);
             if redundant || (nested && unwrap && style && flat && head.len() == 1 && head[0].raw == "&") {
-                for child in children { append(&mut out,child); }
+                // Adjacent '&' rules share a pending list. Empty rules
+                // and stray semicolons cannot discard a preceding run.
+                let mut movable = !redundant && close+1 < end;
+                let mut properties = 0;
+                if movable {
+                    for child in &children {
+                        let property = longhand(child.head[0].raw);
+                        if property == 0 { movable = false; break; }
+                        properties |= property;
+                    }
+                }
+                if movable {
+                    fields |= properties;
+                    for child in children { delayed.push(child); }
+                } else {
+                    flush(&mut out,&mut delayed,&mut fields);
+                    for child in children { append(&mut out,child); }
+                }
                 start = close+1;
                 continue;
             }
@@ -697,9 +741,11 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             }
             if media { head = media_header(t,start,i); }
         } else { body.extend_from_slice(&t[i+1..close]); }
+        flush(&mut out,&mut delayed,&mut fields);
         append(&mut out,Rule {head,body,open,declaration:false,merge});
         start = close+1;
     }
+    flush(&mut out,&mut delayed,&mut fields);
     Some(out)
 }
 

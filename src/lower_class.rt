@@ -152,6 +152,44 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
+    // An undecorated auto-accessor can use a native private field when
+    // other class features are available. Keep the field in source order.
+    // Computed keys use the general path to coerce the key exactly once.
+    fn native_accessors(&self,start:usize,open:usize,elements:&[Element])->Option<String> {
+        let close=self.pairs[open];
+        if self.features & 7!=0 || self.t[start+1..close].iter().any(|t| t.class_body!=0 || &self.src[t.start..t.end]=="eval") {return None;}
+        let mut out=String::new();
+        let mut copied=self.t[start].start;
+        let mut names=Vec::new();
+        for e in elements {
+            if e.accessor!=4 {continue;}
+            let key=self.raw(e.key);
+            if key.starts_with('#') || key=="constructor" || (e.static_ && key=="prototype") ||
+                crate::unicode::name_end(key,0)!=key.len() {return None;}
+            let name=join(&["#",key]);
+            if names.len()>=64 || self.src.contains(name.as_str()) || names.contains(&name) {return None;}
+            let end=if self.raw(e.end-1)==";" {e.end-1} else {e.end};
+            if end>e.after {
+                // Anonymous function initializers require named evaluation
+                // under the public key, not the private field name.
+                let first=e.after+1;
+                if first>=end || self.t[first].function_end!=0 || self.raw(first)=="(" {return None;}
+            }
+            let modifier=if e.static_ {"static "} else {""};
+            out.push_str(&self.src[copied..self.t[e.start].start]);
+            out.push_str(modifier);
+            out.push_str(&name);
+            out.push_str(&self.src[self.t[e.key].end..self.t[end-1].end]);
+            out.push_str(&join(&[";",modifier,"get ",key,"(){return this.",&name,";}",
+                modifier,"set ",key,"(_){this.",&name,"=_;}"]));
+            names.push(name);
+            copied=self.t[e.end-1].end;
+        }
+        if names.is_empty() {return None;}
+        out.push_str(&self.src[copied..self.t[close].end]);
+        Some(out)
+    }
+
     // Literal values have no free references that could be captured by
     // constructor parameters. Emit them directly when the insertion point
     // is unambiguous. All other fields keep their own class environment.
@@ -404,6 +442,15 @@ impl<'a> Lower<'a> {
                     out.push_str(&self.emit(open,i,slots,"",depth+1)?);
                     copied=self.t[i-1].end;
                     continue;
+                }
+                if slots.is_empty() && init.is_empty() {
+                    if let Some(native)=self.native_accessors(i,open,&elements) {
+                        out.push_str(&self.src[copied..self.t[i].start]);
+                        out.push_str(&native);
+                        i=self.pairs[open]+1;
+                        copied=self.t[i-1].end;
+                        continue;
+                    }
                 }
                 if self.features & ASSIGN_FIELDS!=0 && slots.is_empty() && init.is_empty() {
                     if let Some(direct)=self.direct(i,open,&elements)? {

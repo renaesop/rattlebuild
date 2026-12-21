@@ -256,6 +256,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         }
     }
     let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
+    let features = features | (if ts_options & 2147483648u32 != 0 && source.contains("accessor") && tokens.iter().any(|t| t.class_body!=0) {65536} else {0});
     let lowered = if !split && features == 0 && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
