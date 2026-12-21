@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.31'
+export const version = '0.3.0-dev.32'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -447,8 +447,7 @@ const cssTargets=[
   ['rebecca-purple',4096,0,38,12,33,8,0,9,0,25,11],
 ]
 
-// Inline configuration has no file system or module resolution. Only
-// strip comments outside strings, and retain whitespace between tokens.
+// Strip JSONC comments outside strings and retain space between tokens.
 function jsonConfig(text, scope) {
   if (text.length > maxInput) fail(scope,'tsconfigRaw exceeds 256 KiB')
   const chars = text.split('')
@@ -1586,6 +1585,9 @@ async function setupPlugins(options,api,resolve) {
 // source of dependency requests, including paths with escapes or newlines.
 function projectSnapshot(options) {
   const copy = snapshotOptions(options)
+  const settings=copy.tsconfigRaw?.compilerOptions
+  if(pluginObject(settings?.paths)) settings.paths=Object.fromEntries(Object.entries(settings.paths)
+    .map(([key,items])=>[key,Array.isArray(items)?[...items]:items]))
   if (copy.files) copy.files = Object.fromEntries(Object.entries(copy.files).map(([k,v])=>[k,snapshot(v)]))
   if (copy.stdin) copy.stdin = {...copy.stdin,contents:snapshot(copy.stdin.contents)}
   if (Array.isArray(copy.entryPoints)) copy.entryPoints = copy.entryPoints.map(x=>x && typeof x === 'object' ? {...x} : x)
@@ -1599,9 +1601,16 @@ function projectSnapshot(options) {
   return copy
 }
 
+const configName=name=>/(?:^|[\\/])[tj]sconfig\.json$/.test(name)
+
 function projectRequired(o) {
+  if(o.tsconfig!==undefined) return true
+  if(o.files && o.tsconfigRaw!==undefined) {
+    const config=rawConfig(o.tsconfigRaw,'Build')
+    if(config.paths!==undefined || config.baseUrl!==undefined) return true
+  }
   return renameOptions.some(k=>o[k]!==undefined) || o.pure!==undefined || o.ignoreAnnotations!==undefined || o.inject!==undefined || ['default','local-css','global-css','base64','dataurl','binary','empty'].includes(o.stdin?.loader) ||
-    o.files && (o.bundle===true || Object.keys(o.files).some(name=>name.endsWith('.module.css'))) ||
+    o.files && (o.bundle===true || Object.keys(o.files).some(name=>name.endsWith('.module.css') || configName(name))) ||
     Object.values(o.entryPoints??{}).some(item=>typeof (item?.in??item)==='string' && (item?.in??item).includes('*')) || ['splitting','entryNames','chunkNames','define','drop','alias','mainFields','conditions','packages','banner','footer','publicPath'].some(key=>o[key]!==undefined) ||
     o.logLevel!==undefined && !!o.stdin || o.write===true || o.metafile!==undefined || o.preserveSymlinks!==undefined || o.nodePaths!==undefined || o.outExtension!==undefined ||
     o.stdin && o.outfile!==undefined && !o.files || o.plugins !== undefined || o.absWorkingDir !== undefined || o.stdin?.resolveDir !== undefined ||
@@ -1811,10 +1820,14 @@ function projectSystem(o) {
 function projectOptions(o) {
   const keys = [...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
     'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','preserveSymlinks','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
-    'logLevel','logOverride','target','supported','keepNames','charset','tsconfigRaw','minify','minifySyntax',
+    'logLevel','logOverride','target','supported','keepNames','charset','tsconfig','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveFormatting']
   for (const key of Object.keys(o)) if (o[key]!==undefined && !keys.includes(key)) fail('Build','Invalid option in build() call: "'+key+'"')
   for (const key of ['splitting','allowOverwrite','preserveSymlinks','write','bundle','treeShaking','metafile']) if (o[key]!==undefined && typeof o[key] !== 'boolean') fail('Build','Expected boolean '+key)
+  if(o.tsconfig!==undefined) {
+    if(typeof o.tsconfig!=='string' || !o.tsconfig || o.tsconfig.includes('\0')) fail('Build','Invalid tsconfig path')
+    if(o.tsconfigRaw!==undefined) fail('Build','Cannot provide "tsconfig" as both a raw string and a path')
+  }
   if(o.inject!==undefined && (!Array.isArray(o.inject) || o.inject.some(s=>typeof s!=='string' || !s || s.includes('\0')))) fail('Build','Invalid inject paths')
   if(o.splitting) {
     if(!o.outdir) fail('Build','Code splitting requires "outdir"')
@@ -1874,9 +1887,153 @@ function projectExternal(o,name) {
   })
 }
 
+// Every rebuild has fresh caches. A base file can be shared by multiple
+// projects, so expand configDir separately for each derived configuration.
+function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
+  const {absolute,relative,dirname,has,read,cwd}=sys
+  const configs=new Map(),directories=new Map()
+  const dependency=dir=>/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(dir)
+  const forced=o.tsconfig && absolute(o.tsconfig)
+  const inline=o.tsconfigRaw!==undefined
+  // A plain files map declares the files available for auto-discovery.
+  // Keep its optional, on-demand module callback free of unrelated probes.
+  const discover=!o.files || o.readFile?.readDir || Object.keys(o.files).some(configName)
+  function warn(text) {
+    const level=o.logOverride?.['tsconfig.json']??'warning'
+    if(level==='warning' || level==='error') {
+      const list=level==='warning'?result.warnings:result.errors
+      list.push({...projectMessage(text),id:'tsconfig.json'})
+    }
+  }
+  function template(path,root) {
+    return path.startsWith('${configDir}')?absolute('./'+path.slice(12),root):path
+  }
+  function valid(path) {
+    if(typeof path!=='string' || path.includes('\0')) return false
+    if(path.indexOf('*')===path.lastIndexOf('*')) return true
+    warn('Invalid pattern '+JSON.stringify(path)+', must have at most one "*" character')
+    return false
+  }
+  function prepare(settings,root) {
+    const {baseUrl,paths,pathsDir}=settings
+    const exact=new Map(),patterns=[]
+    for(const [key,items] of Object.entries(paths??{})) {
+      if(!valid(key)) continue
+      if(!Array.isArray(items)) {
+        warn('Substitutions for pattern '+JSON.stringify(key)+' should be an array')
+        continue
+      }
+      const targets=[]
+      for(const item of items) if(valid(item)) {
+        const target=template(item,root)
+        if(!baseUrl && !isPath(target)) {
+          warn('Non-relative path '+JSON.stringify(target)+' is not allowed when "baseUrl" is not set (did you forget a leading "./"?)')
+        } else targets.push(target)
+      }
+      if(!targets.length) continue
+      const i=key.indexOf('*')
+      if(i<0) exact.set(key,targets)
+      else patterns.push({prefix:key.slice(0,i),suffix:key.slice(i+1),targets})
+    }
+    patterns.sort((a,b)=>b.prefix.length-a.prefix.length || b.suffix.length-a.suffix.length)
+    function* candidates(name) {
+      let targets=exact.get(name),capture
+      if(!targets) for(const pattern of patterns) {
+        const {prefix,suffix}=pattern
+        if(name.length>=prefix.length+suffix.length && name.startsWith(prefix) && name.endsWith(suffix)) {
+          targets=pattern.targets
+          capture=name.slice(prefix.length,name.length-suffix.length)
+          break
+        }
+      }
+      for(const path of targets??[]) {
+        const target=capture===undefined?path:path.replace('*',()=>capture)
+        if(!/\.d\.ts$/i.test(target)) yield absolute(target,baseUrl??pathsDir)
+      }
+      if(baseUrl && !isPath(name)) yield absolute(name,baseUrl)
+    }
+    return {compilerOptions:settings.options,candidates}
+  }
+  function load(file) {
+    if(configs.has(file)) return configs.get(file)
+    const root=file?dirname(file):cwd,stack=new Set(),merged=new Map()
+    function extend(path) {
+      if(merged.has(path)) return merged.get(path)
+      if(stack.size>=64 || merged.size>=1024) throw new Error('TypeScript configuration inheritance limit exceeded')
+      stack.add(path)
+      const dir=path?dirname(path):cwd
+      let options=raw,bases=[]
+      if(path) {
+        const bytes=read(path)
+        try {
+          const data=jsonConfig(typeof bytes==='string'?bytes:new TextDecoder('utf8',{fatal:true}).decode(bytes),'Build')
+          options=rawConfig(data,'Build')
+          bases=Array.isArray(data.extends)?data.extends:[data.extends]
+        } catch {throw new Error('Invalid TypeScript configuration in '+relative(path))}
+      }
+      const settings={options:Object.create(null)}
+      for(const name of bases) {
+        if(typeof name!=='string' || !name || name.includes('\0')) continue
+        let base
+        if(isPath(name)) {
+          const full=absolute(name==='.'||name==='..'?name+'/tsconfig.json':name,dir)
+          if(has(full)) base=full
+          else if(!full.endsWith('.json') && has(full+'.json')) base=full+'.json'
+        } else base=packageConfig(name,dir)
+        if(!base) {
+          if(!dependency(dir)) warn('Cannot find base config file '+JSON.stringify(name))
+          continue
+        }
+        base=sys.identity(base)
+        if(stack.has(base)) {
+          warn('Base config file '+JSON.stringify(name)+' forms cycle')
+          continue
+        }
+        const {options:inherited,...locations}=extend(base)
+        Object.assign(settings,locations)
+        Object.assign(settings.options,inherited)
+      }
+      if(typeof options.baseUrl==='string') settings.baseUrl=absolute(template(options.baseUrl,root),dir)
+      if(pluginObject(options.paths)) {
+        settings.paths=options.paths
+        settings.pathsDir=dir
+      }
+      Object.assign(settings.options,options)
+      stack.delete(path)
+      merged.set(path,settings)
+      return settings
+    }
+    const config=prepare(extend(file),root)
+    configs.set(file,config)
+    return config
+  }
+  function configFor(dir) {
+    if(dir && dependency(dir)) return
+    if(inline) return load('')
+    if(forced) {
+      if(!configs.has(forced) && !has(forced)) throw new Error('Cannot find tsconfig file '+JSON.stringify(relative(forced)))
+      return load(forced)
+    }
+    if(!dir || !discover) return
+    const pending=[]
+    let config
+    outer: for(let base=dir;base;base=parent(base)) {
+      if(directories.has(base)) {config=directories.get(base);break}
+      pending.push(base)
+      for(const name of ['tsconfig.json','jsconfig.json']) {
+        const path=absolute(name,base)
+        if(has(path)) {config=load(path);break outer}
+      }
+    }
+    for(const base of pending) directories.set(base,config)
+    return config
+  }
+  return configFor
+}
+
 // Each build owns a manifest cache so a rebuild sees new package fields.
 // All package candidates go through the same disk or virtual input hooks.
-function projectPackages(sys,o) {
+function projectPackages(sys,o,result,raw) {
   const {cwd,absolute,relative,dirname,has,read,virtual}=sys
   const platform=o.platform??'browser'
   const browser=platform==='browser'
@@ -1975,7 +2132,7 @@ function projectPackages(sys,o) {
     if(subpaths) {
       if(!pluginObject(table)) return
       if(!imports && Object.keys(table).some(x=>!x.startsWith('.'))) throw new Error('Invalid mixed package exports')
-      if(!key.endsWith('/') && !key.includes('*') && Object.hasOwn(table,key)) table=table[key]
+      if((!key.endsWith('/') || imports && key==='#/') && !key.includes('*') && Object.hasOwn(table,key)) table=table[key]
       else {
         let best=-1,length=0,match
         for(const name of Object.keys(table)) {
@@ -2041,6 +2198,7 @@ function projectPackages(sys,o) {
       } else return invalid
     }
     const target=select(table,0)
+    if(kind==='require-config') return !folder && target?.path && has(target.path)?target.path:undefined
     if(target?.name) return resolve(target.name,pkg.dir,kind,depth+1)
     if(target?.path) {
       // Only a folder mapping opts into CommonJS extension and index
@@ -2141,6 +2299,26 @@ function projectPackages(sys,o) {
     return {path:file,sideEffects:hasEffects(pkg,file),
       nodeMode:/\.[cm]?[jt]s$/.test(file) && (/\.(?:mts|mjs)$/.test(file) || pkg?.data.type==='module' && !/\.(?:cts|cjs)$/.test(file))}
   }
+  function packageConfig(name,dir) {
+    const parts=name.split('/'),count=name.startsWith('@')?2:1
+    if(parts.length<count || parts.some(x=>!x || x==='.' || x==='..' || x.includes('\\'))) return
+    const packageName=parts.slice(0,count).join('/')
+    const subpath=parts.length===count?'.':'./'+parts.slice(count).join('/')
+    for(let base=dir;base;base=parent(base)) {
+      if(/(?:^|[\\/])node_modules$/.test(base)) continue
+      const folder=absolute('node_modules',base)
+      const root=absolute(packageName,folder)
+      const pkg=manifest(root)
+      if(pkg && Object.hasOwn(pkg.data,'exports')) {
+        const exported=packageTarget(pkg,pkg.data.exports,subpath,'require-config',false,0)
+        if(exported) return exported
+      }
+      const target=pkg?.data.tsconfig
+      const file=typeof target==='string' && target?absolute(target,root):absolute(name,folder)
+      for(const candidate of [absolute('tsconfig.json',file),file,file+'.json']) if(has(candidate)) return candidate
+    }
+  }
+  const configFor=projectConfigs(sys,o,result,raw,parent,isPath,packageConfig)
   function resolve(name,dir,kind,depth=0,skip) {
     if(depth>24) throw new Error('Package resolution cycle for '+JSON.stringify(name))
     if(!name || name.includes('\0')) return
@@ -2154,6 +2332,13 @@ function projectPackages(sys,o) {
     }
     if(!entry && (projectExternal(o,name) || css && /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(name))) return {path:name,external:true}
     if(!dir && !/^(?:[\\/]|[a-z]:[\\/])/i.test(name)) return
+    if(!entry && dir && !/^\.{1,2}(?:[\\/]|$)/.test(name)) {
+      const config=configFor(dir)
+      if(config) for(const target of config.candidates(name)) {
+        const file=asPath(target,kind,depth,undefined,skip)
+        if(file) return file
+      }
+    }
     if(entry || css || isPath(name)) {
       const file=asPath(absolute(name,dir||cwd),kind,depth,undefined,skip)
       if(file || isPath(name)) return file
@@ -2167,7 +2352,7 @@ function projectPackages(sys,o) {
       }
     }
     if(name.startsWith('#')) {
-      if(pkg && name!=='#' && !name.startsWith('#/')) return packageTarget(pkg,pkg.data.imports,name,kind,true,depth)
+      if(pkg && name!=='#') return packageTarget(pkg,pkg.data.imports,name,kind,true,depth)
       return
     }
     if(o.packages==='external' && !entry) return {path:name,external:true}
@@ -2195,7 +2380,7 @@ function projectPackages(sys,o) {
       if(file) return file
     }
   }
-  return resolve
+  return {resolve,configFor}
 }
 
 function* projectResolve(env, args, result) {
@@ -2214,13 +2399,24 @@ function* projectResolve(env, args, result) {
     }
     return {path:path||name,namespace,suffix,external,pluginData,pluginName,sideEffects,with:args.with}
   }
-  if(kind==='import-rule' && /^data:text\/css(?:;charset=utf-8)?(?:;base64)?,/i.test(name) && !projectExternal(o,name)) {
-    return {path:name,namespace:'dataurl',inlineCSS:true,external:false,suffix:'',sideEffects:true,with:args.with}
+  const css=['import-rule','url-token','composes-from'].includes(kind)
+  const data=name.startsWith('data:') && name.includes(',')
+  if(kind!=='entry-point' && (data || /^(?:https?:)?\/\//.test(name))) {
+    if(data && (kind==='import-rule' || !css) && !projectExternal(o,name)) {
+      const type=name.slice(5,name.indexOf(',')).split(';',1)[0]
+      let inline
+      if(type==='text/css') inline='css'
+      if(!css && type==='text/javascript') inline='js'
+      if(!css && type==='application/json') inline='json'
+      if(inline) return {path:name,namespace:'dataurl',inline,external:false,suffix:'',sideEffects:true,with:args.with}
+    }
+    return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
   }
-  if(args.namespace==='dataurl' && ['import-rule','url-token','composes-from'].includes(kind) && !resolveDir) {
-    // A data URL has no local base. It must never probe the host's
-    // filesystem or resolve a bare string through package aliases.
-    if(!/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(name)) throw new Error('Cannot resolve a local path from a CSS data URL')
+  if(args.namespace==='dataurl' && !resolveDir) {
+    // A data URL has no local base. Don't probe the host filesystem,
+    // even for absolute paths or aliases that resolve from the cwd.
+    if(!projectExternal(o,name) && !(css && /^(?:[a-z][a-z0-9+.-]*:|#)/i.test(name)))
+      throw new Error('Cannot resolve a local path from a data URL')
     return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
   }
   let ref=env.resolve(name,resolveDir,kind)
@@ -2280,7 +2476,7 @@ function projectLoader(o,file) {
     (extensions.includes(ext) ? ext.slice(1) : undefined)
 }
 
-function projectTransformOptions(options,loader,sourcefile) {
+function projectTransformOptions(options,loader,sourcefile,config) {
   // The whole output goes through the name pass after linking.
   const result={loader,sourcefile,minifyIdentifiers:false}
   for(const name of [...jsxKeys,'pure','ignoreAnnotations','define','drop','target','supported','charset','keepNames','tsconfigRaw','logOverride',
@@ -2288,6 +2484,7 @@ function projectTransformOptions(options,loader,sourcefile) {
     'sourceRoot','preserveFormatting']) {
     if (options[name] !== undefined) result[name]=options[name]
   }
+  if(config) result.tsconfigRaw=config
   if(result.sourcemap) result.sourcemap='external'
   return result
 }
@@ -2333,16 +2530,16 @@ function projectLocalCSS(env,node) {
   node.classCode=(env.features&134217728 || env.frame.extra&8?'var ':'const ')+'__rb_styles={'+entries.join(',')+'};'
 }
 
-function projectInlineCSS(url) {
+function projectInlineData(url,loader) {
   const i=url.indexOf(','),data=url.slice(i+1)
   try {
-    if (!url.slice(0,i).toLowerCase().endsWith(';base64')) return decodeURIComponent(data)
+    if (!url.slice(0,i).endsWith(';base64')) return decodeURIComponent(data)
     const base64=data.replace(/[\r\n]/g,'')
     if (base64.length%4 || /[^a-zA-Z0-9+/=]/.test(base64)) throw new Error()
     const raw=atob(base64)
     const bytes=Uint8Array.from(raw,c=>c.charCodeAt(0))
     return new TextDecoder('utf-8',{fatal:true}).decode(bytes)
-  } catch { throw new Error('Invalid CSS data URL') }
+  } catch { throw new Error('Invalid '+loader.toUpperCase()+' data URL') }
 }
 
 function projectCSSRequests(module,source,local) {
@@ -2608,8 +2805,11 @@ function projectCSS(env,roots,output) {
 }
 
 function projectRecords(env,node,roots='',live=true) {
-  const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,env.jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),env.features | 67108864 | (live?268435456:0),env.definitions,node.tsModule?env.frame.extra|noAmbiguousLessThan:env.frame.extra,env.annotations)
+  const config=node.config
+  const features=config?(config.features??=compilerFeatures(env.options,'Build',config.compilerOptions,env.frame)):env.features
+  const jsx=config?(config.jsx??=jsxHeader(jsxConfig(env.options,config.compilerOptions),'Build')):env.jsx
+  const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,node.tsModule?env.frame.extra|noAmbiguousLessThan:env.frame.extra,env.annotations)
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
@@ -2834,7 +3034,7 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (depth>=64 || env.graph.size>=4096) throw new Error('Module graph limit exceeded')
   const node={...ref,id,requests:[],imports:new Map(),exports:new Map(),loading:true,code:''}
   node.label=projectLabel(sys,node)
-  if(ref.inlineCSS) {
+  if(ref.inline) {
     const label=ref.path.replace(/\n/g,'\\n')
     node.label='<'+(label.length>64?label.slice(0,64)+'...':label)+'>'
   }
@@ -2852,7 +3052,7 @@ function* projectVisit(env,ref,depth=0,kind) {
   }
   if (ref.namespace==='file' && !ref.stdin) sys.watch(ref.path)
   const custom=ref.disabled?{contents:'',loader:'empty'}:ref.stdin ?? (hooks ? yield hooks.onLoad(ref,result) : undefined) ??
-    (ref.inlineCSS?{contents:projectInlineCSS(ref.path),loader:'css'}:undefined)
+    (ref.inline?{contents:projectInlineData(ref.path,ref.inline),loader:ref.inline}:undefined)
   projectCheck(state)
   sys.watchPlugin(custom)
   if (result.errors.length) return
@@ -2881,10 +3081,11 @@ function* projectVisit(env,ref,depth=0,kind) {
     new TextDecoder('utf-8',{fatal:true}).decode(contents)
   node.css=['css','local-css','global-css'].includes(node.loader)
   if (node.loader==='local-css'||node.loader==='global-css') projectLocalCSS(env,node)
+  if(!node.css) node.config=env.configFor(ref.namespace==='file' && !ref.stdin ? sys.dirname(ref.path) : '')
   if (node.css && o.sourcemap) throw new Error('CSS source maps are unsupported')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
-    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label),false,'Build',env.definitions,node.tsModule,node.nodeMode)
+    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,node.label,node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode)
     node.code=transformed.code
     node.map=transformed.map
     result.warnings.push(...transformed.warnings)
@@ -3446,7 +3647,7 @@ function projectJS(env,root,out,graph) {
       !o.sourcemap && root.requests.length && root.source && !root.source.startsWith('#!') &&
       root.requests.every(e=>(e.kind==='require-call' || e.kind==='require-resolve') &&
         e.dep.external && spec(e.dep)===JSON.stringify(e.path))) {
-    const options=projectTransformOptions(o,root.loader,root.label)
+    const options=projectTransformOptions(o,root.loader,root.label,root.config)
     delete options.format
     const code=transformWith(env.module,root.source,options,false,'Build',undefined,root.tsModule).code
     return (compact?'':projectComment(root))+code+(compact && code && !code.endsWith('\n')?'\n':'')
@@ -3727,7 +3928,7 @@ function projectEnv(module,options,hooks) {
   const write=options.write ?? (!sys.virtual && !!(options.outfile || options.outdir))
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
-  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),styleNames:new Set(),resolve:projectPackages(sys,options),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
+  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),styleNames:new Set(),...projectPackages(sys,options,result,config),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
     frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build',frame),...minification(options)}
 }
@@ -4028,6 +4229,7 @@ function projectStyles(root,edges,split) {
 
 function* projectBuild(env) {
   const {options:o,sys,state,files,result}=env
+  env.configFor('')
   defineWarnings(o,env.policy,result.warnings)
   if(o.inject?.length) {
     yield* projectInject(env)

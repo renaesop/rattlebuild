@@ -70,7 +70,7 @@ async function main(args, opts) {
   let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace|identifiers))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : minify[1]==='identifiers'?'minifyIdentifiers':'minify'
@@ -118,6 +118,7 @@ async function main(args, opts) {
     else if (arg.startsWith('--metafile=')) metafile = resolve(arg.slice(11))
     else if (arg === '--keep-names' || arg === '--keep-names=true') opts.keepNames = true
     else if (arg === '--keep-names=false') opts.keepNames = false
+    else if (arg.startsWith('--tsconfig=')) opts.tsconfig = arg.slice(11)
     else if (arg.startsWith('--tsconfig-raw=')) opts.tsconfigRaw = arg.slice(15)
     else if (arg.startsWith('--target=')) opts.target = arg.slice(9).split(',')
     else if (arg.startsWith('--supported:')) {
