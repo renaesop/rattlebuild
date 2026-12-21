@@ -146,6 +146,9 @@ async function runGo() {
           // OmitRuntimeForTests for every parse, even without MinifySyntax.
           : noAmbiguousLessThan ? await compiler.printParsed(Input,options,{noAmbiguousLessThan:true})
           : !diagnostic && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
+          // js_printer passes the parsed tree directly to Print with
+          // runtime imports and the configured printer minification.
+          : !diagnostic && ID.startsWith('internal/js_printer/') ? await compiler.printParsed(Input,options,{runtimeImports:true})
           : await compiler.transform(Input,options)
       } catch (error) {
         // expectParseErrorCommon compares the entire diagnostic stream.

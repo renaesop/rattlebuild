@@ -82,7 +82,14 @@ test('a timed-out JS watch test stops its nested process on POSIX',{skip:process
     '}}',
     'main().catch(()=>{})',
   ].join('\n'))
+  const kill=process.kill.bind(process)
+  const signals=[]
+  t.mock.method(process,'kill',(pid,signal)=>{
+    if(pid<0) signals.push(signal)
+    return kill(pid,signal)
+  })
   await assert.rejects(runJSIsolated(dir,'plugin-tests','tests','watch',1500),/timed out/)
+  assert.deepEqual(signals,['SIGKILL'])
   const updates=()=>readFileSync(join(dir,'updates'),'utf8')
   const before=updates()
   assert.ok(before.length>0)

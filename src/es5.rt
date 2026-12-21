@@ -515,8 +515,6 @@ pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<
     let receiver=fresh(src,"_this");
     let args=fresh(src,"_arguments");
     let new_target=fresh(src,"_newTarget");
-    let cache=fresh(src,"__rbTemplate");
-    let mut variables=String::new();
     let mut tails:Vec<(usize,bool,bool)>=Vec::new();
     let mut out=String::new();
     let mut offset=0;
@@ -623,42 +621,28 @@ pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<
             offset=tok.end;
             let head=word.starts_with('\x60');
             if !head && tok.left!=0 {out.push(')');}
-            if head && tok.tight || marks[i]&16!=0 {
-                if head {
-                    if variables.is_empty() && t.iter().any(|v| text_at(src,*v)=="Object" && !v.atom && !v.key) {
-                        return Err("Unsupported shadowed Object in tagged template lowering");
-                    }
-                    let mut name=cache.clone();
-                    name.push_str(&i.to_string());
-                    variables.push_str("var ");variables.push_str(&name);variables.push(';');
-                    crate::lower::template(src,t,i,&name,&mut out,true)?;
-                }
-                if tok.tag_next!=0 {marks[tok.tag_next]|=16;out.push(',');}
-                else {out.push(')');}
+            if head && tok.tight {return Err("Unexpected unlowered tagged template");}
+            let value=cooked(word)?;
+            if head {
+                // A template is not a use-strict directive.
+                let guard=tok.expr_stmt && tok.template_end==i+1 &&
+                    (word.contains("use strict") || next==";" &&
+                        (text(src,t,i+2).starts_with('"') || text(src,t,i+2).starts_with('\'')));
+                if guard {out.push('(');}
+                out.push_str(&value);
+                if guard {out.push(')');}
             } else {
-                let value=cooked(word)?;
-                if head {
-                    // A template is not a use-strict directive.
-                    let guard=tok.expr_stmt && tok.template_end==i+1 &&
-                        (word.contains("use strict") || next==";" &&
-                            (text(src,t,i+2).starts_with('"') || text(src,t,i+2).starts_with('\'')));
-                    if guard {out.push('(');}
-                    out.push_str(&value);
-                    if guard {out.push(')');}
-                } else {
-                    if value!="\"\"" {out.push(',');out.push_str(&value);}
-                    out.push(')');
-                }
-                // One concat per substitution ensures ToString happens
-                // before evaluating the following expression.
-                if word.ends_with("\x24{") {out.push_str(".concat(");}
+                if value!="\"\"" {out.push(',');out.push_str(&value);}
+                out.push(')');
             }
+            // One concat per substitution ensures ToString happens
+            // before evaluating the following expression.
+            if word.ends_with("\x24{") {out.push_str(".concat(");}
             if tok.right!=0 {out.push('(');}
         }
     }
     if offset==0 {return Ok(None);}
     out.push_str(&src[offset..]);
-    if !variables.is_empty() {out.push('\n');out.push_str(&variables);}
     Ok(Some(out))
 }
 

@@ -1,0 +1,127 @@
+// ECMA-262 GetTemplateObject. A tagged literal exposes its source spelling,
+// so escaping the slash in place would change what the tag receives.
+use crate::{data,defines,es5,js_string,lexer::Token,lower_class};
+
+pub const NO_INLINE:u32=1<<30;
+const PRINT_IMPORTS:u32=1<<29;
+const BEFORE_LINK:u32=1<<23;
+
+fn raw<'a>(src:&'a str,t:Token)->&'a str {&src[t.start..t.end]}
+
+fn unsafe_text(s:&str)->bool {
+    s.split('<').skip(1).any(|tail|js_string::slash_script(tail.as_bytes()) || tail.starts_with("!--"))
+}
+
+fn site_inline(src:&str,t:&[Token],mut i:usize)->bool {
+    loop {
+        if unsafe_text(raw(src,t[i])) {return true;}
+        i=t[i].tag_next;
+        if i==0 {return false;}
+    }
+}
+
+pub fn needs_inline(src:&str,t:&[Token])->bool {
+    src.contains('\x60') && (src.contains("</") || src.contains("<!--")) &&
+        t.iter().enumerate().any(|(i,item)|item.tight && raw(src,*item).starts_with('\x60') && site_inline(src,t,i))
+}
+
+// Mark complete sites, including the head when only a later span contains
+// a closing tag. Nested substitutions have separate tag_next chains.
+pub fn select(src:&str,t:&mut [Token],features:u32,targets:u32)->bool {
+    let all=targets & es5::TEMPLATE!=0;
+    let inline=targets & NO_INLINE==0 && (src.contains("</") || src.contains("<!--"));
+    let mut any=false;
+    for i in 0..t.len()-1 {
+        if !t[i].tight || !raw(src,t[i]).starts_with('\x60') {continue;}
+        let lower=all || features & 262144!=0 && t[i].invalid_tag || inline && site_inline(src,t,i);
+        any|=lower;
+        let mut j=i;
+        loop {
+            t[j].invalid_tag=lower;
+            j=t[j].tag_next;
+            if j==0 {break;}
+        }
+    }
+    any
+}
+
+fn arrays(src:&str,t:&[Token],start:usize,out:&mut String)->Result<(),&'static str> {
+    let mut cooked=String::from("[");
+    let mut strings=String::from("[");
+    let mut different=false;
+    let mut i=start;
+    loop {
+        let part=raw(src,t[i]);
+        let end=if t[i].tag_next==0 {part.len()-1}else{part.len()-2};
+        let text=&part[1..end];
+        different|=text.contains('\\');
+        cooked.push_str(&es5::cooked(part)?);
+        data::quote(&text.replace("\r\n","\n").replace("\r","\n"),&mut strings);
+        i=t[i].tag_next;
+        if i==0 {break;}
+        cooked.push(',');
+        strings.push(',');
+    }
+    out.push_str(&cooked);
+    if different {
+        out.push_str("],");
+        out.push_str(&strings);
+    }
+    out.push(']');
+    Ok(())
+}
+
+// Cache once per syntactic site even across invocations of its enclosing
+// function. Keep the tag as the original reference so a member call retains
+// its receiver. Generated names must also avoid nested parameter bindings.
+pub fn lower(src:&str,t:&[Token],targets:u32)->Result<String,&'static str> {
+    if t.iter().any(|item|item.with_stmt) {return Err("Cannot lower a tagged template in a dynamic with scope");}
+    let mut taken=Vec::new();
+    for &item in t {
+        let s=raw(src,item);
+        if s.starts_with('_') {taken.push(s);}
+    }
+    taken.sort_unstable();
+    let helper=lower_class::fresh(src,t,"__template");
+    let mut head=String::new();
+    if targets & PRINT_IMPORTS!=0 {
+        head.push_str("import {__template");
+        if helper!="__template" {head.push_str(" as ");head.push_str(&helper);}
+        head.push_str("} from \"<runtime>\";");
+    } else if targets & BEFORE_LINK==0 {
+        head.push_str("function ");
+        head.push_str(&helper);
+        head.push_str("(cooked,raw){var O=({}).constructor;return O.freeze(O.defineProperty(cooked,\"raw\",{value:O.freeze(raw||cooked.slice())}));}");
+    }
+    head.push_str("var ");
+    let mut n=0;
+    let mut offset=0;
+    let mut out=String::new();
+    for i in 0..t.len()-1 {
+        let token=t[i];
+        if !token.invalid_tag {continue;}
+        let word=raw(src,token);
+        out.push_str(&src[offset..token.start]);
+        if word.starts_with('\x60') {
+            let name=lower_class::temporary_name(&mut n,&taken);
+            if offset!=0 {head.push(',');}
+            head.push_str(&name);
+            out.push('(');
+            out.push_str(&name);
+            out.push_str("||(");
+            out.push_str(&name);
+            out.push('=');
+            out.push_str(&helper);
+            out.push('(');
+            arrays(src,t,i,&mut out)?;
+            out.push_str("))");
+        } else if token.left!=0 {out.push(')');}
+        out.push(if token.tag_next==0 {')'}else{','});
+        if token.right!=0 {out.push('(');}
+        offset=token.end;
+    }
+    head.push(';');
+    out.push_str(&src[offset..]);
+    out.insert_str(defines::prelude_offset(src,t),&head);
+    Ok(out)
+}

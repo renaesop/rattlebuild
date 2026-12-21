@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.41'
+export const version = '0.3.0-dev.42'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -320,6 +320,7 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     features|=65536
     // Legacy prefixes are one byte or '@' plus six digits. Use a
     // distinct tag for the wider bit set so the source cannot shift.
+    extra >>>= 0
     const extended = extra > 0xffffff
     header=(extra<16 ? String.fromCharCode(48+extra) :
       (extended?'A':'@')+extra.toString(16).padStart(extended?8:6,'0'))+header
@@ -506,7 +507,7 @@ function jsxConfig(options, c) {
     jsxImportSource:options.jsxImportSource ?? jsxImportSource}
 }
 
-function compilerFeatures({target, supported, keepNames = false, minify, minifyIdentifiers}, scope, config, frame) {
+function compilerFeatures({target, supported, platform, keepNames = false, minify, minifyIdentifiers}, scope, config, frame) {
   if (typeof keepNames !== 'boolean') fail(scope,'Expected a boolean "keepNames" option')
   if (keepNames) {
     const targets = Array.isArray(target) ? target : [target]
@@ -525,6 +526,7 @@ function compilerFeatures({target, supported, keepNames = false, minify, minifyI
     }
   }
   let mask = targetFeatures({target,supported},false,frame) | (keepNames ? 524288 : 0)
+  if(!(supported?.['inline-script']??(platform!=='node' && platform!=='neutral'))) frame.extra|=1<<30
   if (config.verbatimModuleSyntax === true || ['preserve','error'].includes(config.importsNotUsedAsValues)) mask |= 4194304
   // TypeScript can require evaluation of the module even after identifier
   // minification removes the last unused imported binding.
@@ -653,6 +655,10 @@ function targetFeatures({target, supported},css=false,frame={}) {
   if (!css && supported) for (const [name,bit] of extraFeatures) {
     if (Object.hasOwn(supported,name)) frame.extra=supported[name] ? frame.extra & ~bit : frame.extra | bit
   }
+  // A static-only override can leave instance slots in native syntax.
+  const instanceStorage=!css && !(mask&2) && supported?.['class-private-static-field']===false &&
+    supported['class-field']!==false && supported['class-private-field']!==false
+  if(instanceStorage) frame.extra |= 1<<31
   for (const [name,bit] of rows) {
     if (name && supported && Object.hasOwn(supported,name) && !supported[name]) mask |= bit
   }
@@ -722,7 +728,8 @@ export async function scanFirst(source) {
 // API selects a default charset or terminates the stylesheet with LF.
 export async function printParsed(source, options = {}, parser = {}) {
   const copy = snapshotOptions(options)
-  return transformWith(await compile(), source, copy, true, 'Transform', undefined, parser.noAmbiguousLessThan === true)
+  return transformWith(await compile(), source, copy, parser.runtimeImports?'printer':true,
+    'Transform', undefined, parser.noAmbiguousLessThan === true)
 }
 
 function cssTransformFeatures(options,scope) {
@@ -832,11 +839,12 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     loader='css'
   }
   const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
-  // Bit 23 of the extended header is independent of target features.
-  if(parserOnly && !css) frame.extra |= 1<<23
+  // The standalone printer keeps runtime imports and applies printer
+  // minification. The parser-only path omits helper declarations.
+  if(parserOnly && !css) frame.extra |= parserOnly==='printer'?1<<29:1<<23
   if(tsModule && loader==='ts') frame.extra |= noAmbiguousLessThan
   if(frame.extra & 1<<26 && (nodeMode || /\.m[jt]s$/.test(sourcefile))) frame.extra |= 1<<27
-  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly, ascii, features,definitions,frame.extra,annotationHeader(options,scope))
+  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope))
   if(dataModule && options.charset==='utf8') input[input.flagIndex]|=1
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8' && !(dataModule && options.charset==='ascii')) {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1

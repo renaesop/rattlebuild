@@ -22,6 +22,7 @@ mod defines;
 mod type_warnings;
 mod comparison_warnings;
 mod lower;
+mod template;
 mod es5;
 mod resources;
 mod lower_class;
@@ -105,8 +106,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let lower_calls=targets & lower_import::TARGET!=0;
     let sync_bundle=bundle && targets & (1<<29)!=0;
     let common_bindings=bundle && targets & lower_import::NODE_MODE==0;
-    let targets=targets & !(1<<22 | 1<<24 | 1<<25 | 1<<29);
-    let targets=if bundle {targets & !(lower_import::TARGET | lower_import::NODE_MODE)} else {targets};
+    // Bit 29 selects the standalone printer outside bundled inputs.
+    let targets=targets & !(1<<22 | 1<<24 | 1<<25);
+    let targets=if bundle {targets & !(lower_import::TARGET | lower_import::NODE_MODE | 1<<29)} else {targets};
     // Optional configuration is length-bounded by the input frame.
     // Member paths are parsed as syntax, never emitted as source.
     let mut ignored=false;
@@ -389,7 +391,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
     let features = features | (if ts_options & 2147483648u32 != 0 && source.contains("accessor") && tokens.iter().any(|t| t.class_body!=0) {65536} else {0});
-    let lowered = if !split && features == 0 && targets & (es5::REWRITE | lower_import::TARGET)==0 && !(extra & 8 != 0 && records) { None } else {
+    let inline=targets & template::NO_INLINE==0 && template::needs_inline(source,&tokens);
+    let lowered = if !inline && !split && features == 0 && targets & (es5::REWRITE | lower_import::TARGET)==0 && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         let default_var=(es5 || extra & 8 != 0) && records && tokens.iter().any(|t| t.init);

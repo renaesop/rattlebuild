@@ -77,7 +77,9 @@ function runChild(script,dir,args,timeout,js) {
     })
     child.once('close',(code,signal)=>{
       clearTimeout(timer)
-      if (grouped) stop()
+      // The deadline already signalled the whole group. A second kill
+      // after close can race with process-group teardown or PID reuse.
+      if (grouped && !timedOut) stop()
       const clean = !timedOut && code === 0 && !signal && received === 1
       if (!js) return resolve(clean && result === true)
       if (clean && result === 'complete') return resolve()

@@ -27,11 +27,20 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 continue;
             }
         }
-        if pass==0 && (targets & crate::es5::TEMPLATE!=0 || features & 262144!=0) {
-            if let Some(grouped)=template_constructors(&code,&tokens,targets & crate::es5::TEMPLATE!=0) {
-                code=grouped;
-                changed=true;
-                continue;
+        if pass==0 && code.contains('\x60') {
+            let tags=crate::template::select(&code,&mut tokens,features,targets);
+            let all=targets & crate::es5::TEMPLATE!=0;
+            if tags || all {
+                if let Some(grouped)=template_constructors(&code,&tokens,all) {
+                    code=grouped;
+                    changed=true;
+                    continue;
+                }
+                if tags {
+                    code=crate::template::lower(&code,&tokens,targets)?;
+                    changed=true;
+                    continue;
+                }
             }
         }
         if pass==0 && features & 32768 != 0 && tokens.iter().any(|token| token.resource) {
@@ -179,42 +188,6 @@ fn dead_await(src:&str,t:&[lexer::Token])->Result<String,&'static str> {
     Ok(out)
 }
 
-// GetTemplateObject caches per syntactic site. Keep the receiver of a
-// member tag and evaluate substitutions after creating the frozen arrays.
-pub fn template(src: &str,tokens: &[lexer::Token],start: usize,name: &str,out: &mut String,es5:bool) -> Result<(),&'static str> {
-    let mut cooked = String::from("[");
-    let mut strings = String::from("[");
-    let mut i = start;
-    loop {
-        let t = tokens[i];
-        let part = raw(src,t);
-        let end = if t.tag_next == 0 { part.len()-1 } else { part.len()-2 };
-        let text = &part[1..end];
-        if es5 {cooked.push_str(&crate::es5::cooked(part)?);}
-        else if crate::js_string::invalid_cooked(part) { cooked.push_str("void 0"); }
-        else {
-            cooked.push('\x60');
-            cooked.push_str(text);
-            cooked.push('\x60');
-        }
-        crate::data::quote(&text.replace("\r\n","\n").replace("\r","\n"),&mut strings);
-        if t.tag_next == 0 { break; }
-        cooked.push(',');
-        strings.push(',');
-        i = t.tag_next;
-    }
-    out.push('(');
-    out.push_str(name);
-    out.push_str("||(");
-    out.push_str(name);
-    out.push_str("=Object.freeze(Object.defineProperty(");
-    out.push_str(&cooked);
-    out.push_str("],\"raw\",{value:Object.freeze(");
-    out.push_str(&strings);
-    out.push_str("])})))");
-    Ok(())
-}
-
 // ECMA-262 LiteralPropertyName uses ToString on the exact numeric
 // value. Convert non-decimal BigInt digits in base 10^8 limbs so even
 // a multiply by 16 plus a carry fits in a u32. Bound the quadratic
@@ -295,8 +268,6 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint:
     let mut from = 0;
     let mut binding = String::new();
     let mut key_budget = 16777216;
-    let mut prefix = String::from("__rbTemplate");
-    let mut cache = String::new();
     for i in 0..tokens.len()-1 {
         let token = tokens[i];
         let word = raw(src,token);
@@ -310,29 +281,7 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint:
         if features & 131072 != 0 && token.module_marker && word == "import" {
             return Err("import.meta is unsupported for this target");
         }
-        if features & 262144 != 0 && targets & crate::es5::TEMPLATE==0 && token.invalid_tag {
-            out.push_str(&src[from..token.start]);
-            if word.starts_with('\x60') {
-                if cache.is_empty() {
-                    for t in tokens {
-                        let s = raw(src,*t);
-                        if s == "Object" && !t.atom && !t.key { return Err("Unsupported shadowed Object in tagged template lowering"); }
-                        if s.starts_with("__rbTemplate") {
-                            while prefix.len() <= s.len() { prefix.push('_'); }
-                        }
-                    }
-                }
-                let mut name = prefix.clone();
-                name.push_str(&i.to_string());
-                cache.push_str("var ");
-                cache.push_str(&name);
-                cache.push(';');
-                template(src,tokens,i,&name,&mut out,false)?;
-            }
-            if word.starts_with('}') && token.left!=0 {out.push(')');}
-            out.push(if token.tag_next == 0 { ')' } else { ',' });
-            if token.right!=0 {out.push('(');}
-        } else if targets & crate::es5::OBJECT!=0 && token.key && word=="__proto__" && matches!(next,","|"}") {
+        if targets & crate::es5::OBJECT!=0 && token.key && word=="__proto__" && matches!(next,","|"}") {
             // An explicit __proto__: value would set the prototype. Feed
             // an own property descriptor into the existing spread pass.
             out.push_str(&src[from..token.start]);
@@ -392,6 +341,5 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint:
         return Err("Unsupported BigInt lowering with an explicit BigInt reference");
     }
     out.push_str(&src[from..]);
-    if !cache.is_empty() { out.push('\n'); out.push_str(&cache); }
     Ok(Some(out))
 }
