@@ -130,7 +130,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
     if header=="#namespace" {
         let (helper,register)=src.split_once('\n').ok_or("Missing namespace helper")?;
-        if !name(helper) || !register.is_empty() && !name(register) {return Err("Invalid namespace helper");}
+        if !helper.is_empty() && !name(helper) || !register.is_empty() && !name(register) {return Err("Invalid namespace helper");}
         return Ok(crate::namespace::runtime(helper,register));
     }
     if header=="?" || header.starts_with('@') {return plan(header,src);}
@@ -138,6 +138,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut graph=requests::Graph::new(true);
     let mut aliases=Vec::new();
     let mut exposed=Vec::new();
+    let mut reentrant=false;
     let mut dynamic=Vec::new();
     let mut synthetic="";
     let mut allocated="";
@@ -154,6 +155,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             allocated=target;
             continue;
         }
+        if pair=="^" {reentrant=true;continue;}
         if let Some(s)=pair.strip_prefix('!') {
             if !name(s) {return Ok(String::new());}
             exposed.push(s);
@@ -228,7 +230,9 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut directives=Vec::new();
     let mut widen=Vec::new();
     let mut split=Vec::new();
-    let mut pure_prefix=true;
+    // An external require can call back into the entry before even its
+    // first initializer. Keep the TDZ of published bindings across it.
+    let mut pure_prefix=!reentrant;
     let mut declaration=t.len();
     let mut terminator=t.len();
     let mut simple_default=false;
@@ -262,6 +266,13 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         // For an initial list of primitive let declarations there is
         // no code between initializers that can observe a later TDZ.
+        if pure_prefix && kind=="let" && end>=a+4 && (end-a)%2==0 &&
+            (a+1..end).all(|k|if (k-a)%2==1 {name(word(k))}else{word(k)==","}) {
+            widen.push(a);
+            let mut k=a+2;
+            while k<end {split.push(k);k+=2;}
+            continue;
+        }
         if pure_prefix && kind=="let" && end>=a+8 && (end-a)%4==0 {
             let mut k=a+1;
             let mut valid=true;

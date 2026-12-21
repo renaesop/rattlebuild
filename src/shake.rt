@@ -86,7 +86,7 @@ fn mark_imports(imports: &str, plan: &mut String) {
 }
 
 pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
-             keep: &str, imports: &str, plan: &mut String) {
+             keep: &str, imports: &str, default_name:&str, plan: &mut String) {
     // Bail out instead of doing unbounded name lookup on large modules.
     let size = ranges.len() + imports.split_ascii_whitespace().count();
     if size > 8_000_000 / tokens.len() || src.contains("eval") || tokens.iter().any(|t| t.jsx) {
@@ -98,7 +98,16 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
     let mut live = Vec::new();
     let mut queue = Vec::new();
     for &(start, end) in ranges {
-        let name = candidate(src, &tokens[start..end],start);
+        // An anonymous default expression is assigned a synthetic local.
+        // Only a single primitive literal can be discarded here. Calls,
+        // class initializers and reads with unknown effects must run.
+        let stop=if end>start && text(src,tokens[end-1])==";" {end-1}else{end};
+        let name=if stop==start+3 && tokens[start+1].init && !tokens[start+2].hidden &&
+            !tokens[start+2].jsx && text(src,tokens[start])=="export" {
+            let value=text(src,tokens[start+2]);
+            if matches!(value,"true"|"false"|"null") || value.starts_with('"') || value.starts_with('\'') ||
+                value.as_bytes()[0].is_ascii_digit() {default_name}else{""}
+        } else {candidate(src,&tokens[start..end],start)};
         let removable = tokens[start].expr_stmt && inert_call(src,&tokens[start..end],start);
         // A following string may become a Directive Prologue if all
         // preceding statements are removed. Keep its nearest boundary.
@@ -132,6 +141,7 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
             let (start, end) = ranges[i];
             for t in &mut tokens[start..end] {
                 t.hidden = true;
+                t.init = false;
                 t.semi = false;
                 t.finish = false;
             }

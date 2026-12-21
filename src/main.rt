@@ -407,6 +407,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if original_positions && normalized.is_empty() {
         type_warnings::check(source,&tokens,&mut jsx.log.records);
     }
+    // Select the keyword while emitting the generated binding. Editing
+    // the printed text afterwards would shift every later map column.
+    if records && (es5 || extra & 8 != 0) {
+        for t in &mut tokens {if t.init {t.init_var=true;}}
+    }
     if records && keep_names {
         // Anonymous default exports acquire the name "default" before
         // class static evaluation. Avoid the temporary binding's name.
@@ -425,12 +430,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let lowered = if !inline && !split && features == 0 && targets & (es5::REWRITE | lower_import::TARGET)==0 && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
-        let default_var=(es5 || extra & 8 != 0) && records && tokens.iter().any(|t| t.init);
-        let js=if default_var {
-            es5::default_export(js,&default_name)?
-        } else {js};
         // Parser-only mangling can run independently of printer shortening.
-        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,default_var || split,targets)?
+        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets)?
     };
     let code = if let Some(result) = lowered { result }
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };

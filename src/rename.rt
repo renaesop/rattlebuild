@@ -53,7 +53,7 @@ fn name(mut id:usize,first:&[u8],more:&[u8])->String {
 // Keep a spelling if any use could resolve outside the scopes that
 // bind it. This also protects top-level exports and references in
 // default parameters that precede the function's var environment.
-fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool)->Vec<String> {
+fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,wrappers:bool)->Vec<String> {
     let mut replacements=vec![String::new();graph.names.len()];
     let observed=compact_only && src.contains(".name");
     if src.contains("eval") || t.iter().any(|v|v.with_stmt || v.escaped) {
@@ -98,6 +98,25 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
         }
     }
     taken.sort_unstable();
+    // The Node loader recognizes exports.x and module.exports even
+    // inside a function that binds a different object to those names.
+    // Only rename lexical locals. An unbound read refers to the host.
+    if wrappers {
+        for (i,s) in graph.names.iter().enumerate() {
+            if !matches!(s.as_str(),"exports"|"module") || !allowed[i] || functions[i] || uses[i]==0 {continue;}
+            let mut n=2usize;
+            loop {
+                let mut fresh=s.clone();
+                fresh.push_str(&n.to_string());
+                if taken.binary_search(&fresh.as_str()).is_err() {
+                    replacements[i]=fresh;
+                    break;
+                }
+                n+=1;
+            }
+        }
+        return replacements;
+    }
     let mut order=Vec::new();
     for (i,s) in graph.names.iter().enumerate() {
         if !allowed[i] || uses[i]==0 || free[i] && functions[i] {continue;}
@@ -171,7 +190,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     pairs.sort_unstable();
     let mut labels=Vec::new();
-    let renamed=if mode&1!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0)}else{Vec::new()};
+    let renamed=if mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0)}else{Vec::new()};
     let mut next=0;
     let mut visible=vec![0usize;graph.names.len()];
     let mut offset=0;

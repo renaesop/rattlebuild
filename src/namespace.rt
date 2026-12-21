@@ -6,8 +6,9 @@ pub fn runtime(name:&str,register:&str)->String {
     if !register.is_empty() {
         out.push_str("function ");
         out.push_str(register);
-        out.push_str("(s,g){Object.keys(g).forEach(function(k){Object.defineProperty(s,k,{enumerable:true,get:g[k]})})}");
+        out.push_str("(s,g){var O=({}).constructor;O.keys(g).forEach(function(k){O.defineProperty(s,k,{enumerable:true,get:g[k]})})}");
     }
+    if name.is_empty() {return out;}
     out.push_str("function ");
     out.push_str(name);
     out.push_str("(s){var O=Object,t=O.create(null),keys=O.keys(s).sort(),p=typeof Proxy===\"function\",tag=typeof Symbol===\"function\"&&Symbol.toStringTag;");

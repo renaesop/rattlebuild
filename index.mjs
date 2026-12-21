@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.49'
+export const version = '0.3.0-dev.50'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3747,7 +3747,7 @@ function projectJoin(env,root,out,chunks,nl) {
 // Track module evaluation separately from export use. A require or
 // dynamic import is reachable at link time but evaluated only at its call.
 function projectReachable(root,shake,ignoreAnnotations) {
-  const needed=new Map(), edges=new Set(), queue=[], views=new Set()
+  const needed=new Map(), edges=new Set(), queue=[], views=new Set(), open=new Set()
   function visit(node,key) {
     let keys=needed.get(node)
     if (!keys) {
@@ -3755,6 +3755,12 @@ function projectReachable(root,shake,ignoreAnnotations) {
       queue.push(node)
     }
     if (key===null) {
+      // A star can contribute keys which are only known at runtime.
+      // Keep those dependencies even for side-effect-free built-ins.
+      if(node.dynamicStar && !open.has(node)) {
+        open.add(node)
+        for(const edge of node.requests) if(edge.star && (edge.dep.external || edge.dep.dynamicStar)) follow(edge,null)
+      }
       for (const [name,binding] of node.exports) if (binding) visit(node,name)
     } else if (key!==undefined && !keys.has(key)) {
       keys.add(key)
@@ -3880,7 +3886,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   const {format,compact,options}=env
   if(options.metafile || options.globalName || options.sourcemap || options.preserveFormatting ||
       !root.esm && format==='cjs') return
-  const schedule=new Map(),externals=new Map()
+  const schedule=new Map(),externals=new Map(),hostImports=new Map()
+  const common=format==='cjs' && root.esm && (root.exports.size || root.dynamicStar)
   let reserved,styleHelper
   function allocate(node,hint) {
     if(!reserved) {
@@ -3923,6 +3930,21 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     for(const edge of node.requests) {
       // A self re-export doesn't advance the evaluation order.
       if(edge.dep===node && edge.kind==='import-statement' && !edge.local) continue
+      if(common && edge.dep.external && edge.kind==='import-statement' && !edge.assert &&
+          !Object.keys(edge.with??{}).length) {
+        if(!graph.edges.has(edge)) continue
+        // The host's require is a synchronous evaluation boundary. A
+        // forwarded binding may be read long after this call returns.
+        if([...node.imports.values()].some(b=>b.edge===edge)) return
+        let item=hostImports.get(edge.dep)
+        if(!item) hostImports.set(edge.dep,item={nodeMode:node.nodeMode})
+        if(item.nodeMode!==node.nodeMode) return
+        if(item.seen && (edge.star || item.star)) item.raw??=allocate(root,'__external')
+        item.seen=true
+        if(edge.star) item.star=true
+        externals.set(edge,item)
+        continue
+      }
       if(edge.dep.external && format==='esm' && edge.kind==='import-statement' &&
           !edge.assert && !Object.keys(edge.with??{}).length && (!edge.star || node===root)) {
         // Indirect named exports require a generated binding in this scope.
@@ -3944,10 +3966,22 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   // Publish the identity before resolving members. A module that exports
   // its own namespace reaches this record again through its own getters.
   const captured=new Map()
+  let entry
+  if(common) {
+    const name=allocate(root,projectDefaultName(env,root).slice(0,-8)+'_exports')
+    entry={node:root,name,members:[]}
+    captured.set(root,entry)
+  }
   function capture(node) {
     const part=schedule.get(node)
-    if(!part || !node.esm || node.dynamicStar) return
-    if(captured.has(node)) return captured.get(node)
+    if(!part || !node.esm) return
+    // An inner star can be sealed only after enumeration. A cycle or
+    // a further dependency needs the isolated module loader instead.
+    if(node.dynamicStar && (!common || node===root || node.requests.some(e=>!e.dep.external || !e.star))) return
+    if(captured.has(node)) {
+      if(entry && node===root) entry.view=true
+      return captured.get(node)
+    }
     const name=allocate(node,projectDefaultName(env,node).slice(0,-8)+'_exports')
     const ns={node,name,members:[]}
     captured.set(node,ns)
@@ -3972,8 +4006,26 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   }
   const exports=[]
   for(const key of [...graph.needed.get(root)].sort()) {
+    const binding=root.origins.get(key)
+    const item=hostImports.get(binding?.node)
+    if(item) {
+      const prop=binding.name
+      if(!item.local) {
+        const hint=prop===null && /^[$A-Z_a-z][$\w]*$/.test(key) && projectFactory(env,'local '+key)?key:
+          'import_'+projectDefaultName(env,binding.node).slice(0,-8)
+        item.local=allocate(root,hint)
+      }
+      if(prop===null || prop==='default') item.bridge=true
+      const field=prop===null?'':exportName(prop)===prop?'.'+prop:'['+jsQuoted(prop)+']'
+      entry.members.push({key,origin:{external:item.local+field}})
+      continue
+    }
     const origin=resolve(root,key)
     if(!origin?.name || !schedule.has(origin.node)) return
+    if(entry) {
+      entry.members.push({key,origin})
+      if(origin===entry) entry.self=true
+    }
     schedule.get(origin.node).keep.add(origin.name)
     exports.push({local:origin.name,key,node:origin.node})
   }
@@ -4116,6 +4168,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     let result
     try {
       const aliases=[]
+      if(common && !env.omitRuntime && (hostImports.size || modules.length>1)) aliases.push('^')
       // Executable output can be observed through live imports during evaluation.
       // A self-import must retain the same initialization barrier as a direct read.
       const self=new Set([...part.references.values()].filter(r=>r.node===node).map(r=>r.name))
@@ -4155,11 +4208,14 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     part.strict=context.includes('S')
     part.strictBody=context.includes('X')
     part.code=result.slice(flags+1).trim()
+    if(common && options.platform==='node' && !options.keepNames && /\b(exports|module)\b/.test(part.code))
+      part.code=renameRun(env.module,compact?'34':'32',part.code)
   }
   const parts=[]
   const legacy=!!(env.features & 134217728)
   const nl=compact?'':'\n'
-  let helper,register
+  let helper,register,convert,forward,target
+  const bridges=new Map()
   if(styleHelper && !env.omitRuntime) {
     const runtime=projectFactory(env,'runtime '+styleHelper)
     if(!runtime) return
@@ -4168,9 +4224,23 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   if(captured.size) {
     // Intrinsics used by the runtime must remain outside module scopes
     // that shadow them. In that case keep the isolated loader.
-    if(['Object','Symbol','Proxy','Reflect'].some(k=>owners.has(k))) return
-    helper=allocate(root,'__namespace')
+    const privateView=!entry || captured.size>1 || entry.view && !entry.self
+    if(privateView && ['Object','Symbol','Proxy','Reflect'].some(k=>owners.has(k))) return
+    helper=privateView?allocate(root,'__namespace'):''
     register=allocate(root,'__export')
+    if(entry) {
+      convert=allocate(root,'__toCommonJS')
+      for(const node of modules) if(node!==root && node.dynamicStar &&
+          (!captured.has(node) || root.requests.some(e=>e.dep===node && e.star))) return
+      forward=modules.some(n=>n.dynamicStar)?allocate(root,'__reExport'):''
+      target=env.omitRuntime?'module.exports':allocate(root,entry.name+'_cjs')
+      for(const item of hostImports.values()) if(item.bridge && !bridges.has(item.nodeMode))
+        bridges.set(item.nodeMode,allocate(root,'__toESM'))
+      if(!env.omitRuntime) {
+        parts.push(projectFactory(env,'facade '+convert+' '+forward))
+        for(const [nodeMode,name] of bridges) parts.push(projectModuleBridge(env,name,nodeMode).trimEnd())
+      }
+    }
     for(const {name,node} of captured.values()) {
       if(legacy && node.exports.has('__proto__')) return
       owners.set(name,node)
@@ -4211,15 +4281,25 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         let code='var '+ns.name+assign+'{};'
         if(ns.members.length) {
           const fields=ns.members.map(({key,origin})=>{
-            const value=emitted(origin.node,origin.name)
+            const value=origin.external??emitted(origin.node,origin.name)
             const read=legacy?'function(){return '+value+'}':(compact?'()=>':'() => ')+value
             const label=key==='__proto__'?'["__proto__"]':exportName(key)
             return label+(compact?':':': ')+read
           })
           code+=nl+register+'('+ns.name+(compact?',{':', {\n  ')+fields.join(compact?',':',\n  ')+nl+'});'
         }
-        // Runtime declarations wrap the live getter table only once.
-        if(!env.omitRuntime) code+=nl+'var '+ns.name+assign+helper+'('+ns.name+');'
+        if(ns===entry) {
+          const value=convert+'('+ns.name+');'
+          if(env.omitRuntime) code+=nl+'module.exports'+assign+value
+          else {
+            code+=nl+'var '+target+assign+value+nl+'if(typeof module!=="undefined")module.exports='+target+';'
+            if(entry.self) code+=nl+ns.name+assign+target+';'
+          }
+        }
+        // An authored self re-export denotes the CommonJS entry. A
+        // private namespace has separate identity and no host marker.
+        if(!env.omitRuntime && !node.dynamicStar && (ns!==entry || entry.view && !entry.self))
+          code+=nl+'var '+ns.name+assign+helper+'('+ns.name+');'
         append(node,code)
       }
       for(const edge of node.requests) {
@@ -4229,9 +4309,31 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           continue
         }
         const path=spec(edge.dep)
+        if(common) {
+          const item=externals.get(edge)
+          let call='require('+path+')'
+          if(item.raw) {
+            // An export star needs the original object even when a
+            // default or namespace re-export also needs an ES facade.
+            if(!item.initialized) append(node,'var '+item.raw+(compact?'=':' = ')+call+';')
+            item.initialized=true
+            call=item.raw
+          }
+          if(edge.star) {
+            const comma=compact?',':', '
+            append(node,forward+'('+ns.name+comma+call+(ns===entry?comma+target:'')+');')
+          } else if(!item.loaded) {
+            item.loaded=true
+            const source=item.bridge?bridges.get(item.nodeMode)+'('+call+')':call
+            if(item.local || !item.raw) append(node,item.local?'var '+item.local+(compact?'=':' = ')+source+';':call+';')
+          }
+          continue
+        }
         const source=edge.star?'export * from '+path+';':projectImportStatement(path,externals.get(edge))
         append(node,transformWith(env.module,source,{loader:'js',minifyWhitespace:compact,charset:options.charset},false,'Build').code.trimEnd())
       }
+      if(ns && ns!==entry && node.dynamicStar && !env.omitRuntime)
+        append(node,'var '+ns.name+'='+helper+'('+ns.name+');')
       append(node,schedule.get(node).code)
     }
     visit(root)
@@ -4259,25 +4361,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     return (explicit?directive+nl:'')+head+nl+text+'})();\n'
   }
   if(format!=='cjs') return
-  // Publish accessors before executing any user code. Qualify the object
-  // constructor so that a local Object binding cannot shadow the helper.
-  let prelude=explicit || strict?directive+nl+nl:''
-  if(exports.length) {
-    const taken=new Set()
-    for(const {names} of schedule.values()) for(const name of names) taken.add(name)
-    let local='__entry',n=1
-    while(taken.has(local)) local='__entry'+(++n)
-    prelude+='var '+local+'=typeof module!=="undefined"?(module.exports={__proto__:null}):typeof exports!=="undefined"?exports:{};'+nl
-    const define='({}).constructor.defineProperty('+local+','
-    if(!root.exports.has('__esModule')) prelude+=define+'"__esModule",{value:true});'+nl
-    for(const {local,node,key} of exports) {
-      const binding=emitted(node,local)
-      const read=legacy?'function(){return '+binding+'}':'()=>'+binding
-      const prop=jsQuoted(key)
-      prelude+=define+prop+',{enumerable:true,get:'+read+'});'+nl
-    }
-  }
-  return prelude+text+(text?nl:'')
+  return (explicit || strict?directive+nl+nl:'')+text+(text?nl:'')
 }
 
 // Copy runs at build time but the copied module loads at run time.
@@ -4438,6 +4522,19 @@ function projectNativeImports(env,root,spec,edges) {
   const tail=!exposed.length?'':env.compact?'export{'+exposed.sort().join(',')+'};':
     'export {\n  '+exposed.sort().join(',\n  ')+'\n};\n'
   return (env.compact?'':projectComment(root))+head+flat.code+tail
+}
+
+function projectNodeAnnotation(env,root,out,graph) {
+  // Append after identifier minification so the keys describe the public
+  // API. This also covers isolated modules and outputs with source maps.
+  const keys=[...graph.needed.get(root)].sort().map(key=>'n '+exportName(key))
+  if(!(env.features&512)) for(const edge of root.requests) {
+    if(edge.star && edge.dep.external && graph.edges.has(edge))
+      keys.push('s '+jsQuoted(projectExternalPath(env,edge.dep,out)))
+  }
+  if(!keys.length) return ''
+  const flags=(env.compact?'c':'')+(env.frame.extra&4096?'l':'')
+  return projectFactory(env,'annotate '+flags+'\n'+keys.join('\n'))
 }
 
 function projectFactory(env,text) {
@@ -4768,7 +4865,7 @@ function projectJS(env,root,out,graph) {
     host=projectExternalEdit(env,'host '+mode+env.hostRequire).trimEnd()
   }
   const flatHost=asynchronous && host?host+'\n':''
-  if((!host || asynchronous) && !split && !publicSelf && !o.sourcemap && !o.preserveFormatting) {
+  if((!host || asynchronous) && !split && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
       format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
     const flat=native??projectCommonJS(env,root,modules,graph,out)??projectScopeBundle(env,root,modules,graph,out,spec)
@@ -5720,6 +5817,10 @@ function* projectBuild(env) {
       node.expression?'module.exports = '+node.expression+';\n':node.code
     const type=node?.css?'css':'js'
     if(type==='js' && renamer.identifiers) code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting)
+    if(type==='js' && node?.esm && !node.common && env.bundle && env.format==='cjs' && o.platform==='node') {
+      const hint=projectNodeAnnotation(env,node,path,graph)
+      if(hint) code+=(!env.compact && code && !code.endsWith('\n')?'\n':'')+hint
+    }
     if(type==='js' && env.bundle && code && !code.endsWith('\n')) code+='\n'
     const banner=o.banner?.[type],footer=o.footer?.[type]
     let before=0

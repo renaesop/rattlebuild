@@ -25,22 +25,6 @@ fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
     &src[t[i].start..t[i].end]
 }
 
-// The module printer introduces exactly one collision-free default
-// binding. Its initializer must not turn a valid ES5 module into a
-// user-facing const diagnostic. Do not touch strings or source bindings.
-pub fn default_export(src:String,name:&str)->Result<String,&'static str> {
-    let t=lexer::scan(&src)?;
-    for i in 0..t.len()-1 {
-        if text(&src,&t,i)=="const" && text(&src,&t,i+1)==name {
-            let mut out=String::from(&src[..t[i].start]);
-            out.push_str("var");
-            out.push_str(&src[t[i].end..]);
-            return Ok(out);
-        }
-    }
-    Ok(src)
-}
-
 fn pairs(src:&str,t:&[Token])->Vec<usize> {
     let mut stack=Vec::new();
     let mut links=vec![0usize;t.len()];

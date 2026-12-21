@@ -21,7 +21,74 @@ fn runtime(name:&str)->Result<String,&'static str> {
     Ok(out)
 }
 
+// The host object and the private ES namespace are different views of
+// the same bindings. Publish descriptors before executing dependencies.
+// Reading an uninitialized lexical must still throw during a circular load.
+fn facade(header:&str)->Result<String,&'static str> {
+    let bad="Invalid CommonJS export helper";
+    let (convert,forward)=header.split_once(' ').ok_or(bad)?;
+    if !valid(convert) || !forward.is_empty() && !valid(forward) {return Err(bad);}
+    let mut out=String::from("function ");
+    out.push_str(convert);
+    out.push_str("(s){var O=({}).constructor,t=typeof module==='undefined'&&typeof exports!=='undefined'?exports:O.create(null);");
+    out.push_str("if(!O.prototype.hasOwnProperty.call(s,'__esModule'))O.defineProperty(t,'__esModule',{value:true});");
+    out.push_str("O.keys(s).forEach(function(k){O.defineProperty(t,k,O.getOwnPropertyDescriptor(s,k))});return t}");
+    if !forward.is_empty() {
+        out.push_str("function ");
+        out.push_str(forward);
+        out.push_str("(s,m,t){var O=({}).constructor;if(m!=null)O.getOwnPropertyNames(m).forEach(function(k){");
+        out.push_str("if(k==='default'||k==='__esModule'||O.prototype.hasOwnProperty.call(s,k))return;");
+        out.push_str("var d={enumerable:O.getOwnPropertyDescriptor(m,k).enumerable,get:function(){return m[k]}};");
+        out.push_str("O.defineProperty(s,k,d);if(t)O.defineProperty(t,k,d)})}");
+    }
+    Ok(out)
+}
+
+// Node's CommonJS lexer recognizes module.exports object literals and
+// spread require calls. A dead expression exposes export names without
+// evaluating a getter, reloading a dependency or touching a local binding.
+fn annotate(input:&str)->Result<String,&'static str> {
+    let bad="Invalid CommonJS annotation";
+    let (flags,items)=input.split_once('\n').ok_or(bad)?;
+    let compact=flags.contains('c');
+    let mut out=String::new();
+    for line in items.lines() {
+        let (kind,key)=line.split_once(' ').ok_or(bad)?;
+        let quoted=key.starts_with('"');
+        if key.is_empty() || if quoted {
+            !key.ends_with('"') || crate::fold::decode_string(key).is_none()
+        } else {unicode::name_end(key,0)!=key.len()} {return Err(bad);}
+        if kind=="n" && key=="default" {continue;}
+        if out.is_empty() {
+            if !compact {
+                out.push_str("// Annotate the CommonJS export names for ESM import in node:\n");
+            }
+            out.push_str(if compact {"0&&(module.exports={"}else{"0 && (module.exports = {\n  "});
+        } else {
+            out.push_str(if compact {","}else{",\n  "});
+        }
+        if kind=="s" && quoted {
+            out.push_str("...require(");
+            out.push_str(key);
+            out.push(')');
+        } else if kind=="n" {
+            out.push_str(key);
+            if quoted || flags.contains('l') || !parser::binding_name(key) {
+                out.push_str(if compact {":null"}else{": null"});
+            }
+        } else {return Err(bad);}
+    }
+    if !out.is_empty() {out.push_str(if compact {"});"}else{"\n});\n"});}
+    Ok(out)
+}
+
 pub fn emit(input:&str)->Result<String,&'static str> {
+    if let Some(name)=input.strip_prefix("local ") {
+        return Ok(if valid(name) && !matches!(name,"eval"|"arguments"|"module"|"exports"|"require"|
+            "__filename"|"__dirname"|"undefined"|"NaN"|"Infinity") {String::from(name)}else{String::new()});
+    }
+    if let Some(header)=input.strip_prefix("facade ") {return facade(header);}
+    if let Some(items)=input.strip_prefix("annotate ") {return annotate(items);}
     if let Some(name)=input.strip_prefix("runtime ") {return runtime(name);}
     let bad="Invalid CommonJS module header";
     let (header,src)=input.split_once('\n').ok_or(bad)?;

@@ -540,7 +540,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
             }
         }
         let keep = if keep == "*" { roots.as_str() } else { keep };
-        crate::shake::prune(src, p.tokens, &ranges, keep, imports, &mut p.plan);
+        crate::shake::prune(src, p.tokens, &ranges, keep, imports, default_name, &mut p.plan);
         if p.requests.active && keep.starts_with('#') {
             crate::chunks::ranges(src,p.tokens,&ranges,keep.starts_with("#entry "),&mut p.plan);
         }
