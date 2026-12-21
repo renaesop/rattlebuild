@@ -2936,6 +2936,9 @@ impl<'a> Parser<'a> {
             self.tokens[start].expr_stmt = !export;
             self.sequence(true)?;
             self.end()?;
+            if self.tokens[self.pos-1].block {
+                self.tokens[self.pos-1].semi=true;
+            }
         }
         if default && !self.bundle && !self.tokens[export_at].hidden {self.exported.push(export_at+1);}
         self.tokens[start].statement_end = self.pos;

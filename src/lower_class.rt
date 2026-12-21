@@ -255,6 +255,66 @@ impl<'a> Lower<'a> {
         Some(out)
     }
 
+    // Share insertion logic for plain fields and already captured keys.
+    fn constructor(&self,derived:bool,ctor:usize,elements:&[Element],init:&str,private:bool)->ResultOf<Option<String>> {
+        let assign=self.features & ASSIGN_FIELDS!=0;
+        let mut out=String::new();
+        if ctor==0 && !init.is_empty() {
+            out.push_str("constructor(){");
+            if derived {out.push_str("super(...arguments);");}
+            out.push_str(init);
+            out.push('}');
+        }
+        for e in elements {
+            if e.body==0 || ctor!=e.start {continue;}
+            if !assign && !derived && !init.is_empty() && (e.after+1..e.body-1).any(|k|matches!(self.raw(k),"="|"["|"{")) {
+                // Base fields precede a constructor's parameter defaults.
+                return Ok(None);
+            }
+            out.push_str(&self.src[self.t[e.start].start..self.t[e.body].end]);
+            let mut set=self.parameters(e)?;
+            if private && !set.is_empty() {return Ok(None);}
+            set.push_str(init);
+            let first=self.t[e.body+1].start;
+            let last=self.t[e.end-1].end;
+            if !derived || set.is_empty() {
+                out.push_str(&set);
+                out.push_str(&self.src[first..last]);
+                continue;
+            }
+            let (calls,insert)=constructor_calls(self.src,self.t,e.body,e.end);
+            if insert!=0 {
+                out.push_str(&self.src[first..self.t[insert-1].end]);
+                if self.raw(insert-1)!=";" {out.push(';');}
+                out.push_str(&set);
+                out.push_str(&self.src[self.t[insert].start..last]);
+            } else {
+                let mut copied=first;
+                if !calls.is_empty() {
+                    let scope=&self.t[e.start..e.end];
+                    // A single public initializer can be sequenced with the
+                    // shared super call, retaining its receiver as the result.
+                    let (name,helper)=if self.features & 8388608!=0 && !assign && !private &&
+                        set.ends_with(");") && !set[..set.len()-1].contains(';') {
+                        let name=fresh(self.src,scope,"__super");
+                        let args=fresh(self.src,scope,"args");
+                        let code=join(&["var ",&name,"=(...",&args,")=>(super(...",&args,"),",
+                            &set[..set.len()-1],",this);"]);
+                        (name,code)
+                    } else {super_helper(self.src,scope,&set)};
+                    out.push_str(&helper);
+                    for call in calls {
+                        out.push_str(&self.src[copied..self.t[call].start]);
+                        out.push_str(&name);
+                        copied=self.t[call].end;
+                    }
+                }
+                out.push_str(&self.src[copied..last]);
+            }
+        }
+        Ok(Some(out))
+    }
+
     // Literal values have no free references that could be captured by
     // constructor parameters. Emit them directly when the insertion point
     // is unambiguous. All other fields keep their own class environment.
@@ -340,49 +400,8 @@ impl<'a> Lower<'a> {
             init.push_str(&join(&["=",value,";"]));
         }
         let mut out=String::from(&self.src[self.t[start].start..self.t[open].end]);
-        if ctor==0 && !init.is_empty() {
-            out.push_str("constructor(){");
-            if derived {out.push_str("super(...arguments);");}
-            out.push_str(&init);
-            out.push('}');
-        }
-        for e in elements {
-            if e.body==0 || ctor!=e.start {continue;}
-            if !assign && !derived && !init.is_empty() && (e.after+1..e.body-1).any(|k|matches!(self.raw(k),"="|"["|"{")) {
-                // Base fields precede a constructor's parameter defaults.
-                return Ok(None);
-            }
-            out.push_str(&self.src[self.t[e.start].start..self.t[e.body].end]);
-            let mut set=self.parameters(e)?;
-            if !private.is_empty() && !set.is_empty() {return Ok(None);}
-            set.push_str(&init);
-            let first=self.t[e.body+1].start;
-            let last=self.t[e.end-1].end;
-            if !derived {
-                out.push_str(&set);
-                out.push_str(&self.src[first..last]);
-                continue;
-            }
-            let (calls,insert)=constructor_calls(self.src,self.t,e.body,e.end);
-            if insert!=0 {
-                out.push_str(&self.src[first..self.t[insert-1].end]);
-                if self.raw(insert-1)!=";" {out.push(';');}
-                out.push_str(&set);
-                out.push_str(&self.src[self.t[insert].start..last]);
-            } else {
-                let mut copied=first;
-                if !calls.is_empty() {
-                    let (name,helper)=super_helper(self.src,&self.t[e.start..e.end],&set);
-                    out.push_str(&helper);
-                    for call in calls {
-                        out.push_str(&self.src[copied..self.t[call].start]);
-                        out.push_str(&name);
-                        copied=self.t[call].end;
-                    }
-                }
-                out.push_str(&self.src[copied..last]);
-            }
-        }
+        let Some(constructor)=self.constructor(derived,ctor,elements,&init,!private.is_empty())? else {return Ok(None);};
+        out.push_str(&constructor);
         for e in elements {
             if e.body!=0 && ctor!=e.start {
                 out.push_str(&self.src[self.t[e.start].start..self.t[e.end-1].end]);
@@ -664,6 +683,27 @@ impl<'a> Lower<'a> {
             } else {quoted(raw)};
             fields.push(key);
         }
+        // The inner class's computed keys use the outer static receiver.
+        // Cache them at the field's position, outside the inner constructor.
+        let mut nested_keys=vec![Vec::new();elements.len()];
+        for (index,e) in elements.iter().enumerate() {
+            if !e.static_ || self.raw(e.after)!="=" {continue;}
+            let first=e.after+1;
+            if self.t[first].class_body!=first+1 {continue;}
+            let children=self.elements(first+1)?;
+            if !children.iter().any(|f|self.raw(f.key)=="[" && self.raw(f.key+1)=="this") {continue;}
+            if named && (exported || default) {return Ok(None);}
+            for f in children {
+                if f.static_ || f.body!=0 || f.accessor!=0 || self.raw(f.key)!="[" ||
+                    self.raw(f.key+1)!="this" || self.raw(f.after)=="=" {return Ok(None);}
+                let mut at=f.key+2;
+                while at+1<f.after-1 && self.raw(at)=="." {at+=2;}
+                if at!=f.after-1 {return Ok(None);}
+                nested_keys[index].push(self.temp(&mut n,&mut temps));
+            }
+            capture=true;
+            computed=true;
+        }
         let owner=if !decl && elements.iter().any(|e|e.static_) {self.temp(&mut n,&mut temps)}
             else if default && !named {fresh(self.src,self.t,"stdin_default")}
             else if capture {
@@ -684,6 +724,7 @@ impl<'a> Lower<'a> {
                 let last=if self.raw(e.end-1)==";" {e.end-1} else {e.end};
                 let raw=self.raw(first);
                 let mut infer=false;
+                let mut prefix=String::new();
                 let value=if last==first+1 && raw=="this" {String::from(dest)}
                     else if last==first+1 && (matches!(raw,"true"|"false"|"null") ||
                         raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw)) {String::from(raw)}
@@ -714,15 +755,32 @@ impl<'a> Lower<'a> {
                         } else if inner==first+1 {
                             let nested=self.elements(inner)?;
                             if nested.iter().any(|f|f.static_ || f.body!=0) {return Ok(None);}
-                            let Some(child)=self.direct(first,inner,&nested)? else {return Ok(None);};
-                            child
+                            if nested_keys[index].is_empty() {
+                                let Some(child)=self.direct(first,inner,&nested)? else {return Ok(None);};
+                                child
+                            } else {
+                                let mut child=String::from("class{constructor(){");
+                                for (j,f) in nested.iter().enumerate() {
+                                    let slot=&nested_keys[index][j];
+                                    let suffix=&self.src[self.t[f.key+1].end..self.t[f.after-1].start];
+                                    prefix.push_str(&join(&[slot,"="]));
+                                    if before {prefix.push_str(&join(&[&owner,suffix]));}
+                                    else {prefix.push_str(&join(&[&self.key_helper,"({[",&owner,suffix,"]:0})"]));}
+                                    prefix.push(',');
+                                    child.push_str(&join(&[&self.public_field,"(this,",slot,");"]));
+                                }
+                                child.push_str("}}");
+                                child
+                            }
                         } else {return Ok(None);}
                     } else {return Ok(None);};
                 code.push(',');
+                if !prefix.is_empty() {code.push('(');code.push_str(&prefix);}
                 // Linked output uses NamedEvaluation, including symbols
                 // and numeric names. A computed key avoids __proto__.
                 if infer && !before {code.push_str(&join(&["({[",key,"]:",&value,"})[",key,"]"]));}
                 else {code.push_str(&value);}
+                if !prefix.is_empty() {code.push(')');}
             }
             code.push(')');
             code.push(if decl || !e.static_ {';'}else{','});
@@ -766,6 +824,235 @@ impl<'a> Lower<'a> {
         Ok(Some((from,end,output)))
     }
 
+
+    // ClassElementEvaluation computes all keys in source order before
+    // any static initializer. Carry removed fields into the next computed
+    // method. If fields trail the last method, save that method's key
+    // before evaluating them. One set of temporaries per top-level class.
+    fn ordered(&mut self,start:usize,open:usize,elements:&[Element])->ResultOf<Option<String>> {
+        let assign=self.features & ASSIGN_FIELDS!=0;
+        let before=self.targets & BEFORE_LINK!=0;
+        if !self.top[start] || !self.t[start].in_list || self.t[start].statement_end==0 ||
+            start>0 && matches!(self.raw(start-1),"export"|"default") ||
+            self.targets & 8!=0 || self.public_field.is_empty() && !assign ||
+            matches!(self.raw(start+1),"{"|"extends") || elements.len()>512 {return Ok(None);}
+        let name=self.raw(start+1);
+        let derived=self.raw(start+2)=="extends";
+        let close=self.pairs[open];
+        if self.t[start+1..close].iter().any(|t|t.class_body!=0 || t.escaped || t.with_stmt) ||
+            (start+1..close).any(|i|self.raw(i)=="eval" || self.raw(i).starts_with('#')) {return Ok(None);}
+        let mut ctor=0;
+        let mut last_method=elements.len();
+        let mut last_field=elements.len();
+        let mut has_static=false;
+        for (i,e) in elements.iter().enumerate() {
+            if e.accessor==4 || e.block {return Ok(None);}
+            let key=self.raw(e.key);
+            if e.body!=0 {
+                if key=="[" {last_method=i;}
+                if !e.static_ && matches!(key,"constructor"|"\"constructor\""|"'constructor'") {ctor=e.start;}
+                continue;
+            }
+            // The initializers must not capture a constructor parameter.
+            if key!="[" {return Ok(None);}
+            if self.raw(e.after)=="=" {
+                let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
+                let v=self.raw(e.after+1);
+                if end!=e.after+2 || !(numeric_key(v) || v.starts_with('\'') || v.starts_with('"') ||
+                    matches!(v,"true"|"false"|"null")) {return Ok(None);}
+            }
+            last_field=i;
+            if e.static_ && (!assign || self.raw(e.after)=="=") {has_static=true;}
+        }
+        if last_field==elements.len() {return Ok(None);}
+        let native=assign && self.features & 4==0;
+        let standalone=last_method==elements.len();
+        // Updating a static TS property can invoke an inherited setter.
+        // Keep those writes in a strict class environment when available.
+        if !before && has_static && assign && !native {return Ok(None);}
+        if standalone && !before && (has_static || elements.iter().any(|e|e.static_)) {
+            return Ok(None);
+        }
+        let mut n=self.serial;
+        let mut temps=String::new();
+        let mut names=vec![String::new();elements.len()];
+        let mut i=elements.len();
+        while i>0 {
+            i-=1;
+            let e=elements[i];
+            if e.body==0 && (!assign || self.raw(e.after)=="=") ||
+                i==last_method && last_field>last_method {
+                names[i]=self.temp(&mut n,&mut temps);
+            }
+        }
+        let mut pending=String::new();
+        let mut methods=vec![String::new();elements.len()];
+        let mut converted=false;
+        for (i,e) in elements.iter().enumerate() {
+            if self.raw(e.key)!="[" {continue;}
+            let expr=&self.src[self.t[e.key].end..self.t[e.after-1].start];
+            if e.body!=0 && names[i].is_empty() {
+                if !pending.is_empty() {
+                    methods[i]=join(&["(",&pending,expr,")"]);
+                    pending.clear();
+                }
+                continue;
+            }
+            if !names[i].is_empty() {
+                pending.push_str(&names[i]);
+                pending.push('=');
+            }
+            // Legacy assignment stores the raw field key. DefineField
+            // and method keys instead perform ToPropertyKey immediately.
+            if !before && (!assign || e.body!=0) {
+                pending.push_str(&join(&[&self.key_helper,"({[",expr,"]:0})"]));
+                converted=true;
+            } else {pending.push_str(expr);}
+            pending.push(',');
+        }
+        let mut head=String::new();
+        let mut header=String::from(&self.src[self.t[start].start..self.t[open].end]);
+        let mut body=String::new();
+        let mut cleanup=String::new();
+        if !pending.is_empty() {
+            if !standalone {
+                methods[last_method]=join(&["(",&pending,&names[last_method],")"]);
+            } else if !before {
+                // Keep heritage and key evaluation in the same native
+                // class, including prototype lookup and strict mode.
+                // No static code runs before it is removed.
+                let slot=self.id(start);
+                body.push_str(&join(&["static [(",&pending,"\"",&slot,"\")](){}"]));
+                cleanup=join(&["delete ",name,".",&slot,";"]);
+            } else if derived {
+                let base=self.temp(&mut n,&mut temps);
+                let expr=&self.src[self.t[start+3].start..self.t[open-1].end];
+                header=join(&["class ",name," extends (",&base,"=",expr,",",&pending,&base,"){"]);
+            } else {
+                pending.pop();
+                head=join(&[&pending,";"]);
+            }
+        }
+        let mut init=String::new();
+        let mut statics=String::new();
+        let mut owner=String::from(name);
+        let alias=has_static && !native && !before;
+        if alias {
+            owner=fresh(self.src,self.t,&join(&["_",name]));
+            // Keep the outer declaration uninitialized on an abrupt
+            // static field definition and retain the inner class name.
+            head.push_str(&join(&["const ",&owner,"="]));
+        }
+        for (i,e) in elements.iter().enumerate() {
+            if e.body!=0 {
+                if e.start==ctor {continue;}
+                if methods[i].is_empty() {
+                    body.push_str(&self.src[self.t[e.start].start..self.t[e.end-1].end]);
+                } else {
+                    body.push_str(&self.src[self.t[e.start].start..self.t[e.key].end]);
+                    body.push_str(&methods[i]);
+                    body.push_str(&self.src[self.t[e.after-1].start..self.t[e.end-1].end]);
+                }
+                continue;
+            }
+            if names[i].is_empty() {continue;}
+            let key=&names[i];
+            let dest=if e.static_ && !native {owner.as_str()} else {"this"};
+            let code=if e.static_ && native {&mut body}else if e.static_ {&mut statics}else{&mut init};
+            if e.static_ && native {code.push_str("static{");}
+            if assign {
+                code.push_str(&join(&[dest,"[",key,"]=",self.raw(e.after+1),";"]));
+            } else {
+                code.push_str(&join(&[&self.public_field,"(",dest,",",key]));
+                if self.raw(e.after)=="=" {code.push(',');code.push_str(self.raw(e.after+1));}
+                code.push_str(");");
+            }
+            if e.static_ && native {code.push('}');}
+        }
+        let Some(constructor)=self.constructor(derived,ctor,elements,&init,false)? else {return Ok(None);};
+        let mut code=join(&[&head,&header,&constructor,&body,"}"]);
+        if alias {code.push(';');}
+        code.push_str(&cleanup);
+        code.push_str(&statics);
+        if alias {code.push_str(&join(&["let ",name,"=",&owner,";"]));}
+        self.serial=n;
+        self.temps.push_str(&temps);
+        if !assign {self.link_field=true;}
+        if converted {self.link_key=true;}
+        Ok(Some(code))
+    }
+
+    // Static blocks have a fresh var environment, strict mode and a
+    // class-local receiver. A bare read needs none of those capabilities.
+    // More complex blocks can use an isolated arrow when they don't
+    // reference the class environment, keeping each block's var scope.
+    fn static_effects(&mut self,start:usize,open:usize,elements:&[Element])->Option<(usize,usize,String)> {
+        if self.features & 4==0 || self.targets & 8!=0 || elements.is_empty() ||
+            elements.iter().any(|e|!e.block) || self.raw(start+1)=="extends" {return None;}
+        let close=self.pairs[open];
+        let decl=open==start+2 && self.t[start].in_list && self.t[start].statement_end!=0;
+        let discarded=start>0 && self.t[start-1].expr_stmt && self.t[start-1].group_end==close+2 &&
+            matches!(self.raw(close+2),";"|"");
+        if !decl && !discarded || open>start+2 {return None;}
+        let name=if open==start+2 {self.raw(start+1)}else{""};
+        let before=self.targets & BEFORE_LINK!=0;
+        let mut effects=String::new();
+        let mut reads=true;
+        for e in elements {
+            let first=e.body+1;
+            let end=e.end-1;
+            if (first..end).any(|i| {
+                let s=self.raw(i);
+                s==name || s.starts_with('#') || self.t[i].class_body!=0 ||
+                    matches!(s,"this"|"super"|"eval"|"arguments") || s=="new" && self.raw(i+1)=="."
+            }) {return None;}
+            let single=first+1==end || first+2==end && self.raw(first+1)==";";
+            if single && self.t[first].atom && crate::parser::binding_name(self.raw(first)) &&
+                !self.t[first].escaped && !self.src[self.t[e.body].end..self.t[first].start].contains('/') {
+                effects.push_str(self.raw(first));
+            } else {
+                reads=false;
+                // An annotation on an invocation says nothing about
+                // evaluating its arguments or a subsequent expression.
+                let mut pure=true;
+                let mut i=first;
+                while i<end {
+                    if matches!(self.raw(i),"try"|"finally"|"{"|"}"|";") {i+=1;continue;}
+                    let stop=self.t[i].statement_end;
+                    if stop<=i || stop>end || !crate::shake::inert_call(self.src,&self.t[i..stop],i) {
+                        pure=false;
+                        break;
+                    }
+                    i=stop;
+                }
+                if pure {effects.push_str("/* @__PURE__ */ ");}
+                effects.push_str("(()=>{");
+                if !before {effects.push_str("\"use strict\";");}
+                effects.push_str(&self.src[self.t[e.body].end..self.t[end].start]);
+                effects.push_str("})()");
+            }
+            effects.push(if discarded || self.features & 8388608!=0 {','} else {';'});
+        }
+        if discarded {
+            if !self.top[start-1] {return None;}
+            let tmp=temporary_name(&mut self.serial,&self.taken);
+            self.temps.push(',');
+            self.temps.push_str(&tmp);
+            let code=join(&[&tmp,"=class ",if before {""}else{name},"{},",&effects,&tmp]);
+            return Some((start-1,close+2,code));
+        }
+        effects.pop();
+        effects.push(';');
+        let code=if before || reads && start==0 && close+2==self.t.len() {
+            join(&["class ",name,"{}",&effects])
+        } else {
+            // A getter or callback can observe the outer lexical binding.
+            // Initialize it only after the last successful static effect.
+            let alias=self.id(start);
+            join(&["const ",&alias,"=class ",name,"{};",&effects,"let ",name,"=",&alias,";"])
+        };
+        Some((start,close+1,code))
+    }
 
     fn raw(&self, i: usize) -> &'a str {
         if i >= self.t.len() { return ""; }
@@ -987,6 +1274,14 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 if slots.is_empty() && init.is_empty() {
+                    if let Some((first,after,code))=self.static_effects(i,open,&elements) {
+                        if first<start || self.t[first].start<copied {return Err("Invalid class lowering range");}
+                        out.push_str(&self.src[copied..self.t[first].start]);
+                        out.push_str(&code);
+                        i=after;
+                        copied=self.t[i-1].end;
+                        continue;
+                    }
                     let native=self.native_accessors(i,open,&elements)
                         .or_else(||self.private_fields(i,open,&elements));
                     if let Some(native)=native {
@@ -1008,7 +1303,9 @@ impl<'a> Lower<'a> {
                     }
                 }
                 if (self.features & ASSIGN_FIELDS!=0 || !self.public_field.is_empty()) && slots.is_empty() && init.is_empty() {
-                    if let Some(direct)=self.direct(i,open,&elements)? {
+                    let code=self.direct(i,open,&elements)?;
+                    let code=if code.is_none() && depth==0 {self.ordered(i,open,&elements)?}else{code};
+                    if let Some(direct)=code {
                         out.push_str(&self.src[copied..self.t[i].start]);
                         out.push_str(&direct);
                         i=self.pairs[open]+1;
@@ -1019,7 +1316,16 @@ impl<'a> Lower<'a> {
                 let default = i >= 2 && self.raw(i-2) == "export" && self.raw(i-1) == "default";
                 let named = !matches!(self.raw(i+1),"{" | "extends");
                 let decl = named && (default || self.t[i].statement_end != 0 || (i != 0 && self.raw(i-1) == "export"));
-                let from = if default && named { i-2 } else { i };
+                // Class heritage and computed names execute in the
+                // surrounding async function or generator. Their suspension
+                // points cannot move inside a synchronous arrow. For a
+                // declaration the lexical list itself can own the storage.
+                let suspended=decl && slots.is_empty() && init.is_empty() && self.targets & 8==0 &&
+                    ((i+1..open).any(|k|matches!(self.raw(k),"await"|"yield")) ||
+                    elements.iter().any(|e|self.raw(e.key)=="[" &&
+                        (e.key+1..e.after-1).any(|k|matches!(self.raw(k),"await"|"yield"))));
+                let exported=suspended && i>0 && self.raw(i-1)=="export";
+                let from = if default && named { i-2 } else if exported {i-1} else { i };
                 if from < start || self.t[from].start < copied { return Err("Unsupported default class lowering"); }
                 out.push_str(&self.src[copied..self.t[from].start]);
                 let name = if named { self.raw(i+1) } else { "" };
@@ -1033,9 +1339,20 @@ impl<'a> Lower<'a> {
                 let temp = self.id(i);
                 if lexical_class {
                     out.push_str(&join(&["class ",name,"{[(",&temp,"="]));
-                } else if decl { out.push_str(&join(&["let ",name,"="])); }
+                } else if decl && !suspended { out.push_str(&join(&["let ",name,"="])); }
                 let hint = match field { Some((at,key)) if at == i && !named => key, _ => "" };
-                out.push_str(&self.class(i,open,&elements,name,default,slots,init,depth+1,hint)?);
+                if suspended {
+                    // Sibling declarations get disjoint helpers. The real
+                    // binding stays in its TDZ until static evaluation ends.
+                    let saved=self.prefix.clone();
+                    self.prefix=temp.clone();
+                    out.push_str(&self.class(i,open,&elements,name,default,slots,init,depth+1,hint,true)?);
+                    if exported {out.push_str("export ");}
+                    out.push_str(&join(&["let ",name,"=",&self.id(i),"class"]));
+                    self.prefix=saved;
+                } else {
+                    out.push_str(&self.class(i,open,&elements,name,default,slots,init,depth+1,hint,false)?);
+                }
                 if lexical_class {
                     // The var is hoisted. Clear it without contributing a
                     // value to the surrounding statement list's completion.
@@ -1051,7 +1368,7 @@ impl<'a> Lower<'a> {
     }
 
     fn class(&mut self, start: usize, open: usize, elements: &[Element], name: &str, default: bool,
-             outer: &[Slot<'a>], parent_init: &str, depth: usize, field_key: &str) -> ResultOf<String> {
+             outer: &[Slot<'a>], parent_init: &str, depth: usize, field_key: &str, inline:bool) -> ResultOf<String> {
         let derived = self.raw(start+1) == "extends" || self.raw(start+2) == "extends";
         let assign = self.features & ASSIGN_FIELDS != 0;
         let p = self.id(start);
@@ -1225,7 +1542,7 @@ impl<'a> Lower<'a> {
                 // Keep suspension points in the surrounding function. A
                 // sole computed key with no heritage expression has no
                 // earlier class evaluation effects to reorder.
-                if (e.key+1..e.after-1).any(|k| matches!(self.raw(k),"await" | "yield")) {
+                if !inline && (e.key+1..e.after-1).any(|k| matches!(self.raw(k),"await" | "yield")) {
                     if keys != 1 || derived { return Err("Unsupported suspended computed class name"); }
                     argument = expr;
                     expr = join(&[&p,"arg"]);
@@ -1353,6 +1670,7 @@ impl<'a> Lower<'a> {
                 &value,",configurable:true});"]));
         }
         if has_static { before.push_str(&join(&[&p,"static.call(",&c,");"])); }
+        if inline {return Ok(before);}
         let param = if argument.is_empty() { String::new() } else { join(&[&p,"arg"]) };
         Ok(join(&["(((",&param,")=>{\"use strict\";",&before,"return ",&c,";})(",&argument,"))"]))
     }

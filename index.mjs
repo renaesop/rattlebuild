@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.44'
+export const version = '0.3.0-dev.45'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached

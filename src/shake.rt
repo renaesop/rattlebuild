@@ -7,7 +7,7 @@ fn text<'a>(src: &'a str, t: Token) -> &'a str {
 // The annotation is about the allocation, not argument evaluation.
 // For a dead binding discard the initializer only if every argument
 // is inert. Retain reads (even undefined), coercions and computed keys.
-fn inert_call(src:&str,t:&[Token],base:usize)->bool {
+pub(crate) fn inert_call(src:&str,t:&[Token],base:usize)->bool {
     if t.len()<2 || !t[0].pure || t.iter().any(|v|v.hidden || v.jsx || v.module_marker || v.replacement!=0) {return false;}
     let word=|i:usize|text(src,t[i]);
     let end=if word(t.len()-1)==";" {t.len()-1} else {t.len()};
