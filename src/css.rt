@@ -10,7 +10,7 @@ pub struct Token<'a> {
     pub offset: usize,
     pub space: bool,
     pub comment: bool,
-    bad_url: bool,
+    pub(crate) bad_url: bool,
     pub pair: usize,
 }
 

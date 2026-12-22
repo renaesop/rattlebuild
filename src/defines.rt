@@ -363,6 +363,19 @@ impl Config {
         Ok(Some(out))
     }
 
+    // Enum initializers introduce a scope of their own, erased by the
+    // TypeScript pass before ordinary define replacement. Only a bare
+    // identifier alias can refer to a preceding sibling this way. Explicit
+    // forwards to an injected binding retain their import semantics.
+    pub(crate) fn enum_target(&self,name:&str)->Option<&str> {
+        for entry in self.entries.iter().rev() {
+            if entry.path.len()!=1 || entry.path[0]!=name {continue;}
+            if entry.inject!=0 || entry.forward!=0 || !entry.assignable || !identifier(&entry.value) {return None;}
+            return Some(&entry.value);
+        }
+        None
+    }
+
     pub fn roots(&self) -> Vec<String> {
         let mut roots=Vec::new();
         if self.drop & 2 != 0 { roots.push(String::from("console")); }

@@ -205,7 +205,7 @@ fn logical(src:&str,t:&[Token],i:usize,log:&mut Log) {
 }
 
 pub fn check(src:&str,t:&[Token],cases:&mut [(usize,usize,usize)],graph:&Graph,out:&mut String) {
-    if cases.is_empty() && !src.contains("==") && !src.contains("!=") &&
+    if cases.is_empty() && !src.contains("==") && !src.contains('!') &&
         !src.contains("delete") && !src.contains("=>") {return;}
     cases.sort_unstable();
     let repeats=duplicates(src,t,cases);
@@ -238,6 +238,28 @@ pub fn check(src:&str,t:&[Token],cases:&mut [(usize,usize,usize)],graph:&Graph,o
                 let global=graph.global_nan(&mut next,&mut until,i,t.len());
                 if !warn(src,t,i,token.left,i,global,&mut log) {
                     warn(src,t,i,i+1,token.right,global,&mut log);
+                }
+            }
+            "in" | "instanceof" if !token.hidden && token.left<i => {
+                // ECMA-262 RelationalExpression. A logical negation must
+                // cover the complete left operand, including any groups.
+                let (a,b)=operand(t,token.left,i);
+                if a<b && text(src,t,a)=="!" && t[a].unary && t[a].right==b {
+                    let (message,note)=if text(src,t,i)=="in" {
+                        ("Suspicious use of the \"!\" operator inside the \"in\" operator",
+                         "The code \"!x in y\" is parsed as \"(!x) in y\". You need to insert parentheses to get \"!(x in y)\" instead.")
+                    } else {
+                        ("Suspicious use of the \"!\" operator inside the \"instanceof\" operator",
+                         "The code \"!x instanceof y\" is parsed as \"(!x) instanceof y\". You need to insert parentheses to get \"!(x instanceof y)\" instead.")
+                    };
+                    let left=src[t[a].start..token.start].trim_end();
+                    let end=token.original.saturating_sub(token.start-t[a].start-left.len());
+                    if end>t[a].original {
+                        let mut suggestion=String::from("(");
+                        suggestion.push_str(left);
+                        suggestion.push(')');
+                        log.add_id(false,t[a].original,end-t[a].original,message,None,note,&suggestion,"suspicious-boolean-not");
+                    }
                 }
             }
             "delete" if token.unary => {

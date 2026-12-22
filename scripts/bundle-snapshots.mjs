@@ -182,7 +182,7 @@ function entryPoints(row,files) {
       entries.push(item.OutputPath?{in:item.InputPath,out:item.OutputPath}:item.InputPath)
     }
   }
-  assert.ok(entries.length>0)
+  assert.ok(entries.length>0 || Object.hasOwn(row.Options,"Stdin"))
   return entries
 }
 
@@ -204,6 +204,18 @@ export function snapshotOptions(row) {
     if(['MinifySyntax','MinifyWhitespace','MinifyIdentifiers','TreeShaking','KeepNames','CodeSplitting','ExternalPackages','IgnoreDCEAnnotations','WriteToStdout','NeedsMetafile'].includes(name)) assert.equal(typeof v,'boolean')
     else if(['AbsOutputDir','AbsOutputFile','AbsOutputBase','PublicPath','Mode','OutputFormat','Platform'].includes(name)) assert.equal(typeof v,'string')
     else if(['ExtensionOrder','MainFields','Conditions'].includes(name)) assert.ok(strings(v))
+    else if(name==='Plugins') {
+      assert.ok(dictionary(v))
+      assert.deepEqual(Object.keys(v).sort(),['prefix','replacement'])
+      assert.match(v.prefix,/^(?:[a-zA-Z0-9_@-]+\/)+$/)
+      assert.match(v.replacement,/^\/(?:[a-zA-Z0-9_@-]+\/)+$/)
+    }
+    else if(name==='Stdin') {
+      assert.ok(dictionary(v) && Object.keys(v).length===2 && typeof v.Contents==='string' &&
+        typeof v.AbsResolveDir==='string' && v.AbsResolveDir.startsWith('/') &&
+        !/[\\\0]/.test(v.AbsResolveDir) && posix.resolve(v.AbsResolveDir)===v.AbsResolveDir)
+      properties.stdin={contents:v.Contents,resolveDir:v.AbsResolveDir}
+    }
     else if(name==='SourceMap') {
       assert.equal(typeof v,'string')
       properties.sourcemap=lookup({'config.SourceMapLinkedWithComment':'linked','config.SourceMapExternalWithoutComment':'external'},v)
@@ -224,6 +236,10 @@ export function snapshotOptions(row) {
       assert.equal(typeof v,'string')
       properties.legalComments=lookup(legalModes,v)
     }
+    else if(name==='LineLimit') {
+      assert.ok(Number.isInteger(v) && v>=0 && v<=0x7fffffff)
+      properties.lineLimit=v
+    }
     else if(name==='DropLabels') {
       assert.ok(strings(v) && v.every(name=>!name.includes(',') && !name.includes('\0')))
       properties.dropLabels=v.slice()
@@ -238,7 +254,13 @@ export function snapshotOptions(row) {
     else if(name==='JSX') {
       assert.ok(dictionary(v) && !(v.Preserve && v.AutomaticRuntime))
       for(const [k,value] of Object.entries(v)) {
-        if(k==='Factory' || k==='Fragment') assert.ok(strings(value) && value.length &&
+        if(k==='Parse') assert.ok(value===true && v.Preserve===true)
+        else if(k==='Fragment' && dictionary(value)) {
+          const c=value.Constant
+          assert.ok(Object.keys(value).length===1 && Object.hasOwn(value,'Constant') &&
+            (typeof c==='string' || c===null || Number.isInteger(c) && c>=0 && c<=0x7fffffff && !Object.is(c,-0)) &&
+            JSON.stringify(c).length<=256)
+        } else if(k==='Factory' || k==='Fragment') assert.ok(strings(value) && value.length &&
           value.every(part=>/^[$_a-zA-Z][$_a-zA-Z0-9]*$/.test(part)) && value.join('.').length<=256)
         else assert.ok(['Development','SideEffects','AutomaticRuntime','Preserve'].includes(k) && typeof value==='boolean')
       }
@@ -283,7 +305,7 @@ export function snapshotOptions(row) {
   if(o.JSX) {
     const j=o.JSX
     if(j.Factory) options.jsxFactory=j.Factory.join('.')
-    if(j.Fragment) options.jsxFragment=j.Fragment.join('.')
+    if(j.Fragment) options.jsxFragment=Array.isArray(j.Fragment)?j.Fragment.join('.'):JSON.stringify(j.Fragment.Constant)
     if(j.Development!==undefined) options.jsxDev=j.Development
     if(j.SideEffects!==undefined) options.jsxSideEffects=j.SideEffects
     if(j.Preserve || j.AutomaticRuntime) options.jsx=j.Preserve?'preserve':'automatic'
@@ -358,7 +380,7 @@ export function compareBundle(row,buildSync) {
   // The internal conversion mode can preserve import syntax without
   // appending a new ESM export clause. The public API has no such format.
   const convert=row.Options.Mode==='config.ModeConvertFormat' && options.format===undefined
-  try { result=buildSync(options,row.Options.ExternalSettings,row.Options.OriginalTargetEnv,convert) } catch(error) {
+  try { result=buildSync(options,row.Options.ExternalSettings,row.Options.OriginalTargetEnv,convert,row.Options.Plugins) } catch(error) {
     if(!error?.errors?.length) return 'Build failed'
     result=error
     threw=true

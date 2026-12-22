@@ -140,6 +140,32 @@ fn plain_sheet(t:&[Token],limit:usize)->bool {
 
 // First line of the internal CSS dependency stream. Offsets are original
 // UTF-8 byte offsets, just like the following URL and import records.
+// Only comments following the last CSS token can supply an input map.
+// A string, URL or unfinished comment must never become a file request.
+fn map_link(source:&str,t:&[Token])->Option<(usize,usize)> {
+    if !source.contains("sourceMappingURL=") {return None;}
+    let mut i=t.len()-1;
+    while i!=0 && (synthetic(t,i-1) || t[i-1].raw.starts_with("/*")) {i-=1;}
+    let mut at=if i==0 {0}else{t[i-1].offset+t[i-1].raw.len()};
+    let mut found=None;
+    while at<source.len() {
+        while at<source.len() && matches!(source.as_bytes()[at],9|10|12|13|32) {at+=1;}
+        if at==source.len() {break;}
+        if !source[at..].starts_with("/*") {return None;}
+        at+=2;
+        let end=at+source[at..].find("*/")?;
+        let body=&source[at..end];
+        at=end+2;
+        if !body.starts_with('#') && !body.starts_with('@') {continue;}
+        let Some(value)=body[1..].trim_start().strip_prefix("sourceMappingURL=") else {continue;};
+        let url=value.trim_end();
+        if !url.is_empty() && !url.chars().any(|c|c.is_whitespace()) {
+            found=Some((end-value.len(),url.len()));
+        }
+    }
+    found
+}
+
 pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
     let limit=t.len()-1;
     let mut i=0;
@@ -166,6 +192,15 @@ pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
         crate::data::quote(name,out);
     }
     out.push(']');
+    if !local {
+        if let Some((at,len))=map_link(source,t) {
+            out.push_str(",\"map\":[");
+            out.push_str(&at.to_string());
+            out.push(',');
+            out.push_str(&len.to_string());
+            out.push(']');
+        }
+    }
     let mut order=String::new();
     let grouped=registrations(source,t,first.unwrap_or(i),limit,0,&mut order);
     if !order.is_empty() {

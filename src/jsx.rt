@@ -11,6 +11,9 @@ pub struct State {
     pub spans: Vec<(usize,usize,usize)>,
     pub automatic_at: Option<usize>,
     pub fragment_reads: Vec<usize>,
+    pub spreads:Vec<(usize,usize)>,
+    pub spread_keys:Vec<Vec<String>>,
+    pub components:Vec<(usize,usize,bool)>,
     pub tags: Vec<(usize,usize)>,
     // Ordered byte ranges for the property pass only. A closing tag
     // mirrors the opening member accesses without another runtime read.
@@ -38,9 +41,47 @@ fn member(value: &str) -> bool {
         !part.as_bytes()[0].is_ascii_digit() && part.as_bytes().iter().all(|&c| word(c)))
 }
 
+// A fragment can name a binding or carry one literal. Scan the complete
+// token so an option or pragma cannot inject a following expression.
+fn fragment_value(value:&str)->bool {
+    if member(value) {return true;}
+    if value.is_empty() || value.len()>256 {return false;}
+    let token=value.strip_prefix('-').unwrap_or(value);
+    if token.is_empty() {return false;}
+    let first=token.as_bytes()[0];
+    if !first.is_ascii_digit() && !(matches!(first,34|39) && token==value) {return false;}
+    let Ok(tokens)=crate::lexer::scan(token) else {return false;};
+    tokens.len()==2 && tokens[0].start==0 && tokens[0].end==token.len()
+}
+
+// JSXElementName: a plain lowercase tag is intrinsic, while a
+// JSXMemberExpression always resolves its base in lexical scope.
+// Store both ends of a paired tag, never attributes or child text.
+fn component(state:&mut State,src:&str,begin:usize,tag:&str) {
+    if !state.preserve || tag.is_empty() {return;}
+    let base=tag.split('.').next().unwrap_or("");
+    let plain=base==tag;
+    if !base.is_empty() && (!plain || !base.as_bytes()[0].is_ascii_lowercase()) &&
+        base!="this" && crate::unicode::name_end(base,0)==base.len() &&
+        src.get(begin..begin+base.len())==Some(base) {
+        state.components.push((begin,begin+base.len(),plain));
+    }
+}
+
+pub fn linked(src:&str,markup:bool)->Result<(Vec<Token>,State),&'static str> {
+    let mut state=State::new();
+    if !markup {return Ok((crate::lexer::scan(src)?,state));}
+    state.preserve=true;
+    let mut t=Vec::new();
+    let end=crate::lexer::walk(src,0,8,0,&mut t,&mut String::new(),&mut state)?;
+    if state.log.failed {return Err("Invalid linked JSX");}
+    t.push(crate::lexer::token(end,end,state.trailing_newline));
+    Ok((t,state))
+}
+
 impl State {
     pub fn new() -> Self {
-        Self { pool: Vec::new(), tags:Vec::new(), track_props:false, props:Vec::new(), spans:Vec::new(), fragment_reads:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
+        Self { pool: Vec::new(), tags:Vec::new(), components:Vec::new(), spreads:Vec::new(), spread_keys:Vec::new(), track_props:false, props:Vec::new(), spans:Vec::new(), fragment_reads:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
             start: 0, newline: false, preserve: false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
@@ -74,7 +115,7 @@ impl State {
         let (source,tail) = tail.split_once('\n').ok_or("Missing JSX import source")?;
         let (file,tail) = tail.split_once('\n').ok_or("Missing JSX source file")?;
         let mode = at(head.as_bytes(),0);
-        if mode < 48 || mode > 111 || !member(&head[1..]) || !member(fragment) {
+        if mode < 48 || mode > 111 || !member(&head[1..]) || !fragment_value(fragment) {
             return Err("Invalid JSX settings");
         }
         let mode = mode - 48;
@@ -109,7 +150,13 @@ impl State {
             } else if key == "@jsxImportSource" && value.len() <= 1024 {
                 self.pragma[2] = offset + raw.find(key).unwrap_or(0);
                 self.runtime.source = String::from(value);
-            } else if member(value) {
+            } else if key=="@jsxFrag" && !fragment_value(value) {
+                let mut msg=String::from("Invalid JSX fragment: ");
+                msg.push_str(value);
+                let start=raw.find(key).unwrap_or(0)+key.len();
+                let at=start+raw[start..].find(value).unwrap_or(0);
+                self.log.add_id(false,offset+at,value.len(),&msg,None,"","","unsupported-jsx-comment");
+            } else if key=="@jsxFrag" || member(value) {
                 self.pragma[if key == "@jsx" { 0 } else { 1 }] = offset + raw.find(key).unwrap_or(0);
                 if key == "@jsx" { self.factory = String::from(value); }
                 if key == "@jsxFrag" { self.fragment = String::from(value); }
@@ -586,6 +633,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     let mut tag = String::new();
     let mut i = begin;
     if at(b,i) != 62 { i = name(src,state,i,true,false,&mut tag)?; }
+    component(state,src,begin,&tag);
     // Keep the authored component separate from an ordinary first
     // argument to a user-written factory call.
     if !state.collecting && !tag.is_empty() && !b[begin].is_ascii_lowercase() &&
@@ -632,6 +680,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     }
     let props_start = out.len();
     let mut spread = false;
+    let mut spread_group=0;
     let mut fallback = false;
     let mut key_value = String::new();
     let mut key_spans=Vec::new();
@@ -661,6 +710,13 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         props = true;
         separate = false;
         if b[i] == b'{' {
+            if preserve {
+                if !spread {
+                    spread_group=state.spread_keys.len();
+                    state.spread_keys.push(Vec::new());
+                }
+                state.spreads.push((tokens.len(),spread_group));
+            }
             spread = true;
             i = expression(src,i,out,depth,mode,tokens,state,false,true)?;
             mark = i;
@@ -733,6 +789,9 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         mark = i;
     }
     crate::properties::attributes(&mut state.log,&mut attrs);
+    if preserve && spread {
+        for (key,_,_) in attrs {state.spread_keys[spread_group].push(key);}
+    }
     let lines = preserve && props && !compact && multiline;
     if lines {
         // A break anywhere in the opening tag puts every attribute on a
@@ -795,6 +854,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
                     let close_start = end;
                     if at(b,end) != b'>' { end = name(src,state,end,true,true,&mut close)?; }
                     if at(b,end) != b'>' { return Err(state.expected(src,end,"\">\"")); }
+                    component(state,src,close_start,&close);
                     if close != tag { state.log.closing(&tag,begin,&close,close_start,false); }
                     if preserve {
                         if i == body && !tag.is_empty() {
@@ -853,4 +913,81 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         state.props.push((i-1,i,if tag.is_empty() {4} else {3}));
     }
     Ok(i)
+}
+
+// JSXSpreadAttribute may contain an object literal. Only split simple
+// entries whose expressions can be printed unchanged. In particular,
+// methods, accessors and __proto__ have object-specific semantics.
+// Keep computed properties in their own spreads to preserve ToPropertyKey.
+fn spread_parts(src:&str,t:&[Token],compact:bool,lines:bool,taken:&mut Vec<String>)->Option<String> {
+    if taken.len()>256 || t.len()<3 || t.len()>256 ||
+        t.iter().any(|v|v.hidden || v.escaped || v.replacement!=0 || v.jsx) {return None;}
+    let word=|i:usize|if i<t.len() {&src[t[i].start..t[i].end]}else{""};
+    let id=|s:&str|!s.is_empty() && s.is_ascii() && crate::unicode::name_end(s,0)==s.len();
+    if word(0)!="{" || word(t.len()-1)!="}" || src[t[0].start..t[t.len()-1].end].contains('/') {return None;}
+    let mut keys=Vec::new();
+    let mut i=1;
+    let mut result=String::new();
+    let mut changed=false;
+    while i<t.len()-1 {
+        if i>1 && !compact {result.push_str(if lines {"\0="}else{" "});}
+        if word(i)=="..." && id(word(i+1)) {
+            result.push_str("{...");
+            result.push_str(word(i+1));
+            result.push('}');
+            i+=2;
+            changed=true;
+        } else if word(i)=="[" && id(word(i+1)) && word(i+2)=="]" &&
+            word(i+3)==":" && id(word(i+4)) {
+            result.push_str(if compact {"{...{["}else{"{...{ ["});
+            result.push_str(word(i+1));
+            result.push_str(if compact {"]:"}else{"]: "});
+            result.push_str(word(i+4));
+            result.push_str(if compact {"}}"}else{" }}"});
+            i+=5;
+        } else {
+            let key=word(i);
+            // Another JSX pass must not gain a duplicate attribute or
+            // reject an explicit development-only property.
+            if !id(key) || matches!(key,"__proto__"|"__self"|"__source") ||
+                keys.contains(&key) || taken.iter().any(|s|s==key) {return None;}
+            keys.push(key);
+            if compact && i==1 {result.push(' ');}
+            result.push_str(key);
+            result.push_str("={");
+            if word(i+1)==":" {
+                if !id(word(i+2)) {return None;}
+                i+=2;
+            }
+            result.push_str(word(i));
+            result.push('}');
+            i+=1;
+            changed=true;
+        }
+        if i==t.len()-1 {break;}
+        if word(i)!="," {return None;}
+        i+=1;
+    }
+    for key in keys {taken.push(String::from(key));}
+    if changed {Some(result)}else{None}
+}
+
+pub fn simplify_spreads(src:&str,t:&mut [Token],pool:&mut [String],spreads:&[(usize,usize)],keys:&mut [Vec<String>],compact:bool) {
+    for &(start,group) in spreads {
+        if start>=t.len() || !t[start].jsx || t[start].hidden || t[start].replacement==0 {continue;}
+        let head=t[start].replacement-1;
+        let Some(prefix)=pool[head].strip_suffix("{...") else {continue;};
+        let lines=prefix.ends_with("\0+") || prefix.ends_with("\0=");
+        let mut end=start+1;
+        while end<t.len() && !t[end].jsx && end-start<=256 {end+=1;}
+        if end>=t.len() || !t[end].jsx || t[end].hidden || t[end].replacement==0 {continue;}
+        let tail=t[end].replacement-1;
+        if !pool[tail].starts_with('}') || pool[tail].len()<2 {continue;}
+        let Some(props)=spread_parts(src,&t[start+1..end],compact,lines,&mut keys[group]) else {continue;};
+        let size=prefix.len();
+        pool[head].truncate(size);
+        pool[head].push_str(&props);
+        pool[tail]=String::from(&pool[tail][1..]);
+        for item in &mut t[start+1..end] {item.hidden=true;}
+    }
 }

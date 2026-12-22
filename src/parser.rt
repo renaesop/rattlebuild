@@ -514,9 +514,15 @@ pub(crate) fn link_scope(src:&str,t:&mut [Token],graph:crate::requests::Graph)
     link_program(src,t,graph,true)
 }
 
-pub(crate) fn link_program(src:&str,t:&mut [Token],mut graph:crate::requests::Graph,module:bool)
+pub(crate) fn link_program(src:&str,t:&mut [Token],graph:crate::requests::Graph,module:bool)
     -> Result<(crate::requests::Graph,Vec<(String,usize,bool)>,Vec<(usize,usize)>),&'static str> {
-    let fold=crate::fold::Fold::new(src,t,false,false);
+    link_markup(src,t,graph,module,Vec::new())
+}
+
+pub(crate) fn link_markup(src:&str,t:&mut [Token],mut graph:crate::requests::Graph,module:bool,pool:Vec<String>)
+    -> Result<(crate::requests::Graph,Vec<(String,usize,bool)>,Vec<(usize,usize)>),&'static str> {
+    let mut fold=crate::fold::Fold::new(src,t,false,false);
+    fold.pool=pool;
     graph.defining=true;
     let mut p=Parser::new(src,t,fold,false,0,graph);
     p.module=module;
@@ -532,6 +538,13 @@ pub(crate) fn link_program(src:&str,t:&mut [Token],mut graph:crate::requests::Gr
 // before folding, lowering and collecting dependencies.
 pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
                      config: &mut crate::defines::Config,origins:Origins,common_bindings:bool) -> Result<String,&'static str> {
+    let (requests,module)=define_scopes(src,tokens,ts,ts_options,config,origins,common_bindings)?;
+    config.apply(src,tokens,&requests,module)
+}
+
+pub(crate) fn define_scopes(src:&str,tokens:&mut [Token],ts:bool,ts_options:u32,
+    config:&crate::defines::Config,origins:Origins,common_bindings:bool)
+    -> Result<(crate::requests::Graph,bool),&'static str> {
     let fold = crate::fold::Fold::new(src,tokens,false,false);
     let mut requests = crate::requests::Graph::new(config.needs_bindings());
     requests.defining = config.needs_bindings();
@@ -548,7 +561,7 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
     }
     p.requests.leave(p.tokens.len());
     p.requests.writes.sort_unstable();
-    config.apply(src,p.tokens,&p.requests,p.module)
+    Ok((p.requests,p.module))
 }
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,

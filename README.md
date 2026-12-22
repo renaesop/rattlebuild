@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 
-**1,130,020 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**1,147,218 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -264,12 +264,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.81 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.82 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 2,644,862 | 13,978,850 |
-| Wasm, gzip | 966,089 | 3,726,180 |
-| Wasm + JS | 3,218,949 | 14,032,885 |
-| Wasm + JS, gzip | 1,130,020 | 3,741,507 |
+| Wasm | 2,682,863 | 13,978,850 |
+| Wasm, gzip | 980,024 | 3,726,180 |
+| Wasm + JS | 3,267,833 | 14,032,885 |
+| Wasm + JS, gzip | 1,147,218 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.2 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -360,6 +360,10 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - [Identifier minification](test/minify70.test.mjs) can reuse names across sibling scopes while preserving import aliases, private members and bindings used by direct eval. A bundled [BigInt literal](test/bigint70.test.mjs) can use `globalThis.BigInt` when a local name hides the constructor. The runtime must provide it.
 - Source files are limited to 256 KiB each. Unicode identifiers use the Unicode 17.0 tables. Some escaped keywords and module names are unsupported. Complete target lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, general circular dependencies, full plugin compatibility and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
 
+### Control output line lengths
+
+Use `lineLimit: 80` or `--line-limit=80` for a soft limit on JS and CSS output. Zero disables wrapping. The printer keeps long tokens intact where a line break could change the program. Preserved JSX currently skips wrapping. See [line limits and CSS maps](docs/parser-specs.md#relational-expressions-jsx-and-line-limits) for details.
+
 ## CLI
 
 ```sh
@@ -381,7 +385,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 1,049 Unix bundler cases, including failures and warnings. The latest [Linux baseline](test/upstream/README.md#v030-dev81-linux-test-run) records 16,710 passing and 99 failing checks (99.41% of executed checks passed). Six of the 1,049 Unix bundler checks changed from failing to passing since dev.80. No check regressed or disappeared. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 1,068 Unix bundler cases, including failures and warnings. The latest [Linux baseline](test/upstream/README.md#v030-dev82-linux-test-run) records 16,727 passing and 101 failing checks (99.40% of executed checks passed). The runner added 19 Unix bundler checks. Fifteen passed and four reached the output comparison with different bytes. Two previously failing JSX checks now pass. No check regressed or disappeared. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

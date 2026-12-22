@@ -29,7 +29,7 @@ struct Sheet<'a> {
     properties: Vec<(usize,Vec<usize>)>,
     // Edits always refer to the input. An insertion before the original
     // spelling leaves CSS escapes and their terminator spaces intact.
-    edits: Vec<(usize,usize,Option<&'static str>)>,
+    edits: Vec<(usize,usize,Option<&'a str>)>,
 }
 
 // CSS Counter Styles 3, sections 6 and 7. A built-in style can always
@@ -452,7 +452,26 @@ impl<'a> Sheet<'a> {
                             if t[j].raw == "," { group = true; }
                             j = t[j].pair+1;
                         }
-                        if i > begin && !t[i].space && ident(t[i+3].raw) { group = true; }
+                        if i > begin && !t[i].space && ident(t[i+3].raw) {
+                            // A compound selector can only start with one type.
+                            // Keep a second type in :is() and attach the rest
+                            // of a simple compound at the original specificity.
+                            let mut k=i+4;
+                            while k<close && !t[k].space {
+                                if t[k].raw=="." && k+1<close && !t[k+1].space && ident(t[k+1].raw) {k+=2;}
+                                else if t[k].raw.starts_with('#') && ident(&t[k].raw[1..]) {k+=1;}
+                                else {break;}
+                            }
+                            if k==close && i+4<close {
+                                self.edits.push((t[i].offset,t[i+3].offset,Some(":is(")));
+                                self.edits.push((finish(t[i+3]),finish(t[i+3]),Some(")")));
+                                self.selector(t,i+4,close,name=="local",owners)?;
+                                self.edits.push((finish(t[close-1]),finish(t[close]),Some("")));
+                                i=close+1;
+                                continue;
+                            }
+                            group=true;
+                        }
                         self.edits.push((t[i].offset,t[i+3].offset,Some(if group { ":is(" } else { "" })));
                         self.selector(t,i+3,close,name=="local",owners)?;
                         self.edits.push((finish(t[close-1]),finish(t[close]),Some(if group { ")" } else { "" })));
@@ -474,11 +493,28 @@ impl<'a> Sheet<'a> {
             let id = raw.starts_with('#') && ident(&raw[1..]);
             if class || id {
                 let (at,spelling) = if class { (t[i+1].offset,t[i+1].raw) } else { (t[i].offset+1,&raw[1..]) };
+                // Merge a type-only scope following a leading class or ID
+                // before emitting the class prefix. Preserve the raw spelling.
+                let next=i+if class {2}else{1};
+                let leading=i==begin || t[i].space || matches!(t[i-1].raw,","|">"|"+"|"~");
+                let move_type=leading && next+4<end && t[next].raw==":" && !t[next].space &&
+                    !t[next+1].space && matches!(decode(t[next+1].raw).as_str(),"global"|"local") &&
+                    t[next+2].raw=="(" && !t[next+2].space && !t[next+2].comment &&
+                    t[next+2].pair==next+4 && !css::synthetic(t,next+4) && ident(t[next+3].raw);
+                if move_type {
+                    let name=&self.source[t[next+3].offset..finish(t[next+3])];
+                    self.edits.push((t[i].offset,t[i].offset,Some(name)));
+                }
                 let index = self.symbol(decode(spelling),mode,at,spelling.len());
                 if mode {
                     self.uses.push((index,spelling.len()));
                     owners.push(index);
                     self.edits.push((at,at,None));
+                }
+                if move_type {
+                    self.edits.push((t[next].offset,finish(t[next+4]),Some("")));
+                    i=next+5;
+                    continue;
                 }
                 if class { i += 1; }
             }

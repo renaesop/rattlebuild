@@ -369,3 +369,29 @@ test('DropLabels forwards exact label strings and rejects malformed options',()=
   assert.deepEqual(snapshotOptions(row([])).dropLabels,[])
   for(const v of [1,'Trace',[null],['a,b'],['a\0b']]) assert.throws(()=>snapshotOptions(row(v)))
 })
+
+test('stdin-only fixtures use the given virtual resolver directory and preserve parse errors',()=>{
+  const row={...fixture,Files:{'/input/msg.js':'export let greeting="hello"'},EntryPaths:[],
+    Options:{...fixture.Options,Stdin:{AbsResolveDir:'/input',Contents:'import {greeting} from "./msg";say(greeting)'}}}
+  const options=snapshotOptions(row)
+  assert.deepEqual(options.stdin,{contents:'import {greeting} from "./msg";say(greeting)',resolveDir:'/input'})
+  assert.equal(options.write,false)
+  assert.match(printBundle(options).outputFiles[0].text,/say\(greeting\)/)
+  for(const input of [{Contents:'x',AbsResolveDir:'relative'},{Contents:4,AbsResolveDir:'/input'},
+    {AbsResolveDir:'/input',Contents:'x',Loader:'js'},{Contents:'x',AbsResolveDir:'/app/../dir'}])
+    assert.throws(()=>snapshotOptions({...row,Options:{...row.Options,Stdin:input}}))
+  assert.throws(()=>snapshotOptions({...fixture,EntryPaths:[]}))
+})
+
+test('a declarative resolution prefix uses the virtual file provider and preserves module identity',()=>{
+  const rule={prefix:'@src/',replacement:'/dir/'}
+  const row={...fixture,Files:{'/src/demo.js':'import "@src/x.js";import "../dir/x.js"','/dir/x.js':'console.log(8)'},
+    Options:{...fixture.Options,Plugins:rule},Expected:'---------- /out.js ----------\n// dir/x.js\nconsole.log(8);\n'}
+  assert.equal(compareBundle(row,printBundle),undefined)
+  assert.equal(compareBundle({...row,Files:{'/src/demo.js':'import "@src/x.js"'}},printBundle),'Build failed')
+  for(const r of [null,{},()=>{},[rule],{...rule,prefix:'.*'},{...rule,replacement:'file:///dir/'},
+    {...rule,replacement:'/a/../'},{...rule,replacement:'//host/'},{...rule,onResolve(){}}]) {
+    assert.throws(()=>snapshotOptions({...row,Options:{...row.Options,Plugins:r}}))
+    assert.throws(()=>printBundle(snapshotOptions(fixture),undefined,undefined,false,r),/Invalid virtual file prefix/)
+  }
+})

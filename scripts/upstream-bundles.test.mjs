@@ -26,7 +26,7 @@ function suite(t) {
   const snapshot=join(snaps,'snapshots_css.txt')
   const file=join(dir,'bundler_default_test.go')
   const write=(go,text)=>{writeFileSync(file,header+go);writeFileSync(snapshot,text)}
-  const read=()=>JSON.parse(execFileSync('go',['run',script,root]))
+  const read=()=>JSON.parse(execFileSync('go',['run',script,root],{maxBuffer:2*1024*1024}))
   const fail=pattern=>{
     const result=spawnSync('go',['run',script,root],{encoding:'utf8'})
     assert.notEqual(result.status,0)
@@ -451,4 +451,82 @@ test('DropLabels accepts a literal string slice and rejects unrepresentable labe
   const {Checks,Pending}=read()
   assert.deepEqual(Checks.map(x=>x.Options.DropLabels),[['DEBUG','展示'],[]])
   assert.equal(Pending.length,5)
+})
+
+test('read static fixture expressions without running Go or mutating shared inputs',t=>{
+  const {file,snapshot,read}=suite(t)
+  const unit=body=>call('files:map[string]string{"/x.js":'+body+'},entryPaths:[]string{"/x.js"}')
+  const samples={
+    Repeat:unit('"prefix" + strings.Repeat("🙂", 2)'),
+    Local:'a:="first"; b:="second";'+unit('a + " " + b'),
+    Notes:'note:="NOTE: check here";'+call(fixture+',expectedScanLog:"ERROR: failed\\n"+note+"\\n"'),
+    Shared:call('files:table,entryPaths:points'),
+    Unix:call().replace('expectBundled','expectBundledUnix')+';'+call().replace('expectBundled','expectBundledWindows'),
+    Stdin:call('files:map[string]string{},options:config.Options{Mode:config.ModeBundle,Stdin:&config.StdinInfo{Contents:"a()",AbsResolveDir:"/app"}}'),
+  }
+  const rejected={
+    AcrossFiles:call('files:map[string]string{"/x.js":strings.Repeat("x",600000),"/y.js":strings.Repeat("y",600000)},entryPaths:[]string{"/x.js"}'),
+    Over:unit('strings.Repeat("more", 1<<30)'),
+    Large:unit('strings.Repeat("long", 1000000000)'),
+    Shadow:'strings:="shadow";'+unit('strings.Repeat("x", 3)'),
+    Unused:'value:="unused";'+unit('"text"'),
+    Effect:'x:="safe";run();'+unit('x'),
+    Assignment:'x:="safe";x="changed";'+unit('x'),
+    Mutation:call('files:unsafeTable,entryPaths:points'),
+    Escapes:call('files:table,entryPaths:escaped'),
+    InvalidInput:call('files:map[string]string{},options:config.Options{Stdin:&config.StdinInfo{Contents:"ok",AbsResolveDir:"relative"}}'),
+    ExtraInput:call('files:map[string]string{},options:config.Options{Stdin:&config.StdinInfo{Contents:"ok",AbsResolveDir:"/app",Loader:config.LoaderJSON}}'),
+    WrongOrder:call()+';'+call().replace('expectBundled','expectBundledWindows'),
+    Extra:call().replace('expectBundled','expectBundledUnix')+';'+call().replace('expectBundled','expectBundledWindows')+';panic("bad")',
+  }
+  const table='var table=map[string]string{"/f.js":"f()"}\nvar points=[]string{"/f.js"}\nvar unsafeTable=map[string]string{"/f.js":"before"}\nvar escaped=[]string{"/f.js"}\nfunc init(){unsafeTable["/f.js"]="after"; use(escaped)}\n'
+  const functions=Object.entries({...samples,...rejected}).map(([name,body])=>fn(name,body)).join('')
+  writeFileSync(file,header+'import "strings"\n'+declaration+table+functions)
+  writeFileSync(snapshot,Object.keys({...samples,...rejected}).filter(k=>k!=='Notes').map(name=>'Test'+name+'\nexpected\n').join(separator))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(x=>x.Name),Object.keys(samples).map(x=>'Test'+x))
+  assert.deepEqual(Pending.map(x=>x.ID.split('/').at(-1)),Object.keys(rejected).map(x=>'Test'+x))
+  const [repeat,local,notes,shared,unix,stdin]=Checks
+  assert.equal(repeat.Files['/x.js'],'prefix🙂🙂')
+  assert.equal(local.Files['/x.js'],'first second')
+  assert.equal(notes.ExpectedScanLog,'ERROR: failed\nNOTE: check here\n')
+  assert.deepEqual(shared.Files,{'/f.js':'f()'})
+  assert.deepEqual(shared.EntryPaths,['/f.js'])
+  assert.equal(unix.Helper,'expectBundledUnix')
+  assert.deepEqual(stdin.Options.Stdin,{AbsResolveDir:'/app',Contents:'a()'})
+  assert.deepEqual(stdin.EntryPaths,[])
+})
+
+test('recognize only a static file prefix replacement and never run plugin callbacks',t=>{
+  const {file,read,snapshot}=suite(t)
+  const plugin='[]config.Plugin{{OnResolve:[]config.OnResolve{{Filter:regexp.MustCompile("^@src/"),Callback:func(a config.OnResolveArgs) config.OnResolveResult { return config.OnResolveResult{Path:logger.Path{Text:strings.Replace(a.Path,"@src/","/dir/",1),Namespace:"file"}} }}}}}'
+  const invalid=[
+    plugin.replace('^@src/','^@.*/'),plugin.replace('^@src/','@src/'),
+    plugin.replace('/dir/','/dir/../'),plugin.replace('/dir/','https://invalid.example/'),
+    plugin.replace('"file"','"virtual"'),plugin.replace('return','panic("bad"); return'),
+    plugin.replace('1)','2)'),plugin.replace('a.Path','other.Path'),
+    plugin.replace('a.Path','a.Importer'),plugin.replace('Replace','ReplaceAll'),
+    plugin.replace('a config.','strings config.').replace('a.Path','strings.Path'),
+    plugin.replace('a config.','logger config.').replace('a.Path','logger.Path'),
+    plugin.replace('Path:logger','External:true,Path:logger'),
+    plugin.replace('"@src/"','"@other/"'),plugin.replace('OnResolve:','Name:"x",OnResolve:'),
+  ]
+  const contents=[plugin,...invalid].map((p,i)=>fn('Rule'+i,call(fixture.replace('Mode:', 'Plugins:'+p+',Mode:')))).join('')
+  const all=header+'import ("regexp";"strings";"github.com/evanw/esbuild/internal/logger")\n'+declaration+contents
+  writeFileSync(file,all)
+  writeFileSync(snapshot,[plugin,...invalid].map((_,i)=>'TestRule'+i+'\nexpected\n').join(separator))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(c=>c.Name),['TestRule0'])
+  assert.deepEqual(Checks[0].Options.Plugins,{prefix:'@src/',replacement:'/dir/'})
+  assert.equal(Pending.length,invalid.length)
+  writeFileSync(file,all.replace('github.com/evanw/esbuild/internal/logger','other/logger'))
+  assert.equal(read().Checks.length,0)
+})
+
+test('an unrelated helper can mutate a shared map even with the same method name',t=>{
+  const {write,read}=suite(t)
+  write(declaration+'var inputs=map[string]string{"/f.js":"before"}\n'+
+    'func other(t *testing.T){fake.expectBundled(t,bundled{files:inputs})}\n'+
+    fn('Shared',call('files:inputs,entryPaths:[]string{"/f.js"}')),'TestShared\nexpected\n')
+  assert.equal(read().Checks.length,0)
 })

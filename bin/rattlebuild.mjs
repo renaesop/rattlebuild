@@ -86,7 +86,7 @@ async function main(args, opts) {
   let outfile,outdir,metafile,analyze,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--watch[=forever]] [--watch-delay=ms] [--color] [--analyze[=verbose]] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--abs-paths=code,log,metafile] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--drop-labels=list] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--legal-comments=none|inline|eof|linked|external] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--mangle-cache=path] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--watch[=forever]] [--watch-delay=ms] [--color] [--analyze[=verbose]] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--abs-paths=code,log,metafile] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--drop-labels=list] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--legal-comments=none|inline|eof|linked|external] [--line-limit=n] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--mangle-cache=path] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace|identifiers))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : minify[1]==='identifiers'?'minifyIdentifiers':'minify'
@@ -115,6 +115,12 @@ async function main(args, opts) {
     else if (arg.startsWith('--inject:')) (opts.inject??=[]).push(arg.slice(9))
     else if (arg.startsWith('--external:')) (opts.external??=[]).push(arg.slice(11))
     else if (arg.startsWith('--packages=')) opts.packages=arg.slice(11)
+    else if (arg.startsWith('--line-limit=')) {
+      const value=arg.slice(13)
+      if(!/^\+?\d+$/.test(value) || Number(value)>0x7fffffff)
+        throw new Error('Invalid value '+JSON.stringify(value)+' in '+JSON.stringify(arg)+'. The line limit must be a non-negative integer.')
+      opts.lineLimit=Number(value)
+    }
     else if (arg.startsWith('--charset=')) opts.charset=arg.slice(10)
     else if (arg.startsWith('--main-fields=')) opts.mainFields=arg.slice(14).split(',').filter(Boolean)
     else if (arg.startsWith('--conditions=')) opts.conditions=arg.slice(13).split(',').filter(Boolean)

@@ -371,6 +371,7 @@ const NAMESPACE_IMPORT:u8=4;
 const DEFAULT_ALIAS:u8=5;
 
 struct Plan {
+    tags:Vec<usize>,
     ids:Vec<usize>,
     aliases:Vec<String>,
     roles:Vec<u8>,
@@ -461,8 +462,8 @@ fn ordinary(src:&str,t:&[Token],scope:&requests::Scope)->bool {
         !(scope.start>0 && word(src,t,scope.start-1)=="async" && t[scope.start-1].function_end==scope.end)
 }
 
-fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)],readable:bool,adjust:&mut [i32;128])->Option<Plan> {
-    if t.len()>32768 || t.iter().any(|v|v.escaped || v.label_slot!=0 || v.jsx || v.module_alias) {return None;}
+fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)],readable:bool,adjust:&mut [i32;128])->Option<Plan> {
+    if t.len()>32768 || t.iter().any(|v|v.escaped || v.label_slot!=0 || v.module_alias) {return None;}
     let scopes=&graph.scopes;
     let w=|i:usize|word(src,t,i);
     let roles=module_roles(src,t,&bindings.top)?;
@@ -541,7 +542,20 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
     let linked=!layout.is_empty();
     let host=layout.iter().any(|item|item.1=="n");
     let runtime_end=if linked {src.find('\n')?}else{0};
-    let mut freq=if linked {histogram(original)?}else{histogram(&[src])?};
+    let mut freq=if !tags.is_empty() {
+        // Raw markup is already classified by the JSX scanner. Counting
+        // lexical spellings here avoids interpreting closing tags as regexps.
+        let mut freq=[0i32;128];
+        if !original.is_empty() {
+            for part in original {
+                let (tokens,_)=crate::jsx::linked(part,true).ok()?;
+                for item in tokens {for c in part[item.start..item.end].bytes() {if c<128 {freq[c as usize]+=1;}}}
+            }
+        } else {
+            for item in t {for c in src[item.start..item.end].bytes() {if c<128 {freq[c as usize]+=1;}}}
+        }
+        freq
+    } else if linked {histogram(original)?}else{histogram(&[src])?};
     for i in 0..t.len()-1 {
         let raw=w(i);
         if roles[i]==PUBLIC || kinds[i]==1 || meta_property(src,t,i) || !identifier(raw) || !parser::binding_name(raw) {continue;}
@@ -569,6 +583,34 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
                     for c in raw.bytes() {freq[c as usize]-=1;}
                 }
                 taken.push(raw);
+                break;
+            }
+            j=scopes[j].parent;
+        }
+    }
+    // Resolve tag bases in their expression's lexical environment. A
+    // member base can use lowercase, a standalone component must not.
+    let mut tag_ids=Vec::new();
+    let mut component=vec![false;symbols.len()];
+    let mut token=0;
+    for &(a,b,plain) in tags {
+        while token<t.len() && t[token].end<=a {token+=1;}
+        if token>=t.len() || !t[token].jsx || b>t[token].end {return None;}
+        let raw=&src[a..b];
+        let mut j=owner[token];
+        loop {
+            budget=budget.checked_sub(1)?;
+            if let Some(k)=lookup(j,raw) {
+                if with_body[token]>scopes[j].start {symbols[k].fixed=true;}
+                positions[k]=positions[k].min(token);
+                symbols[k].count+=1;
+                if plain {component[k]=true;}
+                tag_ids.push(k+1);
+                break;
+            }
+            if j==0 || raw=="arguments" && ordinary(src,t,&scopes[j]) {
+                taken.push(raw);
+                tag_ids.push(0);
                 break;
             }
             j=scopes[j].parent;
@@ -702,7 +744,7 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
             }
         }
         for id in &mut ids {if *id!=0 {*id=symbols[*id-1].slot;}}
-        return Some(Plan{ids,aliases,roles});
+        return Some(Plan{ids,aliases,roles,tags:Vec::new()});
     }
     let mut offsets=vec![0;scopes.len()];
     let mut counts=Vec::new();
@@ -774,12 +816,17 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
     counts.sort_unstable();
     let (first,more)=ranked(freq,adjust);
     let mut aliases=vec![String::new();counts.len()];
+    let mut uppercase=vec![false;counts.len()];
+    for (k,symbol) in symbols.iter().enumerate() {
+        if symbol.slot!=0 && component[k] {uppercase[symbol.slot-1]=true;}
+    }
     let mut id=0;
     for (_,_,slot) in counts {
         loop {
             let alias=name(id,&first,&more);
             id+=1;
             if !parser::binding_name(&alias) || taken.binary_search(&alias.as_str()).is_ok() {continue;}
+            if uppercase[slot] && alias.as_bytes()[0].is_ascii_lowercase() {continue;}
             aliases[slot]=alias;
             break;
         }
@@ -796,7 +843,8 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
         }
     }
     for id in &mut ids {if *id!=0 {*id=symbols[*id-1].slot;}}
-    Some(Plan{ids,aliases,roles})
+    for id in &mut tag_ids {if *id!=0 {*id=symbols[*id-1].slot;}}
+    Some(Plan{ids,aliases,roles,tags:tag_ids})
 }
 
 // Once property names have their final spelling, a marked string is
@@ -845,7 +893,7 @@ fn final_keys(code:String)->String {
 pub fn run(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing rename header")?;
     // "x" selects preserved JSX. "t?" inventories authored TSX before
-    // lowering, for tie-breaking only. Neither mode can rename bindings.
+    // lowering, for tie-breaking only.
     let tsx=header=="t?";
     let markup=tsx || header.starts_with('x');
     let header=if markup {&header[1..]}else{header};
@@ -885,7 +933,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     let mut jsx=crate::jsx::State::new();
     let mut t=if markup {
-        if mode & 1 != 0 {return Err("Cannot rename identifiers in preserved JSX");}
+        if mode&1!=0 && (tsx || mode&1024!=0) {return Err("Invalid JSX rename mode");}
         jsx.preserve=true;
         jsx.track_props=true;
         let mut tokens=Vec::new();
@@ -906,7 +954,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
     let src=if ends.is_empty() {printed} else {normalized.as_str()};
     let mut bindings=Bindings{private:Vec::new(),top:Vec::new(),bundle:!layout.is_empty(),readable:mode&1024!=0};
     let graph=if markup {
-        parser::rename_with_markup(src,&mut t,false,&[],None,jsx.pool,tsx)?
+        parser::rename_with_markup(src,&mut t,mode&8!=0,&[],if mode&1!=0 {Some(&mut bindings)}else{None},jsx.pool,tsx)?
     } else {parser::rename_bindings(src,&mut t,mode&8!=0,&linked,if mode&1!=0 {Some(&mut bindings)}else{None})?};
     let mut kinds=Vec::new();
     let mut out=String::new();
@@ -967,11 +1015,12 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     let mut labels=Vec::new();
     let readable=mode&1024!=0;
-    let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && (original.is_empty() || !layout.is_empty()) &&
-        (readable || !bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
+    let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && (markup || original.is_empty() || !layout.is_empty()) &&
+        (markup || readable || !bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
          src.contains("arguments") || src.contains("=>") || t.iter().any(|v|v.with_stmt)) {
-        scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0,&original,&layout,readable,&mut adjust)
+        scoped_names(src,&t,&jsx.components,&graph,&kinds,&bindings,mode&8!=0,&original,&layout,readable,&mut adjust)
     } else {None};
+    if markup && mode&1!=0 && scoped.is_none() {return Ok(String::from(printed));}
     if readable && scoped.is_none() {return Ok(String::from(printed));}
     if scoped.is_none() && !layout.is_empty() {return Ok(String::new());}
     let renamed=if scoped.is_none() && mode&289!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&288,&original,&styles,&linked,&mut adjust)}else{Vec::new()};
@@ -1009,11 +1058,24 @@ pub fn run(input:&str)->Result<String,&'static str> {
         }
     }
     let mut offset=0;
+    let mut component=0;
     for i in 0..t.len()-1 {
         let raw=word(src,&t,i);
         let tag=kinds[i];
         if t[i].jsx {
             let end=if ends.is_empty() {t[i].end} else {ends[i]};
+            if let Some(plan)=&scoped {
+                while component<jsx.components.len() && jsx.components[component].0<end {
+                    let (a,b,_)=jsx.components[component];
+                    let slot=plan.tags[component];
+                    if slot!=0 {
+                        out.push_str(&printed[offset..a]);
+                        out.push_str(&plan.aliases[slot-1]);
+                        offset=b;
+                    }
+                    component+=1;
+                }
+            }
             while prop<jsx.props.len() && jsx.props[prop].0<end {
                 let (a,b,role)=jsx.props[prop];
                 if role<=2 {

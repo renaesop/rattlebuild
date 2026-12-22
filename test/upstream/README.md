@@ -32,8 +32,8 @@ The strict command returns a nonzero status while any check fails or coverage is
 - For the 290 lexer assertions, `scanFirst` stops after the first token. The runner checks complete diagnostic text, or the token kind and original value with an empty diagnostic stream. The reader converts expected Go numeric constants to float64 independently and keeps BigInt and identifier spellings as strings. The string tests include 60 values and 21 exact diagnostic checks. Two lone UTF-16 surrogates are stored as numeric code units to avoid lossy JSON conversion of the original WTF-8 bytes.
 - The reader expands 107 binary expression assertions using the pinned Go `OpTable` and the operations in the original test. Nine `NoAmbiguousLessThan` checks use the parser option in `printParsed` to check three outputs and six diagnostic logs. The 52 path assertions call `relativePath` and `stripDirPrefix` with the original inputs and compare both success and output against the fixtures. Windows paths use virtual filesystem rules.
 - The 2,194 parser diagnostic checks compare the complete log expected by `expectParseError`, `expectParseErrorJSX`, `expectParseErrorTS`, `expectParseErrorTSX`, `expectParseErrorJSXAutomatic` and variants for targets, unsupported features, JSON and decorators. The upstream helper checks log text, including 279 cases with an empty expected log. The adapter formats a compiler syntax error with the default input label and error severity. A different error message or an unrelated runtime exception fails the check. These assertions do not validate printed output.
-- The [bundler reader](../../scripts/upstream-bundles.go) uses Go syntax trees and the original [snapshot format](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/bundler_tests/bundler_test.go#L131-L263). It counts 955 stored snapshots and maps 1,049 Unix checks. The reader accepts supported literal defines, path templates, drop labels, debug logging, legal comment options, splitting, package resolution, injection, global name and naming options, complete supported feature masks, and fixed ES versions when the helper matches the pinned declaration. It preserves exact and wildcard external rules separately for the two resolution stages. Each [comparison](../../scripts/bundle-snapshots.mjs) compares the scan and compile logs separately, including the file, severity, message and attached notes in upstream order. A fatal diagnostic must stop the build in the expected phase. Successful builds require identical file paths, ordering and bytes, including when a warning or debug message is expected. It passes virtual files to Rattlebuild with writes disabled. It preserves non-UTF-8 inputs and compares the entire output including helper text. The pinned [test harness](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/bundler_tests/bundler_test.go#L185) sets `OmitRuntimeForTests`. The [snapshot printer](../../docs/parser-specs.md#commonjs-factories-and-entry-scope) follows this setting for CommonJS runtime declarations. Helper calls and factory bodies remain in the comparison. Ordinary builds include the runtime.
-- Of 1,070 bundler test functions excluding `TestMain`, the remaining 21 use additional options, computed fixtures, platform-specific checks or other unsupported constructs. All parent Go functions remain in the inventory. A Unix snapshot result alone does not cover its Windows counterpart.
+- The [bundler reader](../../scripts/upstream-bundles.go) uses Go syntax trees and the original [snapshot format](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/bundler_tests/bundler_test.go#L131-L263). It counts 955 stored snapshots and maps 1,068 Unix checks. The [reader tests](../../scripts/upstream-bundles.test.mjs) cover bounded string expansion, immutable shared inputs, paired Unix and Windows helpers, stdin and a static file prefix replacement. Compiled callbacks and regular expressions from fixtures never run. The reader accepts supported literal defines, path templates, drop labels, debug logging, legal comment options, splitting, package resolution, injection, global name and naming options, complete supported feature masks, and fixed ES versions when the helper matches the pinned declaration. It preserves exact and wildcard external rules separately for the two resolution stages. Each [comparison](../../scripts/bundle-snapshots.mjs) compares the scan and compile logs separately, including the file, severity, message and attached notes in upstream order. A fatal diagnostic must stop the build in the expected phase. Successful builds require identical file paths, ordering and bytes, including when a warning or debug message is expected. It passes virtual files to Rattlebuild with writes disabled. It preserves non-UTF-8 inputs and compares the entire output including helper text. The pinned [test harness](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/bundler_tests/bundler_test.go#L185) sets `OmitRuntimeForTests`. The [snapshot printer](../../docs/parser-specs.md#commonjs-factories-and-entry-scope) follows this setting for CommonJS runtime declarations. Helper calls and factory bodies remain in the comparison. Ordinary builds include the runtime.
+- Of 1,070 bundler test functions excluding `TestMain`, two only use the Windows helper. They are `TestLoaderInlineSourceMapAbsolutePathIssue4075Windows` and `TestWindowsCrossVolumeReferenceYarnPnP`. The Unix runner leaves those pending. Where both helpers occur in one function it checks only the Unix fixture. All parent Go functions remain in the inventory.
 - The literal reader maps every helper call site in its inventory. Its scope excludes some internal assertions. Parent Go functions and remaining Make targets are recorded separately. They overlap. Never add these counts together as a total, count pending items as passes, or use the number of executed cases as the size of the complete upstream suite. Platform-specific guards and generated tests can change the executed set.
 
 When diagnosing a macOS result, check whether the temporary directory has a symlink in its path. The harness passes that path to tests after changing directories. The process can report a different spelling for the same working directory. In local JS API and plugin runs of both dev.62 and dev.63, the symlink path produced 101 failures and the physical path produced eight. The affected checks included 63 build, 27 plugin and three synchronous API tests. The dev.63 Wasm CLI tests also had five additional failures with the symlink path. Reproduce the JS physical-path check with a command-scoped setting.
@@ -51,6 +51,63 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 ## Remaining work
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
+
+## v0.3.0-dev.82 Linux test run
+
+Linux x64 on Node.js 22.22.2 passed 16,727 of 16,828 executed checks (99.40%). The strict command exited with status 1. The pinned source archive, assertions and expected output bytes are unchanged.
+
+On the 16,809 checks shared with dev.81, the pass count rose from 16,710 (99.41%) to 16,712 (99.42%). Two [JSX comparisons](../jsx84.test.mjs) now pass and none regressed or disappeared. The runner added 19 Unix bundler checks. Fifteen pass, including [line limits](../lines84.test.mjs), [CSS modules and input maps](../css84.test.mjs), JSX names and fragments, [defines and enum references](../define84.test.mjs), stdin and path resolution. Four differ in emitted bytes. This brings the Unix failure count from 23 to 25.
+
+| Mode | Output only | Expected errors | Warnings and output | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Bundle | 666/680 | 104/104 | 56/59 | 826/843 |
+| Pass through | 167/174 | 9/9 | 2/2 | 178/185 |
+| Convert format | 35/36 | 2/2 | 2/2 | 39/40 |
+| **All Unix checks** | **868/890** | **115/115** | **60/63** | **1,043/1,068** |
+
+Linux passed 2,823 project tests and skipped two requiring a case-insensitive volume. All 2,825 passed on macOS. The macOS upstream run executed four extra CLI checks and failed `serveHostCheckIPv6`. The table uses Linux results only.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 76 | 0 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 110 | 0 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 4,037 | 4 |
+| Go JS, TS and JSX syntax minification | 1,804 | 8 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,910 | 1 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 566 | 2 |
+| Go TS assignment semantics | 65 | 1 |
+| Unix bundler checks | 1,043 | 25 |
+| JS API test tables | 1,269 | 4 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 9 | 4 |
+| End-to-end CLI tests | 1,460 | 10 |
+| **Executed** | **16,727** | **101** |
+
+The pending inventory includes 1,400 parent Go functions and 33 Make targets. These overlap with each other and with executed checks.
+
+### Remaining Unix bundler comparisons in dev.82
+
+All 25 reached the output check. In the four new failures, `TestWarningsInsideNodeModules` now matches the [diagnostic log](../comparison84.test.mjs) but wraps additional scripts as CommonJS modules. Two variable relocation cases disagree on hoisting and block functions. Long external paths still differ in the linker output and metafile.
+
+| Area | Cases | Upstream test names |
+| --- | ---: | --- |
+| CSS nesting and layer order | 2 | `TestCSSNestingOldBrowser`, `TestCSSAtLayerMergingWithImportConditions` |
+| JSX development runtime | 1 | `TestJSXDevSelfEdgeCases` |
+| Tree shaking and property mangling | 4 | `TestDCETypeOf`, `TestManglePropsImportExportBundled`, `TestManglePropsTypeScriptFeatures`, `TestMangleQuotedPropsMinifySyntax` |
+| Module linking, injection and split output | 5 | `TestWarningsInsideNodeModules`, `TestThisWithES6Syntax`, `TestTopLevelAwaitAllowedImportWithSplitting`, `TestInject`, `TestNonDeterminismIssue2537` |
+| Metadata and JSON loading | 4 | `TestMetafileVeryLongExternalPaths`, `TestMetafileVariousCases`, `TestMetafileImportWithTypeJSON`, `TestLoaderJSONPrototypeES5` |
+| Syntax lowering | 7 | `TestVarRelocatingBundle`, `TestVarRelocatingNoBundle`, `TestLowerStaticAsyncSuperES2021NoBundle`, `TestLowerStaticSuperES2021NoBundle`, `TestTSLowerObjectRest2017NoBundle`, `TestLowerUsingHoisting`, `TestLowerAsyncGeneratorNoAwait` |
+| TypeScript decorators and enums | 2 | `TestTSExperimentalDecorators`, `TestTSEnumCrossModuleInliningDefinitions` |
 
 ## v0.3.0-dev.81 Linux test run
 

@@ -138,6 +138,21 @@ func bytesValue(s string) any {
 }
 
 func goString(x ast.Expr) (string, bool) {
+	return (source{}).readText(x)
+}
+
+// Bound expansion across all files and diagnostic strings of the same
+// fixture, even when a repeated value is reused under different keys.
+func (src source) reserveText(n int) bool {
+	if src.remaining == nil || src.total == nil || n > *src.remaining || n > *src.total {
+		return false
+	}
+	*src.remaining -= n
+	*src.total -= n
+	return true
+}
+
+func (src source) readText(x ast.Expr) (string, bool) {
 	var b strings.Builder
 	work := []ast.Expr{x}
 	for len(work) > 0 {
@@ -161,6 +176,27 @@ func goString(x ast.Expr) (string, bool) {
 				return "", false
 			}
 			b.WriteString(value)
+		case *ast.Ident:
+			text, ok := src.constants[e.Obj]
+			if !ok || len(text) > 1<<20-b.Len() || !src.reserveText(len(text)) {
+				return "", false
+			}
+			src.used[e.Obj] = true
+			b.WriteString(text)
+		case *ast.CallExpr:
+			if !src.stdStrings || len(e.Args) != 2 || e.Ellipsis.IsValid() || qualified(e.Fun, "strings") != "Repeat" || e.Fun.(*ast.SelectorExpr).X.(*ast.Ident).Obj != nil {
+				return "", false
+			}
+			part, ok := goString(e.Args[0])
+			count, isInt := e.Args[1].(*ast.BasicLit)
+			if !ok || !isInt || count.Kind != token.INT {
+				return "", false
+			}
+			n, err := strconv.ParseUint(count.Value, 0, 32)
+			if err != nil || b.Len() > 1<<20 || n > 1<<20 || n*uint64(len(part)) > uint64(1<<20-b.Len()) || !src.reserveText(int(n)*len(part)) {
+				return "", false
+			}
+			b.WriteString(strings.Repeat(part, int(n)))
 		default:
 			return "", false
 		}
@@ -201,7 +237,9 @@ func enum(x ast.Expr, allowed string) (string, bool) {
 	return "", false
 }
 
-func dictionary(x ast.Expr, loader bool) (map[string]any, bool) {
+func dictionary(x ast.Expr, loader bool) (map[string]any, bool) { return (source{}).readMap(x, loader) }
+
+func (src source) readMap(x ast.Expr, loader bool) (map[string]any, bool) {
 	c, ok := x.(*ast.CompositeLit)
 	if !ok {
 		return nil, false
@@ -223,8 +261,8 @@ func dictionary(x ast.Expr, loader bool) (map[string]any, bool) {
 		if !ok {
 			return nil, false
 		}
-		k, ok := literal(kv.Key)
-		if !ok || strings.IndexByte(k, 0) >= 0 {
+		k, ok := src.readText(kv.Key)
+		if !ok || !utf8.ValidString(k) || strings.IndexByte(k, 0) >= 0 {
 			return nil, false
 		}
 		if _, dup := result[k]; dup {
@@ -237,7 +275,7 @@ func dictionary(x ast.Expr, loader bool) (map[string]any, bool) {
 			if !path.IsAbs(k) || path.Clean(k) != k || strings.Contains(k, "\\") {
 				return nil, false
 			}
-			v, ok = goString(kv.Value)
+			v, ok = src.readText(kv.Value)
 		}
 		if !ok {
 			return nil, false
@@ -404,9 +442,8 @@ func (src source) featureMask(x ast.Expr, names map[string]string) (any, bool) {
 
 var outputExtension = regexp.MustCompile("^\\.[a-zA-Z0-9_.-]+$")
 
-// A JSX factory may also be a constant or other internal expression.
-// Only a non-empty dotted member path has an equivalent public option.
-func jsxOptions(x ast.Expr) (any, bool) {
+// Separate literal fragment data from identifier paths. Never execute a constructor.
+func (src source) jsxOptions(x ast.Expr) (any, bool) {
 	c, ok := x.(*ast.CompositeLit)
 	if !ok || qualified(c.Type, "config") != "JSXOptions" {
 		return nil, false
@@ -420,6 +457,18 @@ func jsxOptions(x ast.Expr) (any, bool) {
 				return false
 			}
 			part, ok := expr.Elts[0].(*ast.KeyValueExpr)
+			if ok && k == "Fragment" && ident(part.Key) == "Constant" {
+				value, ok := src.defineConstant(part.Value)
+				if !ok {
+					return false
+				}
+				quoted, err := json.Marshal(value)
+				if err != nil || len(quoted) > 256 {
+					return false
+				}
+				result[k] = map[string]any{"Constant": value}
+				return true
+			}
 			if !ok || ident(part.Key) != "Parts" {
 				return false
 			}
@@ -433,8 +482,12 @@ func jsxOptions(x ast.Expr) (any, bool) {
 				}
 			}
 			result[k] = names
-		case "Preserve", "AutomaticRuntime", "Development", "SideEffects":
-			value := ident(v)
+		case "Parse", "Preserve", "AutomaticRuntime", "Development", "SideEffects":
+			id, ok := v.(*ast.Ident)
+			if !ok || id.Obj != nil {
+				return false
+			}
+			value := id.Name
 			if value != "true" && value != "false" {
 				return false
 			}
@@ -444,6 +497,11 @@ func jsxOptions(x ast.Expr) (any, bool) {
 		}
 		return true
 	})
+	// The JSX loader already sets Parse. A bare Parse flag can also
+	// change the grammar of ordinary JavaScript and is not mapped here.
+	if parse, present := result["Parse"]; present && (parse != true || result["Preserve"] != true) {
+		return nil, false
+	}
 	return result, reason == "" && !(result["Preserve"] == true && result["AutomaticRuntime"] == true)
 }
 
@@ -515,23 +573,27 @@ func (src source) definePackage(x ast.Expr, pkg, name string) bool {
 // define and pure options. Reject special roots that could parse as data.
 func definePath(x ast.Expr) ([]string, bool) {
 	parts, ok := list(x)
-	if !ok || len(parts) == 0 || len(parts) > 64 {
-		return nil, false
+	return parts, ok && validDefinePath(parts)
+}
+
+func validDefinePath(parts []string) bool {
+	if len(parts) == 0 || len(parts) > 64 {
+		return false
 	}
 	for _, p := range parts {
 		if !globalPart.MatchString(p) {
-			return nil, false
+			return false
 		}
 	}
 	switch parts[0] {
 	case "import":
 		if len(parts) < 2 || parts[1] != "meta" {
-			return nil, false
+			return false
 		}
 	case "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "in", "instanceof", "new", "null", "return", "super", "switch", "throw", "true", "try", "typeof", "var", "void", "while", "with":
-		return nil, false
+		return false
 	}
-	return parts, true
+	return true
 }
 
 func (src source) defineConstant(x ast.Expr) (any, bool) {
@@ -567,15 +629,23 @@ func (src source) defineConstant(x ast.Expr) (any, bool) {
 	return nil, false
 }
 
-func (src source) defineData(x ast.Expr) (map[string]any, bool) {
+func (src source) defineData(x ast.Expr, identifier string) (map[string]any, bool) {
 	c, ok := x.(*ast.CompositeLit)
-	if !ok || c.Type != nil || len(c.Elts) != 2 {
+	size := 2
+	item := map[string]any{}
+	if identifier != "" {
+		size = 1
+		item["KeyParts"] = []string{identifier}
+	}
+	if !ok || c.Type != nil || len(c.Elts) != size {
 		return nil, false
 	}
-	item := map[string]any{}
 	reason := fields(c, func(k string, v ast.Expr) bool {
 		switch k {
 		case "KeyParts":
+			if identifier != "" {
+				return false
+			}
 			parts, ok := definePath(v)
 			item[k] = parts
 			return ok
@@ -597,6 +667,85 @@ func (src source) defineData(x ast.Expr) (map[string]any, bool) {
 		return false
 	})
 	return item, reason == "" && item["KeyParts"] != nil
+}
+
+// A literal ProcessedDefines stores identifiers directly by name.
+// Dotted entries are bucketed by their final segment but still carry
+// their complete paths. Only flatten a table when the public define
+// option can represent each entry without changing its lookup key.
+func (src source) processedDefines(x ast.Expr) (any, bool) {
+	table, ok := x.(*ast.CompositeLit)
+	if !ok || !src.definePackage(table.Type, "config", "ProcessedDefines") {
+		return nil, false
+	}
+	var result []map[string]any
+	seen := map[string]bool{}
+	reason := fields(table, func(field string, v ast.Expr) bool {
+		m, ok := v.(*ast.CompositeLit)
+		if !ok || len(m.Elts) == 0 {
+			return false
+		}
+		typ, ok := m.Type.(*ast.MapType)
+		if !ok || ident(typ.Key) != "string" {
+			return false
+		}
+		elem := typ.Value
+		dot := field == "DotDefines"
+		if dot {
+			array, ok := elem.(*ast.ArrayType)
+			if !ok || array.Len != nil {
+				return false
+			}
+			elem = array.Elt
+		} else if field != "IdentifierDefines" {
+			return false
+		}
+		if !src.definePackage(elem, "config", "DefineData") {
+			return false
+		}
+		buckets := map[string]bool{}
+		for _, pair := range m.Elts {
+			kv, ok := pair.(*ast.KeyValueExpr)
+			if !ok {
+				return false
+			}
+			key, ok := literal(kv.Key)
+			if !ok || !globalPart.MatchString(key) || buckets[key] {
+				return false
+			}
+			buckets[key] = true
+			id := key
+			items := []ast.Expr{kv.Value}
+			if dot {
+				list, ok := kv.Value.(*ast.CompositeLit)
+				if !ok || list.Type != nil || len(list.Elts) == 0 {
+					return false
+				}
+				id = ""
+				items = list.Elts
+			} else if !validDefinePath([]string{key}) {
+				return false
+			}
+			for _, e := range items {
+				item, ok := src.defineData(e, id)
+				if !ok || item["Pure"] != nil {
+					return false
+				}
+				parts := item["KeyParts"].([]string)
+				if dot && (len(parts) < 2 || parts[len(parts)-1] != key) {
+					return false
+				}
+				name := strings.Join(parts, ".")
+				if seen[name] || name == "process.env.NODE_ENV" && item["Parts"] != nil {
+					return false
+				}
+				seen[name] = true
+				result = append(result, item)
+			}
+		}
+		return true
+	})
+	return result, reason == "" && len(result) > 0
 }
 
 // Accept one straight-line local initialization followed immediately
@@ -639,7 +788,7 @@ func (src *source) localDefines(first, second ast.Stmt) bool {
 	}
 	seen := map[string]bool{}
 	for _, e := range table.Elts {
-		item, ok := src.defineData(e)
+		item, ok := src.defineData(e, "")
 		if !ok {
 			return false
 		}
@@ -766,8 +915,121 @@ func advancedEntries(x ast.Expr) ([]map[string]any, bool) {
 	})
 }
 
+// Only model a single anchored literal prefix mapped to a virtual file
+// directory. Check the complete callback, including the parameter binding.
+// No Go function or fixture regular expression is executed.
+func (src source) resolvePrefix(x ast.Expr) (any, bool) {
+	if !src.stdStrings || !src.stdRegexp || !src.logger {
+		return nil, false
+	}
+	one := func(x ast.Expr, name string, keys ...string) map[string]ast.Expr {
+		props := map[string]ast.Expr{}
+		list, ok := structSlice(x, "config", name, func(k string, v ast.Expr) (any, bool) {
+			for _, key := range keys {
+				if k == key {
+					props[k] = v
+					return nil, true
+				}
+			}
+			return nil, false
+		})
+		if !ok || len(list) != 1 || len(props) != len(keys) {
+			return nil
+		}
+		return props
+	}
+	plugin := one(x, "Plugin", "OnResolve")
+	hook := one(plugin["OnResolve"], "OnResolve", "Filter", "Callback")
+	args := func(x ast.Expr, pkg, name string, count int) []ast.Expr {
+		c, ok := x.(*ast.CallExpr)
+		if !ok || c.Ellipsis.IsValid() || len(c.Args) != count || qualified(c.Fun, pkg) != name || c.Fun.(*ast.SelectorExpr).X.(*ast.Ident).Obj != nil {
+			return nil
+		}
+		return c.Args
+	}
+	pattern := args(hook["Filter"], "regexp", "MustCompile", 1)
+	cb, ok := hook["Callback"].(*ast.FuncLit)
+	if pattern == nil || !ok || len(cb.Body.List) != 1 || len(cb.Type.Params.List) != 1 || cb.Type.Results == nil || len(cb.Type.Results.List) != 1 {
+		return nil, false
+	}
+	param, res := cb.Type.Params.List[0], cb.Type.Results.List[0]
+	if len(param.Names) != 1 || param.Names[0].Obj == nil || param.Names[0].Name == "config" || qualified(param.Type, "config") != "OnResolveArgs" || len(res.Names) != 0 || qualified(res.Type, "config") != "OnResolveResult" {
+		return nil, false
+	}
+	ret, ok := cb.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return nil, false
+	}
+	file, ok := singleField(ret.Results[0], "OnResolveResult", "Path").(*ast.CompositeLit)
+	if !ok || len(file.Elts) != 2 || qualified(file.Type, "logger") != "Path" || file.Type.(*ast.SelectorExpr).X.(*ast.Ident).Obj != nil {
+		return nil, false
+	}
+	var replace []ast.Expr
+	if fields(file, func(k string, v ast.Expr) bool {
+		switch k {
+		case "Text":
+			replace = args(v, "strings", "Replace", 4)
+			return replace != nil
+		case "Namespace":
+			s, ok := literal(v)
+			return ok && s == "file"
+		}
+		return false
+	}) != "" {
+		return nil, false
+	}
+	sel, ok := replace[0].(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Path" {
+		return nil, false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	n, isNumber := replace[3].(*ast.BasicLit)
+	if !ok || id.Obj != param.Names[0].Obj || !isNumber || n.Kind != token.INT || n.Value != "1" {
+		return nil, false
+	}
+	filter, fok := literal(pattern[0])
+	from, a := literal(replace[1])
+	to, b := literal(replace[2])
+	dir := regexp.MustCompile("^([a-zA-Z0-9_@-]+/)+$")
+	if !fok || !a || !b || filter != "^"+from || !dir.MatchString(from) || !strings.HasPrefix(to, "/") || !dir.MatchString(to[1:]) {
+		return nil, false
+	}
+	return map[string]string{"prefix": from, "replacement": to}, true
+}
+
 func (src source) option(k string, x ast.Expr) (any, bool) {
 	switch k {
+	case "Plugins":
+		return src.resolvePrefix(x)
+	case "Stdin":
+		ptr, ok := x.(*ast.UnaryExpr)
+		if !ok || ptr.Op != token.AND {
+			return nil, false
+		}
+		obj, ok := ptr.X.(*ast.CompositeLit)
+		if !ok || qualified(obj.Type, "config") != "StdinInfo" {
+			return nil, false
+		}
+		data := map[string]string{}
+		reason := fields(obj, func(key string, v ast.Expr) bool {
+			value, ok := literal(v)
+			if !ok || key != "Contents" && key != "AbsResolveDir" {
+				return false
+			}
+			if key == "AbsResolveDir" && (!path.IsAbs(value) || path.Clean(value) != value || strings.ContainsAny(value, "\\\x00")) {
+				return false
+			}
+			data[key] = value
+			return true
+		})
+		return data, reason == "" && len(data) == 2
+	case "LineLimit":
+		n, ok := x.(*ast.BasicLit)
+		if !ok || n.Kind != token.INT || len(n.Value) > 1 && n.Value[0] == '0' {
+			return nil, false
+		}
+		value, err := strconv.ParseUint(n.Value, 10, 31)
+		return value, err == nil
 	case "DropLabels":
 		names, ok := list(x)
 		for _, name := range names {
@@ -778,8 +1040,11 @@ func (src source) option(k string, x ast.Expr) (any, bool) {
 		return names, ok
 	case "Defines":
 		ptr, ok := x.(*ast.UnaryExpr)
-		if !ok || ptr.Op != token.AND || src.defineLocal == nil {
+		if !ok || ptr.Op != token.AND {
 			return nil, false
+		}
+		if src.defineLocal == nil {
+			return src.processedDefines(ptr.X)
 		}
 		local, ok := ptr.X.(*ast.Ident)
 		return src.defines, ok && local.Obj == src.defineLocal
@@ -817,7 +1082,7 @@ func (src source) option(k string, x ast.Expr) (any, bool) {
 		}
 		return names, ok && len(names) > 0
 	case "JSX":
-		return jsxOptions(x)
+		return src.jsxOptions(x)
 	case "TS":
 		config := singleField(x, "TSOptions", "Config")
 		choice := singleField(config, "TSConfig", "UseDefineForClassFields")
@@ -888,9 +1153,9 @@ func (row *check) arguments(src source, x ast.Expr) string {
 		var valid bool
 		switch k {
 		case "files":
-			row.Files, valid = dictionary(v, false)
+			row.Files, valid = src.readMap(src.sharedValue(v), false)
 		case "entryPaths":
-			row.EntryPaths, valid = list(v)
+			row.EntryPaths, valid = list(src.sharedValue(v))
 		case "entryPathsAdvanced":
 			if !src.bundler {
 				return false
@@ -904,9 +1169,11 @@ func (row *check) arguments(src source, x ast.Expr) string {
 			debug := id.Name == "true"
 			row.DebugLogs, valid = &debug, true
 		case "expectedScanLog":
-			row.ExpectedScanLog, valid = literal(v)
+			row.ExpectedScanLog, valid = src.readText(v)
+			valid = valid && utf8.ValidString(row.ExpectedScanLog)
 		case "expectedCompileLog":
-			row.ExpectedCompileLog, valid = literal(v)
+			row.ExpectedCompileLog, valid = src.readText(v)
+			valid = valid && utf8.ValidString(row.ExpectedCompileLog)
 		case "absWorkingDir":
 			row.AbsWorkingDir, valid = literal(v)
 			valid = valid && (row.AbsWorkingDir == "" || path.IsAbs(row.AbsWorkingDir))
@@ -961,7 +1228,7 @@ func (row *check) arguments(src source, x ast.Expr) string {
 			return "unsupported target environment or mismatched mask"
 		}
 	}
-	if row.Files == nil || len(row.EntryPaths)+len(row.EntryPathsAdvanced) == 0 {
+	if row.Files == nil || len(row.EntryPaths)+len(row.EntryPathsAdvanced) == 0 && row.Options["Stdin"] == nil {
 		return "missing files or entry paths"
 	}
 	if row.EntryPaths == nil {
@@ -993,6 +1260,7 @@ func (row *check) arguments(src source, x ast.Expr) string {
 }
 
 type source struct {
+	remaining, total    *int
 	file                string
 	tree                *ast.File
 	imports, compat, es bool
@@ -1000,6 +1268,10 @@ type source struct {
 	defines             []map[string]any
 	defineShadowed      bool
 	stdRegexp, bundler  bool
+	stdStrings, logger  bool
+	shared              map[*ast.Object]ast.Expr
+	constants           map[*ast.Object]string
+	used                map[*ast.Object]bool
 }
 type suite struct {
 	name        string
@@ -1141,11 +1413,164 @@ func logStatus(text string, debug bool) (fatal, ok bool) {
 	return fatal, true
 }
 
+// A map or slice is safe to reuse only if all references are direct
+// fixture fields. Reject writes, address taking, aliases and arbitrary
+// uses, including those in other test files in the same package.
+func sharedLiterals(sources []source, groups map[string]suite) map[*ast.Object]ast.Expr {
+	values := map[*ast.Object]ast.Expr{}
+	byName := map[string]*ast.Object{}
+	for _, src := range sources {
+		for _, decl := range src.tree.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				v := spec.(*ast.ValueSpec)
+				if len(v.Names) != 1 || len(v.Values) != 1 || v.Type != nil {
+					continue
+				}
+				c, ok := v.Values[0].(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				switch c.Type.(type) {
+				case *ast.MapType, *ast.ArrayType:
+					id := v.Names[0]
+					if id.Obj == nil || id.Obj.Decl != v {
+						continue
+					}
+					if old, seen := byName[id.Name]; seen {
+						delete(values, old)
+						continue
+					}
+					byName[id.Name] = id.Obj
+					values[id.Obj] = c
+				}
+			}
+		}
+	}
+	for _, src := range sources {
+		allowed := map[*ast.Ident]bool{}
+		ast.Inspect(src.tree, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				if len(x.Args) != 2 || ident(x.Args[0]) != "t" {
+					break
+				}
+				sel, ok := x.Fun.(*ast.SelectorExpr)
+				if !ok || (sel.Sel.Name != "expectBundled" && sel.Sel.Name != "expectBundledUnix" && sel.Sel.Name != "expectBundledWindows") {
+					break
+				}
+				receiver, ok := sel.X.(*ast.Ident)
+				if !ok || x.Ellipsis.IsValid() {
+					break
+				}
+				group, ok := groups[receiver.Name]
+				if !ok || (receiver.Obj != nil && receiver.Obj != group.declaration.Obj) {
+					break
+				}
+				b, ok := x.Args[1].(*ast.CompositeLit)
+				if !ok || ident(b.Type) != "bundled" {
+					break
+				}
+				for _, e := range b.Elts {
+					f, ok := e.(*ast.KeyValueExpr)
+					if !ok || (ident(f.Key) != "files" && ident(f.Key) != "entryPaths") {
+						continue
+					}
+					if id, ok := f.Value.(*ast.Ident); ok {
+						allowed[id] = true
+					}
+				}
+			case *ast.Ident:
+				obj := byName[x.Name]
+				if obj != nil && !allowed[x] && (x.Obj == nil || obj == x.Obj) && obj.Decl.(*ast.ValueSpec).Names[0] != x {
+					delete(values, obj)
+				}
+			}
+			return true
+		})
+	}
+	return values
+}
+
+func (src source) sharedValue(x ast.Expr) ast.Expr {
+	if id, ok := x.(*ast.Ident); ok && src.shared[id.Obj] != nil {
+		return src.shared[id.Obj]
+	}
+	return x
+}
+
+// Recognize paired helper calls without swallowing assertions or side
+// effects. Only the Unix half is run. Windows stays in the parent inventory.
+func unixPair(a, b ast.Stmt) bool {
+	receiver := func(stmt ast.Stmt, helper string) *ast.Ident {
+		expr, ok := stmt.(*ast.ExprStmt)
+		if !ok {
+			return nil
+		}
+		call, ok := expr.X.(*ast.CallExpr)
+		if !ok || len(call.Args) != 2 || call.Ellipsis.IsValid() || ident(call.Args[0]) != "t" {
+			return nil
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != helper {
+			return nil
+		}
+		fixture, ok := call.Args[1].(*ast.CompositeLit)
+		if !ok || ident(fixture.Type) != "bundled" {
+			return nil
+		}
+		safe := true
+		ast.Inspect(fixture, func(n ast.Node) bool {
+			switch n.(type) {
+			case *ast.CallExpr, *ast.FuncLit, *ast.UnaryExpr, *ast.IndexExpr, *ast.SliceExpr:
+				safe = false
+			}
+			return safe
+		})
+		if !safe {
+			return nil
+		}
+		id, _ := sel.X.(*ast.Ident)
+		return id
+	}
+	u, w := receiver(a, "expectBundledUnix"), receiver(b, "expectBundledWindows")
+	return u != nil && w != nil && u.Name == w.Name && u.Obj == w.Obj
+}
+
+// Expand a narrow, bounded subset of fixture setup without evaluating
+// arbitrary Go expressions. The parser ties references to declarations.
+func (src *source) localStrings(stmts []ast.Stmt) bool {
+	src.constants = map[*ast.Object]string{}
+	for _, s := range stmts {
+		a, ok := s.(*ast.AssignStmt)
+		if !ok || a.Tok != token.DEFINE || len(a.Lhs) != 1 || len(a.Rhs) != 1 {
+			return false
+		}
+		id, ok := a.Lhs[0].(*ast.Ident)
+		if !ok || id.Obj == nil || id.Obj.Decl != a {
+			return false
+		}
+		switch id.Name {
+		case "_", "t", "string", "bool", "int", "true", "false", "es", "testing", "config", "bundled", "compat", "regexp", "strings", "logger", "js_ast", "helpers", "bundler":
+			return false
+		}
+		text, ok := goString(a.Rhs[0])
+		if !ok {
+			return false
+		}
+		src.constants[id.Obj] = text
+	}
+	return true
+}
+
 func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite, expected map[snapshot]string) string {
 	if !src.imports {
 		return "unverified imports"
 	}
-	if fn.Body == nil || len(fn.Body.List) == 0 || len(fn.Body.List) > 2 || fn.Type.TypeParams != nil || fn.Type.Results != nil || len(fn.Type.Params.List) != 1 {
+	if fn.Body == nil || len(fn.Body.List) == 0 || len(fn.Body.List) > 16 || fn.Type.TypeParams != nil || fn.Type.Results != nil || len(fn.Type.Params.List) != 1 {
 		return "not a single fixture statement"
 	}
 	param := fn.Type.Params.List[0]
@@ -1154,7 +1579,12 @@ func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite,
 		return "unsupported test signature"
 	}
 	last := len(fn.Body.List) - 1
-	if last != 0 && !src.localDefines(fn.Body.List[0], fn.Body.List[last]) {
+	remaining := 1 << 20
+	src.remaining = &remaining
+	src.used = map[*ast.Object]bool{}
+	if last == 1 && unixPair(fn.Body.List[0], fn.Body.List[1]) {
+		last = 0
+	} else if last != 0 && !(last == 1 && src.localDefines(fn.Body.List[0], fn.Body.List[last])) && !src.localStrings(fn.Body.List[:last]) {
 		return "unsupported fixture initialization"
 	}
 	stmt, ok := fn.Body.List[last].(*ast.ExprStmt)
@@ -1184,6 +1614,9 @@ func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite,
 	row.Suite = s.name
 	if reason := row.arguments(src, call.Args[1]); reason != "" {
 		return reason
+	}
+	if len(src.constants) != len(src.used) {
+		return "unused fixture variable"
 	}
 	if src.defineLocal != nil && row.Options["Defines"] == nil {
 		return "unused defines"
@@ -1221,7 +1654,9 @@ func main() {
 	var sources []source
 	shadowed := false
 	defineShadowed := false
+	loggerShadowed := false
 	regexpShadowed := false
+	stringsShadowed := false
 	bundlerShadowed := false
 	hasES := false
 	esBindings := 0
@@ -1246,6 +1681,12 @@ func main() {
 		}
 		if f.Scope.Lookup("bundler") != nil {
 			bundlerShadowed = true
+		}
+		if f.Scope.Lookup("strings") != nil {
+			stringsShadowed = true
+		}
+		if f.Scope.Lookup("logger") != nil {
+			loggerShadowed = true
 		}
 		if f.Scope.Lookup("regexp") != nil {
 			regexpShadowed = true
@@ -1278,11 +1719,17 @@ func main() {
 	}
 	expected := snapshots(filepath.Join(dir, "snapshots"))
 	groups := suites(sources)
+	shared := sharedLiterals(sources, groups)
 	result := report{len(expected), []check{}, []pending{}}
 	names := map[string]bool{}
+	total := 16 << 20
 	for _, src := range sources {
+		src.total = &total
+		src.shared = shared
+		src.stdStrings = !stringsShadowed && hasImport(src.tree, "strings")
 		src.es = hasES && esBindings == 1
 		src.defineShadowed = defineShadowed
+		src.logger = !loggerShadowed && hasImport(src.tree, "github.com/evanw/esbuild/internal/logger")
 		src.stdRegexp = !regexpShadowed && hasImport(src.tree, "regexp")
 		src.bundler = !bundlerShadowed && hasImport(src.tree, "github.com/evanw/esbuild/internal/bundler")
 		for _, decl := range src.tree.Decls {

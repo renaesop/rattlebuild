@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.81'
+export const version = '0.3.0-dev.82'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -46,7 +46,7 @@ function logPolicy(options, scope, frame) {
   for (const [id,value] of overrides) {
     const validLevel=['silent','verbose','debug','info','warning','error'].includes(value)
     if ((id==='commonjs-variable-in-esm' || id==='assign-to-import' || id==='call-import-namespace') && validLevel) continue
-    if (!['indirect-require','this-is-undefined-in-esm','ambiguous-reexport','assert-to-with','assert-type-json','assign-to-constant','assign-to-define','different-path-case','empty-glob','empty-import-meta','ignored-bare-import','require-resolve-not-external','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','package.json','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
+    if (!['unsupported-jsx-comment','indirect-require','this-is-undefined-in-esm','ambiguous-reexport','assert-to-with','assert-type-json','assign-to-constant','assign-to-define','different-path-case','empty-glob','empty-import-meta','ignored-bare-import','require-resolve-not-external','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-boolean-not','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','package.json','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
         !validLevel) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
@@ -101,6 +101,10 @@ function moduleDiagnostics(policy,file,loader,packagePoint,buildAPI,strictNote) 
   }}
 }
 
+const dependencyDebug=new Set(['commonjs-variable-in-esm','assign-to-import','assign-to-define',
+  'delete-super-property','duplicate-case','equals-nan','equals-negative-zero','equals-new-object',
+  'impossible-typeof','private-name-will-throw','suspicious-boolean-not','suspicious-logical-operator',
+  'suspicious-nullish-coalescing'])
 const linkDiagnostics=new WeakSet()
 const injectionDiagnostics=new WeakMap()
 function readDiagnostics(text, input, file, warnings, partialCode, policy) {
@@ -113,11 +117,11 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
     if (!record) continue
     const [offset,length,message,prev,size,note,suggestion,level = 'warning',code,namespace,extraNotes,noteSuggestion] = JSON.parse(record)
     const id = code ?? (level === 'error' ? '' : suggestion ? 'unsupported-css-property' : 'css-syntax-error')
-    // The JS and JSON parsers omit duplicate-name warnings inside
+    // The JS and JSON parsers omit duplicate-name and return ASI warnings inside
     // node_modules before applying overrides. Syntax errors still apply.
-    if(level!=='error' && policy?.dependency && (id==='duplicate-object-key' || id==='duplicate-class-member')) continue
+    if(level!=='error' && policy?.dependency && (id==='duplicate-object-key' || id==='duplicate-class-member' || id==='semicolon-after-return')) continue
     const common=id==='commonjs-variable-in-esm'
-    const severity = level === 'error' ? level : policy?.overrides.get(id) ?? ((common || id==='assign-to-import' || id==='assign-to-define') && policy?.dependency?'debug':level)
+    const severity = level === 'error' ? level : policy?.overrides.get(id) ?? (policy?.dependency && dependencyDebug.has(id)?'debug':level)
     if (severity !== 'warning' && severity !== 'error' && !(severity==='debug' && policy?.debugMessages)) continue
     const item = {id,pluginName:'',text:message,location:location(offset,length,suggestion,namespace),
       notes:note ? [{text:note,location:location(prev,size,noteSuggestion)}] : [],detail:undefined}
@@ -237,6 +241,8 @@ function jsxHeader(options, scope) {
   if (typeof jsxSideEffects !== 'boolean') fail(scope,'"jsxSideEffects" must be a boolean')
   for (const [key,value] of Object.entries({jsxFactory,jsxFragment})) {
     if (typeof value !== 'string') fail(scope,'"' + key + '" must be a string')
+    if(key==='jsxFragment' && value.length<=256 && !/[\r\n\0]/.test(value) &&
+        /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(value)) continue
     if (value.length > 256 || !/^[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*$/.test(value)) {
       fail(scope,'Invalid "' + key + '" member expression')
     }
@@ -386,7 +392,7 @@ function renameJS(module,settings,code,locals,properties,closed=false,original=[
       sizes.push(bytes.length+':'+names.join(':'))
     }
     if(size<=maxInput) {
-      const prefix=encoder.encode(' '+(mask|64|(layout?512:0))+' '+sizes.join(',')+' '+(layout?layout+' ':'')+pairs+'\n')
+      const prefix=encoder.encode((settings.preserveJSX?' x':' ')+(mask|64|(layout?512:0))+' '+sizes.join(',')+' '+(layout?layout+' ':'')+pairs+'\n')
       const body=encoder.encode(code)
       size+=prefix.length+body.length
       if(size<=maxInput) {
@@ -1046,10 +1052,13 @@ function sourceMapText({sourceRoot,sources,sourcesContent,mappings,names=[]},asc
 // rewritten URL maps to the original token. Synthetic wrappers, layer
 // declarations and generated file labels have no original source.
 function cssSourceMap(code,parts,o) {
-  const sources=[],contents=[],indexes=new Map(),generated=cssCoordinates(code)
-  let mappings='',line=0,column=0,file=0,row=0,col=0
-  for(const {points,base,spans} of parts) {
+  const sources=[],contents=[],names=[],indexes=new Map(),generated=cssCoordinates(code)
+  let mappings='',line=0,column=0,file=0,row=0,col=0,lastName=0
+  let mappedEnd=0
+  for(const {points,base,spans,text} of parts) {
     if(!points || !spans)continue
+    // Trailing file labels from empty sheets have no generated positions.
+    if(points.length) mappedEnd=base+encoder.encode(text??code).length
     for(let i=0;i<points.length;i+=2) {
       const offset=points[i+1]
       let a=0,b=spans.length
@@ -1063,22 +1072,44 @@ function cssSourceMap(code,parts,o) {
       const {node}=span
       let info=indexes.get(node)
       if(!info) {
-        info={id:sources.length,at:cssCoordinates(node.source)}
+        info={id:sources.length,at:cssCoordinates(node.source),name:names.length}
         indexes.set(node,info)
-        sources.push(node.name)
-        contents.push(node.source)
+        if(node.inputMap) {
+          for(const [j,source] of node.inputMap.sources.entries()) {
+            sources.push(node.resolve(source))
+            contents.push(node.inputMap.sourcesContent?.[j]??null)
+          }
+          for(const name of node.inputMap.names) names.push(name)
+        } else {
+          sources.push(node.name)
+          contents.push(node.source)
+        }
       }
       const [y,x]=generated(base+points[i])
-      const [originalLine,originalColumn]=info.at(span.original+(span.fixed?0:offset-span.start))
+      let [originalLine,originalColumn]=info.at(span.original+(span.fixed?0:offset-span.start))
+      const trace=node.inputMap?.lookup(originalLine,originalColumn)
+      if(node.inputMap) {
+        // A generated token on a line omitted by the input map has no
+        // original source. Do not assign it to a previous CSS rule.
+        if(trace?.file===undefined)continue
+        originalLine=trace.row
+        originalColumn=trace.col
+      }
+      const source=info.id+(trace?.file??0)
       if(y!==line){mappings+=';'.repeat(y-line);column=0}
       else if(mappings)mappings+=','
-      mappings+=mapVLQ(x-column)+mapVLQ(info.id-file)+mapVLQ(originalLine-row)+mapVLQ(originalColumn-col)
+      mappings+=mapVLQ(x-column)+mapVLQ(source-file)+mapVLQ(originalLine-row)+mapVLQ(originalColumn-col)
       line=y; column=x
-      file=info.id; row=originalLine; col=originalColumn
+      file=source; row=originalLine; col=originalColumn
+      if(trace?.name!==undefined) {
+        const next=info.name+trace.name
+        mappings+=mapVLQ(next-lastName)
+        lastName=next
+      }
     }
   }
-  mappings+=';'.repeat(generated(encoder.encode(code).length)[0]-line)
-  return {version:3,sourceRoot:o.sourceRoot,sources,sourcesContent:o.sourcesContent===false?undefined:contents,mappings,names:[]}
+  mappings+=';'.repeat(generated(mappedEnd)[0]-line)
+  return {version:3,sourceRoot:o.sourceRoot,sources,sourcesContent:o.sourcesContent===false?undefined:contents,mappings,names}
 }
 
 // The native JS and CSS parsers supply a JSON string list followed by
@@ -1147,7 +1178,73 @@ function legalText(options,type,files,embedded) {
   return text+(embedded?'*/\n':'')
 }
 
-function cssTransformResult(result,options,warnings,finish,source,sourcefile,fragment,sink) {
+function checkLineLimit(value,scope) {
+  if(value!==undefined && (!Number.isInteger(value) || value<0 || value>0x7fffffff))
+    fail(scope,'"lineLimit" must be a non-negative integer')
+}
+
+// The printer returns pairs of original and wrapped UTF-8 byte offsets
+// immediately after each edit. ECMA-426 instead measures UTF-16 columns.
+// A newline resets the generated column, while source and name deltas
+// continue through the whole file.
+function wrapMappings(map,input,output,records) {
+  const oldAt=cssCoordinates(input),newAt=cssCoordinates(output)
+  const edits=records.trimEnd().split(' ').map(Number)
+  let offset=0,oldLine=-1,oldColumn=0,newLine=-1,newColumn=0
+  let y=0,x=0,file=0,row=0,col=0,name=0,mappings=''
+  const lines=projectMapLines(map.mappings,map.sources,map.names,()=>{throw new Error('Invalid output map')})
+  let next=oldAt(edits[0])
+  for(const [line,segments] of lines.entries()) for(const segment of segments) {
+    const start=segment.generated
+    while(next && (line>next[0] || line===next[0] && start>=next[1])) {
+      ;[oldLine,oldColumn]=next
+      ;[newLine,newColumn]=newAt(edits[offset+1])
+      offset+=2
+      next=offset<edits.length?oldAt(edits[offset]):undefined
+    }
+    const target=line+newLine-oldLine,column=start+(line===oldLine?newColumn-oldColumn:0)
+    if(target!==y) {mappings+=';'.repeat(target-y);x=0}
+    else if(mappings) mappings+=','
+    mappings+=mapVLQ(column-x)
+    y=target
+    x=column
+    if(segment.file===undefined) continue
+    mappings+=mapVLQ(segment.file-file)+mapVLQ(segment.row-row)+mapVLQ(segment.col-col)
+    file=segment.file
+    row=segment.row
+    col=segment.col
+    if(segment.name!==undefined) {
+      mappings+=mapVLQ(segment.name-name)
+      name=segment.name
+    }
+  }
+  const extra=newAt(edits.at(-1))[0]-oldAt(edits.at(-2))[0]
+  map.mappings=mappings+';'.repeat(Math.max(0,lines.length-1+extra-y))
+}
+
+function wrapLines(module,code,o,css,map,assets,env,path,targets) {
+  if(!o.lineLimit || !code || code.length*3<o.lineLimit) return code
+  if(!css && o.jsx==='preserve') return code
+  // File/copy references are path slots in the linker. Don't insert a
+  // string continuation into a substituted URL or a generated require.
+  const protectedPaths=new Set()
+  if(targets) for(const {other} of targets) protectedPaths.add(jsQuoted(projectChunkURL(env,path,other.path)))
+  if(assets) for(const dep of assets) if(dep.assetOutput)
+    protectedPaths.add(jsQuoted(projectAssetURL(env,dep,path)))
+  const mode=(minification(o).compact?1:0)|(css?2:0)|(map?4:0)
+  const header=[o.lineLimit+' '+mode+' '+protectedPaths.size,...protectedPaths].join('\n')
+  const bytes=encoder.encode(' '+header+'\n'+code)
+  bytes[0]=244
+  const wrapped=run(module,bytes)
+  if(!map) return wrapped
+  const end=wrapped.indexOf('\n')
+  if(end<0) throw new Error('Invalid line breaks')
+  const output=wrapped.slice(end+1)
+  if(end) wrapMappings(map,code,output,wrapped.slice(0,end))
+  return output
+}
+
+function cssTransformResult(module,result,options,warnings,finish,source,sourcefile,fragment,sink) {
   let legalComments
   if(options.legalComments==='external' || options.legalComments==='eof') {
     // Only the native rule parser identifies legal comments. Keep the
@@ -1168,12 +1265,15 @@ function cssTransformResult(result,options,warnings,finish,source,sourcefile,fra
     result=result.slice(end+1)
   }
   if(finish && result && !result.endsWith('\n')) result+='\n'
-  let code=projectDecorate(result,options.banner,options.footer),map=''
+  let data,map=''
   if(fragment) fragment.points=points
   else if(points) {
     const node={source,name:sourcefile}
     const spans=[{start:0,end:encoder.encode(source).length,original:0,node}]
-    const data=cssSourceMap(result,[{points,spans,base:0}],options)
+    data=cssSourceMap(result,[{points,spans,base:0}],options)
+  }
+  let code=projectDecorate(wrapLines(module,result,options,true,data),options.banner,options.footer)
+  if(data) {
     data.mappings=projectShift(data.mappings,options.banner,code)
     map=sourceMapText(data,options.charset!=='utf8')
     if(options.sourcemap==='inline'||options.sourcemap==='both') {
@@ -1190,6 +1290,7 @@ function cssTransformResult(result,options,warnings,finish,source,sourcefile,fra
 const tsModuleLoader=Symbol('ts-module')
 const noAmbiguousLessThan=1<<22
 function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment,omitRuntime=false,packagePoint,strictNote,graphKeys=false,notices) {
+  checkLineLimit(options.lineLimit,scope)
   if (options.loader==='default' && typeof (options.sourcefile??'')==='string') {
     const loader=projectLoader({},options.sourcefile??'')
     if(!loader) fail(scope,'No loader is configured for this file type')
@@ -1230,7 +1331,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
       continue
     }
     if (options[name] === undefined) continue
-    if (![...jsxKeys,...renameOptions,'pure','ignoreAnnotations','define','drop','dropLabels','platform','banner','footer','tsconfigRaw','logOverride','loader','charset','target','supported','keepNames','format','globalName','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
+    if (!['lineLimit',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','define','drop','dropLabels','platform','banner','footer','tsconfigRaw','logOverride','loader','charset','target','supported','keepNames','format','globalName','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
@@ -1253,7 +1354,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     const value=item.expression
     const code=format==='esm'?'export default '+value:format==='iife'?prefix+
       (features & 134217728?'(function(){return '+value+'})()':'(() => '+value+')()'):'module.exports = '+value
-    return {code:projectDecorate(code+';\n',options.banner,options.footer),warnings:[]}
+    return {code:projectDecorate(wrapLines(module,code+';\n',options,false),options.banner,options.footer),warnings:[]}
   }
   if (source instanceof Uint8Array) source = new TextDecoder('utf-8',{fatal:true}).decode(source)
   const warnings = []
@@ -1285,9 +1386,9 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     const finish=scope==='Transform' && !parserOnly && (!preserveFormatting || compact)
     if(finish && options.charset===undefined) input[input.flagIndex]|=1
     try {
-      return cssTransformResult(run(module,input,warnings,sourcefile,policy),options,warnings,finish,source,sourcefile,cssFragment,notices)
+      return cssTransformResult(module,run(module,input,warnings,sourcefile,policy),options,warnings,finish,source,sourcefile,cssFragment,notices)
     } catch(error) {
-      if(error.partialCode && features & 131072) error.partialCode=cssTransformResult(error.partialCode,options,warnings,finish,source,sourcefile,cssFragment).code
+      if(error.partialCode && features & 131072) error.partialCode=cssTransformResult(module,error.partialCode,options,warnings,finish,source,sourcefile,cssFragment).code
       throw error
     }
   }
@@ -1358,16 +1459,17 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   // A transform returns a whole file. Parser fragments and individual
   // contributions to a bundle have their own output boundaries.
   if (compact && !parserOnly && scope==='Transform' && result && !result.endsWith('\n')) result+='\n'
-  if (!sourcemap) return {code:projectDecorate(result,options.banner,options.footer), warnings,
+  if (!sourcemap) return {code:projectDecorate(wrapLines(module,result,options,false),options.banner,options.footer), warnings,
     ...(legalComments!==undefined?{legalComments}:{}),
     ...(options.mangleCache!==undefined?{mangleCache:Object.fromEntries(renamer.cache)}:{})}
   const boundary = result.indexOf('\n')
   if (boundary < 0) throw new Error('Missing source map')
-  let code = projectDecorate(result.slice(boundary + 1),options.banner,options.footer)
   const fields = {
     version:3, sourceRoot, sources:[sourcefile], sourcesContent:sourcesContent ? [source] : undefined,
-    mappings:projectShift(result.slice(0,boundary),options.banner,code), names:[],
+    mappings:result.slice(0,boundary), names:[],
   }
+  let code = projectDecorate(wrapLines(module,result.slice(boundary+1),options,false,fields),options.banner,options.footer)
+  fields.mappings=projectShift(fields.mappings,options.banner,code)
   const map = '{\n' + Object.entries(fields).filter(([,v]) => v !== undefined)
     .map(([k,v]) => '  "' + k + '": ' + JSON.stringify(v)).join(',\n') + '\n}\n'
   if (sourcemap === 'inline' || sourcemap === 'both') {
@@ -1692,6 +1794,7 @@ function link(module, sources, entry, minify, treeShaking, format, globalName, w
 }
 
 function buildWith(module, options) {
+  checkLineLimit(options.lineLimit,'Build')
   const frame={}
   const policy = logPolicy(options,'Build',frame)
   const config = rawConfig(options.tsconfigRaw,'Build')
@@ -1717,7 +1820,7 @@ function buildWith(module, options) {
   const { files, entryPoints, write = false, bundle = true,
     treeShaking = true, format = 'esm', globalName, outfile, outdir } = options
   for (const key of Object.keys(options)) {
-    if (![...jsxKeys, 'tsconfigRaw', 'logOverride', 'files', 'readFile', 'entryPoints', 'target', 'supported', 'keepNames', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
+    if (!['lineLimit', ...jsxKeys, 'tsconfigRaw', 'logOverride', 'files', 'readFile', 'entryPoints', 'target', 'supported', 'keepNames', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
       throw new TypeError('Unknown option ' + key)
     }
   }
@@ -1769,11 +1872,11 @@ function buildWith(module, options) {
   const jsx = jsxHeader(jsxConfig(options,config),'Build')
   for (const {entry, path} of entries) {
     const {js, css} = link(module, sources, entry, compact, treeShaking, format, prefix, warnings, jsx, syntax, features, policy, options, frame.extra, frame.compat)
-    if (js !== undefined) emit(path, js)
+    if (js !== undefined) emit(path, wrapLines(module,js,options,false))
     if (css !== undefined) {
       const stylePath = js === undefined && outfile !== undefined ? path
         : path.replace(/(\.[^./]*)?$/, '.css')
-      emit(stylePath, css)
+      emit(stylePath, wrapLines(module,css,options,true))
     }
   }
   return { outputFiles, warnings }
@@ -2482,11 +2585,12 @@ function projectSystem(o) {
 }
 
 function projectOptions(o) {
+  checkLineLimit(o.lineLimit,'Build')
   checkAbsPaths(o.absPaths,'Build')
   if(![undefined,'none','inline','eof','external','linked'].includes(o.legalComments)) fail('Build','Invalid legalComments option')
   if((o.legalComments==='linked' || o.legalComments==='external') && !o.outfile && !o.outdir)
     fail('Build','Cannot use linked or external legal comments without an output path')
-  const keys = ['absPaths','legalComments',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','dropLabels','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
+  const keys = ['absPaths','lineLimit','legalComments',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','dropLabels','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
     'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','preserveSymlinks','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
     'logLevel','logOverride','target','supported','keepNames','charset','tsconfig','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveFormatting']
@@ -3651,7 +3755,10 @@ function* projectResolve(env, args, result, optional=false, request) {
   const {sys,hooks,options:o,state}=env
   const {path:name,kind,resolveDir}=args
   projectCheck(state)
-  const r = hooks ? yield hooks.onResolve({...args,with:{...args.with}},result) : undefined
+  const rule=env.filePrefix
+  const r = hooks ? yield hooks.onResolve({...args,with:{...args.with}},result)
+    : rule && sys.virtual && name.startsWith(rule.prefix)
+      ? {path:rule.replacement+name.slice(rule.prefix.length),namespace:'file'} : undefined
   projectCheck(state)
   sys.watchPlugin(r)
   if (result.errors.length) return
@@ -3819,7 +3926,7 @@ function projectId(item) {
 }
 
 function projectLocalCSS(env,node) {
-  const stem=node.path==='<stdin>'?'stdin':node.path.split(/[\\/]/).pop().replace(/(?:\.module)?\.css$/,'')
+  const stem=node.path==='<stdin>'?'stdin':node.path.split(/[\\/]/).pop().replace(/(?:\.module\.css|\.[^./\\]+)$/,'')
   const base=stem.replace(/[^a-zA-Z0-9_]/g,'_').replace(/^(?=[0-9])/,'_')||'style'
   const nesting=env.options?(env.cssNesting??=targetFeatures(env.options,{})&3):0
   const input=inputFor(node.source,'css',false,false,false,base+(env.standalone?'_!\n':'_\n'),'',
@@ -4070,7 +4177,9 @@ function projectLinkCSS(env) {
             message.notes=[
               {text:'The first definition of '+key+' is here:',location:cssLocation(prior)},
               {text:'The second definition of '+key+' is here:',location:cssLocation(item)},
-              {text:'CSS Modules does not define an order for classes composed from different files. Define '+key+' for this class in a single file.',location:null},
+              {text:'The specification of "composes" does not define an order when class declarations from separate files are composed together. '+
+                'The value of the '+key+' property for '+JSON.stringify(root.key)+' may change unpredictably as the code is edited. '+
+                'Make sure that all definitions of '+key+' for '+JSON.stringify(root.key)+' are in a single file.',location:null},
             ]
             env.result[level==='error'?'errors':'warnings'].push(message)
           }
@@ -4111,6 +4220,10 @@ function projectCSSRequests(module,source,local,node,env) {
   const response=nesting&1?run(module,input,env.result.warnings,displayPath(node,'log'),env.policy):run(module,input)
   const [info,...requests]=response.split('\n').filter(Boolean).map(line=>JSON.parse(line))
   if(node)node.cssInfo=info
+  if(info.map && env?.options.sourcemap && !node.mapChecked) {
+    node.mapChecked=true
+    projectReadMap(env,node,info.map)
+  }
   // CSS module renaming changes byte offsets. Match the original parsed
   // requests by kind, path and occurrence before reusing their diagnostics.
   // Keep start/end on the generated sheet for the linker's URL edits.
@@ -4244,6 +4357,8 @@ function projectCSS(env,roots,output) {
   const files=new Set(),copies=new Map(),inlineURLs=new Set(),origins=new Map(),notices=new Map()
   function origin(node) {
     if(!origins.has(node)) origins.set(node,{
+      inputMap:node.inputMap,
+      resolve:item=>item.url??sys.relative(item.path,output==='<stdout>'?sys.cwd:sys.dirname(output)),
       source:node.source,name:node.namespace==='file' && !node.stdin && output!=='<stdout>'
         ?sys.relative(node.path,sys.dirname(output)):node.label})
     return origins.get(node)
@@ -4747,10 +4862,21 @@ function projectInputMap(text,dir,sys) {
       !Array.isArray(names) || names.some(x=>typeof x!=='string') ||
       typeof sourceRoot!=='string' || typeof mappings!=='string') invalid()
   if(sourceRoot.length*sources.length>maxInput*4) invalid()
-  const lines=projectMapLines(mappings,sources,names,invalid)
+  // The upstream input map reader counts single-field column deltas
+  // but omits those entries from its original-position lookup.
+  const lines=projectMapLines(mappings,sources,names,invalid).map(line=>line.filter(entry=>entry.file!==undefined))
   return {
     sources:sources.map(s=>{
       const root=sourceRoot?sourceRoot.replace(/\/?$/,'/'):''
+      // Source identifiers are metadata, never filesystem read requests.
+      // Rebase local file URLs, leaving remote authorities and opaque
+      // or malformed URLs verbatim. Do not decode escaped separators.
+      if(/^file:\/\/\//i.test(s) && !/[?#\\]|%2f|%5c|%00/i.test(s)) {
+        try {
+          const url=new URL(s)
+          if(!url.host && !url.pathname.startsWith('//'))return {path:sys.absolute(decodeURIComponent(url.pathname),dir)}
+        } catch {}
+      }
       if(/^[a-z][a-z0-9+.-]*:|^\/\//i.test(s))return {url:s}
       if(/^[a-z][a-z0-9+.-]*:|^\/\//i.test(root)) return {url:root+s}
       return {path:sys.absolute(root+s,dir)}
@@ -4771,7 +4897,7 @@ function projectInputMap(text,dir,sys) {
 
 function projectReadMap(env,node,record) {
   const {sys}=env
-  const [,start,len]=record.split(' ').map(Number)
+  const [start,len]=Array.isArray(record)?record:record.split(' ').slice(1).map(Number)
   const bytes=encoder.encode(node.source)
   const url=new TextDecoder().decode(bytes.subarray(start,start+len))
   function warn(id,text) {
@@ -7371,10 +7497,11 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
   if((modules.length>1 || forwarded.size) && !options.keepNames && !env.renamer?.pairs) {
     const claimed=new Set(forwarded.keys()),declarations=new Map(),namespaces=new Map()
     const typed=!compact && !cyclic && modules.some(n=>n.loader==='ts' || n.loader==='tsx')
-    const fixed=new Set()
+    const fixed=new Set(),components=new Map()
     for(const [node,part] of schedule) {
       if(part.local || !node.esm || !part.source) continue
-      const input=encoder.encode((typed?'w?+\n':'w?\n')+part.source)
+      const markup=options.jsx==='preserve' && (node.loader==='jsx' || node.loader==='tsx')
+      const input=encoder.encode((markup?'w?x\n':typed?'w?+\n':'w?\n')+part.source)
       if(input.length>maxInput) return
       let result
       try {result=run(env.module,input)}
@@ -7386,9 +7513,15 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
       const locals=new Set()
       declarations.set(node,locals)
       for(const item of result.split(' ').slice(1)) {
-        if(item[0]==='?') {
+        if(item[0]==='?' || item[0]==='@') {
           const key=item.slice(1)
-          if(!part.references.has(key)) claimed.add(key)
+          const ref=part.references.get(key)
+          if(!ref) claimed.add(key)
+          else if(item[0]==='@' && /^[a-z]/.test(ref.name)) {
+            if(!schedule.has(ref.node)) return
+            if(!components.has(ref.node)) components.set(ref.node,new Set())
+            components.get(ref.node).add(ref.name)
+          }
         } else if(item[0]==='+') {
           const [outer,inner]=item.slice(1).split('=')
           if(!namespaces.has(outer)) namespaces.set(outer,[])
@@ -7415,6 +7548,16 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
       }
       if(name===node.generatedDefault || name.startsWith('__rb_ns_') ||
         env.omitRuntime && node.generatedDefault && name===node.generatedDefault+'_home') continue
+      // A simple JSX tag denotes an intrinsic if its first character
+      // is lowercase. Move the defining binding, including ordinary reads.
+      if(components.get(node)?.has(name)) {
+        const next=allocate(node,name[0].toUpperCase()+name.slice(1))
+        const provider=schedule.get(node)
+        provider.renames.set(name,next)
+        ;(provider.components??=new Set()).add(name)
+        claimed.add(next)
+        continue
+      }
       if(!claimed.has(name)) {claimed.add(name);continue}
       const inner=name+'2'
       const reuse=namespaces.get(name)?.some(x=>x.inner===inner && x.node!==node) &&
@@ -7438,6 +7581,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
     let result
     try {
       const aliases=[]
+      if(options.jsx==='preserve' && (node.loader==='jsx' || node.loader==='tsx')) aliases.push(':jsx')
       if(env.syntax) aliases.push("&")
       if(env.localInject && node===root) aliases.push(':unbundled')
       if(env.omitRuntime) aliases.push(':before')
@@ -7471,6 +7615,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
           (part.parameters?.has(old)?':'+part.parameters.get(old):''))
         if(env.omitRuntime) edits.push(':before')
         if(env.injectedAliases) edits.push(':inject')
+        if(options.jsx==='preserve' && (node.loader==='jsx' || node.loader==='tsx')) edits.push(':jsx')
+        for(const name of part.components??[]) edits.push(':component:'+name)
         const request=encoder.encode('w@'+edits.join(' ')+'\n'+part.source)
         if(request.length>maxInput) return
         const plan=run(env.module,request)
@@ -8235,6 +8381,7 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
   if(format==='cjs' && modules.length===1 && !root.requests.length) return
   const required=new Set(),names=new Set(),loaders=new Map(),values=new Map(),starOnly=new Map(),dependencyNames=new Set()
   const occurrences=new Map()
+  const nativeImports=new Set()
   const closed=new Set()
   const units=[]
   let mapPrefix=''
@@ -8289,6 +8436,14 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
         if(edge!==env.injected.edges.get(edge.dep)) return
         continue
       }
+      // A static external import of the ES entry can remain native.
+      // Keeping the declaration also preserves live reads and call receivers.
+      if(edge.dep.external && node===root && root.esm && !root.common && format==='esm' &&
+          !mapped && !shrink && !lazy && !hostImports && edge.kind==='import-statement' &&
+          !edge.local && !edge.glob && !edge.star && !edge.phase && !edge.assert && !Object.keys(edge.with??{}).length) {
+        nativeImports.add(edge)
+        continue
+      }
       if(edge.dep.external && nodeHost && edge.local && !edge.glob && edge.kind==='require-call' &&
           !edge.phase && !edge.assert && !Object.keys(edge.with??{}).length) continue
       if(edge.dep.external && node===root && (root.conditional || hostImports) && edge.local && !edge.glob &&
@@ -8323,6 +8478,15 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
     }
   }
   if(required.has(root) && root.esm && !selfImport) return
+  if(nativeImports.size) {
+    // Moving the local factories into the entry scope must not shadow
+    // their free identifiers, including those read by a direct eval.
+    if(names.has('eval') || names.has('with') || root.requests.some(e=>e.kind!=='import-statement')) return
+    for(const [local,{edge,key}] of root.imports) if(nativeImports.has(edge) || key===null) {
+      if(occurrences.has(local) && occurrences.get(local)!==root) return
+      names.add(local)
+    }
+  }
   // A Node entry already has an enclosing CommonJS function. Its
   // module must be the same object as require.cache[__filename].
   const direct=nodeHost && root.common && !root.esm && !wrapped.has(root) && !root.wrapperConflict
@@ -8402,6 +8566,7 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
   // the order of effects. Record each call at its original edge instead.
   const ordered=scripts.size && order.some(node=>node!==root && !loaders.has(node))
     ?new Map():null
+  if(ordered && nativeImports.size) return
   if(ordered && (format!=='esm' || forwards.size || order.some(node=>
       !scripts.has(node) && (!node.esm || !node.scriptSafe || node.exports.size ||
         node.requests.some(e=>graph.edges.has(e) && (e.kind!=='import-statement' ||
@@ -8452,6 +8617,7 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
       const sequence=ordered && !symbol?{calls:new Map()}:undefined
       if(sequence) ordered.set(node,sequence)
       const unit=mapped?{node,aliases:new Map(),calls:[]}:undefined
+      let prelude=''
       let code
       if(data) {
         if(json.has(node)) {
@@ -8531,6 +8697,10 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
               const field=/^[$A-Z_a-z][$\w]*$/.test(binding.key)?'.'+binding.key:'['+jsQuoted(binding.key)+']'
               edits.push('read '+local+' '+view+field)
             }
+            continue
+          }
+          if(nativeImports.has(edge)) {
+            before.push(projectImportStatement(spec(edge.dep),bindings.get(edge)??[]))
             continue
           }
           if(edge.dep.external) {
@@ -8640,7 +8810,10 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
         if(before.length) {
           // Inserting before the prologue would disable strict mode.
           const {directives,body}=projectPrologue(env.module,code)
-          code=directives.join('')+before.join('\n')+'\n'+body
+          if(nativeImports.size && node===root) {
+            if(symbol || directives.length) return
+            prelude=before.join('\n')+'\n'
+          } else code=directives.join('')+before.join('\n')+'\n'+body
         }
       }
       let arrow=''
@@ -8669,10 +8842,12 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
         // Helpers would end the directive prologue. Isolate this body
         // without forcing strict mode on unrelated CommonJS dependencies.
         const strict=node.esm && format!=='esm'
+        if(prelude && conflict) return
         if(conflict || strict || /["']use strict["']/.test(body))
           body='(function() {\n'+(strict?'  "use strict";\n':'')+
             body.trimEnd().split('\n').map(line=>line?'  '+line:line).join('\n')+'\n})();\n'
       }
+      if(prelude) body=prelude+body
       if(sequence) sequence.body=body
       else if(body) {
         blocks.push((env.compact?'':projectComment(node))+body)
@@ -9691,6 +9866,9 @@ function projectIsolatedHash(env,records,pattern,logical,ext,pieces,explicit=tru
   for(const span of template.split('[hash]'))
     data.push(span.replace(/\[(dir|name|ext)\]/g,(_,key)=>fields[key]))
   if(env.options.publicPath) data.push(env.options.publicPath)
+  // Slots are only substituted after hashing. For single spans the
+  // exact wrapped bytes are already available and define the digest.
+  if(pieces.length>1 && env.options.lineLimit) data.push('lineLimit='+env.options.lineLimit)
   for(const piece of pieces) data.push(piece)
   for(const node of new Set(records.map(item=>item.node)))
     for(const text of noticeSignature(env,node)) data.push(text)
@@ -9829,7 +10007,9 @@ function projectDestination(env,entry,node,base,graph) {
   if(!env.bundle && !node.css && !node.data && !node.expression && !o.sourcemap &&
       !env.renamer.identifiers && o.entryNames?.includes('[hash]')) {
     const logical=projectEntryName(env,entry,node,base),suffix=o.outExtension?.[ext]??ext
-    const code=projectDecorate(node.code,o.banner?.js,o.footer?.js)
+    let body=node.code
+    if(body && !body.endsWith('\n') && !o.preserveFormatting) body+='\n'
+    const code=projectDecorate(wrapLines(env.module,body,o,false),o.banner?.js,o.footer?.js)
     // In pass-through mode the entire script is a single part followed by
     // the synthetic entry part. No statement-level tree shaking takes place.
     const isolated=projectIsolatedHash(env,[{node,ranges:code?[1,3]:[1,2]}],o.entryNames,logical,suffix,[code])
@@ -9842,7 +10022,7 @@ function projectDestination(env,entry,node,base,graph) {
   }
   const hash=o.entryNames?.includes('[hash]')?projectContentHash([graph.queue.map(n=>projectSignature(env,n)),
     ...(node.hashbang?[node.hashbang]:[]),
-    o.banner,o.footer,o.format,o.publicPath,env.compact,o.outExtension]):''
+    o.banner,o.footer,o.format,o.publicPath,env.compact,o.outExtension,...o.lineLimit?[o.lineLimit]:[]]):''
   return projectPath(env,o.entryNames??'[dir]/[name]',projectEntryName(env,entry,node,base),o.outExtension?.[ext]??ext,hash)
 }
 
@@ -10352,6 +10532,8 @@ function projectFinishChunks(env,plans,roots,ext) {
     }
     const pieces=code.split(/\0\d+\0/)
     if(pieces.length!==targets.length+1) return
+    if(!targets.length && part.pattern.includes('[hash]'))
+      pieces[0]=wrapLines(env.module,code,o,false)
     pieces[0]=(root?.hashbang??'')+(o.banner?.js?o.banner.js+'\n':'')+pieces[0]
     if(o.footer?.js) pieces[pieces.length-1]+=o.footer.js+'\n'
     let records=part.records??part.units
@@ -10736,7 +10918,7 @@ function projectSplit(env,entries,base) {
       ...(part.root?.hashbang?[part.root.hashbang]:[]),
       ...(part.direct || part.live?[part.direct,part.live]:[]),
       ...(part.lifted?[part.lifted]:[]),...(part.bindings?[[...part.bindings]]:[]),
-      o.banner,o.footer,o.publicPath,o.outExtension,env.compact,o.sourcemap,o.sourcesContent,o.sourceRoot,prefix])
+      o.banner,o.footer,o.publicPath,o.outExtension,env.compact,o.sourcemap,o.sourcesContent,o.sourceRoot,prefix,...o.lineLimit?[o.lineLimit]:[]])
   }
   // Include transitive dependencies in the digest, including lazy edges.
   // Traversing each reachable chunk once handles cycles without requiring
@@ -10932,7 +11114,8 @@ function* projectBuild(env) {
   if(result.errors.length) return
   const renamer=env.renamer
   if((renamer.filter || renamer.identifiers) && (o.sourcemap || o.preserveFormatting ||
-      renamer.preserveJSX && (o.minifyIdentifiers || renamer.identifiers || env.bundle || o.format && o.format!=='esm'))) {
+      renamer.preserveJSX && (env.bundle ? renamer.filter || env.format!=='esm' || o.splitting :
+        o.minifyIdentifiers || renamer.identifiers || o.format && o.format!=='esm'))) {
     throw new Error('Cannot rename while preserving source positions or JSX')
   }
   if(renamer.filter) {
@@ -11044,7 +11227,7 @@ function* projectBuild(env) {
       // acquires a filename-derived spelling.
       const importedDefault=env.bundle && env.format==='esm' && !o.splitting &&
         graph.queue.some(n=>n.imports?.size) && graph.queue.some(n=>n.generatedDefault && n.loader==='js')
-      const original=graph.styleSlots || importedDefault?
+      const original=graph.styleSlots || importedDefault || renamer.preserveJSX?
         graph.queue.filter(n=>!n.css && !n.external && !n.data).map(n=>n.source):
         !env.bundle && node?.loader==='ts' && /\b(?:enum|namespace|module)\b/.test(node.source)?[node.source]:[]
       code=renameJS(env.module,node?.propertySettings??renamer,code,true,!!node?.propertySettings,env.bundle && env.format==='esm' && !o.splitting,original,graph.styleSlots)
@@ -11066,8 +11249,13 @@ function* projectBuild(env) {
       const hint=env.bundle?projectNodeAnnotation(env,node,path,graph):node.nodeHint
       if(hint) code+=(!env.compact && code && !code.endsWith('\n')?'\n':'')+hint
     }
-    if(type==='js' && (env.bundle || !o.preserveFormatting) && code && !code.endsWith('\n')) code+='\n'
+    // Non-bundled CSS goes through the fragment printer too, but this
+    // is the final file boundary, even when whitespace was minified.
+    if((type==='js' || !env.bundle && o.lineLimit) && (env.bundle || !o.preserveFormatting) && code && !code.endsWith('\n')) code+='\n'
     const banner=o.banner?.[type],footer=o.footer?.[type]
+    const outputMap=sheet?.map??(o.splitting?graph.map:node.map)
+    const parsed=outputMap && typeof outputMap==='string'?JSON.parse(outputMap):outputMap
+    code=wrapLines(env.module,code,o,type==='css',parsed,assets,env,path,graph.targets)
     let before=0
     if(env.bundle && node && Object.hasOwn(node,'hashbang') && !code.startsWith('#!')) {
       const gap=!env.compact && code.startsWith('// ')
@@ -11077,9 +11265,7 @@ function* projectBuild(env) {
     const notices=type==='js'?scriptNotices(graph):sheet?.notices??(node.notices?new Map([[node,node.notices]]):new Map())
     code=appendNotices(path,code,type,notices)
     code=projectDecorate(code,banner,footer)
-    const outputMap=sheet?.map??(o.splitting?graph.map:node.map)
-    if(outputMap) {
-      const parsed=typeof outputMap==='string'?JSON.parse(outputMap):outputMap
+    if(parsed) {
       if(!env.bundle && node.namespace==='file' && !node.stdin && path!=='<stdout>' && parsed.sources.length)
         parsed.sources=[sys.relative(node.path,sys.dirname(path))]
       code=attachMap(path,code,parsed,type==='css',banner,before)
@@ -11097,7 +11283,7 @@ function* projectBuild(env) {
       if(pattern?.includes('[hash]')) {
         // The stylesheet is a separate chunk. Its digest includes its
         // own rendered URLs, banner and footer but no JS source ranges.
-        const body=projectDecorate(css.code,o.banner?.css,o.footer?.css)
+        const body=projectDecorate(wrapLines(env.module,css.code,o,true,undefined,sheets,env,cssPath),o.banner?.css,o.footer?.css)
         const isolated=projectIsolatedHash(env,[],pattern,name,ext,[body],explicitTemplate)
         let hash=projectLinkedHash({isolated,dependencies:[]})
         if(css.map || css.notices.size) hash=projectContentHash([hash,css.map,o.sourcemap,o.charset,
@@ -11108,7 +11294,8 @@ function* projectBuild(env) {
         if(sys.dirname(cssPath)!==sys.dirname(finalPath)) css=projectCSS(env,styles,finalPath)
         cssPath=finalPath
       }
-      let text=projectDecorate(appendNotices(cssPath,css.code,'css',css.notices),o.banner?.css,o.footer?.css)
+      const styled=wrapLines(env.module,css.code,o,true,css.map,sheets,env,cssPath)
+      let text=projectDecorate(appendNotices(cssPath,styled,'css',css.notices),o.banner?.css,o.footer?.css)
       if(css.map) text=attachMap(cssPath,text,css.map,true,o.banner?.css,0)
       const file=add(cssPath,text)
       if(result.metafile) {
@@ -11323,7 +11510,7 @@ export function buildSync(options = {}) {
 
 // Mirrors the internal bundle printer. It uses the same resolver, linker,
 // diagnostics and output files, with runtime declarations omitted at emission.
-export function printBundle(options,externalSettings,originalTargetEnv,convertPreserve=false) {
+export function printBundle(options,externalSettings,originalTargetEnv,convertPreserve=false,filePrefix) {
   const input={...options}
   if(!pluginObject(input.files) || input.write!==false || input.readFile!==undefined || input.plugins!==undefined)
     fail('Build','The bundle printer requires a read-only virtual file map')
@@ -11331,15 +11518,26 @@ export function printBundle(options,externalSettings,originalTargetEnv,convertPr
     fail('Build','Invalid diagnostic target label')
   if(typeof convertPreserve!=='boolean' || convertPreserve && (input.bundle!==false || input.format || input.sourcemap || input.preserveFormatting))
     fail('Build','Invalid format conversion')
-  return syncBuild(input,true,externalSettings,originalTargetEnv,convertPreserve)
+  // A literal prefix replacement is the only synchronous resolution hook.
+  // Copy data properties before resolving. Never invoke a plugin callback.
+  if(filePrefix!==undefined) {
+    const prefix=pluginObject(filePrefix) && Object.getOwnPropertyDescriptor(filePrefix,'prefix')?.value
+    const replacement=pluginObject(filePrefix) && Object.getOwnPropertyDescriptor(filePrefix,'replacement')?.value
+    if(typeof prefix!=='string' || typeof replacement!=='string' || Reflect.ownKeys(filePrefix).length!==2 ||
+        !/^(?:[a-zA-Z0-9_@-]+\/)+$/.test(prefix) || !/^\/(?:[a-zA-Z0-9_@-]+\/)+$/.test(replacement))
+      fail('Build','Invalid virtual file prefix')
+    filePrefix={prefix,replacement}
+  }
+  return syncBuild(input,true,externalSettings,originalTargetEnv,convertPreserve,filePrefix)
 }
 
-function syncBuild(options,omitRuntime,externalSettings,originalTargetEnv,convertPreserve=false) {
+function syncBuild(options,omitRuntime,externalSettings,originalTargetEnv,convertPreserve=false,filePrefix) {
   if(options.plugins?.length) fail('Build','Cannot use plugins in synchronous API calls')
   if(!projectRequired(options)) return buildWith(compileSync(),options)
   if(options.plugins!==undefined && !Array.isArray(options.plugins)) fail('Build','"plugins" must be an array')
   const env=projectEnv(compileSync(),projectOptions(projectSnapshot(options)),null,externalSettings,omitRuntime)
   env.omitRuntime=omitRuntime
+  env.filePrefix=filePrefix
   env.convertPreserve=convertPreserve
   // OriginalTargetEnv is a message label, independent of target selection.
   if(originalTargetEnv) env.policy={scope:'Build',overrides:new Map(),...env.policy,originalTargetEnv}
@@ -11359,7 +11557,7 @@ function syncBuild(options,omitRuntime,externalSettings,originalTargetEnv,conver
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'assert-to-with':1,'assert-type-json':2,'assign-to-constant':3,'assign-to-define':4,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'direct-eval':12,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'empty-import-meta':16,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'different-path-case':46,'empty-glob':47,'ignored-bare-import':48,'import-is-undefined':50,'require-resolve-not-external':51,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'assert-to-with':1,'assert-type-json':2,'assign-to-constant':3,'assign-to-define':4,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'direct-eval':12,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'empty-import-meta':16,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'different-path-case':46,'empty-glob':47,'ignored-bare-import':48,'import-is-undefined':50,'require-resolve-not-external':51,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-boolean-not':25,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
   'assign-to-import':5,'call-import-namespace':7,'commonjs-variable-in-esm':9,
   'undefined-composes-from':40,'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'package.json':55,'tsconfig.json':56}
 

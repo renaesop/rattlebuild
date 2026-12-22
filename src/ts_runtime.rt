@@ -34,6 +34,7 @@ struct Member {
     value: Value,
 }
 
+#[derive(Clone,Copy)]
 pub struct Names {
     pub before_link:bool,
     pub blocks:bool,
@@ -56,13 +57,17 @@ struct Runtime<'a> {
     closed:Vec<String>,
     jsx:Vec<usize>,
     generated_self:Vec<usize>,
+    definitions:Option<&'a crate::defines::Config>,
+    resolved:&'a [(usize,String)],
     calls:Vec<usize>,
     debug_offsets:Vec<(usize,usize)>,
     legacy: bool,
     compact: bool,
     logical: bool,
     enums: Vec<Enum>,
-    comments: Vec<(usize,String)>,
+    // Rendered offset, member name, and (for an unresolved define)
+    // the token index to revisit after collecting lexical bindings.
+    comments: Vec<(usize,String,usize)>,
     locals: Vec<(String,&'a str)>,
     parents: Vec<(String,String)>,
     floor: usize,
@@ -151,7 +156,44 @@ fn numeric_literal(n:f64,names:bool,compact:bool)->String {
     join(&[numerator,if compact {"/0"}else{" / 0"}])
 }
 
-pub fn lower(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>,jsx_dev:&str,imports:(usize,usize)) -> Result<Option<Lowered>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>,jsx_dev:&str,imports:(usize,usize),defines:Option<(&crate::defines::Config,u32,bool)>) -> Result<Option<Lowered>, &'static str> {
+    let mut resolved=Vec::new();
+    if let Some((config,ts_options,common))=defines {
+        // Locate potential member aliases in the lowered source first.
+        // Run ordinary binding analysis there so even a later declaration
+        // or an enclosing parameter suppresses the substitution. Revisit
+        // only those original enum tokens whose reads proved unbound.
+        let mut spans=angles.clone();
+        let Some(result)=lower_pass(src,tokens,bundle,syntax,legacy,compact,logical,unsupported_lexical,link_names,
+            options,&mut spans,names,jsx_dev,imports,Some(config),&[])? else {return Ok(None);};
+        if !result.comments.iter().any(|x|x.2!=0) {
+            *angles=spans;
+            return Ok(Some(result));
+        }
+        let js=result.js.as_str();
+        let mut scanned=crate::lexer::scan(js)?;
+        let (graph,_)=crate::parser::define_scopes(js,&mut scanned,true,ts_options,config,crate::parser::Origins::empty(),common)?;
+        let mut shadow=vec![0usize;graph.names.len()];
+        let mut scope=0;
+        let mut i=0;
+        for (offset,key,token) in &result.comments {
+            if *token==0 {continue;}
+            while i<scanned.len() && scanned[i].start<*offset {i+=1;}
+            if i>=scanned.len() || scanned[i].start!=*offset || !scanned[i].atom {continue;}
+            let name=&src[tokens[*token].start..tokens[*token].end];
+            if &js[scanned[i].start..scanned[i].end]!=name {continue;}
+            graph.advance(&mut scope,i,&mut shadow);
+            if let Ok(k)=graph.names.binary_search_by_key(&name,|s|s.as_str()) {
+                if i>=shadow[k] {resolved.push((*token,key.clone()));}
+            }
+        }
+        resolved.sort_unstable();
+    }
+    lower_pass(src,tokens,bundle,syntax,legacy,compact,logical,unsupported_lexical,link_names,
+        options,angles,names,jsx_dev,imports,None,&resolved)
+}
+
+fn lower_pass(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>,jsx_dev:&str,imports:(usize,usize),definitions:Option<&crate::defines::Config>,resolved:&[(usize,String)]) -> Result<Option<Lowered>, &'static str> {
     if tokens.len()<4 {return Ok(None);}
     if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
         !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
@@ -208,7 +250,7 @@ pub fn lower(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,c
             }
         }
     }
-    let mut rt = Runtime { generated_self,bundle,erased_namespaces:Vec::new(),name_helper,named:false,blocks,closed:Vec::new(),jsx,calls:Vec::new(),debug_offsets:Vec::new(),src, tokens, work, pairs, syntax,globals,number_names,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None,assignments:Vec::new() };
+    let mut rt = Runtime { definitions,resolved,generated_self,bundle,erased_namespaces:Vec::new(),name_helper,named:false,blocks,closed:Vec::new(),jsx,calls:Vec::new(),debug_offsets:Vec::new(),src, tokens, work, pairs, syntax,globals,number_names,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None,assignments:Vec::new() };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0,tokens[0].start)?);
@@ -267,6 +309,9 @@ pub fn lower(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,c
 impl<'a> Runtime<'a> {
     fn text(&self,i:usize) -> &'a str {
         if i>=self.tokens.len() { return ""; }
+        if !self.resolved.is_empty() {
+            if let Ok(k)=self.resolved.binary_search_by_key(&i,|p|p.0) {return self.resolved[k].1.as_str();}
+        }
         let t = self.tokens[i];
         &self.src[t.start..t.end]
     }
@@ -640,13 +685,16 @@ impl<'a> Runtime<'a> {
             if !raw.is_empty() && (raw.as_bytes()[0].is_ascii_digit() || raw.starts_with('.')) {
                 if let Some(n)=crate::number::value(raw) { return Value::Number(n); }
             }
-            if let Some(m)=self.known(owner,raw,true) { return m.value.clone(); }
+            if let Some(m)=self.known(owner,raw,true) { return if m.linkable {m.value.clone()}else{Value::Unknown}; }
             if raw=="NaN" && self.globals.unbound(raw) {return Value::Number(f64::NAN);}
             if raw=="Infinity" && self.globals.unbound(raw) {return Value::Number(f64::INFINITY);}
         }
         if let Some((path,key,after))=self.qualified(start,end) {
             if after==end {
-                if let Some(m)=self.qualified_value(owner,&path,&key) {return m.value.clone();}
+                if let Some(m)=self.qualified_value(owner,&path,&key) {
+                    if m.owner==owner && !m.linkable {return Value::Unknown;}
+                    return m.value.clone();
+                }
             }
         }
         if t.unary && t.right==end {
@@ -735,6 +783,7 @@ impl<'a> Runtime<'a> {
         let mut pure=true;
         let first_member=self.members.len();
         let mut stable=first_member;
+        let mut invalidated=first_member;
         let mut escaped=false;
         while i<end {
             let key=name(self.text(i))?;
@@ -744,6 +793,7 @@ impl<'a> Runtime<'a> {
             let mut string=false;
             let mut template="";
             let mut alias=String::new();
+            let mut pending=Vec::new();
             let value=if initialized {
                 i+=1;
                 let begin=i;
@@ -762,7 +812,7 @@ impl<'a> Runtime<'a> {
                 if matches!(val,Value::RuntimeText) {
                     string=true;
                     pure=false;
-                    dynamic=self.rewrite(begin,i,owner,param,true)?;
+                    dynamic=self.rewrite_reads(begin,i,owner,param,true,Some(&mut pending))?;
                 } else if matches!(val,Value::Unknown) {
                     if i!=begin+1 || first!=param && !matches!(first,"true"|"false"|"null") {pure=false;}
                     // Fold a whole left operand, never reassociate a sum
@@ -772,13 +822,16 @@ impl<'a> Runtime<'a> {
                             matches!(self.text(op),"+"|"-"|"*"|"/"|"%"|"|"|"&"|"^"|">>"|">>>"|"<<") {
                             if let Value::Number(n)=self.constant(begin,op,owner,0) {
                                 if n.is_finite() {
-                                    dynamic=join(&[&number(n)," ",self.text(op)," ",&self.rewrite(op+1,i,owner,param,true)?]);
+                                    dynamic=join(&[&number(n)," ",self.text(op)," "]);
+                                    let rhs=self.rewrite_reads(op+1,i,owner,param,true,Some(&mut pending))?;
+                                    for note in &mut pending {note.0+=dynamic.len();}
+                                    dynamic.push_str(&rhs);
                                 }
                             }
                             break;
                         }
                     }
-                    if dynamic.is_empty() { dynamic=self.rewrite(begin,i,owner,param,true)?; }
+                    if dynamic.is_empty() { dynamic=self.rewrite_reads(begin,i,owner,param,true,Some(&mut pending))?; }
                     string=first.starts_with('\x60') && self.work[begin].template_end==i;
                 } else if track && id(first) {
                     if i==begin+1 && self.known(owner,first,true).is_some() {alias=String::from(first);}
@@ -818,14 +871,19 @@ impl<'a> Runtime<'a> {
             if concise && !out.is_empty() {out.push(',');}
             if !string { out.push_str(param); out.push('['); }
             out.push_str(&join(&[param,"[",&quoted,"]="]));
-            if !alias.is_empty() {self.comments.push((out.len()+if expression.starts_with('-') {1}else{0},alias));}
+            if !alias.is_empty() {self.comments.push((out.len()+if expression.starts_with('-') {1}else{0},alias,0));}
+            for (pos,key,token) in pending {self.comments.push((out.len()+pos,key,token));}
             out.push_str(&expression);
             if !string { out.push_str("]="); out.push_str(&quoted); }
             if !concise {out.push(';');}
             self.members.push(Member {owner:String::from(owner),name:key,enumeration:true,linkable:true,value});
+            // A computed reverse key or an escaped object can change
+            // earlier values before the next initializer reads them.
+            // Invalidate each member once, including during this pass.
+            if escaped {stable=self.members.len();}
+            for member in &mut self.members[invalidated..stable] {member.linkable=false;}
+            invalidated=stable;
         }
-        if escaped {stable=self.members.len();}
-        for member in &mut self.members[first_member..stable] {member.linkable=false;}
         Ok((out,pure))
     }
 
@@ -868,7 +926,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn rewrite_reads(&self,start:usize,end:usize,owner:&str,param:&str,enumeration:bool,
-                     mut annotations:Option<&mut Vec<(usize,String)>>) -> Output {
+                     mut annotations:Option<&mut Vec<(usize,String,usize)>>) -> Output {
         if start>=end { return Ok(String::new()); }
         let mut cursor=self.tokens[start].start;
         let mut out=String::new();
@@ -905,7 +963,7 @@ impl<'a> Runtime<'a> {
             // optional chains, assignment targets and closures need the
             // original Reference Record and lexical environment.
             if let Some(notes)=&mut annotations {
-                if !self.closed.is_empty() && t.atom && !t.enum_write && i>start &&
+                if !enumeration && !self.closed.is_empty() && t.atom && !t.enum_write && i>start &&
                     i>=function && i>=class_end && matches!(self.text(i-1),"("|",") {
                     if let Some((path,key,after))=self.qualified(i,end) {
                         if after<end && matches!(self.text(after),","|")") && !self.shadowed(start,i,word) {
@@ -918,7 +976,7 @@ impl<'a> Runtime<'a> {
                                     };
                                     if !literal.is_empty() {
                                         out.push_str(&self.src[cursor..self.tokens[i].start]);
-                                        notes.push((out.len()+if literal.starts_with('-'){1}else{0},key));
+                                        notes.push((out.len()+if literal.starts_with('-'){1}else{0},key,0));
                                         out.push_str(&literal);
                                         cursor=self.tokens[after-1].end;
                                         continue;
@@ -957,7 +1015,20 @@ impl<'a> Runtime<'a> {
                     if self.locals.iter().any(|entry| entry.0==parent.0 && entry.1==word) {break;}
                     if self.known(&parent.0,word,false).is_some() {target=parent.1.as_str();break;}
                 }
-                if target.is_empty() {continue;}
+                if target.is_empty() {
+                    // Record only eager value reads that survived namespace
+                    // rewriting. Offsets account for prior rewritten members.
+                    if enumeration && !t.enum_write && !t.key && i>=function && i>=class_end {
+                        if let (Some(config),Some(notes))=(self.definitions,&mut annotations) {
+                            if let Some(key)=config.enum_target(word) {
+                                if self.known(owner,key,true).is_some() {
+                                    notes.push((out.len()+t.start-cursor,String::from(key),i));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             if self.shadowed(start,i,word) {continue;}
             out.push_str(&self.src[cursor..self.tokens[i].start]);
@@ -1371,7 +1442,7 @@ impl<'a> Runtime<'a> {
                     if !exported && last==end && self.work[first].expr_stmt && !assertion {final_call=Some(first);}
                     if assertion {body.push('(');}
                     if annotated && self.text(p)=="function" {body.push_str("/* @__NO_SIDE_EFFECTS__ */");}
-                    for (pos,key) in notes {self.comments.push((body.len()+pos,key));}
+                    for (pos,key,token) in notes {self.comments.push((body.len()+pos,key,token));}
                     let local=if exported && kind=="class" && !self.name_helper.is_empty() {
                         self.class_name(first,limit,&statement,&mut body)
                     }else{None};
@@ -1462,7 +1533,7 @@ pub struct Lowered {
     number_names:bool,
     compact:bool,
     enums:Vec<Enum>,
-    comments:Vec<(usize,String)>,
+    comments:Vec<(usize,String,usize)>,
     calls:Vec<usize>,
     pub debug_offsets:Vec<(usize,usize)>,
 }
@@ -1659,7 +1730,7 @@ fn static_enum(e:&Enum,nonfinite:bool)->bool {
 pub(crate) fn exported_enums(src:&str,compact:bool)->Output {
     let tokens=crate::lexer::scan(src)?;
     if tokens.iter().any(|t|t.escaped) {return Ok(String::new());}
-    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,false,true,0,&mut Vec::new(),None,"",(0,0))? else {
+    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,false,true,0,&mut Vec::new(),None,"",(0,0),None)? else {
         return Ok(String::new());
     };
     let mut out=String::new();

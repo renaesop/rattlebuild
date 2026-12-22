@@ -42,6 +42,7 @@ mod ts_runtime;
 mod decorators;
 mod decorator_plan;
 mod print;
+mod line_limit;
 mod number;
 mod fold;
 mod shake;
@@ -83,6 +84,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if flags == 248 { return rename::run(source); }
     if flags == 247 { return css_link::order(source); }
     if flags == 246 { return css_link::ranges(source); }
+    if flags == 244 { return line_limit::emit(source); }
     if flags == 245 { return css_link::names(source); }
     if flags == 118 { return css_modules::order(source); }
     if flags == 119 {
@@ -329,7 +331,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         let names=if preserve_names {
             Some(ts_runtime::Names{before_link:compat&8!=0 || targets & (1<<23)!=0,blocks:features&4==0})
         }else{None};
-        ts_runtime::lower(source,&tokens,bundle,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans,names,jsx.runtime.development_callee(),jsx_imports)?
+        ts_runtime::lower(source,&tokens,bundle,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans,names,jsx.runtime.development_callee(),jsx_imports,
+            definitions.as_ref().map(|config|(config,ts_options,common_bindings)))?
     } else { None };
     let source = if let Some(ref result) = runtime {
         let js=&result.js;
@@ -514,7 +517,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     if let Some(ref result)=runtime {
         // An intermediate reparse can change byte positions.
-        if decorated.is_none() && definitions.is_none() {
+        if decorated.is_none() && (definitions.is_none() || result.js==source) {
             result.inline(&mut tokens,&mut pool,syntax,shake);
         }
     }
@@ -574,6 +577,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     if flags & 192==0 && !es5 && targets & es5::OBJECT==0 && source.contains(':') {
         syntax::shorthand(source,&mut tokens,&pool,syntax && compat&128==0);
+    }
+    if jsx.preserve && syntax && flags&192==0 && compat&128==0 {
+        jsx::simplify_spreads(source,&mut tokens,&mut pool,&jsx.spreads,&mut jsx.spread_keys,flags&2!=0);
     }
     let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
     let features = features | (if ts_options & 2147483648u32 != 0 && source.contains("accessor") && tokens.iter().any(|t| t.class_body!=0) {65536} else {0});
