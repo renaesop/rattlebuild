@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.61'
+export const version = '0.3.0-dev.62'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3733,6 +3733,8 @@ function projectBindings(node,lines) {
     else if(type==='T') node.topLevelAwait=true
     else if(type==='G') node.generatedDefault=key
     else if(type==='H') node.hostRequire=true
+    else if(type==='Q') node.conditional=true
+    else if(type==='R') node.moduleLoader=node.hostRequire=true
     else if(type==='Y') node.wrapperConflict=true
     else if(type==='U') (node.hostBindings??=new Set()).add(key)
     else if(type==='V') node.importValues=true
@@ -4191,7 +4193,17 @@ function projectLinkModules(env) {
     function offer(key,binding,origin) {
       if(origin===undefined) return
       const old=node.origins.get(key)
-      if(old===null || old && old.node===origin?.node && old.name===origin.name) return
+      if(old===null) return
+      if(old && old.node===origin?.node && old.name===origin.name) {
+        // Keep one forwarding binding, but remember every other path to
+        // that same live export. Each intermediate module can still run.
+        if(binding.edge?.star && binding.edge!==node.exports.get(key)?.edge) {
+          const paths=node.starPaths??=new Map()
+          if(!paths.has(key)) paths.set(key,new Set())
+          paths.get(key).add(binding.edge)
+        }
+        return
+      }
       const result=old?null:origin
       node.origins.set(key,result)
       node.exports.set(key,result?binding:null)
@@ -4355,7 +4367,10 @@ function projectReachable(root,shake,ignoreAnnotations) {
     } else if (key!==undefined && !keys.has(key)) {
       keys.add(key)
       const binding=node.exports.get(key)
-      if(binding?.edge) follow(binding.edge,binding.key)
+      if(binding?.edge) {
+        follow(binding.edge,binding.key)
+        if(binding.edge.star) for(const path of node.starPaths?.get(key)??[]) follow(path,key)
+      }
     }
   }
   function follow(edge,key) {
@@ -4529,6 +4544,204 @@ function projectReexports(env,node) {
   return code
 }
 
+// A local require or import() makes its ESM dependencies lazy too. Keep
+// the initialization call at each evaluation site, including an earlier
+// static import of the same leaf. Only acyclic graphs with proven-safe
+// declaration lifting can share this scope.
+function projectLazyScope(env,root,modules,graph) {
+  const {options:o}=env
+  const cjs=env.format==='cjs' && !root.esm && !root.wrapperConflict
+  if(env.format!=='esm' && !cjs || root.exports.size || env.compact || env.renamer?.pairs || o.keepNames ||
+      o.minifyIdentifiers || o.charset==='ascii' || env.features&134217728 || env.frame.extra&4096) return
+  const parts=new Map(),reserved=new Set(),lazy=new Set(),dynamic=new Set(),required=new Set()
+  function fresh(base) {
+    let name=base,i=1
+    while(reserved.has(name)) name=base+(++i)
+    reserved.add(name)
+    return name
+  }
+  for(const node of modules) {
+    if(node.data || node.css || node.common || node.dynamicStar || node.topLevelAwait || node.injected ||
+        node.indirect || node.importValues || node.hostRequire || !node.origins || typeof node.source!=='string' ||
+        node.source.startsWith('#!') || node.source.includes('\\u')) return
+    // A define or JSX transform can introduce names absent from the source.
+    for(const text of [node.source,node.code]) for(const m of text.matchAll(/[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu)) reserved.add(m[0])
+    const edges=node.requests.filter(e=>graph.edges.has(e))
+    for(const e of edges) {
+      if(!parts.has(e.dep) || e.phase || e.glob || e.assert || Object.keys(e.with??{}).length) return
+      if(e.kind==='import-statement') continue
+      if(!e.local || !e.dep.esm || !['require-call','dynamic-import'].includes(e.kind)) return
+      lazy.add(e.dep)
+      ;(e.kind==='require-call'?required:dynamic).add(e.dep)
+    }
+    parts.set(node,{edges,refs:new Map()})
+  }
+  if(!lazy.size || dynamic.size && reserved.has('Promise')) return
+  for(const node of lazy) {
+    if(!node.esm) return
+    for(const e of parts.get(node).edges) {
+      if(e.local) return
+      lazy.add(e.dep)
+    }
+  }
+  if(cjs && lazy.size!==modules.length-1) return
+  const initialize=fresh('__esm'),register=fresh('__export'),convert=fresh('__toCommonJS'),view=fresh('__namespace')
+  const owners=new Map()
+  for(const [node,part] of parts) {
+    if(node.generatedDefault) part.defaultName=fresh(projectDefaultName(env,node))
+    if(!lazy.has(node)) continue
+    const base=projectDefaultName(env,node).slice(0,-8)
+    part.init=fresh('init_'+base)
+    if(required.has(node) || dynamic.has(node)) part.table=fresh(base+'_exports')
+    if(dynamic.has(node)) part.view=fresh(base+'_view')
+    if(required.has(node)) part.cache=fresh(base+'_cjs')
+  }
+  function symbol(origin) {
+    const part=parts.get(origin?.node)
+    if(!part || !origin.name) return
+    return origin.name===origin.node.generatedDefault?part.defaultName:origin.name
+  }
+  function scope(header,body) {
+    const bytes=encoder.encode('w'+header+'\n'+body)
+    return bytes.length>maxInput?'':run(env.module,bytes)
+  }
+  try {
+    for(const [node,part] of parts) {
+      const keep=[]
+      for(const key of graph.needed.get(node)) {
+        const b=node.exports.get(key)
+        if(b?.local) keep.push(b.local)
+      }
+      const copy={...node}
+      const roots=o.treeShaking===false?'':keep.join(' ')+'\n'+[...node.imports.keys()].join(' ')+'\n'
+      const lines=projectRecords(env,copy,roots,false)
+      const used=new Set(lines.filter(line=>line.startsWith('U ')).map(line=>line.slice(2)))
+      const aliases=[],stars=[]
+      if(node.generatedDefault) aliases.push('~'+node.generatedDefault+'='+part.defaultName)
+      for(const [local,{edge,key}] of node.imports) {
+        if(roots && !used.has(local)) continue
+        if(key===null) {
+          if(!graph.edges.has(edge)) return
+          stars.push(local+'=*')
+          continue
+        }
+        const target=symbol(edge.dep.origins?.get(key))
+        if(!target || !graph.edges.has(edge)) return
+        aliases.push(local+'='+target)
+        part.refs.set(local,target)
+      }
+      // Only plain value reads can use the defining local. Methods,
+      // tags and computed keys need a namespace object and its receiver.
+      if(stars.length) {
+        if(copy.code.includes('__rb_ns_') || copy.code.includes('\\u')) return
+        const plan=scope('@'+stars.join(' '),copy.code)
+        const split=plan.indexOf('\n')
+        if(plan[0]!=='Q' || split<0) return
+        copy.code=plan.slice(split+1)
+        for(const item of plan.slice(0,split).split(' ').slice(1)) {
+          const [path,index]=item.split('='),[local,key]=path.split('.')
+          if(key==='*') return
+          const target=symbol(node.imports.get(local).edge.dep.origins?.get(key))
+          const temp='__rb_ns_'+index
+          if(!target || node.imports.has(temp) || target.startsWith('__rb_ns_')) return
+          aliases.push(temp+'='+target)
+          part.refs.set(temp,target)
+        }
+      }
+      const plan=scope(aliases.join(' '),copy.code)
+      if(!plan) return
+      const [decls,reads,flags,...body]=plan.split('\n')
+      if(!decls.startsWith('D') || !reads.startsWith('R') || !flags.startsWith('F') || /S|T/.test(flags)) return
+      part.names=decls.split(' ').slice(1)
+      part.reads=reads.split(' ').slice(1)
+      for(const name of part.names) {
+        if(owners.has(name) || cjs && ['exports','module','require','__filename','__dirname'].includes(name) ||
+            dynamic.size && ['Object','Proxy','Reflect','Symbol'].includes(name)) return
+        owners.set(name,node)
+      }
+      const split=scope(part.init?'#initialize':'#evaluate',body.join('\n'))
+      if(!split) return
+      const end=split.indexOf('\n')
+      part.unused=new Set(split.slice(0,end).split(' '))
+      part.body=split.slice(end+1).trimEnd()
+    }
+    const blocks=[]
+    for(const [node,part] of parts) {
+      for(const name of part.reads) if(owners.has(name) && owners.get(name)!==node && part.refs.get(name)!==name) return
+      for(const target of part.refs.values()) if(!owners.has(target)) return
+      if(!part.init) continue
+      let text=projectComment(node)
+      if(part.table) {
+        const getters=[]
+        for(const [key,origin] of node.origins) {
+          if(!origin) continue
+          const local=symbol(origin)
+          if(!local || owners.get(local)!==origin.node || key==='__esModule') return
+          getters.push('  '+(key==='__proto__'?'["__proto__"]':exportName(key))+': () => '+local)
+        }
+        text+='var '+part.table+' = {};\n'
+        if(getters.length) text+=register+'('+part.table+', {\n'+getters.sort().join(',\n')+'\n});\n'
+        if(!env.omitRuntime && part.view) text+='var '+part.view+' = '+view+'('+part.table+');\n'
+        if(!env.omitRuntime && part.cache) text+='var '+part.cache+';\n'
+      }
+      if(part.names.length) text+='var '+part.names.join(', ')+';\n'
+      text+='var '+part.init+' = '+initialize+'({\n  '+jsQuoted(displayPath(node,'code'))+'() {\n'
+      if(cjs && !env.omitRuntime) text+='    "use strict";\n'
+      for(const e of part.edges) text+='    '+parts.get(e.dep).init+'();\n'
+      if(part.body) text+=part.body.split('\n').map(s=>s?'    '+s:s).join('\n')+'\n'
+      blocks.push(text+'  }\n});\n')
+    }
+    const visited=new Set()
+    let previous
+    function append(node,code) {
+      if(!code) return
+      if(previous!==node) blocks.push(projectComment(node))
+      blocks[blocks.length-1]+=code+'\n'
+      previous=node
+    }
+    function visit(node) {
+      if(visited.has(node)) return true
+      visited.add(node)
+      const part=parts.get(node),edits=[]
+      for(const e of part.edges) {
+        const dep=parts.get(e.dep)
+        if(!e.local) {
+          if(dep.init) append(node,dep.init+'();')
+          else if(!visit(e.dep)) return false
+          continue
+        }
+        let call=dep.init+'()'
+        if(e.kind==='dynamic-import') call='Promise.resolve().then(() => ('+call+', '+(env.omitRuntime?dep.table:dep.view)+'))'
+        else if(!part.unused.has(e.local)) {
+          const value=convert+'('+dep.table+')'
+          call='('+call+', '+(env.omitRuntime?value:dep.cache+' || ('+dep.cache+' = '+value+')')+')'
+        }
+        edits.push('call '+e.local+' '+call)
+      }
+      let code=part.body
+      if(edits.length) {
+        const input=edits.join('\n')+'\n\n'+code
+        if(encoder.encode(input).length>maxInput) return false
+        const linked=projectExternalEdit(env,input)
+        if(!linked) return false
+        code=linked.slice(1)
+      }
+      append(node,code)
+      return true
+    }
+    if(!visit(root)) return
+    if(!env.omitRuntime) {
+      const runtime=projectExternalEdit(env,'esm '+initialize+' ')+projectNamespaceRuntime(env,dynamic.size?view:'',register)+
+        (required.size?projectFactory(env,'isolated '+convert+' '):'')
+      blocks.unshift(runtime+'\n')
+    }
+    return blocks.join('\n')
+  } catch(error) {
+    if(error instanceof SyntaxError || error instanceof RangeError) return
+    throw error
+  }
+}
+
 // Link static, acyclic ES modules in dependency order. Other graphs use
 // isolated module scopes. Nothing is committed until every binding checks.
 function projectScopeBundle(env,root,modules,graph,out,spec) {
@@ -4536,7 +4749,12 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   const named=format==='iife' && !!options.globalName
   const common=(format==='cjs' || named) && root.esm && (root.exports.size || root.dynamicStar)
   if(options.metafile || options.globalName && !(named && common) || options.sourcemap || options.preserveFormatting ||
-      !root.esm && format==='cjs' || named && (env.features&134217728)) return
+      named && (env.features&134217728)) return
+  if(modules.some(node=>node.requests.some(e=>e.local && e.dep.esm && graph.edges.has(e)))) {
+    const lazy=projectLazyScope(env,root,modules,graph)
+    if(lazy!==undefined) return lazy
+  }
+  if(!root.esm && format==='cjs') return
   const schedule=new Map(),externals=new Map(),hostImports=new Map(),styleBindings=new Set()
   const requiredJSON=new Set(),importedJSON=new Set()
   for(const item of modules) for(const edge of item.requests) if(edge.dep?.loader==='json') {
@@ -5295,7 +5513,8 @@ function projectHostCalls(env,root,spec,groups,flat) {
       edits.push('read '+local+' '+name+field)
     }
   }
-  if(loader && !esm && (/\brequire\b/.test(flat.code) || root.imports.has('require'))) return
+  if(loader && !esm && (root.imports.has('require') || /\brequire\b/.test(flat.code) &&
+      (!root.conditional || root.wrapperConflict || root.common || root.hostBindings?.has('require')))) return
   if(!edits.length) return
   const input=(script?'script\n':'')+edits.join('\n')+'\n\n'+flat.code
   if(encoder.encode(input).length>maxInput) return
@@ -5601,7 +5820,7 @@ function projectFactory(env,text) {
 // A closed CommonJS subgraph can use one lazy factory per module. Keep
 // generated calls in the caller's scope. Static imports still initialize
 // before the entry body, including an unused import retained for effects.
-function projectCommonJS(env,root,modules,graph,out) {
+function projectCommonJS(env,root,modules,graph,out,spec) {
   const {format,options:o}=env
   const lazy=root?.indirect || root?.requests.some(edge=>edge.kind==='dynamic-import')
   if(!root || root.exports.size || root.data || root.css || root.common && root.esm ||
@@ -5621,6 +5840,9 @@ function projectCommonJS(env,root,modules,graph,out) {
         node.source?.startsWith('#!') || !node.data && node.code.includes('\\u')) return
     for(const edge of node.requests) {
       if(!graph.edges.has(edge)) continue
+      if(edge.dep.external && node===root && root.conditional && edge.local && !edge.glob &&
+          (edge.kind==='dynamic-import' && !(env.frame.extra&1<<26) ||
+          (edge.kind==='require-call' || edge.kind==='require-resolve') && env.hostRequire)) continue
       if(edge.dep.external || edge.dep.css || edge.dep.loader==='copy' || edge.star ||
           !['require-call','import-statement','dynamic-import'].includes(edge.kind)) return
       if(edge.kind==='dynamic-import') {
@@ -5657,7 +5879,7 @@ function projectCommonJS(env,root,modules,graph,out) {
   // in dependency order. Keep the entire subtree of a lazy module lazy.
   if(root.common || format!=='esm') wrapped.add(root)
   for(const node of wrapped) for(const edge of node.requests)
-    if(graph.edges.has(edge)) wrapped.add(edge.dep)
+    if(graph.edges.has(edge) && !edge.dep.external) wrapped.add(edge.dep)
   for(const node of modules) if(node!==root && node.esm && wrapped.has(node)) return
   function fresh(base) {
     let name=base,i=1
@@ -5674,7 +5896,7 @@ function projectCommonJS(env,root,modules,graph,out) {
   function visit(node) {
     if(visited.has(node)) return
     visited.add(node)
-    for(const edge of node.requests.filter(e=>graph.edges.has(e)).sort((a,b)=>a.position-b.position)) visit(edge.dep)
+    for(const edge of node.requests.filter(e=>graph.edges.has(e) && !e.dep.external).sort((a,b)=>a.position-b.position)) visit(edge.dep)
     order.push(node)
   }
   visit(root)
@@ -5766,6 +5988,12 @@ function projectCommonJS(env,root,modules,graph,out) {
         }
         for(const edge of node.requests) {
           if(!graph.edges.has(edge) || edge.glob) continue
+          if(edge.dep.external) {
+            const value=edge.kind==='dynamic-import'?projectImportCall(edge.dep,spec(edge.dep,true)):
+              env.hostRequire+(edge.kind==='require-resolve'?'.resolve':'')+'('+spec(edge.dep)+')'
+            edits.push('call '+edge.local+' '+value)
+            continue
+          }
           const load=loaders.get(edge.dep)
           if(edge.local) {
             if(!load && !json.has(edge.dep)) return
@@ -5884,8 +6112,12 @@ function projectDirectESM(node,needed) {
 }
 
 function projectHostRequire(env) {
-  if(env.format==='cjs') return
-  const pending=[...env.graph.values()].filter(node=>node.hostRequire)
+  const cjs=env.format==='cjs'
+  // An external conditional arm must stay lazy even in ESM output.
+  // A static namespace import here would run unselected dependencies.
+  if(!cjs) for(const node of env.graph.values()) if(node.conditional && node.requests.some(e=>
+      e.dep.external && (e.kind==='require-call' || e.kind==='require-resolve'))) node.hostRequire=true
+  const pending=[...env.graph.values()].filter(node=>cjs?node.moduleLoader:node.hostRequire)
   if(!pending.length) return
   const names=new Set()
   for(const node of env.graph.values()) if(!node.data && !node.css) {
@@ -6115,7 +6347,7 @@ function projectJS(env,root,out,graph) {
   const split=!!graph.owner
   // When every require can stay in its original form, print the script
   // without a loader so calls keep the host's CommonJS scope.
-  if(!split && format==='cjs' && !root.esm && !root.wrapperConflict && !root.indirect && !root.exports.size && !env.renamer?.pairs &&
+  if(!split && format==='cjs' && !root.esm && !root.wrapperConflict && !root.indirect && !root.conditional && !root.exports.size && !env.renamer?.pairs &&
       !o.sourcemap && root.requests.length && root.source && !root.source.startsWith('#!') &&
       root.requests.every(e=>(e.kind==='require-call' || e.kind==='require-resolve') &&
         e.dep.external && spec(e.dep)===JSON.stringify(e.path))) {
@@ -6182,14 +6414,17 @@ function projectJS(env,root,out,graph) {
         mode=bound('require')?'global ':'intrinsics '
       }
     }
-    host=projectExternalEdit(env,'host '+mode+env.hostRequire).trimEnd()
+    host=format==='esm' && o.platform==='node' && queue.some(node=>node.conditional && node.hostRequire)?
+      projectRequire(env,env.hostRequire).trimEnd():projectExternalEdit(env,'host '+mode+env.hostRequire).trimEnd()
   }
   if(independent)return projectAsyncBundle(env,root,modules,graph,out,spec,host)
-  const flatHost=asynchronous && host?host+'\n':''
-  if((!host || asynchronous) && !split && !o.sourcemap && !o.preserveFormatting) {
+  const hostScope=asynchronous || root?.conditional && format==='esm' && o.platform!=='node' &&
+    !['Error','Proxy','require'].some(key=>root.hostBindings?.has(key) || root.imports.has(key))
+  const flatHost=hostScope && host?host+'\n':''
+  if((!host || hostScope) && !split && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
       format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
-    const flat=native??projectCommonJS(env,root,modules,graph,out)??projectScopeBundle(env,root,modules,graph,out,spec)
+    const flat=native??projectCommonJS(env,root,modules,graph,out,spec)??projectScopeBundle(env,root,modules,graph,out,spec)
     if(flat!==undefined) return flatHost+flat
   }
   // An isolated ESM needs no loader. Its exported local declarations
@@ -6299,6 +6534,10 @@ function projectJS(env,root,out,graph) {
         (kind==='require-resolve' || kind==='require-call')) {
       needsRequire=true
       return callback(loader+(kind==='require-resolve'?'.resolve':'')+'('+hostPath(dep)+')')
+    }
+    if(node.conditional && dep.external && (kind==='require-call' || kind==='require-resolve')) {
+      const callee=format==='cjs'?'require':env.hostRequire
+      return callback(callee+(kind==='require-resolve'?'.resolve':'')+'('+hostPath(dep)+')')
     }
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
     if (kind==='dynamic-import') {

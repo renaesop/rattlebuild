@@ -137,11 +137,61 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
     Ok(out)
 }
 
+// Scope preparation has already proved which lexical declarations can
+// be widened to var. For a lazy module lift just these bindings, leaving
+// their initializers in the original statement order. A lexical still
+// requiring its TDZ, a destructuring pattern or a nested var is a barrier.
+fn initializer(src:&str,lazy:bool)->Result<String,&'static str> {
+    let mut t=lexer::scan(src)?;
+    let (graph,bindings,ranges)=parser::link_program(src,&mut t,requests::Graph::new(true),true)?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    for i in 0..t.len()-1 {
+        let raw=word(i);
+        if t[i].escaped || t[i].with_stmt || raw.contains('\n') ||
+            matches!(raw,"this"|"super"|"arguments"|"await"|"yield"|"eval"|"import"|"export"|"delete"|"function"|"class"|"return"|"require"|"module"|"exports") ||
+            raw=="new" && word(i+1)=="." || !lazy && (raw.ends_with('=') && !matches!(raw,"=="|"==="|"!="|"!=="|">="|"<=") &&
+                !(raw=="=" && i>1 && word(i-2)=="var") ||
+                matches!(raw,"++"|"--"|"{"|"}")) {return Ok(String::new());}
+    }
+    if !lazy && !graph.writes.is_empty() {return Ok(String::new());}
+    let mut calls=String::new();
+    let mut body=String::new();
+    let mut offset=0;
+    let mut count=0;
+    for &(a,stop) in &ranges {
+        let end=if word(stop-1)==";" {stop-1}else{stop};
+        if end==a {continue;}
+        if word(a)=="var" {
+            if end<a+4 || !name(word(a+1)) || word(a+2)!="=" || !single(src,&t[a+3..end]) {
+                return Ok(String::new());
+            }
+            count+=1;
+            if lazy {
+                body.push_str(&src[offset..t[a].start]);
+                offset=t[a+1].start;
+            }
+        } else if word(a)!="throw" && !t[a].expr_stmt {
+            return Ok(String::new());
+        }
+        // The value can be discarded only for an entire call statement.
+        if end==a+3 && t[a].atom && word(a+1)=="(" && word(a+2)==")" {
+            calls.push_str(word(a));
+            calls.push(' ');
+        }
+    }
+    if count!=bindings.len() {return Ok(String::new());}
+    calls.push('\n');
+    body.push_str(&src[offset..]);
+    calls.push_str(&body);
+    Ok(calls)
+}
+
 // Header lines carry declarations, possible captures and context flags.
 // A blank result means keep this module
 // isolated. Never apply a partial rewrite on a rejected graph.
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
+    if header=="#initialize" || header=="#evaluate" {return initializer(src,header=="#initialize");}
     if header=="#directives" {
         let mut out=String::from("[");
         for (i,item) in crate::print::directives(src).iter().enumerate() {

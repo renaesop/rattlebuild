@@ -382,7 +382,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if let Some(ref result)=runtime {
         // An intermediate reparse can change byte positions.
         if decorated.is_none() && definitions.is_none() {
-            result.inline(&mut tokens,&mut pool,syntax);
+            result.inline(&mut tokens,&mut pool,syntax,shake);
         }
     }
     let jsx_positions=!jsx.spans.is_empty() && runtime.is_none() && decorated.is_none() &&

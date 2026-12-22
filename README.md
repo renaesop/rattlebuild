@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 
-**833,120 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**840,998 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -254,12 +254,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.61 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.62 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,956,779 | 13,978,850 |
-| Wasm, gzip | 725,995 | 3,726,180 |
-| Wasm + JS | 2,327,418 | 14,032,885 |
-| Wasm + JS, gzip | 833,120 | 3,741,507 |
+| Wasm | 1,973,593 | 13,978,850 |
+| Wasm, gzip | 731,256 | 3,726,180 |
+| Wasm + JS | 2,355,843 | 14,032,885 |
+| Wasm + JS, gzip | 840,998 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -288,7 +288,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - Binding checks distinguish lexical declarations, parameters and hoisted `var` names. Class checks resolve private names across nested classes. Diagnostics include duplicate properties and JSX attributes, writes to private methods and ambiguous combinations of `??`, `&&` and `||`. Use `logOverride` to change warning levels.
 - `supported` accepts `generator`, `const-and-let`, `import-assertions` and `import-attributes`. A disabled generator or lexical declaration can produce a syntax diagnostic. The compiler can emit `var` for generated bindings. Some checks run after tree shaking, and async generators and async iteration share a lowering pass.
 - Standalone transforms and unbundled builds can lower dynamic imports to Promise and host `require` calls on older targets or with `supported: { 'dynamic-import': false }`. A specifier is read before the asynchronous load. This form requires both runtime APIs and rejects conflicting top-level bindings or imports inside a `with` scope.
-- A standalone transform can split a conditional dynamic import with two literal paths. When neither import option syntax is supported, an expression with potential side effects in the second argument produces a diagnostic. Full module graph handling of conditional paths is pending.
+- A standalone transform can split a conditional dynamic import with two literal paths. When neither import option syntax is supported, an expression with potential side effects in the second argument produces a diagnostic. [Bundled conditional requests](test/conditional62.test.mjs) support nested literal alternatives, relative glob patterns and computed paths. Only the selected branch loads its dependency. [Deferred ES modules](test/graph62.test.mjs) can share initialization across static imports, dynamic imports and CommonJS calls.
 - [Optional method calls](test/reference43.test.mjs) can save the receiver before a getter runs, including in parameter defaults. Some other optional chains still use loose null checks or read simple identifiers twice. This can affect `document.all` and global accessors.
 - Set `supported: { using: false }` to lower `using` and `await using` in functions, blocks, supported loops and [ES modules](test/module-resources53.test.mjs). Module imports and exports stay at the top level. [Async lowering](test/async-resources53.test.mjs) also handles resource scopes it moves into generators. Resources close in reverse order on normal and abrupt exits. Generated code needs lexical bindings and standard built-ins. ES5 resource lowering remains unsupported.
 - With `bundle: true` and `format: 'esm'`, the linker supports top-level `await` in [independent dependencies, cycles and dynamic imports](test/async-link54.test.mjs). Split async graphs emit a native ES module per input. Mixing these graphs with CommonJS, CSS or data modules has limits. Synchronous `require` cannot load an async dependency, even through a re-export.
@@ -352,7 +352,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev61-linux-test-run) records 16,127 passing and 393 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev62-linux-test-run) records 16,155 passing and 365 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

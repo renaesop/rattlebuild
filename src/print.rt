@@ -50,10 +50,11 @@ fn ascii_text(raw: &str, out: &mut String) {
     }
 }
 
-// Preserve legal statement comments and comments at argument boundaries.
+// Preserve legal statement comments and comments at expression boundaries.
+// With no output buffer, only check whether this gap needs comment layout.
 // The lexer has already excluded slash sequences inside strings, regular
 // expressions, JSX text and template fragments from these gaps.
-fn comments(gap: &str, indent: usize, compact: bool, all:bool, out: &mut String) {
+fn comments(gap: &str, indent: usize, compact: bool, all:bool, mut output:Option<&mut String>) -> bool {
     let b = gap.as_bytes();
     let mut i = 0;
     let mut padding = 0;
@@ -86,7 +87,10 @@ fn comments(gap: &str, indent: usize, compact: bool, all:bool, out: &mut String)
             i += 2;
         }
         let comment = &gap[start..i];
-        if all || comment.as_bytes().get(2) == Some(&33) || comment.contains("@license") || comment.contains("@preserve") {
+        // A pure annotation is emitted separately at its call target.
+        let legal=comment.as_bytes().get(2)==Some(&33) || comment.contains("@license") || comment.contains("@preserve");
+        if legal || all && !crate::lexer::pure_comment(comment) {
+            let Some(ref mut out)=output else {return true;};
             if !compact && !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
             if compact && out.ends_with('/') { out.push(' '); }
             if !compact { for _ in 0..indent { out.push_str("  "); } }
@@ -106,6 +110,7 @@ fn comments(gap: &str, indent: usize, compact: bool, all:bool, out: &mut String)
         }
         padding = 0;
     }
+    false
 }
 
 fn spelling<'a>(src: &'a str, token: &Token, pool: &'a [String]) -> &'a str {
@@ -341,6 +346,9 @@ const ADD_ARGS: u8 = 2;
 const CLOSE_CTOR: u8 = 4;
 const OPEN_POWER: u8 = 8;
 const CLOSE_POWER: u8 = 16;
+const COMMENT_OPEN: u8 = 32;
+const COMMENT_CLOSE: u8 = 64;
+const COMMENT_BEFORE: u8 = 128;
 
 fn complete_tag(src:&str,t:&[Token],pool:&[String],head:usize,end:usize)->bool {
     if head>=end || !t[head].tight || !spelling(src,&t[head],pool).starts_with('\x60') {return false;}
@@ -362,7 +370,10 @@ fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut 
         // Consecutive new operators share a suffix chain. A call on the
         // outer result must not be mistaken for missing constructor args.
         if text(begin)=="new" && t[begin].unary {continue;}
-        let grouped=i>0 && text(i-1)=="(" && t[i-1].paren_end==end+1 && text(end)==")" &&
+        // A group containing a leading comment also protects a restricted
+        // production from a line break before the constructor.
+        let grouped=i>0 && layout[i-1]&COMMENT_OPEN==0 && text(i-1)=="(" &&
+            t[i-1].paren_end==end+1 && text(end)==")" &&
             end+1<t.len() && t[end+1].left==i-1 && !t[i-1].hidden && !t[end].hidden &&
             ((matches!(text(end+1),"."|"["|"("|"?.") && t[end+1].right>end+1) ||
              (text(end+1).starts_with('\x60') && t[end+1].tight));
@@ -386,7 +397,8 @@ fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut 
             layout[call]|=OMIT_NEW;
             layout[call+1]|=OMIT_NEW;
         }
-        if text(begin)!="(" || t[begin].paren_end!=call || call<begin+4 || text(call-1)!=")" {continue;}
+        if layout[begin]&COMMENT_OPEN!=0 || text(begin)!="(" || t[begin].paren_end!=call ||
+            call<begin+4 || text(call-1)!=")" {continue;}
         let inner=begin+1;
         if t[inner].atom && complete_tag(src,t,pool,inner+1,call-1) {
             layout[begin]|=OMIT_NEW;
@@ -408,6 +420,60 @@ fn constructors(src:&str, t:&[Token], pool:&[String], compact:bool, layout:&mut 
             t[inner..call].iter().any(|v|v.hidden || v.replacement!=0) {continue;}
         layout[member-1]|=CLOSE_CTOR;
         layout[call-1]|=OMIT_NEW;
+    }
+}
+
+// ECMA-262 §§12.4, 13.2.10 and 15.5. Keep comments inside a
+// parenthesized operand after keywords such as yield, return and throw.
+// A newline before the opening parenthesis can end the statement.
+fn group_comments(src:&str,t:&[Token],pool:&[String],compact:bool,layout:&mut [u8]) {
+    let text=|j:usize|spelling(src,&t[j],pool);
+    let leading=|j:usize| {
+        let open=t[j];
+        let next=t[j+1];
+        if open.hidden || open.jsx || next.hidden || next.jsx || open.end>=next.start ||
+            open.replacement!=0 || text(j)!="(" {return false;}
+        let gap=&src[open.end..next.start];
+        gap.contains('/') && comments(gap,0,compact,!compact,None)
+    };
+    for i in 0..t.len()-1 {
+        let head=t[i];
+        if head.hidden || head.jsx {continue;}
+        // A grouped target can be the first expression in a loop head.
+        // Place its leading comment before the target, preserving any
+        // mandatory inner grouping (for example around the name let).
+        let body=if head.if_body!=0 {head.if_body} else {head.control_body};
+        if body>i+3 && body<t.len() && matches!(text(i),"for"|"if"|"while"|"with") &&
+            text(body-1)==")" && !t[body-1].hidden {
+            let open=if text(i+1)=="await" {i+2}else{i+1};
+            if text(open)=="(" && !t[open].hidden {
+                let inner=t[open+1].paren_end>open+1 && t[open+1].paren_end<body && leading(open+1);
+                if inner || leading(open) {
+                    layout[open]|=COMMENT_OPEN;
+                    layout[body-1]|=COMMENT_CLOSE;
+                    if inner {layout[open+1]|=COMMENT_BEFORE;}
+                }
+            }
+        }
+        let end=head.paren_end;
+        if end<i+3 || end>=t.len() || layout[i]&COMMENT_BEFORE!=0 ||
+            t[end-1].hidden || text(end-1)!=")" || !leading(i) {continue;}
+        if head.expr_stmt && head.in_list {
+            // The member printer may move the closing parenthesis to
+            // the receiver. The comment belongs before the whole statement.
+            layout[i]|=COMMENT_BEFORE;
+        } else {
+            layout[i]|=COMMENT_OPEN;
+            layout[end-1]|=COMMENT_CLOSE;
+            // Preserve the expression form of a default-exported function
+            // inside the additional multiline comment wrapper.
+            if !compact && i>=2 && text(i-2)=="export" && text(i-1)=="default" &&
+                t[i+1].function_end==end-1 && (text(i+1)=="function" ||
+                    text(i+1)=="async" && text(i+2)=="function") {
+                layout[i+1]|=OPEN_POWER;
+                layout[end-2]|=CLOSE_CTOR;
+            }
+        }
     }
 }
 
@@ -499,6 +565,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
     let mut omitted = Vec::new();
     let mut decorators = Vec::new();
     let mut ctor = vec![0u8;tokens.len()];
+    if !preserve && (src.contains("/*") || src.contains("//")) {
+        group_comments(src,tokens,pool,compact,&mut ctor);
+    }
     if !preserve && src.contains("new") { constructors(src,tokens,pool,compact,&mut ctor); }
     // Erasing a TS assertion can expose a unary exponentiation base,
     // which is not an UpdateExpression (ECMA-262 ExponentiationExpression).
@@ -557,7 +626,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             if indent > 0 { indent -= 1; }
         }
         let raw = spelling(src,t,pool);
-        if !preserve && t.group_end>index {member_group(src,tokens,pool,index,&mut ctor);}
+        if !preserve && t.group_end>index && ctor[index]&COMMENT_OPEN==0 {member_group(src,tokens,pool,index,&mut ctor);}
         if ctor[index]&CLOSE_POWER!=0 {out.push(')');previous=")";}
         while nested_ifs.last()==Some(&index) {
             nested_ifs.pop();
@@ -642,7 +711,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 (spelling(src,&tokens[index+1],pool)==")" || spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
                     !matches!(spelling(src,&tokens[index-1],pool),"["|",")));
         let omit = if trailing || plus || index < export_end || ctor[index]&OMIT_NEW!=0 { true }
-        else if !preserve && !keep_angle && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index,flags & 1!=0) {
+        else if !preserve && !keep_angle && ctor[index]&COMMENT_OPEN==0 && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index,flags & 1!=0) {
             omitted.push(t.paren_end-1);
             true
         } else if omitted.last() == Some(&index) {
@@ -666,16 +735,22 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         if !preserve {
             let before = out.len();
             if index == until && !deferred.is_empty() {
-                for &gap in &deferred {comments(gap,0,compact,false,&mut out);}
+                for &gap in &deferred {comments(gap,0,compact,false,Some(&mut out));}
             }
+            let grouped=index>0 && ctor[index-1]&COMMENT_OPEN!=0;
             let argument=pretty && t.argument_comment && !t.hidden;
-            if t.start > gap_start && (argument || t.in_list || (t.block && raw == "}") || t.start == src.len()) {
+            if t.start > gap_start && (grouped || argument || t.in_list || (t.block && raw == "}") || t.start == src.len()) {
                 let gap = &src[gap_start..t.start];
                 if gap.contains('/') {
                     if index<until {
                         deferred.push(gap);
-                    } else { comments(gap,indent,compact,argument,&mut out); }
+                    } else { comments(gap,indent,compact,argument || pretty && grouped,Some(&mut out)); }
                 }
+            }
+            if ctor[index]&COMMENT_BEFORE!=0 && t.end>=gap_start {
+                let next=tokens[index+1].start;
+                comments(&src[t.end..next],indent,compact,pretty,Some(&mut out));
+                gap_start=next;
             }
             if out.len() != before { newline = true; }
             if t.end > gap_start { gap_start = t.end; }
@@ -716,7 +791,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 indent += 1;
                 newline = true;
             }
-            if layout & SWITCH_CLOSE != 0 || (t.block && text == "}") || (t.multiline && matches!(text,")" | "}" | "]")) {
+            if layout & SWITCH_CLOSE != 0 || ctor[index]&COMMENT_CLOSE!=0 || (t.block && text == "}") || (t.multiline && matches!(text,")" | "}" | "]")) {
                 if indent > 0 { indent -= 1; }
                 newline = true;
             }
@@ -730,7 +805,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             } else if !previous.is_empty() && !t.tight &&
                 !(index>0 && previous=="}" && tokens[index-1].function_close && text=="(" && t.right>index) &&
                 (if compact { space(previous, text) } else { t.pad ||
-                (previous=="instanceof" && index>0 && tokens[index-1].right>index && matches!(text,"("|"[")) ||
+                (matches!(previous,"instanceof"|"yield") && index>0 && tokens[index-1].right>index && matches!(text,"("|"[")) ||
                 pretty_space(previous, text, unary) }) {
                 out.push(' ');
             }
@@ -795,7 +870,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 previous = last_number.as_str();
             } else { previous = raw; }
             unary = t.unary;
-            let opening = layout == SWITCH_OPEN || (t.block && text == "{") || (t.multiline && matches!(text,"(" | "{" | "["));
+            let opening = layout == SWITCH_OPEN || ctor[index]&COMMENT_OPEN!=0 || (t.block && text == "{") || (t.multiline && matches!(text,"(" | "{" | "["));
             newline = opening || (t.multiline && text == ",");
             if opening { indent += 1; }
         } else if preserve && text.is_empty() {

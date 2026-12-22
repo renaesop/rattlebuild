@@ -210,7 +210,7 @@ console.log(code)
 - 目标版本设置仅覆盖部分 JavaScript 语法。私有成员装饰器降级、复杂作用域和部分 `super` 访问尚不支持。发生降级时暂不支持源码映射、保留 JSX 或原始排版。运行时需提供标准内置对象。静态大整数属性名会转成精确的十进制键，超过 `Number.MAX_SAFE_INTEGER` 也能保持精度。运行时的大整数值仍需要 `BigInt`，函数原型等反射结果可能与原生语法不同。例如，箭头函数转成普通 ES5 函数后可以通过 `new` 调用。
 - 可在 `supported` 中设置 `generator`、`const-and-let`、`import-assertions` 和 `import-attributes`。禁用生成器或词法声明时，编译器会对部分源码报错，也可以为自动生成的绑定输出 `var`。部分检查在删除无用代码之后执行。异步生成器和异步迭代共用降级步骤。
 - 独立转换和不打包的构建可以为旧目标降级动态导入，也可通过 `supported: { 'dynamic-import': false }` 启用。转换后的代码在异步加载前读取模块路径，依赖运行环境提供 `Promise` 和 `require`。遇到同名的顶层绑定或 `with` 中的动态导入时会报错。
-- 独立转换时，动态导入的条件表达式有两条字面量路径就可以拆分。目标环境不支持两种导入选项语法时，若第二个参数可能产生副作用，编译器会报错。打包时尚未完整支持条件路径。
+- 独立转换时，动态导入的条件表达式有两条字面量路径就可以拆分。目标环境不支持两种导入选项语法时，若第二个参数可能产生副作用，编译器会报错。打包时支持[嵌套条件请求](test/conditional62.test.mjs)中的字面量路径、相对路径通配符和动态路径，运行时只加载选中的分支。静态导入、动态导入和 CommonJS 调用可以共用同一份 [ES 模块初始化结果](test/graph62.test.mjs)。
 - [可选方法调用](test/reference43.test.mjs)支持在 getter 执行前保存接收者，在参数默认值中也能保留这一行为。部分其他可选链仍会使用宽松的空值判断，或读取简单标识符两次。`document.all` 和带访问器的全局变量可能与原生语法表现不同。
 - 设置 `supported: { using: false }` 可降级函数、代码块、部分循环和 [ES 模块](test/module-resources53.test.mjs)中的 `using` 与 `await using`。静态导入和导出仍保留在模块顶层。[异步函数降级](test/async-resources53.test.mjs)也会处理移入生成器的资源声明。正常返回或抛错时，资源都按注册的逆序释放。生成代码需要词法绑定和标准内置对象。暂不支持将资源管理降级到 ES5。
 - 设置 `bundle: true` 和 `format: 'esm'` 后，[独立依赖、循环依赖和动态导入](test/async-link54.test.mjs)可使用顶层 `await`。异步依赖图启用分块时，每个输入模块分别生成一个原生 ES 模块。与 CommonJS、CSS 或数据模块混用仍有限制。同步 `require` 不能加载异步依赖，经转导出的间接依赖也一样。
@@ -289,10 +289,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.61 的 Wasm 为 1,956,779 字节，gzip 后为 725,995 字节。加上单独压缩的 JavaScript 接口共 833,120 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.62 的 Wasm 为 1,973,593 字节，gzip 后为 731,256 字节。加上单独压缩的 JavaScript 接口共 840,998 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev61-linux-test-run)中 16,127 项通过，393 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev62-linux-test-run)中 16,155 项通过，365 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

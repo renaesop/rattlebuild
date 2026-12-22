@@ -527,8 +527,12 @@ impl Graph {
             let mut after=if dynamic && t[i].left>path && t[i].left<close {t[i].left}else{close};
             if after==close && raw(src,t,close-1)=="," {after-=1;}
             if after<=path {continue;}
+            let mut arms=Vec::new();
+            let choice=!self.colons.is_empty() && after>=path+5 &&
+                alternatives(src,t,&self.colons,path,after,0,&mut arms);
+            let boundary=after;
             let mut runtime=false;
-            let pattern=if literal(value) && t[path+1..after].iter().all(|v| v.hidden) {None}
+            let pattern=if choice || literal(value) && t[path+1..after].iter().all(|v| v.hidden) {None}
             else {
                 if resolve {continue;}
                 if let Some(parts)=glob(src,t,path,after) {Some(parts)}
@@ -555,16 +559,68 @@ impl Graph {
             } else {
                 "require-call"
             };
-            let mut local = String::new();
-            loop {
-                local.clear();
-                local.push_str("__rb_request");
-                local.push_str(&serial.to_string());
-                serial += 1;
-                if occupied.binary_search(&local.as_str()).is_err() {
-                    break;
+            let optional=kind=="require-call" && !handlers.is_empty() && handlers[handlers.len()-1].1;
+            if choice {
+                // Keep the outer parentheses where the conditional needs
+                // precedence, e.g. await import(...), import(...).then().
+                let bare=t[i].expr_stmt && (t[i].statement_end==close+1 ||
+                    t[i].statement_end==close+2 && raw(src,t,close+1)==";") &&
+                    !matches!(raw(src,t,path),"{"|"function"|"class"|"async"|"let");
+                for token in &mut t[i..open] {token.hidden=true;}
+                t[open].hidden=bare;
+                t[close].hidden=bare;
+                t[open].multiline=false;
+                t[close].multiline=false;
+                for token in &mut t[boundary..close] {token.hidden=true;}
+                plan.push_str("Q\n");
+                if !arms.is_empty() && attrs.len()>262144/arms.len() {
+                    return Err("Import attribute expansion limit exceeded");
                 }
+                for (a,b) in arms {
+                    let mut start=a;
+                    let mut end=b;
+                    while start<end && t[start].group_end==end {start+=1;end-=1;}
+                    let path=if t[start].replacement==0 {raw(src,t,start)} else {pool[t[start].replacement-1].as_str()};
+                    if !t[start].hidden && literal(path) && t[start+1..end].iter().all(|v|v.hidden) {
+                        let mut local=binding(&occupied,&mut serial);
+                        record(plan,path,kind,&attrs,&local,assertion,optional,start,phase,
+                            if positions {Some(crate::strict::location(t,start))} else {None})?;
+                        local.push_str("()");
+                        pool.push(local);
+                        t[start].replacement=pool.len();
+                    } else {
+                        let mut suffix=String::new();
+                        let mut callee=String::new();
+                        let parts=if resolve {None} else {glob(src,t,start,end)};
+                        if let Some(parts)=parts {
+                            callee=binding(&occupied,&mut serial);
+                            glob_record(plan,&parts,t,start,end,positions,kind,&attrs,&callee,assertion,phase);
+                        } else if dynamic && lower_import {
+                            callee=binding(&occupied,&mut serial);
+                            plan.push_str("W ");
+                            plan.push_str(&callee);
+                            plan.push('\n');
+                        } else if dynamic {
+                            callee.push_str("import");
+                            if !phase.is_empty() {callee.push('.');callee.push_str(phase);}
+                            if after<close {
+                                suffix.push_str(if assertion {",{assert:{"} else {",{with:{"});
+                                suffix.push_str(&attrs);
+                                suffix.push_str("}}");
+                            }
+                        } else {
+                            // A bundled CommonJS module has a private module
+                            // object. Its loader must still come from the host.
+                            plan.push_str(if module {"R\n"}else{"H\n"});
+                            callee.push_str(if host.is_empty() {"require"}else{host});
+                            if resolve {callee.push_str(".resolve");}
+                        }
+                        surround(src,t,pool,a,if b==boundary {close}else{b},&callee,&suffix);
+                    }
+                }
+                continue;
             }
+            let local=binding(&occupied,&mut serial);
             if runtime {
                 // Retain the argument expression, including nested requests.
                 // Only the runtime loader is supplied by the linker.
@@ -572,29 +628,8 @@ impl Graph {
                 plan.push_str(&local);
                 plan.push('\n');
             } else if let Some(parts)=pattern {
-                plan.push_str("I {\"segments\":[");
-                for (j,segment) in parts.iter().enumerate() {
-                    if j!=0 {plan.push(',');}
-                    crate::data::quote(segment,plan);
-                }
-                plan.push(']');
-                if positions {
-                    let (last,len)=crate::strict::location(t,keep-1);
-                    plan.push_str(",\"offset\":");
-                    plan.push_str(&t[path].original.to_string());
-                    plan.push_str(",\"length\":");
-                    plan.push_str(&(last+len).saturating_sub(t[path].original).to_string());
-                }
-                if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
-                plan.push_str(",\"kind\":");
-                crate::data::quote(kind,plan);
-                plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
-                plan.push_str(&attrs);
-                plan.push_str("},\"local\":");
-                crate::data::quote(&local,plan);
-                plan.push_str("}\n");
+                glob_record(plan,&parts,t,path,keep,positions,kind,&attrs,&local,assertion,phase);
             } else {
-                let optional=kind=="require-call" && !handlers.is_empty() && handlers[handlers.len()-1].1;
                 record(plan,value,kind,&attrs,&local,assertion,optional,path,phase,
                     if positions {Some(crate::strict::location(t,path))} else {None})?;
             }
@@ -638,6 +673,55 @@ impl Graph {
         }
         Ok(())
     }
+}
+
+// ECMA-262 13.14 evaluates the test once, then exactly one arm. Use
+// the parser's operand ranges, so a comma, assignment or other enclosing
+// expression never becomes part of the import selection by accident.
+fn alternatives(src:&str,t:&[Token],colons:&[usize],a:usize,b:usize,
+        depth:usize,arms:&mut Vec<(usize,usize)>)->bool {
+    let mut left=a;
+    let mut end=b;
+    while left<end && t[left].group_end==end {left+=1;end-=1;}
+    if left>=end || depth>96 {return false;}
+    for q in left+1..end {
+        let colon=colons[q];
+        if colon<=q || colon>=end || t[q].left!=left || t[q].right!=end || t[q].hidden {continue;}
+        let truth=if left+1==q {crate::fold::literal_truth(raw(src,t,left))} else {None};
+        if truth!=Some(false) && !alternatives(src,t,colons,q+1,colon,depth+1,arms) {return false;}
+        if truth!=Some(true) && !alternatives(src,t,colons,colon+1,end,depth+1,arms) {return false;}
+        return true;
+    }
+    if depth==0 {return false;}
+    arms.push((a,b));
+    true
+}
+
+fn binding(occupied:&[&str],serial:&mut usize)->String {
+    loop {
+        let mut name=String::from("__rb_request");
+        name.push_str(&serial.to_string());
+        *serial+=1;
+        if occupied.binary_search(&name.as_str()).is_err() {return name;}
+    }
+}
+
+// Wrap a computed path using its delimiters. Keep its own tokens intact
+// for mutations, nested requests, live binding reads and source maps.
+// A colon can close the first call and also begin the second one.
+fn surround(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize,b:usize,name:&str,options:&str) {
+    let mut before=if t[a-1].replacement==0 {String::from(raw(src,t,a-1))}
+        else {pool[t[a-1].replacement-1].clone()};
+    before.push_str(name);
+    before.push('(');
+    pool.push(before);
+    t[a-1].replacement=pool.len();
+    let mut after=String::from(options);
+    after.push(')');
+    if !t[b].hidden {after.push_str(raw(src,t,b));}
+    pool.push(after);
+    t[b].hidden=false;
+    t[b].replacement=pool.len();
 }
 
 // A conditional argument creates one import record for each literal
@@ -714,6 +798,31 @@ fn glob_operand(src:&str,t:&[Token],start:usize,end:usize,parts:&mut Vec<String>
         parts[count-1].truncate(len);
         if count==1 || len!=0 {parts.push(String::new());}
     }
+}
+
+fn glob_record(plan:&mut String,parts:&[String],t:&[Token],path:usize,keep:usize,positions:bool,
+        kind:&str,attrs:&str,local:&str,assertion:bool,phase:&str) {
+    plan.push_str("I {\"segments\":[");
+    for (j,segment) in parts.iter().enumerate() {
+        if j!=0 {plan.push(',');}
+        crate::data::quote(segment,plan);
+    }
+    plan.push(']');
+    if positions {
+        let (last,len)=crate::strict::location(t,keep-1);
+        plan.push_str(",\"offset\":");
+        plan.push_str(&t[path].original.to_string());
+        plan.push_str(",\"length\":");
+        plan.push_str(&(last+len).saturating_sub(t[path].original).to_string());
+    }
+    if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
+    plan.push_str(",\"kind\":");
+    crate::data::quote(kind,plan);
+    plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
+    plan.push_str(attrs);
+    plan.push_str("},\"local\":");
+    crate::data::quote(local,plan);
+    plan.push_str("}\n");
 }
 
 fn glob(src:&str,t:&[Token],start:usize,end:usize)->Option<Vec<String>> {
