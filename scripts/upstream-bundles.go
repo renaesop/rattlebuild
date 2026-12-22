@@ -29,10 +29,12 @@ type check struct {
 	ID, Suite, Name, Helper             string
 	Files                               map[string]any
 	EntryPaths                          []string
+	EntryPathsAdvanced                  []map[string]any `json:",omitempty"`
 	AbsWorkingDir                       string
 	Options                             map[string]any
 	Expected                            any
 	ExpectedScanLog, ExpectedCompileLog string
+	DebugLogs                           *bool `json:",omitempty"`
 }
 
 type pending struct{ ID, Reason string }
@@ -482,13 +484,316 @@ func (src source) propertyFilter(x ast.Expr) (any, bool) {
 	return nil, false
 }
 
+// Only recognize the imports used by the pinned constructors. The Go
+// parser leaves unshadowed imported names unresolved (Obj == nil).
+func (src source) definePackage(x ast.Expr, pkg, name string) bool {
+	sel, ok := x.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name || src.defineShadowed {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok || id.Name != pkg || id.Obj != nil {
+		return false
+	}
+	found := false
+	for _, imp := range src.tree.Imports {
+		p, ok := literal(imp.Path)
+		if !ok || imp.Name != nil {
+			return false
+		}
+		if path.Base(p) == pkg {
+			if found || p != "github.com/evanw/esbuild/internal/"+pkg {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+// Only plain dotted paths have a lossless representation in the public
+// define and pure options. Reject special roots that could parse as data.
+func definePath(x ast.Expr) ([]string, bool) {
+	parts, ok := list(x)
+	if !ok || len(parts) == 0 || len(parts) > 64 {
+		return nil, false
+	}
+	for _, p := range parts {
+		if !globalPart.MatchString(p) {
+			return nil, false
+		}
+	}
+	switch parts[0] {
+	case "import":
+		if len(parts) < 2 || parts[1] != "meta" {
+			return nil, false
+		}
+	case "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "in", "instanceof", "new", "null", "return", "super", "switch", "throw", "true", "try", "typeof", "var", "void", "while", "with":
+		return nil, false
+	}
+	return parts, true
+}
+
+func (src source) defineConstant(x ast.Expr) (any, bool) {
+	if src.definePackage(x, "js_ast", "ENullShared") {
+		return nil, true
+	}
+	ptr, ok := x.(*ast.UnaryExpr)
+	if !ok || ptr.Op != token.AND {
+		return nil, false
+	}
+	c, ok := ptr.X.(*ast.CompositeLit)
+	if !ok || len(c.Elts) != 1 {
+		return nil, false
+	}
+	item, ok := c.Elts[0].(*ast.KeyValueExpr)
+	if !ok || ident(item.Key) != "Value" {
+		return nil, false
+	}
+	if src.definePackage(c.Type, "js_ast", "ENumber") {
+		n, ok := item.Value.(*ast.BasicLit)
+		if !ok || n.Kind != token.INT || len(n.Value) > 1 && n.Value[0] == '0' {
+			return nil, false
+		}
+		value, err := strconv.ParseUint(n.Value, 10, 31)
+		return value, err == nil
+	}
+	if src.definePackage(c.Type, "js_ast", "EString") {
+		call, ok := item.Value.(*ast.CallExpr)
+		if ok && len(call.Args) == 1 && !call.Ellipsis.IsValid() && src.definePackage(call.Fun, "helpers", "StringToUTF16") {
+			return literal(call.Args[0])
+		}
+	}
+	return nil, false
+}
+
+func (src source) defineData(x ast.Expr) (map[string]any, bool) {
+	c, ok := x.(*ast.CompositeLit)
+	if !ok || c.Type != nil || len(c.Elts) != 2 {
+		return nil, false
+	}
+	item := map[string]any{}
+	reason := fields(c, func(k string, v ast.Expr) bool {
+		switch k {
+		case "KeyParts":
+			parts, ok := definePath(v)
+			item[k] = parts
+			return ok
+		case "Flags":
+			item["Pure"] = true
+			return qualified(v, "config") == "CallCanBeUnwrappedIfUnused"
+		case "DefineExpr":
+			ptr, ok := v.(*ast.UnaryExpr)
+			if !ok || ptr.Op != token.AND {
+				return false
+			}
+			if parts := singleField(ptr.X, "DefineExpr", "Parts"); parts != nil {
+				item["Parts"], ok = definePath(parts)
+				return ok
+			}
+			item["Constant"], ok = src.defineConstant(singleField(ptr.X, "DefineExpr", "Constant"))
+			return ok
+		}
+		return false
+	})
+	return item, reason == "" && item["KeyParts"] != nil
+}
+
+// Accept one straight-line local initialization followed immediately
+// by its sole use as the address in Options.Defines. Do not execute the
+// call or follow aliases, statements with side effects, or mutations.
+func (src *source) localDefines(first, second ast.Stmt) bool {
+	assign, ok := first.(*ast.AssignStmt)
+	if !ok || assign.Tok != token.DEFINE || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+		return false
+	}
+	local, ok := assign.Lhs[0].(*ast.Ident)
+	if !ok || local.Obj == nil || local.Obj.Decl != assign {
+		return false
+	}
+	switch local.Name {
+	case "_", "t", "bundled", "string", "bool", "int", "true", "false", "es", "testing", "config", "compat", "regexp", "helpers", "js_ast":
+		return false
+	}
+	uses := 0
+	ast.Inspect(second, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Obj == local.Obj {
+			uses++
+		}
+		return true
+	})
+	if uses != 1 {
+		return false
+	}
+	call, ok := assign.Rhs[0].(*ast.CallExpr)
+	if !ok || qualified(call.Fun, "config") != "ProcessDefines" || len(call.Args) != 1 || call.Ellipsis.IsValid() {
+		return false
+	}
+	table, ok := call.Args[0].(*ast.CompositeLit)
+	if !ok || len(table.Elts) == 0 {
+		return false
+	}
+	typ, ok := table.Type.(*ast.ArrayType)
+	if !ok || typ.Len != nil || qualified(typ.Elt, "config") != "DefineData" {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, e := range table.Elts {
+		item, ok := src.defineData(e)
+		if !ok {
+			return false
+		}
+		path := strings.Join(item["KeyParts"].([]string), ".")
+		// Public options can issue a warning for this alias that is
+		// absent when the internal define table is supplied directly.
+		if seen[path] || path == "process.env.NODE_ENV" && item["Parts"] != nil {
+			return false
+		}
+		seen[path] = true
+		src.defines = append(src.defines, item)
+	}
+	src.defineLocal = local.Obj
+	return true
+}
+
+// Accept only a typed slice of keyed struct literals. Preserve omissions
+// (Go zero values) and the original order of entries and path fragments.
+func structSlice(x ast.Expr, pkg, name string, field func(string, ast.Expr) (any, bool)) ([]map[string]any, bool) {
+	c, ok := x.(*ast.CompositeLit)
+	if !ok {
+		return nil, false
+	}
+	t, ok := c.Type.(*ast.ArrayType)
+	if !ok || t.Len != nil || qualified(t.Elt, pkg) != name {
+		return nil, false
+	}
+	items := []map[string]any{}
+	for _, e := range c.Elts {
+		item, ok := e.(*ast.CompositeLit)
+		if !ok || item.Type != nil {
+			return nil, false
+		}
+		props := map[string]any{}
+		if fields(item, func(key string, value ast.Expr) bool {
+			v, ok := field(key, value)
+			props[key] = v
+			return ok
+		}) != "" {
+			return nil, false
+		}
+		items = append(items, props)
+	}
+	return items, true
+}
+
+func pathTemplate(x ast.Expr, asset bool) (any, bool) {
+	parts, ok := structSlice(x, "config", "PathTemplate", func(k string, v ast.Expr) (any, bool) {
+		switch k {
+		case "Data":
+			// A literal bracket must not become an API placeholder.
+			s, ok := literal(v)
+			return s, ok && !strings.ContainsAny(s, "[]\\<>:\"|?*") && strings.IndexFunc(s, func(c rune) bool { return c < 32 }) < 0
+		case "Placeholder":
+			return enum(v, "DirPlaceholder NamePlaceholder HashPlaceholder ExtPlaceholder NoPlaceholder")
+		}
+		return nil, false
+	})
+	if !ok {
+		return nil, false
+	}
+	var pattern strings.Builder
+	for _, part := range parts {
+		data, _ := part["Data"].(string)
+		if asset && !assetData.MatchString(data) {
+			return nil, false
+		}
+		pattern.WriteString(data)
+		if name, _ := part["Placeholder"].(string); name != "" && name != "config.NoPlaceholder" {
+			pattern.WriteByte('x')
+		}
+	}
+	s := pattern.String()
+	return parts, (len(parts) == 0 || s != "") && !strings.HasPrefix(s, "/") && !strings.Contains("/"+s+"/", "/../")
+}
+
+var assetData = regexp.MustCompile("^[a-zA-Z0-9_=./-]*$")
+
+func packageAliases(x ast.Expr) (any, bool) {
+	c, ok := x.(*ast.CompositeLit)
+	if !ok {
+		return nil, false
+	}
+	t, ok := c.Type.(*ast.MapType)
+	if !ok || ident(t.Key) != "string" || ident(t.Value) != "string" {
+		return nil, false
+	}
+	result := map[string]string{}
+	for _, e := range c.Elts {
+		kv, ok := e.(*ast.KeyValueExpr)
+		if !ok {
+			return nil, false
+		}
+		key, ok := literal(kv.Key)
+		if !ok || key == "" || key[0] == '.' || path.IsAbs(key) || path.Clean(key) != key || strings.ContainsAny(key, "\\:\x00") {
+			return nil, false
+		}
+		value, ok := literal(kv.Value)
+		if !ok || value == "" || strings.IndexByte(value, 0) >= 0 {
+			return nil, false
+		}
+		if _, duplicate := result[key]; duplicate {
+			return nil, false
+		}
+		result[key] = value
+	}
+	return result, true
+}
+
+func advancedEntries(x ast.Expr) ([]map[string]any, bool) {
+	return structSlice(x, "bundler", "EntryPoint", func(k string, v ast.Expr) (any, bool) {
+		switch k {
+		case "InputPath", "OutputPath":
+			name, ok := literal(v)
+			return name, ok && !strings.ContainsAny(name, "\\\x00")
+		case "InputPathInFileNamespace":
+			id, ok := v.(*ast.Ident)
+			if !ok || id.Obj != nil {
+				return nil, false
+			}
+			return id.Name == "true", id.Name == "true" || id.Name == "false"
+		}
+		return nil, false
+	})
+}
+
 func (src source) option(k string, x ast.Expr) (any, bool) {
 	switch k {
+	case "DropLabels":
+		names, ok := list(x)
+		for _, name := range names {
+			if strings.ContainsAny(name, ",\x00") {
+				return nil, false
+			}
+		}
+		return names, ok
+	case "Defines":
+		ptr, ok := x.(*ast.UnaryExpr)
+		if !ok || ptr.Op != token.AND || src.defineLocal == nil {
+			return nil, false
+		}
+		local, ok := ptr.X.(*ast.Ident)
+		return src.defines, ok && local.Obj == src.defineLocal
+	case "EntryPathTemplate", "AssetPathTemplate", "ChunkPathTemplate":
+		return pathTemplate(x, k == "AssetPathTemplate")
+	case "PackageAliases":
+		return packageAliases(x)
 	case "LegalComments":
 		return enum(x, "LegalCommentsNone LegalCommentsInline LegalCommentsEndOfFile LegalCommentsLinkedWithComment LegalCommentsExternalWithoutComment")
 	case "MangleProps", "ReserveProps":
 		return src.propertyFilter(x)
-	case "MangleQuoted":
+	case "SourceMap":
+		return enum(x, "SourceMapLinkedWithComment SourceMapExternalWithoutComment")
+	case "MangleQuoted", "WriteToStdout", "NeedsMetafile":
 		id, ok := x.(*ast.Ident)
 		if !ok || id.Obj != nil {
 			return nil, false
@@ -586,6 +891,18 @@ func (row *check) arguments(src source, x ast.Expr) string {
 			row.Files, valid = dictionary(v, false)
 		case "entryPaths":
 			row.EntryPaths, valid = list(v)
+		case "entryPathsAdvanced":
+			if !src.bundler {
+				return false
+			}
+			row.EntryPathsAdvanced, valid = advancedEntries(v)
+		case "debugLogs":
+			id, ok := v.(*ast.Ident)
+			if !ok || id.Obj != nil || (id.Name != "true" && id.Name != "false") {
+				return false
+			}
+			debug := id.Name == "true"
+			row.DebugLogs, valid = &debug, true
 		case "expectedScanLog":
 			row.ExpectedScanLog, valid = literal(v)
 		case "expectedCompileLog":
@@ -626,14 +943,46 @@ func (row *check) arguments(src source, x ast.Expr) string {
 			}
 		}
 	}
-	// This diagnostic-only label is implemented for bundled CSS masks.
-	// Never infer a browser target from it or apply it to JS transforms.
-	if row.Options["OriginalTargetEnv"] != nil && (row.Options["UnsupportedCSSFeatures"] == nil ||
-		row.Options["UnsupportedJSFeatures"] != nil || row.Options["Mode"] != "config.ModeBundle") {
-		return "unsupported target environment without a bundled CSS mask"
+	if row.Options["WriteToStdout"] == true && (row.Options["AbsOutputFile"] != nil || row.Options["AbsOutputDir"] != nil) {
+		return "incompatible stdout settings"
 	}
-	if row.Files == nil || len(row.EntryPaths) == 0 {
+	// This is a diagnostic label. Never derive a JS feature mask from
+	// the string. For JS, accept only a matching, independently read mask.
+	if label, ok := row.Options["OriginalTargetEnv"].(string); ok {
+		mask := row.Options["UnsupportedJSFeatures"]
+		js, version := mask.(string)
+		css := row.Options["UnsupportedCSSFeatures"] != nil
+		bundle := row.Options["Mode"] == "config.ModeBundle"
+		pass := row.Options["Mode"] == "config.ModePassThrough"
+		cssLabel := bundle && css && mask == nil
+		esLabel := bundle && !css && version && strings.EqualFold(js, label)
+		latest := (bundle || pass) && !css && mask == nil && strings.EqualFold(label, "esnext")
+		if !cssLabel && !esLabel && !latest {
+			return "unsupported target environment or mismatched mask"
+		}
+	}
+	if row.Files == nil || len(row.EntryPaths)+len(row.EntryPathsAdvanced) == 0 {
 		return "missing files or entry paths"
+	}
+	if row.EntryPaths == nil {
+		row.EntryPaths = []string{}
+	}
+	for _, entry := range row.EntryPathsAdvanced {
+		name, _ := entry["InputPath"].(string)
+		if name == "" {
+			return "invalid advanced entry path"
+		}
+		// The internal helper sets this flag for exact files. Restrict
+		// explicit true to that same case instead of ignoring the flag.
+		if entry["InputPathInFileNamespace"] == true {
+			resolved := name
+			if !path.IsAbs(name) {
+				resolved = path.Join("/", row.AbsWorkingDir, name)
+			}
+			if _, ok := row.Files[path.Clean(resolved)]; !ok || strings.ContainsRune(name, '*') {
+				return "unverified file entry"
+			}
+		}
 	}
 	for _, entry := range row.EntryPaths {
 		if entry == "" || strings.IndexByte(entry, 0) >= 0 {
@@ -647,24 +996,27 @@ type source struct {
 	file                string
 	tree                *ast.File
 	imports, compat, es bool
-	stdRegexp           bool
+	defineLocal         *ast.Object
+	defines             []map[string]any
+	defineShadowed      bool
+	stdRegexp, bundler  bool
 }
 type suite struct {
 	name        string
 	declaration *ast.Ident
 }
 
-// Go imports are file-local. Check the exact standard package, including
-// duplicate or ambiguous unaliased paths, before accepting its selector.
-func hasRegexp(tree *ast.File) bool {
+// Go imports are file-local. Reject duplicate and ambiguous paths
+// before accepting a package selector.
+func hasImport(tree *ast.File, expected string) bool {
 	found := false
 	for _, imp := range tree.Imports {
 		p, ok := literal(imp.Path)
 		if !ok || imp.Name != nil {
 			return false
 		}
-		if path.Base(p) == "regexp" {
-			if p != "regexp" || found {
+		if path.Base(p) == path.Base(expected) {
+			if p != expected || found {
 				return false
 			}
 			found = true
@@ -769,9 +1121,9 @@ func suites(sources []source) map[string]suite {
 // ScanBundle and Compile use separate deferred logs. A fatal error
 // stops the helper before it asks for an output snapshot. Only accept
 // the compact, newline-terminated diagnostic format used by assertLog.
-var diagnosticLine = regexp.MustCompile(`^(?:.+?: )??(ERROR|WARNING|NOTE): .+$`)
+var diagnosticLine = regexp.MustCompile(`^(?:.+?: )??(ERROR|WARNING|DEBUG|NOTE): .+$`)
 
-func logStatus(text string) (fatal, ok bool) {
+func logStatus(text string, debug bool) (fatal, ok bool) {
 	if text == "" {
 		return false, true
 	}
@@ -781,7 +1133,7 @@ func logStatus(text string) (fatal, ok bool) {
 	}
 	for i, line := range strings.Split(lines, "\n") {
 		match := diagnosticLine.FindStringSubmatch(line)
-		if match == nil || i == 0 && match[1] == "NOTE" {
+		if match == nil || i == 0 && match[1] == "NOTE" || match[1] == "DEBUG" && !debug {
 			return false, false
 		}
 		fatal = fatal || match[1] == "ERROR"
@@ -793,7 +1145,7 @@ func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite,
 	if !src.imports {
 		return "unverified imports"
 	}
-	if fn.Body == nil || len(fn.Body.List) != 1 || fn.Type.TypeParams != nil || fn.Type.Results != nil || len(fn.Type.Params.List) != 1 {
+	if fn.Body == nil || len(fn.Body.List) == 0 || len(fn.Body.List) > 2 || fn.Type.TypeParams != nil || fn.Type.Results != nil || len(fn.Type.Params.List) != 1 {
 		return "not a single fixture statement"
 	}
 	param := fn.Type.Params.List[0]
@@ -801,7 +1153,11 @@ func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite,
 	if !ok || len(param.Names) != 1 || qualified(typ.X, "testing") != "T" || param.Names[0].Name != "t" {
 		return "unsupported test signature"
 	}
-	stmt, ok := fn.Body.List[0].(*ast.ExprStmt)
+	last := len(fn.Body.List) - 1
+	if last != 0 && !src.localDefines(fn.Body.List[0], fn.Body.List[last]) {
+		return "unsupported fixture initialization"
+	}
+	stmt, ok := fn.Body.List[last].(*ast.ExprStmt)
 	if !ok {
 		return "not a direct call"
 	}
@@ -829,9 +1185,13 @@ func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite,
 	if reason := row.arguments(src, call.Args[1]); reason != "" {
 		return reason
 	}
+	if src.defineLocal != nil && row.Options["Defines"] == nil {
+		return "unused defines"
+	}
 	value, ok := expected[snapshot{row.Suite, row.Name}]
-	scanFatal, scanOK := logStatus(row.ExpectedScanLog)
-	compileFatal, compileOK := logStatus(row.ExpectedCompileLog)
+	debug := row.DebugLogs != nil && *row.DebugLogs
+	scanFatal, scanOK := logStatus(row.ExpectedScanLog, debug)
+	compileFatal, compileOK := logStatus(row.ExpectedCompileLog, debug)
 	if !scanOK || !compileOK || scanFatal && row.ExpectedCompileLog != "" {
 		return "invalid or unreachable diagnostic log"
 	}
@@ -860,7 +1220,9 @@ func main() {
 	dir := filepath.Join(root, directory)
 	var sources []source
 	shadowed := false
+	defineShadowed := false
 	regexpShadowed := false
+	bundlerShadowed := false
 	hasES := false
 	esBindings := 0
 	for _, entry := range dirEntries(dir) {
@@ -878,6 +1240,12 @@ func main() {
 			if f.Scope.Lookup(id) != nil {
 				shadowed = true
 			}
+		}
+		if f.Scope.Lookup("js_ast") != nil || f.Scope.Lookup("helpers") != nil {
+			defineShadowed = true
+		}
+		if f.Scope.Lookup("bundler") != nil {
+			bundlerShadowed = true
 		}
 		if f.Scope.Lookup("regexp") != nil {
 			regexpShadowed = true
@@ -914,7 +1282,9 @@ func main() {
 	names := map[string]bool{}
 	for _, src := range sources {
 		src.es = hasES && esBindings == 1
-		src.stdRegexp = !regexpShadowed && hasRegexp(src.tree)
+		src.defineShadowed = defineShadowed
+		src.stdRegexp = !regexpShadowed && hasImport(src.tree, "regexp")
+		src.bundler = !bundlerShadowed && hasImport(src.tree, "github.com/evanw/esbuild/internal/bundler")
 		for _, decl := range src.tree.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") || fn.Name.Name == "TestMain" {

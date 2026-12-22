@@ -1040,6 +1040,18 @@ impl<'a> Lower<'a> {
         Some(out)
     }
 
+    // A TS assignment field can close over the receiver of a fresh
+    // base constructor. Reject references that can observe the change of
+    // evaluation context (including direct eval and new.target).
+    fn instance_arrow(&self,e:&Element)->bool {
+        let i=e.after+1;
+        !e.static_ && e.body==0 && i+3<e.end && self.raw(e.after)=="=" &&
+            self.raw(i)=="(" && self.raw(i+1)==")" && self.raw(i+2)=="=>" &&
+            !(i+3..e.end).any(|j| self.t[j].escaped || self.t[j].class_body!=0 ||
+                matches!(self.raw(j),"arguments"|"eval"|"super") ||
+                self.raw(j)=="new" && j+1<e.end && self.raw(j+1)==".")
+    }
+
     // With TypeScript assignment semantics, keep the language's own
     // private slots when supported. A public setter could observe a later
     // private field's presence, so only move a leading run of literal
@@ -1048,7 +1060,7 @@ impl<'a> Lower<'a> {
         if self.features & (ASSIGN_FIELDS|2|4)!=ASSIGN_FIELDS || open!=start+2 {return None;}
         let private_fields=elements.iter().any(|e|self.raw(e.key).starts_with('#'));
         if !private_fields && !elements.iter().any(|e|e.body==0 && self.raw(e.after)=="=" &&
-            self.raw(e.after+1)=="this") {return None;}
+            (self.raw(e.after+1)=="this" || self.instance_arrow(e))) {return None;}
         let mut init=String::new();
         let mut members=String::new();
         let mut public=false;
@@ -1063,7 +1075,10 @@ impl<'a> Lower<'a> {
             if e.body!=0 || e.accessor!=0 {return None;}
             // Assignment to a public field can invoke an inherited
             // setter. Evaluate each read on the original receiver.
-            let arg=if !private_fields && self.raw(e.after)=="=" && self.raw(e.after+1)=="this" {
+            let arg=if !private_fields && self.instance_arrow(e) {
+                let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
+                join(&[",",&self.src[self.t[e.after+1].start..self.t[end-1].end]])
+            } else if !private_fields && self.raw(e.after)=="=" && self.raw(e.after+1)=="this" {
                 let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
                 if end!=e.after+2 && !(end==e.after+4 && self.raw(e.after+2)=="." &&
                     crate::unicode::name_end(self.raw(e.after+3),0)==self.raw(e.after+3).len()) {return None;}

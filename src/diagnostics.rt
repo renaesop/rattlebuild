@@ -49,7 +49,9 @@ impl Log {
         quote(note,r);
         r.push(',');
         quote(suggestion,r);
-        r.push_str(if error {",\"error\","} else {",\"warning\","});
+        r.push_str(if error {",\"error\","}
+            else if matches!(id,"this-is-undefined-in-esm"|"indirect-require") {",\"debug\","}
+            else {",\"warning\","});
         quote(id,r);
         if !note_fix.is_empty() || !extra.is_empty() {
             // Optional namespace, extra notes, then the first note's fix.

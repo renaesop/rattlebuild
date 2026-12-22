@@ -362,3 +362,93 @@ test('literal legal comment modes require the matching config enum',t=>{
   assert.deepEqual(Checks.map(x=>x.Options.LegalComments),['config.LegalCommentsLinkedWithComment'])
   assert.equal(Pending.length,2)
 })
+
+test('literal output options and diagnostic target names agree with the pinned configuration',t=>{
+  const {write,read}=suite(t)
+  const row=(name,opt)=>fn(name,call(fixture.replace('AbsOutputFile:"/out.js"',opt)))
+  write(declaration+row('Stdout','WriteToStdout:true')+
+    row('Source','SourceMap:config.SourceMapExternalWithoutComment,NeedsMetafile:true')+
+    row('Next','OriginalTargetEnv:"esnext"')+row('Unknown','SourceMap:other.SourceMapLinkedWithComment')+
+    row('Variable','NeedsMetafile:readFlag()')+row('Conflict','WriteToStdout:true,AbsOutputFile:"/out.js"')+
+    row('Target','OriginalTargetEnv:"es5"'),
+    ['Stdout','Source','Next','Unknown','Variable','Conflict','Target'].map(k=>'Test'+k+'\nfile').join(separator))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(x=>x.Name),['TestStdout','TestSource','TestNext'])
+  assert.equal(Checks[1].Options.SourceMap,'config.SourceMapExternalWithoutComment')
+  assert.equal(Checks[1].Options.NeedsMetafile,true)
+  assert.equal(Pending.length,4)
+})
+
+test('resolve address-of references to one local processed define table without executing Go',t=>{
+  const {dir,write,read}=suite(t)
+  const packages='import ("github.com/evanw/esbuild/internal/js_ast"; "github.com/evanw/esbuild/internal/helpers")\n'
+  const statement=String.raw`settings := config.ProcessDefines([]config.DefineData{
+    {KeyParts:[]string{"this","number"},DefineExpr:&config.DefineExpr{Constant:&js_ast.ENumber{Value:17}}},
+    {DefineExpr:&config.DefineExpr{Parts:[]string{"newRoot","alias"}},KeyParts:[]string{"old"}},
+    {KeyParts:[]string{"import","meta","site"},DefineExpr:&config.DefineExpr{
+      Constant:&js_ast.EString{Value:helpers.StringToUTF16("snow\n" + "\U0001F30D")}}},
+    {KeyParts:[]string{"empty"},DefineExpr:&config.DefineExpr{Constant:js_ast.ENullShared}},
+    {KeyParts:[]string{"clean","call"},Flags:config.CallCanBeUnwrappedIfUnused},
+  });`
+  const text=declaration+fn('Paths',statement+call(fixture.replace('Mode:','Defines:&settings,Mode:')))
+  const output='TestPaths\noriginal bytes \n'
+  write(packages+text,output)
+  const {Checks,Pending}=read()
+  assert.deepEqual(Pending,[])
+  assert.equal(Checks.length,1)
+  assert.deepEqual(Checks[0].Options.Defines,[
+    {KeyParts:['this','number'],Constant:17},
+    {KeyParts:['old'],Parts:['newRoot','alias']},
+    {KeyParts:['import','meta','site'],Constant:'snow\n🌍'},
+    {KeyParts:['empty'],Constant:null},
+    {KeyParts:['clean','call'],Pure:true},
+  ])
+  assert.equal(Checks[0].Expected,'original bytes \n')
+  for(const p of ['',packages.replace('internal/js_ast','other/js_ast'),
+    packages.replace('internal/helpers','other/helpers'),packages+'import "example.invalid/js_ast"\n']) {
+    write(p+text,output)
+    assert.equal(read().Checks.length,0)
+  }
+  write(packages+text,output)
+  writeFileSync(join(dir,'shadow_test.go'),'package bundler_tests\nvar helpers=other\n')
+  assert.equal(read().Checks.length,0)
+})
+
+test('reject unrelated locals, mutations, ambiguous declarations and computed values in define tables',t=>{
+  const {write,read}=suite(t)
+  const prefix='import ("github.com/evanw/esbuild/internal/js_ast";"github.com/evanw/esbuild/internal/helpers")\n'
+  const expr='{KeyParts:[]string{"x"},DefineExpr:&config.DefineExpr{Constant:&js_ast.ENumber{Value:2}}}'
+  const local='cfg:=config.ProcessDefines([]config.DefineData{'+expr+'});'
+  const use=call(fixture.replace('Mode:','Defines:&cfg,Mode:'))
+  const valid=local+use
+  const bad=[local+call(),use,local+use.replace('&cfg','&other'),local+use.replace('&cfg','cfg'),
+    local+'cfg=other;'+use,local+'update(&cfg);'+use,local+'if ok{'+use+'}',local+use+';panic("stop")',
+    valid.replace(':=','='),valid.replace('cfg:=','cfg,extra:='),valid.replace('config.ProcessDefines','other.ProcessDefines'),
+    valid.replace('DefineData','Other'),valid.replace('});','},sideEffect());'),valid.replace('});','}...);'),
+    valid.replace('[]config','[1]config'),valid.replace('[]string','[]other'),valid.replace('"x"','name()'),
+    valid.replace('"x"','"x.y"'),valid.replace('KeyParts:','KeyParts:[]string{"x"},KeyParts:'),
+    valid.replace('DefineExpr:','Flags:config.CallCanBeUnwrappedIfUnused,DefineExpr:'),
+    valid.replace(expr,expr+','+expr),valid.replace('js_ast.ENumber','other.ENumber'),valid.replace('Value:2','Value:read()'),
+    valid.replace('Value:2','Value:010'),valid.replace('Value:2','Value:12345678901234567890'),
+    valid.replace('&js_ast.ENumber{Value:2}','&js_ast.EString{Value:helpers.StringToUTF16(read())}'),
+    valid.replace('&js_ast.ENumber{Value:2}','&js_ast.EString{Value:other.StringToUTF16("x")}'),
+    valid.replace('Constant:&js_ast.ENumber{Value:2}','Parts:[]string{"f()"}'),
+    valid.replace('Constant:&js_ast.ENumber{Value:2}','InjectedDefineIndex:index'),
+    ...['config','sample','t','string','js_ast','true','bundled','_'].map(s=>valid.replaceAll('cfg',s))]
+  write(prefix+declaration+bad.map((stmt,i)=>fn('Invalid'+i,stmt)).join(''),
+    bad.map((_,i)=>'TestInvalid'+i+'\nexpected').join(separator))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks,[])
+  assert.equal(Pending.length,bad.length)
+})
+
+test('DropLabels accepts a literal string slice and rejects unrepresentable label names',t=>{
+  const {write,read}=suite(t)
+  const list=['[]string{"DE" + "BUG","展示"}','[]string{}','[]string{dynamic()}','[]string{"a,b"}',
+    '[]string{"a\\x00b"}','[]other{"DEBUG"}','[1]string{"DEBUG"}']
+  const cases=list.map((v,i)=>fn('Label'+i,call(fixture.replace('Mode:','DropLabels:'+v+',Mode:'))))
+  write(declaration+cases.join(''),cases.map((_,i)=>'TestLabel'+i+'\nresult').join(separator))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(x=>x.Options.DropLabels),[['DEBUG','展示'],[]])
+  assert.equal(Pending.length,5)
+})

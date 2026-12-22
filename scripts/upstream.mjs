@@ -188,11 +188,13 @@ function runBundles() {
   const {Snapshots,Checks,Pending}=JSON.parse(stdout)
   const ids=[...Checks,...Pending].map(x=>x.ID)
   assert.equal(Snapshots,955)
-  assert.equal(Checks.length,998)
+  assert.equal(Checks.length,1049)
+  assert.equal(Checks.filter(x=>x.DebugLogs).length,11)
+  assert.equal(Checks.filter(x=>x.Options.DropLabels!==undefined).length,2)
   assert.equal(Checks.filter(x=>x.Options.LegalComments!==undefined).length,16)
-  assert.equal(Checks.filter(x=>x.Expected===null).length,111)
-  assert.equal(Checks.filter(x=>x.ExpectedScanLog || x.ExpectedCompileLog).length,158)
-  assert.equal(Pending.length,72)
+  assert.equal(Checks.filter(x=>x.Expected===null).length,113)
+  assert.equal(Checks.filter(x=>x.ExpectedScanLog || x.ExpectedCompileLog).length,173)
+  assert.equal(Pending.length,21)
   assert.equal(new Set(ids).size,ids.length,'Duplicate bundler fixture')
   // The literal reader already inventories the parent Go functions. An
   // individual Unix result cannot stand in for other OSes or subtests.

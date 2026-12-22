@@ -9,6 +9,7 @@ type Check = Result<(), &'static str>;
 #[derive(Clone, Copy)]
 pub struct Origins<'a> {
     pub spans:&'a [(usize,usize,usize)],
+    pub debug_offsets:&'a [(usize,usize)],
     pub mapped_keys:bool,
     pub tags:&'a [(usize,usize)],
     pub authored:&'a str,
@@ -21,7 +22,13 @@ pub struct Origins<'a> {
 }
 
 impl<'a> Origins<'a> {
-    pub fn empty()->Self {Self {mapped_keys:false,erased_namespaces:&[],automatic:None,jsx_module:false,jsx_dev:"",tags:&[],authored:"",spans:&[],imports:(0,0),html:None}}
+    pub fn empty()->Self {Self {debug_offsets:&[],mapped_keys:false,erased_namespaces:&[],automatic:None,jsx_module:false,jsx_dev:"",tags:&[],authored:"",spans:&[],imports:(0,0),html:None}}
+    pub fn debug_offset(&self,mut t:Token)->usize {
+        if let Ok(i)=self.debug_offsets.binary_search_by_key(&t.original,|x|x.0) {
+            t.original=self.debug_offsets[i].1;
+        }
+        self.offset(t)
+    }
     pub fn offset(&self,t:Token)->usize {
         let mut point=[t];
         if !self.spans.is_empty() {crate::jsx::positions(self.spans,self.imports,&mut point);}
@@ -64,7 +71,7 @@ fn module_note(t:&[Token],origins:Origins,rank:usize,marker:usize)->(Option<(usi
     };
     let len=if rank==3 && marker+2<t.len() {t[marker+2].end.saturating_sub(t[marker].start)}
         else {t[marker].end-t[marker].start};
-    (Some((origins.offset(t[marker]),len)),note)
+    (Some((origins.debug_offset(t[marker]),len)),note)
 }
 
 fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins)->Check {
@@ -526,8 +533,8 @@ pub(crate) fn link_program(src:&str,t:&mut [Token],mut graph:crate::requests::Gr
 pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
                      config: &mut crate::defines::Config,origins:Origins,common_bindings:bool) -> Result<String,&'static str> {
     let fold = crate::fold::Fold::new(src,tokens,false,false);
-    let mut requests = crate::requests::Graph::new(true);
-    requests.defining = true;
+    let mut requests = crate::requests::Graph::new(config.needs_bindings());
+    requests.defining = config.needs_bindings();
     requests.names = config.roots();
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,requests);
     p.origins=origins;
@@ -670,7 +677,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
     }
     if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
-    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,esm_exports,reason,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
+    p.requests.calls(src,p.tokens,origins,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,esm_exports,reason,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
     // Module syntax (including import.meta) does not by itself declare
     // exports. An explicit empty export list still requests strict linking.
@@ -2999,7 +3006,7 @@ impl<'a> Parser<'a> {
                     // separately from the decoded import or re-export key.
                     if self.requests.active && self.ts_options & 134217728!=0 {
                         Self::binding_site(&mut plan,self.tokens,b.start);
-                        if m.kind!="B" && self.tokens[b.end-1].module_alias {
+                        if m.kind!="B" && (b.end-1!=b.start || self.tokens[b.end-1].module_alias) {
                             let (at,len)=crate::strict::location(self.tokens,b.end-1);
                             plan.push_str("@alias ");
                             plan.push_str(&at.to_string());
@@ -3766,6 +3773,7 @@ impl<'a> Parser<'a> {
                     // CoverInitializedName is only legal after the
                     // enclosing expression is reinterpreted as a pattern.
                     self.tokens[self.pos-1].cover_name = true;
+                    if self.requests.defining {self.tokens[key].atom=true;}
                     self.check_keyword_name(key)?;
                     self.strict.name(key,token_text(self.src,self.tokens,key),false);
                     let equals=self.pos-1;
@@ -3963,6 +3971,20 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // A computed key reads its expression even in an assignment
+    // pattern. Only the binding after the colon is a target.
+    fn after_pattern_key(&self,mut i:usize,end:usize)->usize {
+        let mut depth=1;
+        i+=1;
+        while i<end && depth>0 {
+            match token_text(self.src,self.tokens,i) {
+                "["=>depth+=1, "]"=>depth-=1, _=>{}
+            }
+            i+=1;
+        }
+        i
+    }
+
     // In the substitution pass an assignment target is not a read.
     // Revisit computed keys and default initializers as normal expressions.
     fn protect_target(&mut self, mut i: usize, end: usize) {
@@ -3987,6 +4009,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.requests.defining {
+                if t.key && name=="[" {
+                    i=self.after_pattern_key(i,end);
+                    continue;
+                }
                 if t.atom || t.module_marker && name=="import" {self.requests.writes.push(i);}
                 self.tokens[i].atom = false;
             } else if t.atom {
@@ -4014,17 +4040,8 @@ impl<'a> Parser<'a> {
                 i = token.right;
                 continue;
             }
-            // A computed key reads its expression even in an assignment
-            // pattern. Only the binding after the colon is a target.
             if token.key && token_text(self.src,self.tokens,i)=="[" {
-                let mut depth=1;
-                i+=1;
-                while i<self.pos && depth>0 {
-                    match token_text(self.src,self.tokens,i) {
-                        "["=>depth+=1, "]"=>depth-=1, _=>{}
-                    }
-                    i+=1;
-                }
+                i=self.after_pattern_key(i,self.pos);
                 continue;
             }
             if i>start && token_text(self.src,self.tokens,i).starts_with('#') &&

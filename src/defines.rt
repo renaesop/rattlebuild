@@ -12,11 +12,14 @@ struct Entry {
     inject: usize,
     alias: String,
     forward: usize,
+    assignable: bool,
 }
 
 pub struct Config {
     entries: Vec<Entry>,
+    pub warnings: String,
     drop: u8,
+    labels: Vec<String>,
     lower_meta: bool,
     var: bool,
     arrow: bool,
@@ -44,6 +47,19 @@ pub(crate) fn property(src: &str, t: &[Token], i: usize) -> Option<(String,usize
     }
 }
 
+// An optional member can participate in a define match. Only follow
+// statically known property keys. Never step over a call or evaluate a
+// computed expression, and do not allow optional syntax in option names.
+fn static_member(src:&str,t:&[Token],i:usize)->Option<(String,usize)> {
+    if raw(src,t,i)=="?." {
+        let key=raw(src,t,i+1);
+        if identifier(key) {return Some((String::from(key),i+2));}
+        if key=="[" {return property(src,t,i+1);}
+        return None;
+    }
+    property(src,t,i)
+}
+
 // Reconstruct validated paths from tokens so no trivia in the option can
 // swallow adjacent source or introduce an additional statement.
 pub(crate) fn path(src: &str) -> Result<Vec<String>,&'static str> {
@@ -64,9 +80,13 @@ pub(crate) fn path(src: &str) -> Result<Vec<String>,&'static str> {
     Ok(result)
 }
 
-fn replacement(src: &str) -> Result<String,&'static str> {
-    if let Ok(value)=data::constant(src) { return Ok(value); }
+fn replacement(src: &str) -> Result<(String,bool),&'static str> {
+    if let Ok(value)=data::constant(src) { return Ok((value,false)); }
     let parts=path(src)?;
+    // Only a reference may replace an assignment target. Keep special
+    // values and restricted identifiers out of the unqualified case.
+    let assignable=parts.len()>1 || !matches!(parts[0].as_str(),"this"|"import.meta"|"NaN"|"Infinity"|
+        "undefined"|"arguments"|"eval"|"await"|"yield");
     let mut out=String::from(parts[0].as_str());
     for i in 1..parts.len() {
         if identifier(&parts[i]) {
@@ -78,14 +98,17 @@ fn replacement(src: &str) -> Result<String,&'static str> {
             out.push(']');
         }
     }
-    Ok(out)
+    Ok((out,assignable))
 }
 
 pub fn header(mut src: &str,features:u32,extra:u8) -> Result<(Config,&str),&'static str> {
     let bad="Invalid define header";
-    if src.is_empty() || !matches!(src.as_bytes()[0],48..=55) { return Err(bad); }
-    let drop=(src.as_bytes()[0]-48)&3;
-    let mut injecting=src.as_bytes()[0]>=52;
+    if src.is_empty() || !matches!(src.as_bytes()[0],48..=63) { return Err(bad); }
+    let flags=src.as_bytes()[0]-48;
+    let drop=flags&3;
+    let mut injecting=flags&4!=0;
+    let mut read_labels=flags&8!=0;
+    let mut labels=Vec::new();
     let mut entries:Vec<Entry> = Vec::new();
     src=&src[1..];
     // Injected modules are resolved by the build host. Their exports
@@ -98,15 +121,27 @@ pub fn header(mut src: &str,features:u32,extra:u8) -> Result<(Config,&str),&'sta
     }
     loop {
         let (key,tail)=src.split_once('\0').ok_or(bad)?;
+        if read_labels && !injecting {
+            if key.is_empty() {
+                if labels.is_empty() {return Err(bad);}
+                labels.sort_unstable();
+                read_labels=false;
+            } else {
+                if key.contains(',') {return Err(bad);}
+                labels.push(String::from(key));
+            }
+            src=tail;
+            continue;
+        }
         if key.is_empty() {
             if injecting { injecting=false; src=tail; continue; }
             let lower_meta=features & 131072!=0 || matches!(features & 3145728,1048576|2097152);
-            return Ok((Config { entries, drop, lower_meta, var:extra & 8!=0,
+            return Ok((Config { entries, warnings:String::new(), drop, labels, lower_meta, var:extra & 8!=0,
                 arrow:features & crate::es5::TARGET==0, initializer, spans:Vec::new() },tail));
         }
         let (value,tail)=tail.split_once('\0').ok_or(bad)?;
         let inject=if injecting {entries.len()+1} else {0};
-        let value=if injecting {String::from(value)} else {replacement(value)?};
+        let (value,assignable)=if injecting {(String::from(value),false)} else {replacement(value)?};
         let shared=value.starts_with('[') || value.starts_with('{');
         let alias=String::from(if injecting {key} else {""});
         let mut forward=0;
@@ -116,7 +151,7 @@ pub fn header(mut src: &str,features:u32,extra:u8) -> Result<(Config,&str),&'sta
                 if e.alias==value {forward=e.inject;break;}
             }
         }
-        entries.push(Entry { path:path(key)?, value, shared, local:String::new(), inject, alias, forward });
+        entries.push(Entry { path:path(key)?, value, shared, local:String::new(), inject, alias, forward, assignable });
         src=tail;
     }
 }
@@ -207,7 +242,51 @@ fn member_base(src:&str,t:&[Token],mut start:usize,mut end:usize)->bool {
     matches!(raw(src,t,end),"."|"["|"("|"?.") && t[end].left==start && t[end].right>end
 }
 
+// Reconstruct a printable path without quoting trivia or comments
+// embedded in the expression. Keep the source span for diagnostics.
+fn warn_assignment(src:&str,t:&[Token],start:usize,end:usize,log:&mut crate::diagnostics::Log) {
+    let mut path=String::from(raw(src,t,start));
+    let mut i=start+1;
+    while i<end {
+        let Some((key,after))=property(src,t,i) else {return;};
+        if raw(src,t,i)=="." {
+            path.push('.');
+            path.push_str(&key);
+        } else {
+            path.push_str("['");
+            for c in key.chars() {
+                match c {
+                    '\\'|'\''=>{path.push('\\');path.push(c);}
+                    '\n'=>path.push_str("\\n"),
+                    '\r'=>path.push_str("\\r"),
+                    '\t'=>path.push_str("\\t"),
+                    _=>path.push(c),
+                }
+            }
+            path.push_str("']");
+        }
+        i=after;
+    }
+    let mut message=String::from("Suspicious assignment to defined constant ");
+    data::quote(&path,&mut message);
+    let mut note=String::from("The expression ");
+    data::quote(&path,&mut note);
+    note.push_str(" has been configured to be replaced with a constant using the \"define\" feature. ");
+    note.push_str("If this expression is supposed to be a compile-time constant, then it doesn't make sense to assign to it here. ");
+    note.push_str("Or if this expression is supposed to change at run-time, this \"define\" substitution should be removed.");
+    let last=t[end-1];
+    let size=last.original.saturating_sub(t[start].original)+last.end-last.start;
+    log.add_id(false,t[start].original,size,&message,None,&note,"","assign-to-define");
+}
+
 impl Config {
+    // A generated import.meta replacement already owns a private object.
+    // Avoid manufacturing a second, unrelated object for a mixed source.
+    pub fn defines_meta(&self)->bool {
+        self.entries.iter().any(|e|e.value=="import.meta" || e.value.starts_with("import.meta.") ||
+            e.value.starts_with("import.meta["))
+    }
+
     pub fn injected_plan(&self, plan:&mut String) {
         for e in &self.entries {
             if e.inject==0 || e.local.is_empty() {continue;}
@@ -217,6 +296,71 @@ impl Config {
             plan.push_str(&e.local);
             plan.push('\n');
         }
+    }
+
+    pub fn needs_bindings(&self)->bool {
+        !self.entries.is_empty() || !self.initializer.is_empty() || self.drop!=0
+    }
+
+    pub fn has_labels(&self)->bool { !self.labels.is_empty() }
+
+    fn drops_label(&self,src:&str,t:&[Token],i:usize)->bool {
+        t[i].label_slot!=0 && t[i].statement_end>i+1 && raw(src,t,i+1)==":" &&
+            self.labels.binary_search_by_key(&raw(src,t,i),|s|s.as_str()).is_ok()
+    }
+
+    // Preserved JSX cannot be scanned as plain JS after substitutions.
+    // Parse in preserve mode and mask discarded labelled items before
+    // the normal JSX pass, keeping source positions intact.
+    pub fn jsx_labels(&mut self,source:&str,flags:u8,options:u32)->Result<Option<String>,&'static str> {
+        if self.labels.is_empty() || !source.contains(':') {return Ok(None);}
+        let mut jsx=crate::jsx::State::new();
+        jsx.preserve=true;
+        let mut t=Vec::new();
+        let result=lexer::walk(source,0,flags,0,&mut t,&mut String::new(),&mut jsx);
+        if jsx.log.failed {
+            crate::write_all(2,jsx.log.records.as_bytes());
+            return Err("");
+        }
+        let end=result?;
+        t.push(lexer::token(end,end,jsx.trailing_newline));
+        let mut normalized=String::new();
+        if t.iter().any(|token|token.escaped) {lexer::normalize(source,&mut t,&mut normalized)?;}
+        let src=if normalized.is_empty(){source}else{normalized.as_str()};
+        if !(0..t.len()-1).any(|i|raw(src,&t,i+1)==":" &&
+            self.labels.binary_search_by_key(&raw(src,&t,i),|s|s.as_str()).is_ok()) {return Ok(None);}
+        let ts=flags&1!=0;
+        parser::parse(src,&mut t,ts,false,"",false,"","",false,false,false,false,jsx.pool,
+            if ts {options|268435456}else{options})?;
+        let mut out=String::new();
+        let mut copied=0;
+        let mut removed=0;
+        let mut i=0;
+        while i<t.len()-1 {
+            if !self.drops_label(src,&t,i) {i+=1;continue;}
+            let next=t[i].statement_end;
+            let start=t[i].original;
+            let end=t[next-1].end+(t[next].original-t[next].start);
+            out.push_str(&source[copied..start]);
+            // Keep original byte columns and line terminators for
+            // diagnostics and JSX development source coordinates.
+            let mut semi=empty_statement(src,&t,i,next,removed);
+            for ch in source[start..end].chars() {
+                if matches!(ch,'\n'|'\r'|'\u{2028}'|'\u{2029}') {out.push(ch);}
+                else {
+                    for _ in 0..ch.len_utf8() {
+                        out.push(if semi {';'}else{' '});
+                        semi=false;
+                    }
+                }
+            }
+            copied=end;
+            i=next;
+            removed=next;
+        }
+        if copied==0 {return Ok(None);}
+        out.push_str(&source[copied..]);
+        Ok(Some(out))
     }
 
     pub fn roots(&self) -> Vec<String> {
@@ -325,7 +469,11 @@ impl Config {
             let word=raw(src,t,i);
             i+=1;
             if token.hidden { continue; }
-            if self.drop & 1 != 0 && word=="debugger" && whole_statement(src,t,start,i) {
+            // A label slot is shared by the declaration and its jumps.
+            // Only the declaration owns the entire LabelledItem range.
+            // Consume that range before resolving imports or visiting
+            // substitutions in the discarded body.
+            if self.drops_label(src,t,start) || self.drop & 1 != 0 && word=="debugger" && whole_statement(src,t,start,i) {
                 i=token.statement_end;
                 changes.push((token.start,t[i-1].end,String::from(if empty_statement(src,t,start,i,removed) { ";" } else { "" })));
                 removed=i;
@@ -340,24 +488,32 @@ impl Config {
             let base=if meta { start+3 } else { i };
             let mut best=0;
             let mut selected=0;
+            let mut constant=0;
             for k in 0..self.entries.len() {
                 let parts=&self.entries[k].path;
                 if parts[0]!=root { continue; }
                 let mut next=base;
                 let mut part=1;
                 while part<parts.len() && next<t.len() && t[next].left==start {
-                    let Some((name,end))=property(src,t,next) else { break; };
+                    let Some((name,end))=static_member(src,t,next) else { break; };
                     if parts[part]!=name { break; }
                     next=end;
                     part+=1;
                 }
                 if part==parts.len() && next>=best {
-                    if write && self.entries[k].inject==0 && self.entries[k].forward==0 && !member_base(src,t,start,next) {continue;}
+                    if write && self.entries[k].inject==0 && self.entries[k].forward==0 && !member_base(src,t,start,next) {
+                        let mut first=start;
+                        let mut after=next;
+                        while first>0 && t[first-1].group_end==after+1 {first-=1;after+=1;}
+                        if first>0 && raw(src,t,first-1)=="delete" {continue;}
+                        if !self.entries[k].assignable {constant=next;continue;}
+                    }
                     best=next;
                     selected=k;
                 }
             }
             let mut text=String::new();
+            if constant>best {warn_assignment(src,t,start,constant,&mut errors);}
             if write && best==0 {continue;}
             if best!=0 {
                 // Explicit defines may point to an injected symbol. Resolve
@@ -378,7 +534,9 @@ impl Config {
                         let mut message=String::from("Cannot assign to \"");
                         message.push_str(&entry.alias);
                         message.push_str("\" because it's an import from an injected file");
-                        errors.add(true,token.original,token.end-token.start,&message,None,"","");
+                        // The host owns provider source locations. Carry
+                        // the resolved public name, including forwarded aliases.
+                        errors.add_id(true,token.original,token.end-token.start,&message,None,&entry.alias,"","@inject");
                         continue;
                     }
                 }
@@ -493,6 +651,7 @@ impl Config {
             crate::write_all(2,errors.records.as_bytes());
             return Err("");
         }
+        self.warnings=errors.records;
         let mut out=String::new();
         let mut copied=0;
         if !prelude.is_empty() {

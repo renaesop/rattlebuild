@@ -51,11 +51,13 @@ struct Runtime<'a> {
     syntax: bool,
     globals:crate::fold::Fold,
     number_names:bool,
+    bundle:bool,
     erased_namespaces:Vec<String>,
     closed:Vec<String>,
     jsx:Vec<usize>,
     generated_self:Vec<usize>,
     calls:Vec<usize>,
+    debug_offsets:Vec<(usize,usize)>,
     legacy: bool,
     compact: bool,
     logical: bool,
@@ -149,7 +151,7 @@ fn numeric_literal(n:f64,names:bool,compact:bool)->String {
     join(&[numerator,if compact {"/0"}else{" / 0"}])
 }
 
-pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>,jsx_dev:&str,imports:(usize,usize)) -> Result<Option<Lowered>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>,jsx_dev:&str,imports:(usize,usize)) -> Result<Option<Lowered>, &'static str> {
     if tokens.len()<4 {return Ok(None);}
     if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
         !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
@@ -206,7 +208,7 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,l
             }
         }
     }
-    let mut rt = Runtime { generated_self,erased_namespaces:Vec::new(),name_helper,named:false,blocks,closed:Vec::new(),jsx,calls:Vec::new(),src, tokens, work, pairs, syntax,globals,number_names,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None,assignments:Vec::new() };
+    let mut rt = Runtime { generated_self,bundle,erased_namespaces:Vec::new(),name_helper,named:false,blocks,closed:Vec::new(),jsx,calls:Vec::new(),debug_offsets:Vec::new(),src, tokens, work, pairs, syntax,globals,number_names,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None,assignments:Vec::new() };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0,tokens[0].start)?);
@@ -249,6 +251,7 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,l
             }
             for x in &mut rt.comments {x.0=remap(x.0);}
             for x in &mut rt.calls {*x=remap(*x);}
+            for x in &mut rt.debug_offsets {x.0=remap(x.0);}
             if options!=0 {for x in angles {x.0=remap(x.0);}}
             out=next;
         }
@@ -258,7 +261,7 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,l
             "(target,name){return ({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}"]));
     }
     for e in &mut rt.enums { e.values.sort_unstable_by(|a,b|a.name.cmp(&b.name)); }
-    Ok(Some(Lowered {js:out,erased_namespaces:rt.erased_namespaces,number_names,compact,enums:rt.enums,comments:rt.comments,calls:rt.calls}))
+    Ok(Some(Lowered {js:out,erased_namespaces:rt.erased_namespaces,number_names,compact,enums:rt.enums,comments:rt.comments,calls:rt.calls,debug_offsets:rt.debug_offsets}))
 }
 
 impl<'a> Runtime<'a> {
@@ -327,6 +330,11 @@ impl<'a> Runtime<'a> {
             // token stream. Track copied angles across declaration edits.
             if self.tokens[i].pure && self.jsx.binary_search(&i).is_ok() {
                 self.calls.push(offset+out.len()+self.tokens[i].start-cursor);
+            }
+            // A generated enum or namespace can move subsequent authored
+            // references. Retain just the positions used by bundle diagnostics.
+            if self.bundle && matches!(raw,"this"|"require"|"export"|"import"|"await") {
+                self.debug_offsets.push((offset+out.len()+self.tokens[i].start-cursor,self.tokens[i].original));
             }
             if self.options!=0 && raw=="<" {
                 self.angles.push((offset+out.len()+self.tokens[i].start-cursor,self.tokens[i].original,1));
@@ -425,6 +433,14 @@ impl<'a> Runtime<'a> {
                     // them. Preserve their names for default export lookup.
                     if depth==0 && !d.enumeration && object.is_empty() {
                         self.erased_namespaces.push(String::from(name));
+                        if self.bundle && d.exported {
+                            // Erasing a top-level export must not turn module
+                            // code into a script. The scanner consumes this
+                            // marker. Pad it to preserve following byte offsets.
+                            out.push_str("export {};");
+                            let width=self.tokens[after-1].end-self.tokens[i].start;
+                            for _ in 10..width {out.push(' ');}
+                        }
                     }
                     if !d.enumeration && !existing && !object.is_empty() {
                         namespaces.push(name);
@@ -1448,6 +1464,7 @@ pub struct Lowered {
     enums:Vec<Enum>,
     comments:Vec<(usize,String)>,
     calls:Vec<usize>,
+    pub debug_offsets:Vec<(usize,usize)>,
 }
 
 fn safe_comment(name:&str)->bool {
@@ -1642,7 +1659,7 @@ fn static_enum(e:&Enum,nonfinite:bool)->bool {
 pub(crate) fn exported_enums(src:&str,compact:bool)->Output {
     let tokens=crate::lexer::scan(src)?;
     if tokens.iter().any(|t|t.escaped) {return Ok(String::new());}
-    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,true,0,&mut Vec::new(),None,"",(0,0))? else {
+    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,false,true,0,&mut Vec::new(),None,"",(0,0))? else {
         return Ok(String::new());
     };
     let mut out=String::new();

@@ -60,10 +60,12 @@ fn inert_invocation(src:&str,t:&[Token],base:usize,ready:&[&str])->bool {
 // infer that an array spread is inert just because its operand is local.
 fn inert_array(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str])->bool {
     if b<=a+2 || b-a>256 || text(src,t[a])!="[" || text(src,t[b-1])!="]" ||
-        t[a..b].iter().any(|x|x.jsx || x.module_marker || x.hidden || x.replacement!=0) {return false;}
+        t[a..b].iter().enumerate().any(|(n,x)|x.jsx || x.module_marker || x.hidden ||
+            x.replacement!=0 && !(x.atom && x.inert_end==a+n+1)) {return false;}
     let Some(elements)=crate::inline::parts(src,t,a+1,b-1) else {return false;};
     for (first,last) in elements {
-        if first+1==last && (scalar(src,t,first,false) || read(src,t,first,ready)) {continue;}
+        if first+1==last && (scalar(src,t,first,false) || read(src,t,first,ready) ||
+            t[first].atom && t[first].inert_end==last) {continue;}
         if !inert_invocation(src,&t[first..last],first,ready) {return false;}
     }
     true

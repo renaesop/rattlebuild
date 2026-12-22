@@ -547,6 +547,17 @@ impl<'a> Lower<'a> {
         }
         if !block && !arrow { return Err("Unsupported async function body"); }
         let count = self.arity(first,last)?;
+        // A constant void result (including a substituted ES module
+        // receiver) captures no arguments or receiver. Keep throwing
+        // parameter initializers inside the normal promise path.
+        if arrow && !block && !generator && body+2==end && self.text(body)=="void" &&
+            self.text(body+1)=="0" && self.local_params(first,last,last) {
+            self.run=true;
+            self.out.push('(');
+            self.range(first,last,outer)?;
+            self.code(")=>@run(void 0,null,function*(){return void 0;})");
+            return Ok(());
+        }
         if arrow && !block && !outer.moved && self.features & COMMONJS_RECEIVER!=0 &&
             self.text(body)=="this" && self.local_params(first,last,last) &&
             (body+1==end || body+3==end && self.text(body+1)==".") {

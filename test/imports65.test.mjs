@@ -52,15 +52,20 @@ for(const splitting of [false,true])for(const minify of [false,true]){
     },options)
     const files=output.outputFiles
     const css=files.filter(file=>file.path.endsWith('.css'))
-    assert.equal(css.length,1)
-    assert.match(css[0].text,/main\s*\{[^}]*display:\s*block/)
-    assert.match(css[0].text,/body\s*\{[^}]*color:\s*(black|#000)/)
-    const js=css[0].path.slice(1,-4)+'.mjs'
-    assert.equal(output.metafile.outputs[js].cssBundle,css[0].path.slice(1))
+    assert.equal(css.length,splitting?2:1)
+    for(const file of css){
+      assert.match(file.text,/main\s*\{[^}]*display:\s*block/)
+      assert.match(file.text,/body\s*\{[^}]*color:\s*(black|#000)/)
+    }
+    const meta=output.metafile.outputs
+    assert.equal(meta['out/app.mjs'].cssBundle,'out/app.css')
+    assert.ok(css.some(f=>f.path==='/out/app.css'))
     if(splitting){
-      assert.match(js,/^out\/page-/)
-      assert.deepEqual(output.metafile.outputs['out/app.mjs'].imports,[{path:js,kind:'dynamic-import'}])
-      assert.equal(output.metafile.outputs['out/app.mjs'].cssBundle,undefined)
+      const js=files.find(f=>/^\/out\/page-[A-Z2-7]{8}\.mjs$/.test(f.path)).path.slice(1)
+      const sheet=css.find(f=>/^\/out\/page-[A-Z2-7]{8}\.css$/.test(f.path)).path.slice(1)
+      assert.equal(meta[js].cssBundle,sheet)
+      assert.notEqual(js.slice(0,-4),sheet.slice(0,-4))
+      assert.deepEqual(meta['out/app.mjs'].imports,[{path:js,kind:'dynamic-import'}])
     }
     assert.equal((await load(t,output)).result,5)
   })
@@ -80,12 +85,14 @@ test('a style-only lazy import is an empty JS namespace and its file assets stay
     'theme.css':'body{background:url("./pic.svg")}',
     'pic.svg':'<svg/>'
   },{splitting:true,loader:{'.svg':'file'}})
-  const css=output.outputFiles.find(f=>f.path.endsWith('.css'))
+  const css=output.outputFiles.find(f=>f.path.startsWith('/out/route-') && f.path.endsWith('.css'))
+  const entry=output.outputFiles.find(f=>f.path==='/out/app.css')
   const image=output.outputFiles.find(f=>f.path.endsWith('.svg'))
   assert.match(css.path,/^\/out\/route-[\w]+\.css$/)
   assert.match(css.text,/background: url\("\.\/pic-\w+\.svg"\)/)
   assert.equal(image.text,'<svg/>')
-  assert.equal(output.outputFiles.length,4)
+  assert.equal(output.outputFiles.length,5)
+  assert.equal(entry.text,css.text)
   const route=output.outputFiles.find(f=>f.path.startsWith('/out/route-') && f.path.endsWith('.mjs'))
   assert.equal(route.text,'export{};\n')
   const {keys}=await load(t,output)

@@ -130,14 +130,14 @@ test('file rebuild keeps the last successful split output after an invalid edit'
   assert.equal((await mod.load()).n,2)
 })
 
-test('a shared stylesheet follows each static entry while lazy styles stay with the lazy entry',async t=>{
+test('each entry includes reachable styles and lazy entries keep their own stylesheet',async t=>{
   const files={'a.js':'import "./shared.css"; export const load=()=>import("./lazy")',
     'b.js':'import "./shared.css";export const value=2','shared.css':'p{color:red}',
     'lazy.js':'import "./lazy.css";export const value=1','lazy.css':'b{color:blue}'}
   const result=buildSync({...split,entryPoints:['a.js','b.js'],files,metafile:true,
     minifyWhitespace:true,chunkNames:'lib/[name]',outExtension:{'.js':'.mjs','.css':'.style'}})
   const outputs=Object.fromEntries(result.outputFiles.map(f=>[f.path,f.text.trim()]))
-  assert.equal(outputs['/dist/a.style'],'p{color:red}')
+  assert.equal(outputs['/dist/a.style'],'p{color:red}b{color:blue}')
   assert.equal(outputs['/dist/b.style'],'p{color:red}')
   assert.equal(outputs['/dist/lib/lazy.style'],'b{color:blue}')
   assert.equal(Object.keys(outputs).length,6)

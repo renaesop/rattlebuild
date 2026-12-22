@@ -314,3 +314,58 @@ test('legal comment modes compare every sidecar in order, including the link tex
   assert.equal(compareBundle(row,printBundle),undefined)
   assert.equal(compareBundle({...row,Expected:fixture.Expected},printBundle),'Output differs')
 })
+
+test('stdout CSS failures occur during scanning and keep the importing site',()=>{
+  const row={...fixture,Files:{'/src/demo.js':'import "./dep.css"','/src/dep.css':'a{}'},
+    Options:{Mode:'config.ModeBundle',WriteToStdout:true},Expected:null,
+    ExpectedScanLog:'src/demo.js: ERROR: Cannot import "src/dep.css" into a JavaScript file without an output path configured\n'}
+  assert.equal(snapshotOptions(row).outdir,undefined)
+  assert.equal(compareBundle(row,printBundle),undefined)
+  assert.equal(compareBundle({...row,ExpectedScanLog:row.ExpectedScanLog.replace('dep.css','wrong.css')},printBundle),'Scan log differs')
+})
+
+test('metafile output follows the final file directly, including a final newline',()=>{
+  const row={...fixture,Options:{...fixture.Options,NeedsMetafile:true},
+    Expected:'---------- /out.js ----------\nx();\n---------- metafile.json ----------\n{\n  "inputs": {},\n  "outputs": {}\n}\n'}
+  const files=[{path:'/out.js',contents:Buffer.from('x();\n')}]
+  const run=()=>({outputFiles:files,metafile:{inputs:{},outputs:{}},warnings:[],errors:[]})
+  assert.equal(compareBundle(row,run),undefined)
+  assert.equal(compareBundle({...row,Expected:row.Expected.replace('inputs','other')},run),'Output differs')
+  assert.ok(compareBundle(row,()=>({...run(),metafile:undefined})))
+  assert.equal(snapshotOptions({...row,Options:{SourceMap:'config.SourceMapLinkedWithComment'}}).sourcemap,'linked')
+  assert.throws(()=>snapshotOptions({...row,Options:{SourceMap:'prototype'}}))
+})
+
+test('processed define values distinguish constants, paths and pure calls',()=>{
+  const adapt=Defines=>snapshotOptions({...fixture,Options:{...fixture.Options,Defines}})
+  const options=adapt([
+    {KeyParts:['__proto__'],Constant:'safe'},
+    {KeyParts:['site'],Constant:'a"\n🌍'},
+    {KeyParts:['old'],Parts:['newRoot','alias']},
+    {KeyParts:['import','meta','version'],Constant:17},
+    {KeyParts:['empty'],Constant:null},
+    {KeyParts:['clean','call'],Pure:true},
+  ])
+  assert.deepEqual(options.define,{['__proto__']:'"safe"',site:'"a\\"\\n🌍"',old:'newRoot.alias',
+    'import.meta.version':'17',empty:'null'})
+  assert.deepEqual(options.pure,['clean.call'])
+  assert.equal(Object.getPrototypeOf(options.define),Object.prototype)
+  assert.equal(adapt([{KeyParts:['test'],Pure:true}]).define,undefined)
+  const first={KeyParts:['name'],Constant:'x'}
+  for(const malformed of [null,{},[],[first,first],[{...first,Pure:true}],[{...first,Constant:{}}],
+    [{...first,Constant:2.1}],[{KeyParts:['a.b'],Pure:true}],[{KeyParts:['thing'],Parts:[]}],
+    [{KeyParts:['thing'],Parts:['eval()']}],[{KeyParts:['thing'],Unknown:true}],[{KeyParts:['thing'],Pure:false}]]){
+    assert.throws(()=>adapt(malformed))
+  }
+  const sample={...fixture,Options:{...fixture.Options,Defines:[
+    {KeyParts:['settings','id'],Constant:42}
+  ]},Files:{'/src/demo.js':'console.log(settings.id)'}}
+  assert.equal(compareBundle(sample,printBundle),undefined)
+})
+
+test('DropLabels forwards exact label strings and rejects malformed options',()=>{
+  const row=DropLabels=>({...fixture,Options:{...fixture.Options,DropLabels}})
+  assert.deepEqual(snapshotOptions(row(['Trace','展示'])).dropLabels,['Trace','展示'])
+  assert.deepEqual(snapshotOptions(row([])).dropLabels,[])
+  for(const v of [1,'Trace',[null],['a,b'],['a\0b']]) assert.throws(()=>snapshotOptions(row(v)))
+})

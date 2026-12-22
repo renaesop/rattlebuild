@@ -144,6 +144,36 @@ impl Runtime {
         if self.used & 8 != 0 {&self.names[3]} else {""}
     }
 
+    // Label removal happens after lowering JSX. Recompute the set of
+    // private automatic helpers before resolving imports. Only rewrite
+    // the exact block that we inserted, retaining all later offsets.
+    pub fn prune_imports(&mut self,src:&mut String,tokens:&[crate::lexer::Token],span:(usize,usize))->bool {
+        let mut block=String::new();
+        self.imports(&mut block);
+        let mut start=src.len();
+        for t in tokens {
+            if t.original==span.0 && &src[t.start..t.end]=="import" {start=t.start;break;}
+        }
+        if block.len()!=span.1 || !src[start..].starts_with(&block) {return false;}
+        let end=start+span.1;
+        let mut live=0;
+        for t in tokens {
+            if t.start>=start && t.start<end {continue;}
+            for i in 0..5 {
+                if self.used & (1<<i)!=0 && &src[t.start..t.end]==self.names[i] {live|=1<<i;}
+            }
+        }
+        if live==self.used {return false;}
+        self.used=live;
+        block.clear();
+        self.imports(&mut block);
+        while block.len()<span.1 {block.push(' ');}
+        block.push_str(&src[end..]);
+        src.truncate(start);
+        src.push_str(&block);
+        true
+    }
+
     pub fn imports(&self, out: &mut String) {
         if self.globals || self.used == 0 { return; }
         for group in 0..2 {

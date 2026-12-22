@@ -653,7 +653,7 @@ impl Graph {
         }
     }
 
-    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,esm_exports:bool,reason:(Option<(usize,usize)>,&str),warn_require:bool,lower_import:bool,warnings:&mut String,host:&str) -> Check {
+    pub fn calls(&mut self, src: &str, t: &mut [Token], origins:crate::parser::Origins, plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,esm_exports:bool,reason:(Option<(usize,usize)>,&str),warn_require:bool,lower_import:bool,warnings:&mut String,host:&str) -> Check {
         if !self.active && !self.live_imports {return Ok(());}
         self.leave(t.len());
         let mut occupied = Vec::new();
@@ -670,6 +670,10 @@ impl Graph {
         let mut receiver=0;
         let mut common = false;
         let mut warned=0u8;
+        // Debug records have their own budget and cannot mask ordinary diagnostics.
+        let mut debug=crate::diagnostics::Log::new();
+        let mut guard_end=0;
+        let mut guards=Vec::new();
         let mut skipped=Vec::new();
         let mut cursor=0;
         let mut until=0;
@@ -762,6 +766,57 @@ impl Graph {
                 continue;
             }
             let name = raw(src, t, i);
+            if self.active && (esm_exports && name=="this" && i>=receiver || name=="require" && i>=shadow[0]) {
+                let mut first=i;
+                let mut end=i+1;
+                while first>0 && t[first-1].group_end==end+1 {first-=1;end+=1;}
+                while end<t.len() && t[end].hidden {end+=1;}
+                let op=raw(src,t,end);
+                let applied=end<t.len() && t[end].left==first;
+                let at=origins.debug_offset(t[i]);
+                // Generated JSX factories obey lexical receiver substitution,
+                // but diagnostics belong to authored identifiers only.
+                let authored=origins.spans.is_empty() ||
+                    origins.authored.get(at..at+name.len())==Some(name);
+                if name=="require" {
+                    if authored && (!applied || !matches!(op,"("|"."|"["|"?.")) {
+                        debug.add_id(false,at,t[i].end-t[i].start,
+                            "Indirect calls to \"require\" will not be bundled",None,"","","indirect-require");
+                    }
+                } else {
+                    // ECMA-262 ResolveThisBinding: module receivers are undefined.
+                    // Function and class receivers stop the walk, arrows inherit.
+                    // A guard of the form this && ... intentionally tests that value.
+                    if applied && op=="&&" {
+                        // Visit the right operand for diagnostics but skip
+                        // discovery, then discard it after the scan.
+                        if i>=guard_end && t[end].right>end+1 {
+                            guard_end=t[end].right;
+                            dead=dead.max(guard_end);
+                            guards.push((end,guard_end));
+                        }
+                    } else if authored && warned&4==0 && i>=guard_end {
+                        debug.add_id(false,at,t[i].end-t[i].start,
+                            "Top-level \"this\" will be replaced with undefined since this file is an ECMAScript module",
+                            reason.0,reason.1,"undefined","this-is-undefined-in-esm");
+                        warned|=4;
+                    }
+                    // Dropping an || left operand may turn an expression
+                    // into a reference (e.g. in call position), or change
+                    // anonymous function name inference. Limit it to value
+                    // initializers with a receiver on the right.
+                    if applied && op=="||" && first==i && i>0 && raw(src,t,i-1)=="=" &&
+                        raw(src,t,end+1)=="this" && matches!(raw(src,t,end+2),"."|"["|"?.") {
+                        for item in &mut t[i..end+1] {item.hidden=true;}
+                    } else if t[i].replacement==0 {
+                        if applied && op=="(" {t[end].tight=true;}
+                        let paren=matches!(op,"("|"."|"["|"?."|"**") || op.starts_with('`') ||
+                            i>0 && raw(src,t,i-1)=="new";
+                        pool.push(String::from(if paren {"(void 0)"}else{"void 0"}));
+                        t[i].replacement=pool.len();
+                    }
+                }
+            }
             let module = name == "module" && i >= shadow[1];
             let exports = name=="exports" && i>=shadow[2];
             if esm_exports && (module || exports) {
@@ -1001,6 +1056,9 @@ impl Graph {
             t[open].multiline = false;
             t[close].multiline = false;
         }
+        for (start,end) in guards {
+            for item in &mut t[start..end] {item.hidden=true;}
+        }
         // A plain CommonJS entry can put each host call back at its
         // original site without restoring unreachable requests. Exclude
         // module.require: substituting require there could change the
@@ -1028,11 +1086,15 @@ impl Graph {
                 let mut value=String::new();
                 if t[i].key {value.push_str("require: ");}
                 value.push_str(host);
+                // This read now targets the initialized linker helper.
+                // Keep calls and property reads, which can have effects.
+                if !t[i].key {t[i].inert_end=i+1;}
                 pool.push(value);
                 t[i].replacement=pool.len();
             }
         }
         warnings.push_str(&log.records);
+        warnings.push_str(&debug.records);
         if self.live_imports && (self.active || plan.lines().any(|line|line.starts_with("B "))) {
             // References in direct eval strings cannot be rewritten to
             // getter calls. Retain the original parameter values there.
