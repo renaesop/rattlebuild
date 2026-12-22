@@ -99,6 +99,6 @@ test('class empty elements do not appear as punctuation between methods',()=>{
 })
 
 test('property output quotes keys that older parsers cannot accept as IdentifierName',()=>{
-  assert.equal(code('value = {a・:1, b･:2, cπ:3}; read = value.a・'),'value = { "a・": 1, "b･": 2, cπ: 3 };\nread = value["a・"];\n')
-  assert.equal(code('obj?.x・'),'obj?.["x・"];\n')
+  assert.equal(code('value = {a・:1, b･:2, cπ:3}; read = value.a・',{charset:'utf8'}),'value = { "a・": 1, "b･": 2, cπ: 3 };\nread = value["a・"];\n')
+  assert.equal(code('obj?.x・',{charset:'utf8'}),'obj?.["x・"];\n')
 })

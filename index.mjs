@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.56'
+export const version = '0.3.0-dev.57'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -799,7 +799,96 @@ function cssTransformFeatures(options,scope) {
   }
 }
 
-function cssTransformResult(result,options,warnings,finish) {
+// ECMA-426 columns are in UTF-16 code units. The native printer,
+// dependency relocations and emitted byte counts all use UTF-8.
+function cssCoordinates(text) {
+  const lines=[0],bytes=encoder.encode(text)
+  const columns=new Uint32Array(bytes.length+1)
+  let column=0
+  for(let i=0;i<bytes.length;i++) {
+    columns[i]=column
+    const c=bytes[i]
+    if(c===13 || c===10 || c===226 && bytes[i+1]===128 && (bytes[i+2]===168 || bytes[i+2]===169)) {
+      if(c===13 && bytes[i+1]===10) i++
+      if(c===226)i+=2
+      column=0
+      lines.push(i+1)
+    } else if((c&192)!==128) column+=c>=240?2:1
+  }
+  columns[bytes.length]=column
+  return offset=>{
+    if(offset<0 || offset>bytes.length || (bytes[offset]&192)===128) throw new Error('Invalid CSS source position')
+    let a=0,b=lines.length
+    while(a+1<b) {
+      const mid=(a+b)>>>1
+      if(lines[mid]>offset)b=mid
+      else a=mid
+    }
+    return [a,columns[offset]]
+  }
+}
+
+function mapVLQ(delta) {
+  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  let value=delta<0?1-2*delta:2*delta,result=''
+  do {
+    const bits=value%32
+    value=Math.floor(value/32)
+    result+=alphabet[bits+(value?32:0)]
+  } while(value)
+  return result
+}
+
+function sourceMapText({sourceRoot,sources,sourcesContent,mappings,names=[]},ascii) {
+  const fields={version:3,sourceRoot,sources,sourcesContent,mappings,names}
+  const quote=value=>{
+    const text=JSON.stringify(value)
+    return ascii?text.replace(/[\x7f-\uffff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).toUpperCase().padStart(4,'0')):text
+  }
+  return '{\n'+Object.entries(fields).filter(([,v])=>v!==undefined).map(([k,v])=>
+    '  "'+k+'": '+(Array.isArray(v)?'['+v.map(quote).join(', ')+']':quote(v))).join(',\n')+'\n}\n'
+}
+
+// An unmodified span advances by one source byte per input byte. A
+// rewritten URL maps to the original token. Synthetic wrappers, layer
+// declarations and generated file labels have no original source.
+function cssSourceMap(code,parts,o) {
+  const sources=[],contents=[],indexes=new Map(),generated=cssCoordinates(code)
+  let mappings='',line=0,column=0,file=0,row=0,col=0
+  for(const {points,base,spans} of parts) {
+    if(!points || !spans)continue
+    for(let i=0;i<points.length;i+=2) {
+      const offset=points[i+1]
+      let a=0,b=spans.length
+      while(a<b) {
+        const mid=(a+b)>>>1
+        if(spans[mid].end<=offset)a=mid+1
+        else b=mid
+      }
+      const span=spans[a]
+      if(!span || offset<span.start)continue
+      const {node}=span
+      let info=indexes.get(node)
+      if(!info) {
+        info={id:sources.length,at:cssCoordinates(node.source)}
+        indexes.set(node,info)
+        sources.push(node.name)
+        contents.push(node.source)
+      }
+      const [y,x]=generated(base+points[i])
+      const [originalLine,originalColumn]=info.at(span.original+(span.fixed?0:offset-span.start))
+      if(y!==line){mappings+=';'.repeat(y-line);column=0}
+      else if(mappings)mappings+=','
+      mappings+=mapVLQ(x-column)+mapVLQ(info.id-file)+mapVLQ(originalLine-row)+mapVLQ(originalColumn-col)
+      line=y; column=x
+      file=info.id; row=originalLine; col=originalColumn
+    }
+  }
+  mappings+=';'.repeat(generated(encoder.encode(code).length)[0]-line)
+  return {version:3,sourceRoot:o.sourceRoot,sources,sourcesContent:o.sourcesContent===false?undefined:contents,mappings,names:[]}
+}
+
+function cssTransformResult(result,options,warnings,finish,source,sourcefile,fragment) {
   let legalComments
   if(options.legalComments==='external' || options.legalComments==='eof') {
     // Only the native rule parser identifies legal comments. Keep the
@@ -814,15 +903,36 @@ function cssTransformResult(result,options,warnings,finish) {
       else result+=(result && !result.endsWith('\n')?'\n':'')+text
     }
   }
+  let points
+  if(options.sourcemap) {
+    const end=result.indexOf('\n')
+    if(end<0) throw new Error('Missing CSS source positions')
+    points=JSON.parse(result.slice(0,end))
+    result=result.slice(end+1)
+  }
   if(finish && result && !result.endsWith('\n')) result+='\n'
-  return {warnings,code:projectDecorate(result,options.banner,options.footer),map:'',mangleCache:undefined,legalComments}
+  let code=projectDecorate(result,options.banner,options.footer),map=''
+  if(fragment) fragment.points=points
+  else if(points) {
+    const node={source,name:sourcefile}
+    const spans=[{start:0,end:encoder.encode(source).length,original:0,node}]
+    const data=cssSourceMap(result,[{points,spans,base:0}],options)
+    data.mappings=projectShift(data.mappings,options.banner,code)
+    map=sourceMapText(data,options.charset!=='utf8')
+    if(options.sourcemap==='inline'||options.sourcemap==='both') {
+      if(code && !code.endsWith('\n'))code+='\n'
+      code+='/*# sourceMappingURL=data:application/json;base64,'+inlineBase64(map)+' */\n'
+      if(options.sourcemap==='inline')map=''
+    }
+  }
+  return {warnings,code,map,mangleCache:undefined,legalComments}
 }
 
 // The extension chooses this TS dialect only for an inferred loader.
 // An explicit "ts" loader always keeps the regular TS grammar.
 const tsModuleLoader=Symbol('ts-module')
 const noAmbiguousLessThan=1<<22
-function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false) {
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment) {
   if (options.loader==='default' && typeof (options.sourcefile??'')==='string') {
     const loader=projectLoader({},options.sourcefile??'')
     if(!loader) fail(scope,'No loader is configured for this file type')
@@ -865,9 +975,10 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
       throw new TypeError('Unknown option ' + name)
     }
   }
+  if(css && sourcemap) features|=262144
   if (sourcemap === 'linked') fail('Transform','Cannot transform with linked source maps')
   if (![true,false,'external','inline','both'].includes(sourcemap)) throw new TypeError('Invalid sourcemap option')
-  if (sourcemap && !['js','ts'].includes(loader)) throw new Error('This loader has no source map support')
+  if (sourcemap && !['js','ts','css'].includes(loader)) throw new Error('This loader has no source map support')
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
   for(const key of ['banner','footer']) if(options[key]!==undefined && typeof options[key]!=='string') fail(scope,'"'+key+'" must be a string')
@@ -892,7 +1003,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     source=item.source
     loader='css'
   }
-  const ascii = options.charset === 'ascii' && (loader === 'js' || loader === 'ts')
+  const ascii = (loader === 'js' || loader === 'ts') && (options.charset === 'ascii' ||
+    options.charset === undefined && scope === 'Transform' && !parserOnly && !preserveFormatting)
   // The standalone printer keeps runtime imports and applies printer
   // minification. The parser-only path omits helper declarations.
   if(parserOnly && !css) frame.extra |= parserOnly==='printer'?1<<29:1<<23
@@ -904,7 +1016,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
   }
-  if (sourcemap) input[input.flagIndex] |= 64
+  if (sourcemap && !css) input[input.flagIndex] |= 64
   if (preserveFormatting) input[input.flagIndex] |= 128
   if(scope==='Transform') defineWarnings(options,policy,warnings)
   if(css) {
@@ -913,16 +1025,17 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     const finish=scope==='Transform' && !parserOnly && (!preserveFormatting || compact)
     if(finish && options.charset===undefined) input[input.flagIndex]|=1
     try {
-      return cssTransformResult(run(module,input,warnings,sourcefile,policy),options,warnings,finish)
+      return cssTransformResult(run(module,input,warnings,sourcefile,policy),options,warnings,finish,source,sourcefile,cssFragment)
     } catch(error) {
-      if(error.partialCode && features & 131072) error.partialCode=cssTransformResult(error.partialCode,options,warnings,finish).code
+      if(error.partialCode && features & 131072) error.partialCode=cssTransformResult(error.partialCode,options,warnings,finish,source,sourcefile,cssFragment).code
       throw error
     }
   }
   let result = run(module, input, warnings, sourcefile, policy)
   if (prefix && loader !== 'css') {
     const offset = result.startsWith('#!') ? result.indexOf('\n') + 1 : 0
-    result = result.slice(0,offset) + prefix + result.slice(offset)
+    const {directives,body}=projectPrologue(module,result.slice(offset))
+    result = result.slice(0,offset) + directives.join('') + prefix + body
   }
   if(!parserOnly && !css && !dataModule && (renamer.filter || renamer.identifiers)) {
     if(sourcemap || preserveFormatting || options.jsx==='preserve') fail(scope,'Cannot rename while preserving source positions or JSX')
@@ -3081,8 +3194,8 @@ function projectMime(path) {
     webp:'image/webp',txt:'text/plain'})[path.split('.').pop().toLowerCase()] ?? 'application/octet-stream'
 }
 
-// The JS dataurl loader compares lengths in UTF-8 bytes. Keep a separate
-// base64 form for CSS, where unquoted URL tokens have different escapes.
+// Compare lengths in UTF-8 bytes. Keep a base64 fallback for CSS URLs
+// with control characters that cannot be emitted verbatim.
 const mediaTypes=new Map(Object.entries({
   css:'text/css;charset=utf-8',html:'text/html;charset=utf-8',htm:'text/html;charset=utf-8',
   js:'text/javascript;charset=utf-8',mjs:'text/javascript;charset=utf-8',json:'application/json;charset=utf-8',
@@ -3157,31 +3270,57 @@ function projectData(env,item,contents) {
 function projectCSS(env,roots,output) {
   const {sys,options:o}=env
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
-  const files=new Set()
+  const files=new Set(),inlineURLs=new Set(),origins=new Map()
+  function origin(node) {
+    if(!origins.has(node)) origins.set(node,{
+      source:node.source,name:node.namespace==='file' && !node.stdin && output!=='<stdout>'
+        ?sys.relative(node.path,sys.dirname(output)):node.label})
+    return origins.get(node)
+  }
   function quote(path) {
     if (path.includes('\0')) throw new Error('CSS paths cannot contain a null character')
     const bytes=inputFor(path,'css',false,false)
     bytes[0]=o.charset==='ascii'?57:56
     return run(env.module,bytes)
   }
-  function print(text,node) {
+  function print(text,node,part) {
     if (!text) return ''
     const result=transformWith(env.module,text,{loader:'css',charset:env.options.charset,
       minifyWhitespace:env.compact,minifySyntax:env.syntax,sourcefile:displayPath(node,'log'),logOverride:env.options.logOverride,
-      target:env.options.target,supported:env.options.supported},false,'Build')
+      target:env.options.target,supported:env.options.supported,sourcemap:part && o.sourcemap?'external':false},
+      false,'Build',undefined,false,false,part)
     env.result.warnings.push(...result.warnings)
     // Resolve byte ranges again after syntax lowering. Do not replace
     // URL-looking text in a quoted string, a comment or a selector.
     if (!files.size || env.compact) return result.code
     const bytes=encoder.encode(result.code)
     let pos=0,code=''
+    const edits=[]
     for(const edge of projectCSSRequests(env.module,result.code,false)) {
       if (edge.kind==='url-token' && files.has(edge.path)) {
-        code+=decoder.decode(bytes.subarray(pos,edge.start))+'url('+quote(edge.path)+')'
+        const replacement='url('+quote(edge.path)+')'
+        code+=decoder.decode(bytes.subarray(pos,edge.start))+replacement
+        edits.push([edge.start,edge.end,encoder.encode(replacement).length])
         pos=edge.end
       }
     }
+    if(part?.points) shiftPoints(part,edits)
     return code+decoder.decode(bytes.subarray(pos))
+  }
+
+  function shiftPoints(part,edits) {
+    const points=part.points,output=[]
+    let j=0,delta=0
+    for(let i=0;i<points.length;i+=2) {
+      const at=points[i]
+      while(j<edits.length && edits[j][1]<=at) {
+        const [start,end,size]=edits[j++]
+        delta+=size-(end-start)
+      }
+      if(j<edits.length && edits[j][0]<=at && (edits[j][0]!==at || !edits[j][2]))continue
+      output.push(at+delta,points[i+1])
+    }
+    part.points=output
   }
 
   function url(dep,path) {
@@ -3196,7 +3335,7 @@ function projectCSS(env,roots,output) {
       files.add(target+suffix)
       return target+suffix
     }
-    if(dep.loader==='dataurl') return dep.value+suffix
+    if(dep.loader==='dataurl') return (/[\0-\x1f\x7f]/.test(dep.dataURL)?dep.value:dep.dataURL)+suffix
     if(dep.loader==='text') return 'data:text/plain;base64,'+inlineBase64(dep.source)+suffix
     if(dep.loader==='base64') return 'data:'+projectMime(dep.path)+';base64,'+dep.value+suffix
     if(dep.loader==='binary') return 'data:application/octet-stream;base64,'+bytesBase64(dep.binary)+suffix
@@ -3229,6 +3368,16 @@ function projectCSS(env,roots,output) {
   function wrapAll(text,frames) {
     for(let i=frames.length-1;i>=0;i--)text=wrap(text,frames[i])
     return text
+  }
+  // A qualifier wraps verbatim contents with an opening prefix and a
+  // closing brace. Nested anonymous layers may contain several origins.
+  function wrappedSpans({frames,spans},base=0) {
+    if(!o.sourcemap || !spans?.length)return []
+    if(frames.length) {
+      const close=frames.reduce((n,f)=>n+Number(f.layer!==undefined)+Number(f.supports!==undefined)+Number(!!f.media),0)
+      base+=encoder.encode(wrapAll(' ',frames)).length-1-close
+    }
+    return base?spans.map(s=>({...s,start:s.start+base,end:s.end+base})):spans
   }
   // All text and URLs stay in the host. Pass numeric identities to the
   // Rattle linker so a filename, string or selector cannot break the frame.
@@ -3296,14 +3445,23 @@ function projectCSS(env,roots,output) {
     const slice=(a,b)=>decoder.decode(input.subarray(a,b))
     let offset=node.source.startsWith('\uFEFF')?3:0
     let prefix='',body=''
-    const imports=[],chunks=[]
+    const imports=[],chunks=[],spans=[]
+    let bodyBytes=0
+    function append(text,original,fixed=false) {
+      if(o.sourcemap && text) {
+        const start=bodyBytes
+        bodyBytes+=encoder.encode(text).length
+        spans.push({start,end:bodyBytes,original,fixed,node:origin(node)})
+      }
+      body+=add(text)
+    }
     if(node.cssInfo.charset){
       const [start,end]=node.cssInfo.charset
       // Check the original spelling and location once, then emit just
       // one encoding declaration for the complete UTF-8 output.
       if(!node.checkedCharset){print(slice(offset,end),node);node.checkedCharset=true}
       encoding='@charset "UTF-8";'
-      body+=add(slice(offset,start))
+      append(slice(offset,start),offset)
       offset=end
     }
     for (const edge of node.requests) {
@@ -3313,14 +3471,16 @@ function projectCSS(env,roots,output) {
       }
       const before=slice(offset,start)
       if (edge===node.requests[0] && kind==='import-rule') prefix=before
-      else body+=add(before)
+      else append(before,offset)
       offset=end
       const suffix=dep.suffix ?? ''
       if (kind==='composes-from' && dep.external) {
         if (dep.path+suffix!==path) throw new Error('Cannot rewrite an external composes path')
-        body+=add(slice(start,end))
+        append(slice(start,end),start)
       } else if (kind==='url-token') {
-        body+=add('url('+quote(url(dep,path))+')')
+        const target=url(dep,path)
+        if(!dep.external)inlineURLs.add(target)
+        append('url('+quote(target)+')',start,true)
       } else if (kind!=='import-rule' && kind!=='composes-from') {
         throw new Error('Unknown CSS dependency kind')
       } else if (dep.external) {
@@ -3336,8 +3496,16 @@ function projectCSS(env,roots,output) {
         for (const item of child.imports) hoist(imports,item,edge)
         if(edge.layer==='' && child.chunks.length>1) {
           // An anonymous layer must wrap this entire subtree exactly once.
-          const text=child.chunks.map(c=>wrapAll(c.text,c.frames)).join('\n').trim()
-          chunks.push({node:dep,text:add(text),frames:[edge],opaque:true})
+          const parts=child.chunks.map(c=>wrapAll(c.text,c.frames)),raw=parts.join('\n')
+          const nested=[]
+          if(o.sourcemap) {
+            let base=-encoder.encode(raw.slice(0,raw.length-raw.trimStart().length)).length
+            for(const [i,c] of child.chunks.entries()) {
+              for(const span of wrappedSpans(c,base))nested.push(span)
+              base+=encoder.encode(parts[i]).length+1
+            }
+          }
+          chunks.push({node:dep,text:add(raw.trim()),frames:[edge],opaque:true,spans:nested})
         } else {
           for(const chunk of child.chunks){
             if(edge.conditions)chunk.frames.unshift(edge)
@@ -3346,12 +3514,12 @@ function projectCSS(env,roots,output) {
         }
       }
     }
-    body+=add(slice(offset))
+    append(slice(offset),offset)
     if (prefix.trim()) {
       if (imports.length) imports.unshift({raw:add(prefix),frames:[]})
       else chunks.unshift({text:add(prefix),frames:[]})
     }
-    chunks.push({node,text:body,frames:[]})
+    chunks.push({node,text:body,frames:[],spans})
     active.delete(node)
     return {imports,chunks}
   }
@@ -3396,13 +3564,14 @@ function projectCSS(env,roots,output) {
     flush()
     const raw=wrapAll(/^[\t\n\f\r ]*$/.test(c.text)?'':c.text,c.frames)
     if(c.frames.length) add(wrapAll(' ',c.frames))
-    const text=print(raw,c.node??roots[0])
+    const part={spans:wrappedSpans(c)}
+    const text=print(raw,c.node??roots[0],c.node?part:undefined)
     let label=''
     if(c.node && !env.compact) {
       const path=displayPath(c.node,'code').replace(/\*\//g,'*\\/').replace(/<\/style/gi,'<\\/style').replace(/[\r\n\f]/g,' ')
       label='/* '+path+' */\n'
     }
-    outputParts.push({label,text,node:c.node})
+    outputParts.push({...part,label,text,node:c.node})
   }
   flush()
 
@@ -3417,23 +3586,43 @@ function projectCSS(env,roots,output) {
       if(!ranges)continue
       const bytes=input.subarray(1)
       let end=bytes.length
-      const tail=[]
+      const tail=[],edits=[]
       for(const range of ranges.split('\n').reverse()){
         const [a,b]=range.split(' ').map(Number)
         const rule=decoder.decode(bytes.subarray(a,b))
         if(!seen.has(rule)){seen.add(rule);continue}
-        tail.push(decoder.decode(bytes.subarray(b+(bytes[b]===10?1:0),end)))
+        const stop=b+(bytes[b]===10?1:0)
+        tail.push(decoder.decode(bytes.subarray(stop,end)))
+        edits.push([a,stop,0])
         end=a
       }
       if(tail.length)part.text=decoder.decode(bytes.subarray(0,end))+tail.reverse().join('')
+      if(part.points && edits.length)shiftPoints(part,edits.reverse())
     }
   }
-  let result='',hasRules=false
-  for(const {label,text} of outputParts){
-    if(label)result+=(hasRules?'\n':'')+label
-    if(text){result+=text;hasRules=true}
+  let result='',hasRules=false,pos=0
+  const contributions=new Map(),references=[]
+  for(const part of outputParts) {
+    const {label,text,node}=part
+    if(label) {
+      const comment=(hasRules?'\n':'')+label
+      result+=comment
+      if(o.sourcemap)pos+=encoder.encode(comment).length
+    }
+    part.base=pos
+    if(text) {result+=text;hasRules=true}
+    const size=o.sourcemap || o.metafile?encoder.encode(text).length:0
+    pos+=size
+    if(o.metafile) {
+      if(node)contributions.set(node,(contributions.get(node)??0)+size)
+      if(text)for(const {kind,path} of projectCSSRequests(env.module,text,false)) {
+        const item={kind,path}
+        if(!inlineURLs.has(path))item.external=true
+        references.push(item)
+      }
+    }
   }
-  return result
+  return {code:result,map:o.sourcemap?cssSourceMap(result,outputParts,o):undefined,contributions,imports:references}
 }
 
 function projectRecords(env,node,roots='',live=true) {
@@ -3777,7 +3966,7 @@ function* projectVisit(env,ref,depth=0,kind) {
   node.css=['css','local-css','global-css'].includes(node.loader)
   if (node.loader==='local-css'||node.loader==='global-css') projectLocalCSS(env,node)
   if(!node.css) node.config=env.configFor(ref.namespace==='file' && !ref.stdin ? sys.dirname(ref.path) : '')
-  if (node.css && o.sourcemap) throw new Error('CSS source maps are unsupported')
+  if (node.sheet && o.sourcemap) throw new Error('Cannot preserve CSS source positions across local name rewriting')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
     const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode)
@@ -4003,14 +4192,7 @@ function projectJoin(env,root,out,chunks,nl) {
   const parts=[],sources=[],sourcesContent=[]
   const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
   let mappings='',line=0,column=0,lastLine=0,lastColumn=0,source=0,originalLine=0,originalColumn=0
-  function encode(delta) {
-    let value=delta<0?1-2*delta:2*delta
-    do {
-      const bits=value%32
-      value=Math.floor(value/32)
-      mappings+=alphabet[bits+(value?32:0)]
-    } while(value)
-  }
+  function encode(delta) {mappings+=mapVLQ(delta)}
   function append(text) {
     parts.push(text)
     if (!env.options.sourcemap) return
@@ -4077,7 +4259,8 @@ function projectJoin(env,root,out,chunks,nl) {
     }
   }
   if(env.options.sourcemap) root.map=JSON.stringify({version:3,sourceRoot:env.options.sourceRoot,
-    sources,sourcesContent:env.options.sourcesContent===false?undefined:sourcesContent,names:[],mappings})
+    sources,sourcesContent:env.options.sourcesContent===false?undefined:sourcesContent,names:[],
+    mappings:mappings+';'.repeat(line-lastLine)})
   return parts.join('')
 }
 
@@ -4212,6 +4395,17 @@ function projectFlat(env,root,modules) {
   lines.push((compact?'':projectComment(root))+code)
   return lines.join(compact?'':'\n\n')
 }
+
+// Split only the generated directive statements identified by the
+// native lexer. Quoted text inside expressions stays in the body.
+function projectPrologue(module,code) {
+  if(code[0]!=='"' && code[0]!=="'") return {directives:[],body:code}
+  const directives=JSON.parse(run(module,encoder.encode('w#directives\n'+code)))
+  let length=0
+  for(const item of directives) length+=item.length
+  return {directives,body:code.slice(length)}
+}
+const strictDirective=text=>text.trimEnd()==='"use strict";' || text.trimEnd()==="'use strict';"
 
 function projectNamespaceRuntime(env,helper,register='') {
   return run(env.module,encoder.encode('w#namespace\n'+helper+'\n'+register))
@@ -4519,7 +4713,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           part.references.set(temp,origin)
         }
       }
-      part.source=copy.code
+      const {directives,body}=projectPrologue(env.module,copy.code)
+      part.directives=directives
+      part.source=body
     } catch(error) {
       if(error instanceof SyntaxError || error instanceof RangeError) return
       throw error
@@ -4592,7 +4788,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     const context=result.slice(second+2,flags)
     if(!node.esm && modules.length>1 && (!context.includes('P') || context.includes('X'))) return
     if(context.includes('T') && format!=='esm') return
-    part.strict=context.includes('S')
+    part.strict=context.includes('S') || part.directives.some(strictDirective)
     part.strictBody=context.includes('X')
     part.code=result.slice(flags+1).trim()
     if(common && options.platform==='node' && !options.keepNames && /\b(exports|module)\b/.test(part.code))
@@ -4728,6 +4924,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   }
   if(format==='cjs' && ['module','exports','require','__filename','__dirname'].some(k=>owners.has(k))) return
   let text=parts.join(compact?'':'\n\n')
+  const entryPart=schedule.get(root)
+  const prologue=entryPart.directives.filter(item=>format!=='esm' || !strictDirective(item)).join('')
   if(format==='esm'){
     const names=exports.map(({key,local,node})=>{
       const symbol=emitted(node,local)
@@ -4735,18 +4933,19 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     })
     if(names.length) text+=compact?'export{'+names.join(',')+'};':
       (text?'\n':'')+'export {\n  '+names.join(',\n  ')+'\n};'
-    return text && !compact?text+'\n':text
+    return prologue+(text && !compact?(prologue?nl:'')+text+nl:text)
   }
   const directive='"use strict";'
-  const explicit=schedule.get(root).strict
-  const strict=modules.some(node=>node.esm && schedule.get(node).strictBody)
+  const explicit=prologue || (entryPart.strict?directive+nl:'')
+  const strict=!entryPart.strict && modules.some(node=>node.esm && schedule.get(node).strictBody)
   if(format==='iife') {
-    if(!explicit && strict) text=directive+nl+text
+    if(strict) text=directive+nl+text
     const wrapped=projectIIFE(text,compact,legacy)
-    return wrapped===undefined?undefined:(explicit?directive+nl:'')+wrapped
+    return wrapped===undefined?undefined:explicit+wrapped
   }
   if(format!=='cjs') return
-  return (explicit || strict?directive+nl+nl:'')+text+(text?nl:'')
+  const head=explicit+(strict?directive+nl:'')
+  return head+(head && text?nl:'')+text+(text?nl:'')
 }
 
 // Indent generated statements only when indentation cannot change a
@@ -5571,6 +5770,10 @@ function projectJS(env,root,out,graph) {
     const head=imports(root).map(({dep,star})=>format==='esm'?(star?'export * from ':'import ')+spec(dep)+';':'require('+spec(dep)+');')
     const before=head.join(nl)+(head.length?nl:'')
     if (format!=='iife' && !(format==='esm' && root.common)) {
+      if(format==='cjs' && !before && !o.sourcemap && !o.preserveFormatting && !o.metafile && root.code) {
+        const {directives,body}=projectPrologue(env.module,root.code)
+        if(directives.length) return directives.join('')+(body && !compact?nl+projectComment(root):'')+body
+      }
       const comment=!compact && (before || root.code)?projectComment(root):''
       return projectJoin(env,root,out,[{node:root,before:flatHost+comment+before,after:''}],'')
     }
@@ -6343,10 +6546,10 @@ function projectSplit(env,entries,base) {
   return parts
 }
 
-function projectMetadata(env,root,graph,file) {
+function projectMetadata(env,root,graph,file,css) {
   const meta=env.result.metafile
   if(!meta) return
-  const imports=root?.outputImports??[],inputs=[]
+  const imports=css?.imports??root?.outputImports??[],inputs=[]
   const outputName=part=>metaPath(env,part.path)
   if(graph.owner) {
     for(const dep of graph.imports.keys()) imports.push({path:outputName(dep),kind:'import-statement'})
@@ -6363,7 +6566,7 @@ function projectMetadata(env,root,graph,file) {
       const item={path:edge.dep.external?projectExternalPath(env,edge.dep,file.path):displayPath(edge.dep,'metafile'),kind:edge.kind}
       if(edge.dep.external) {
         item.external=true
-        if(reachable.has(node) && (!graph.edges || graph.edges.has(edge))) imports.push(item)
+        if(!css && !node.css && reachable.has(node) && (!graph.edges || graph.edges.has(edge))) imports.push(item)
       } else {
         item.original=edge.path
         if(graph.edges && !graph.edges.has(edge)) scanned.add(edge.dep)
@@ -6377,11 +6580,14 @@ function projectMetadata(env,root,graph,file) {
     const info={bytes:node.bytes,imports:dependencies}
     if(Object.keys(node.with??{}).length) info.with={...node.with}
     if(node.common) info.format='cjs'
-    else if(!node.asset && (node.esm||node.exports.size||node.imports.size)) info.format='esm'
+    else if(!node.data && !node.css && (node.esm||node.exports.size||node.imports.size)) info.format='esm'
     const label=displayPath(node,'metafile')
     Object.defineProperty(meta.inputs,label,{value:info,enumerable:true,configurable:true})
-    if(reachable.has(node) && (root===node || node.loader!=='copy')) {
-      inputs.push([label,{bytesInOutput:graph.bodyBytes??(node.loader==='copy'?node.bytes:encoder.encode(node.code).length)}])
+    if(css) {
+      if(css.contributions.has(node)) inputs.push([label,{bytesInOutput:css.contributions.get(node)}])
+    } else if(reachable.has(node) && (root===node || node.loader!=='copy')) {
+      const body=node.css && !root?.css?node.classCode??'':node.code
+      inputs.push([label,{bytesInOutput:graph.bodyBytes??(node.loader==='copy'?node.bytes:encoder.encode(body).length)}])
     }
   }
   const name=metaPath(env,file.path)
@@ -6391,7 +6597,7 @@ function projectMetadata(env,root,graph,file) {
     else if(root.common) exported=['default']
     else exported=[...root.exports.keys(),...(graph.live?[graph.live]:[])].sort()
   }
-  Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,exports:exported??[],
+  Object.defineProperty(meta.outputs,name,{enumerable:true,configurable:true,value:{imports,...(css || root?.css?{}:{exports:exported??[]}),
     ...(root?{entryPoint:displayPath(root,'metafile')}:{}),inputs:Object.fromEntries(inputs),bytes:file.contents.length}})
 }
 
@@ -6432,6 +6638,24 @@ function* projectBuild(env) {
     paths.set(path,output)
     files.push(output)
     return output
+  }
+  function attachMap(path,code,parsed,css,banner,before) {
+    parsed.mappings=projectShift(';'.repeat(before)+parsed.mappings,banner,code)
+    const map=sourceMapText(parsed,o.charset!=='utf8')
+    if(o.sourcemap!=='inline') {
+      const file=add(path+'.map',map)
+      if(result.metafile) {
+        const info={imports:[],exports:[],inputs:{},bytes:file.contents.length}
+        Object.defineProperty(result.metafile.outputs,metaPath(env,file.path),{value:info,enumerable:true,configurable:true})
+      }
+    }
+    if(o.sourcemap!=='external') {
+      const url=o.sourcemap==='inline'||o.sourcemap==='both'?'data:application/json;base64,'+inlineBase64(map):
+        encodeURIComponent(path.split(/[\\/]/).pop())+'.map'
+      if(code && !code.endsWith('\n')) code+='\n'
+      code+=css?'/*# sourceMappingURL='+url+' */\n':'//# sourceMappingURL='+url+'\n'
+    }
+    return code
   }
   const entries=[]
   for (const entry of projectEntries(env)) {
@@ -6500,7 +6724,8 @@ function* projectBuild(env) {
       }
     }
     if(!node && !graph.symbols.size && graph.linked===undefined) continue
-    let code=graph.linked!==undefined?graph.linked:node?.css?(env.bundle?projectCSS(env,[node],path):node.code):env.bundle?projectJS(env,node,path,graph):
+    const sheet=node?.css && env.bundle && graph.linked===undefined?projectCSS(env,[node],path):undefined
+    let code=graph.linked!==undefined?graph.linked:node?.css?(sheet?.code??node.code):env.bundle?projectJS(env,node,path,graph):
       node.expression?'module.exports = '+node.expression+';\n':node.code
     const type=node?.css?'css':'js'
     if(type==='js' && renamer.identifiers) code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting)
@@ -6517,29 +6742,27 @@ function* projectBuild(env) {
       code=node.hashbang+(gap?'\n':'')+code
     }
     code=projectDecorate(code,banner,footer)
-    const outputMap=o.splitting?graph.map:node.map
-    if (outputMap) {
-      const parsed=JSON.parse(outputMap)
-      parsed.mappings=projectShift(';'.repeat(before)+parsed.mappings,banner,code)
-      if(!code.endsWith('\n')) code+='\n'
-      if(!env.bundle && node.namespace==='file' && !node.stdin && path!=='<stdout>') parsed.sources=[sys.relative(node.path,sys.dirname(path))]
-      const map=JSON.stringify(parsed,null,2)+'\n'
-      if (o.sourcemap!=='inline') add(path+'.map',map)
-      if (o.sourcemap==='inline' || o.sourcemap==='both') code+='//# sourceMappingURL=data:application/json;base64,'+inlineBase64(map)+'\n'
-      else if (o.sourcemap!=='external') code+='//# sourceMappingURL='+encodeURIComponent(path.split(/[\\/]/).pop())+'.map\n'
+    const outputMap=sheet?.map??(o.splitting?graph.map:node.map)
+    if(outputMap) {
+      const parsed=typeof outputMap==='string'?JSON.parse(outputMap):outputMap
+      if(!env.bundle && node.namespace==='file' && !node.stdin && path!=='<stdout>' && parsed.sources.length)
+        parsed.sources=[sys.relative(node.path,sys.dirname(path))]
+      code=attachMap(path,code,parsed,type==='css',banner,before)
     }
     const output=add(path,code)
     if(node && Object.hasOwn(node,'hashbang') && code.startsWith('#!') && !output.isAsset)
       Object.defineProperty(output,'isExecutable',{value:true})
-    projectMetadata(env,node,graph,output)
+    projectMetadata(env,node,graph,output,sheet)
     if(styles.length) {
       if(path==='<stdout>') throw new Error('Cannot import CSS into JavaScript without an output path')
-      const css=projectCSS(env,styles,path)
-      const file=add(path.replace(/(\.[^./]*)?$/,o.outExtension?.['.css']??'.css'),
-        projectDecorate(css,o.banner?.css,o.footer?.css))
+      const cssPath=path.replace(/(\.[^./]*)?$/,o.outExtension?.['.css']??'.css')
+      const css=projectCSS(env,styles,cssPath)
+      let text=projectDecorate(css.code,o.banner?.css,o.footer?.css)
+      if(css.map) text=attachMap(cssPath,text,css.map,true,o.banner?.css,0)
+      const file=add(cssPath,text)
       if(result.metafile) {
         result.metafile.outputs[metaPath(env,path)].cssBundle=metaPath(env,file.path)
-        projectMetadata(env,null,{queue:[...sheets].filter(dep=>dep.css),symbols:new Set()},file)
+        projectMetadata(env,null,{queue:[...sheets].filter(dep=>dep.css),symbols:new Set()},file,css)
       }
     }
     projectCheck(state)

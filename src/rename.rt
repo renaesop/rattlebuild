@@ -163,6 +163,16 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
 pub fn run(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing rename header")?;
     let mut t=lexer::scan(src)?;
+    // Resolve escaped names with the same spelling as the parser, but
+    // copy unmodified output from the original (possibly ASCII) text.
+    let printed=src;
+    let mut ends=Vec::new();
+    let mut normalized=String::new();
+    if t.iter().any(|token|token.escaped) {
+        for token in &t {ends.push(token.end);}
+        lexer::normalize(src,&mut t,&mut normalized)?;
+    }
+    let src=if ends.is_empty() {printed} else {normalized.as_str()};
     let mut fields=header.split_ascii_whitespace();
     let mode=if header=="?" {0} else {fields.next().ok_or("Missing rename mode")?.parse::<usize>().map_err(|_|"Invalid rename mode")?};
     let graph=parser::rename_scope(src,&mut t,mode&8!=0)?;
@@ -213,7 +223,11 @@ pub fn run(input:&str)->Result<String,&'static str> {
             }
         }
         if local==raw && key==raw {continue;}
-        out.push_str(&src[offset..t[i].start]);
+        let (start,end)=if ends.is_empty() {(t[i].start,t[i].end)} else {(t[i].original,ends[i])};
+        out.push_str(&printed[offset..start]);
+        let spelling=&printed[start..end];
+        if key==raw {key=spelling;}
+        if local==raw {local=spelling;}
         if tag==2 && local!=key {
             if key=="__proto__" {out.push_str("[\"__proto__\"]");} else {out.push_str(key);}
             out.push_str(if mode&2!=0 {":"}else{": "});
@@ -222,8 +236,8 @@ pub fn run(input:&str)->Result<String,&'static str> {
             crate::data::quote(key,&mut out);
         } else if tag!=0 {out.push_str(key);}
         else {out.push_str(local);}
-        offset=t[i].end;
+        offset=end;
     }
-    out.push_str(&src[offset..]);
+    out.push_str(&printed[offset..]);
     Ok(out)
 }

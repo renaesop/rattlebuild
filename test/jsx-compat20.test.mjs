@@ -62,6 +62,6 @@ test('invalid controls stay outside JavaScript identifiers while NBSP separates 
   assert.deepEqual([error.location.column,error.location.length],[3,2])
   assert.equal(failure('var\bx',{}).text,'Expected identifier but found "\\b"')
   assert.equal(transformSync('let\u00a0x=1').code,'let x = 1;\n')
-  assert.equal(transformSync('const s="\u0085"').code,'const s = "\u0085";\n')
+  assert.equal(transformSync('const s="\u0085"',{charset:'utf8'}).code,'const s = "\u0085";\n')
   assert.throws(()=>transformSync('object.var\u0085x'),SyntaxError)
 })

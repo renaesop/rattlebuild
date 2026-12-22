@@ -7,13 +7,13 @@ const evaluate = code => import('data:text/javascript,' + encodeURIComponent(cod
 test('Unicode identifiers keep lexical boundaries in both printing modes', async () => {
   const source = 'const π=84; function 半(𠀀){return 𠀀 / 2} export const 结果=半(π);'
   for (const minify of [false,true]) {
-    const {code} = await transform(source,{minify})
+    const {code} = await transform(source,{minify,charset:'utf8'})
     if (minify) assert.equal(code,'const π=84;function 半(𠀀){return 𠀀/2}export const 结果=半(π);\n')
     assert.equal((await evaluate(code)).结果,42)
   }
-  assert.equal((await transform('/a/ in obj; π / /a/.test(x)',{minifyWhitespace:true})).code,
+  assert.equal((await transform('/a/ in obj; π / /a/.test(x)',{minifyWhitespace:true,charset:'utf8'})).code,
     '/a/ in obj;π/ /a/.test(x);\n')
-  assert.equal((await transform('const π=2; π(3); π[0]; π++')).code,
+  assert.equal((await transform('const π=2; π(3); π[0]; π++',{charset:'utf8'})).code,
     'const π = 2;\nπ(3);\nπ[0];\nπ++;\n')
 })
 
@@ -21,7 +21,7 @@ test('ID_Continue marks, joiners and other start characters preserve distinct sp
   const input = 'const é=1,e\u0301=2,$π=3,_𠀀=4,a\u200c=5,b\u200d=6,℘=7; export const r=[é,e\u0301,$π,_𠀀,a\u200c,b\u200d,℘]'
   const {code} = await transform(input,{minify:true})
   assert.deepEqual((await evaluate(code)).r,[1,2,3,4,5,6,7])
-  assert.equal((await transform('let 名・字=1;名・字++',{minify:true})).code,'let 名・字=1;名・字++;\n')
+  assert.equal((await transform('let 名・字=1;名・字++',{minify:true,charset:'utf8'})).code,'let 名・字=1;名・字++;\n')
 })
 
 test('a digit, combining mark, joiner or emoji cannot start an identifier', async () => {
@@ -42,7 +42,7 @@ test('Unicode private fields, type parameters and TSX expressions retain referen
   const source = 'class 箱 { #数=40; 加(值:number){return this.#数+值} } const 同=<元,>(值:元)=>值; export const 结果=同(new 箱().加(2))'
   const {code} = await transform(source,{loader:'tsx',minify:true})
   assert.equal((await evaluate(code)).结果,42)
-  const mapped = await transform('let 𠀀 = 1;', {minify:true,sourcemap:true})
+  const mapped = await transform('let 𠀀 = 1;', {minify:true,sourcemap:true,charset:'utf8'})
   assert.equal(JSON.parse(mapped.map).mappings,'AAAA,IAAI,GAAK')
 })
 

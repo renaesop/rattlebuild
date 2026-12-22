@@ -97,8 +97,8 @@ test('substitutions preserve line and column mappings after replacement',()=>{
   const src='f(FLAG, x)'
   const {code,map}=transformSync(src,{define:{FLAG:'42'},sourcemap:true})
   assert.equal(code,'f(42, x);\n')
-  // Generated columns 0, 2, 6 correspond to source columns 0, 2, 8.
-  assert.equal(JSON.parse(map).mappings,'AAAA,EAAE,IAAM;')
+  // Generated columns 0, 2, 6, 7 correspond to source columns 0, 2, 8, 9.
+  assert.equal(JSON.parse(map).mappings,'AAAA,EAAE,IAAM,CAAC;')
   assert.deepEqual(JSON.parse(map).sourcesContent,[src])
 })
 

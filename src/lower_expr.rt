@@ -322,6 +322,8 @@ impl<'a> Lower<'a> {
         if edit.captures!=0 || self.text(end)=="??" && self.features&16!=0 ||
             self.tokens[i].expr_stmt && self.tokens[i].statement_end==end+1 && self.text(end)==";" ||
             i>0 && (self.tokens[i-1].group_end==end+1 ||
+                self.text(i-1)=="(" && matches!(self.text(end),")" | ",") ||
+                self.text(i-1)=="[" && matches!(self.text(end),"]" | ",") ||
                 matches!(self.text(i-1),"return" | "throw" | "=" | "=>" | ":" | "?" | ",") &&
                 matches!(self.text(end),";" | "" | "}" | "," | ")" | "]" | ":")) {
             s

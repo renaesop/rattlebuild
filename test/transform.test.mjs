@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { transform } from '../index.mjs'
 
-const compact = { loader: 'ts', minifyWhitespace: true }
+const compact = { charset: 'utf8', loader: 'ts', minifyWhitespace: true }
 const cases = [
   ['type annotations', 'const count: number = 40 + 2;', 'const count=40+2;'],
   ['aliases and interfaces', 'type ID = string | number; interface User { id: ID; nick?: string }\nexport function id(u: User): ID { return u.id }', 'export function id(u){return u.id}'],

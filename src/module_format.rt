@@ -161,6 +161,14 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,asc
     // "module", "exports" and "require" may be local declarations.
     let esm = !plan.trim().is_empty();
     let mut args = String::new();
+    let mut body=&code[hash..];
+    if iife {
+        if hash!=0 && body.starts_with('\n') {body=&body[1..];}
+        for item in print::directives(body) {
+            result.push_str(item);
+            body=&body[item.len()..];
+        }
+    }
     if esm {
         // An arrow is equivalent if lexical this cannot be observed.
         // Keep a normal function for direct eval and receiver references.
@@ -185,7 +193,7 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,asc
     result.push_str(&dependencies);
     result.push_str(&declarations);
     result.push_str(&stars);
-    result.push_str(&code[hash..]);
+    result.push_str(body);
     if iife && exposes { result.push_str(&join(&["\n;return ",&exports,";"])); }
     if esm || iife { result.push_str(&join(&["\n})(",&args,");"])); }
     print_js(&result,compact,ascii,syntax)

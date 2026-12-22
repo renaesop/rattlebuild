@@ -242,7 +242,7 @@ fn before_value(prev: &str) -> bool {
         ")" | "]" | "}" | "++" | "--" | "." | "?." => false,
         _ => {
             let first = prev.as_bytes()[0];
-            first < 128 && first != 35 && !word(first) && first != 34 && first != 39 && first != 96 &&
+            first < 128 && first != 35 && first != 92 && !word(first) && first != 34 && first != 39 && first != 96 &&
                 !(first == b'/' && prev.len() > 1) && !(first == b'}' && prev.ends_with("`"))
         }
     }

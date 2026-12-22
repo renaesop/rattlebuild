@@ -132,6 +132,15 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
 // isolated. Never apply a partial rewrite on a rejected graph.
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
+    if header=="#directives" {
+        let mut out=String::from("[");
+        for (i,item) in crate::print::directives(src).iter().enumerate() {
+            if i>0 {out.push(',');}
+            crate::data::quote(item,&mut out);
+        }
+        out.push(']');
+        return Ok(out);
+    }
     if header=="#namespace" {
         let (helper,register)=src.split_once('\n').ok_or("Missing namespace helper")?;
         if !helper.is_empty() && !name(helper) || !register.is_empty() && !name(register) {return Err("Invalid namespace helper");}

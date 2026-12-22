@@ -68,5 +68,5 @@ test('bundled CSS assets use their loader and keep the resource fragment',async(
       b.onLoad({filter:/.*/,namespace:'icon'},()=>({contents:'<svg/>',loader:'dataurl'}))
     }}],
   })
-  assert.equal(result.outputFiles[0].text,'a{mask:url(data:image/svg+xml;base64,PHN2Zy8+#badge)}')
+  assert.equal(result.outputFiles[0].text,'a{mask:url(data:image/svg+xml,<svg/>#badge)}')
 })

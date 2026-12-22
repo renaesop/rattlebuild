@@ -2442,6 +2442,10 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            // A source or deferred import cannot become a normal
+            // side-effect import: its evaluation phase is observable.
+            if !self.ts && !m.items.is_empty() && m.items[0].start==m.start+2 &&
+                matches!(token_text(self.src,self.tokens,m.start+1),"source"|"defer") {continue;}
             for b in &mut m.items {
                 if m.kind == "B" {
                     let name = token_text(self.src, self.tokens, b.end-1);
@@ -2455,7 +2459,13 @@ impl<'a> Parser<'a> {
     }
 
     fn elide_imports(&mut self) -> Check {
-        let preserve_values = self.ts_options & 8388608 != 0;
+        // In pass-through JS, syntax minification can remove bindings,
+        // but module evaluation must stay at the original request. Keep
+        // the linker in charge of validating imports in a bundle.
+        let trim_js=!self.ts && !self.bundle && self.fold.syntax &&
+            !self.tokens.iter().any(|t|t.escaped || t.jsx || &self.src[t.start..t.end]=="eval");
+        if trim_js {self.mark_imports();}
+        let preserve_values = self.ts && self.ts_options & 8388608 != 0;
         let preserve_effects = self.ts_options & 4194304 != 0;
         if self.ts {
             if !preserve_values { self.mark_imports(); }
@@ -2504,7 +2514,7 @@ impl<'a> Parser<'a> {
             let empty = !m.items.iter().any(|b| b.keep);
             // A value-less import may still evaluate its module. Explicit
             // "import type" was erased earlier and never reaches this pass.
-            if empty && self.ts && preserve_effects && (!preserve_values || m.named==0) && m.kind == "B" {
+            if empty && m.kind=="B" && (trim_js || self.ts && preserve_effects && (!preserve_values || m.named==0)) {
                 for t in &mut self.tokens[m.start+1..m.path] { t.hidden = true; }
             }
             if empty && self.ts && !preserve_effects && matches!(m.kind, "B" | "X") {
@@ -2575,7 +2585,7 @@ impl<'a> Parser<'a> {
                 }
             }
             if comma != 0 { self.tokens[comma].hidden = true; }
-            if m.kind == "B" && self.ts && m.named != 0 && !named && !(empty && preserve_values && preserve_effects) {
+            if m.kind=="B" && (self.ts || trim_js) && m.named!=0 && !named && !(empty && preserve_values && preserve_effects) {
                 for t in &mut self.tokens[m.named..m.path-1] { t.hidden = true; }
             }
         }

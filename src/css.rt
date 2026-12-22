@@ -490,10 +490,12 @@ pub fn known_rule(s: &str) -> bool {
 const NO_INLINE_STYLE: u32 = 256;
 const OMIT_LEGAL: u32 = 32768;
 const EXTRACT_LEGAL: u32 = 131072;
+const SOURCE_MAP: u32 = 262144;
 
 struct Printer<'a> {
     source: &'a str,
     notices: Vec<(usize,usize)>,
+    points: Vec<(usize,usize)>,
     out: String,
     log: Log,
     compact: bool,
@@ -503,6 +505,14 @@ struct Printer<'a> {
 }
 
 impl<'a> Printer<'a> {
+    // Pass exact byte offsets through the same printing steps as the CSS.
+    // The host translates both offsets to UTF-16 after resolving URLs.
+    fn mark(&mut self, original:usize) {
+        if self.features & SOURCE_MAP != 0 {
+            self.points.push((self.out.len(),original));
+        }
+    }
+
     fn indent(&mut self, depth: usize) {
         if !self.compact {
             for _ in 0..depth { self.out.push_str("  "); }
@@ -651,6 +661,10 @@ impl<'a> Printer<'a> {
             } else if t.comment && !t.space && i > begin && separator(prev,s) &&
                 !(in_selector && s == "." && !at(tokens[i+1].raw.as_bytes(),0).is_ascii_digit()) {
                 self.out.push_str("/**/");
+            }
+            if (i!=begin || !selector && !rule.starts_with('@')) &&
+                !matches!(s,","|")"|"]"|";") && !(s=="(" && !t.space && i>begin) {
+                self.mark(t.offset);
             }
             if s == "(" && prev.eq_ignore_ascii_case("calc") && !t.space { self.log.calc(tokens, i); }
             if in_selector && s == "(" && !t.space && !t.comment && i >= begin+2 &&
@@ -1027,6 +1041,7 @@ impl<'a> Printer<'a> {
             if rule == "@layer" { self.log.layer(tokens, begin, i); }
             if rule == "@scope" { self.log.scope(tokens, begin+1, i); }
             if prior.is_none() { prior = Some(tokens[begin]); }
+            self.mark(tokens[begin].offset);
             self.indent(depth);
             let declaration = depth > 0 && begin+1 < i && ident_token(first) && tokens[begin+1].raw == ":";
             if block || at_rule || (list && !declaration) {
@@ -1085,6 +1100,7 @@ impl<'a> Printer<'a> {
                         let nested = keyframes(rule) ||
                             (at_rule && list && matches!(rule, "@media" | "@layer" | "@scope" | "@supports" | "@container" | "@starting-style"));
                         if i + 1 < close { self.rules(tokens, i+1, close, depth + 1, nested, keyframes(rule)); }
+                        self.mark(tokens[close].offset);
                         self.indent(depth);
                     }
                     self.out.push('}');
@@ -1113,16 +1129,30 @@ pub fn emit_for_target(input: &str, flags: u8, features: u32) -> ResultOf<String
         input.split_once('\n').ok_or("Missing CSS browser versions")?
     } else { ("",input) };
     let mut comments = String::new();
+    let mut positions=String::new();
+    let mapped=features & SOURCE_MAP!=0;
     let mut code = if features & 1 != 0 {
         let lowered = lower(src,features & 2 == 0)?;
-        print(&lowered,flags,features,&mut comments)?
-    } else { print(src,flags,features,&mut comments)? };
+        if mapped && lowered!=src { return Err("Cannot preserve CSS source positions across nesting expansion"); }
+        print(&lowered,flags,features,&mut comments,&mut positions)?
+    } else { print(src,flags,features,&mut comments,&mut positions)? };
     // The syntax minifier can introduce a new #RGBA token, so lower
     // colors after both selector expansion and value simplification.
     if features & (4|8|128|512|1024|2048|4096) != 0 {
-        code = crate::css_min::lower_values(&code,flags,features)?;
+        let next=crate::css_min::lower_values(&code,flags,features)?;
+        if mapped && code!=next {return Err("Cannot preserve CSS source positions across value lowering");}
+        code=next;
     }
-    if features & 8192 != 0 { code = crate::css_prefix::emit(header,code,flags)?; }
+    if features & 8192 != 0 {
+        let previous=if mapped {code.clone()} else {String::new()};
+        code = crate::css_prefix::emit(header,code,flags)?;
+        if mapped && previous!=code {return Err("Cannot preserve CSS source positions across prefix insertion");}
+    }
+    if mapped {
+        positions.push('\n');
+        positions.push_str(&code);
+        code=positions;
+    }
     // Never feed the JSON metadata back into CSS lowering or prefixing.
     if features & EXTRACT_LEGAL != 0 {
         comments.push('\n');
@@ -1133,13 +1163,13 @@ pub fn emit_for_target(input: &str, flags: u8, features: u32) -> ResultOf<String
 }
 
 pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
-    print(src,flags,0,&mut String::new())
+    print(src,flags,0,&mut String::new(),&mut String::new())
 }
 
-fn print(src: &str, flags: u8, features: u32, comments: &mut String) -> ResultOf<String> {
+fn print(src: &str, flags: u8, features: u32, comments: &mut String,positions:&mut String) -> ResultOf<String> {
     let mut log = Log::new();
     let tokens = scan(src, &mut log)?;
-    let mut p = Printer { source:src, notices:Vec::new(), out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0, features };
+    let mut p = Printer { source:src, notices:Vec::new(), points:Vec::new(), out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0, features };
     p.rules(&tokens, 0, tokens.len()-1, 0, true, false);
     let mut end = tokens.len()-1;
     while end > 0 && synthetic(&tokens,end-1) { end -= 1; }
@@ -1155,16 +1185,40 @@ fn print(src: &str, flags: u8, features: u32, comments: &mut String) -> ResultOf
     }
     // Preserve original diagnostics. A missing final layer semicolon can
     // be recovered unambiguously. Other warnings disable rule rewriting.
-    if p.syntax && p.log.count == p.log.recovered_layers && p.log.count < 128 && end == tokens.len()-1 {
+    let original = flags & 128 != 0 && !p.compact;
+    if !original && p.syntax && p.log.count == p.log.recovered_layers && p.log.count < 128 && end == tokens.len()-1 {
         if let Some(reduced) = crate::css_rules::reduce(&tokens) {
-            let mut next = Printer { source:src, notices:Vec::new(), out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii,features };
+            let mut next = Printer { source:src, notices:Vec::new(), points:Vec::new(), out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii,features };
             next.rules(&reduced,0,reduced.len()-1,0,true,false);
-            if next.log.count == 0 { p.out = next.out; }
+            if next.log.count == 0 { p.out = next.out; p.points=next.points; }
         }
     }
     if !crate::write_all(2, p.log.records.as_bytes()) { return Err("Could not write CSS diagnostics"); }
-    let original = flags & 128 != 0 && !p.compact;
     let mut from = 0;
+    if features & SOURCE_MAP!=0 {
+        positions.push('[');
+        let mut first=true;
+        // In preserve mode points and omitted notices follow source order.
+        let mut removed=0;
+        let mut notice=0;
+        for (offset,start) in p.points {
+            let mut at=offset;
+            if original {
+                while notice<p.notices.len() && p.notices[notice].1<=start {
+                    let (a,b)=p.notices[notice];
+                    removed+=b-a;
+                    notice+=1;
+                }
+                at=start.saturating_sub(removed);
+            }
+            if !first {positions.push(',');}
+            first=false;
+            positions.push_str(&at.to_string());
+            positions.push(',');
+            positions.push_str(&start.to_string());
+        }
+        positions.push(']');
+    }
     if original { p.out.clear(); }
     for (start,end) in p.notices {
         if features & EXTRACT_LEGAL != 0 {

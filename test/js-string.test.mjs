@@ -5,10 +5,10 @@ import { transform, scanFirst } from '../index.mjs'
 const print = async (input, options) => (await transform(input, options)).code
 
 test('JS string values keep UTF-16 units across Unicode escapes and line continuations', async () => {
-  const code = await print("let x='\\uD808\\uDFAB\\uDFAB\\uD808X\\u{10402}\\u{d800}'")
+  const code = await print("let x='\\uD808\\uDFAB\\uDFAB\\uD808X\\u{10402}\\u{d800}'",{charset:'utf8'})
   assert.equal(code, 'let x = "𒎫\\uDFAB\\uD808X𐐂\\uD800";\n')
   assert.equal(Function(code + 'return x')(), '\u{123AB}\uDFAB\uD808X\u{10402}\uD800')
-  assert.equal(await print("let x='\\xF0\\x9F\\x8D\\x95'"), 'let x = "ð\x9F\x8D\x95";\n')
+  assert.equal(await print("let x='\\xF0\\x9F\\x8D\\x95'",{charset:'utf8'}), 'let x = "ð\x9F\x8D\x95";\n')
   assert.equal(await print("let x='a\\\r\nb\\\nc\\\rd\\\u2028e\\\u2029f'"), 'let x = "abcdef";\n')
   assert.equal(await print("x='\u2028\u2029\uFEFF'"), 'x = "\\u2028\\u2029\\uFEFF";\n')
 })
@@ -72,9 +72,9 @@ test('ASCII output uses scalar escapes for astral text and preserves isolated su
 })
 
 test('astral property names use literal keys without changing receivers or optional calls', async () => {
-  assert.equal(await print('0 .𐀀'), '0["𐀀"];\n')
+  assert.equal(await print('0 .𐀀',{charset:'utf8'}), '0["𐀀"];\n')
   assert.equal(await print('x?.𐀀', {charset:'ascii'}), 'x?.["\\u{10000}"];\n')
-  assert.equal(await print('({𐀀})'), '({ "𐀀": 𐀀 });\n')
+  assert.equal(await print('({𐀀})',{charset:'utf8'}), '({ "𐀀": 𐀀 });\n')
   const source = 'let 𐀀=41; const o={𐀀, 𐀁(){return this.𐀀+1}}; return [o?.𐀁(), null?.𐀀, true ? 𐀀 : 0]'
   for (const options of [{}, {minify:true}, {charset:'ascii'}]) {
     assert.deepEqual(Function(await print(source, options))(), [42, undefined, 41])

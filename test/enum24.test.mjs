@@ -31,7 +31,7 @@ test('string enum lengths count UTF-16 units in read contexts only', async () =>
   const source = "enum Label { Text='a🪶b' } size=Label.Text.length"
   const printed = await printParsed(source,{...ts,minifySyntax:true})
   assert.equal(printed.code,'var Label = /* @__PURE__ */ ((Label) => (Label.Text = "a🪶b", Label))(Label || {});\nsize = 4;\n')
-  assert.match(compile(source),/size = "a🪶b" \/\* Text \*\/\.length/)
+  assert.match(compile(source,{charset:'utf8'}),/size = "a🪶b" \/\* Text \*\/\.length/)
   for(const minify of [false,true]){
     assert.equal(run("enum L { A='🪶' } return L.A.length",{minify}),2)
     assert.equal(run("enum L { A='🪶' } L.A.length++; return L.A.length",{minify}),2)

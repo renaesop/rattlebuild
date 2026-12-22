@@ -45,8 +45,8 @@ test('a default declaration does not export its local name twice, and type-only 
 })
 
 test('module aliases decode UTF-16 pairs and reject each unpaired surrogate',()=>{
-  assert.equal(print('import {"\\uD800\\uDC00" as local} from "pkg"'),'import { 𐀀 as local } from "pkg";\n')
-  assert.equal(print('export * as "\\u{20000}" from "pkg"'),'export * as 𠀀 from "pkg";\n')
+  assert.equal(print('import {"\\uD800\\uDC00" as local} from "pkg"',{charset:'utf8'}),'import { 𐀀 as local } from "pkg";\n')
+  assert.equal(print('export * as "\\u{20000}" from "pkg"',{charset:'utf8'}),'export * as 𠀀 from "pkg";\n')
   assert.equal(print('let n;export {n as "\\x61"}'),'let n;\nexport { n as a };\n')
   for(const [src,kind,code] of [
     ['import {"\\uD805" as v} from "pkg"','import','D805'],
