@@ -51,6 +51,7 @@ struct Pass<'a> {
     default_name:String,
     before_link:bool,
     key_helper:bool,
+    field_keys:Vec<(usize,String)>,
     parameter_helper:bool,
     member_helper:bool,
     plan:crate::decorator_plan::Plan<'a>,
@@ -112,11 +113,21 @@ impl<'a> Pass<'a> {
         if raw=="[" {
             // ToPropertyKey runs once at the original computed-name site,
             // before static initializers and decorator factories.
-            self.key_helper=true;
-            let temp=join(&[&self.prefix,"key",&m.key.to_string()]);
-            head.push_str(&join(&["let ",&temp,";"]));
             let begin=self.t[m.key].end;
             let end=self.t[m.after-1].start;
+            let temp=if let Ok(i)=self.field_keys.binary_search_by_key(&m.key,|item|item.0) {
+                let name=self.field_keys[i].1.clone();
+                if self.before_link {
+                    self.edits.push((begin,begin,join(&[&name,"="])));
+                    return name;
+                }
+                name
+            } else {
+                let name=join(&[&self.prefix,"key",&m.key.to_string()]);
+                head.push_str(&join(&["let ",&name,";"]));
+                name
+            };
+            self.key_helper=true;
             self.edits.push((begin,end,join(&[&temp,"=",&self.prefix,"key((",
                 &self.src[begin..end],"))"])));
             return temp;
@@ -347,7 +358,7 @@ impl<'a> Pass<'a> {
     }
 }
 
-pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool)->Result<Option<String>,&'static str>{
+pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keys:&mut Vec<String>)->Result<Option<String>,&'static str>{
     if options & (536870912 | 2147483648u32)==0 || !tokens.iter().any(|t| &src[t.start..t.end]=="@") {return Ok(None);}
     let mut t=Vec::new();
     for token in tokens {t.push(*token);}
@@ -372,8 +383,40 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool)->Res
     let param=if legacy {crate::lower_class::fresh(src,&t,"__decorateParam")} else {String::new()};
     let default_name=if legacy {crate::lower_class::fresh(src,&t,"stdin_default")} else {String::new()};
     let plan=crate::decorator_plan::new(src,&t,&prefix);
-    let mut pass=Pass{src,t:&t,plan,edits:Vec::new(),prefix,legacy,apply,param,default_name,before_link,
+    // A top-level class runs once. Reserve storage for its decorated
+    // fields before the class pass, which may reuse those exact bindings.
+    // Nested classes need fresh lexical storage on every evaluation.
+    let mut field_keys=Vec::new();
+    let mut prelude=String::new();
+    if legacy && !t.iter().any(|tok|tok.with_stmt || &src[tok.start..tok.end]=="eval") {
+        let mut reserved=Vec::new();
+        for tok in &t {
+            let raw=&src[tok.start..tok.end];
+            if raw.starts_with('_') {reserved.push(raw);}
+        }
+        reserved.sort_unstable();
+        let mut serial=0;
+        for c in &classes {
+            if !c.top || c.expression {continue;}
+            for m in c.members.iter().rev() {
+                if m.method || m.static_ || &src[t[m.key].start..t[m.key].end]!="[" {continue;}
+                let name=crate::lower_class::temporary_name(&mut serial,&reserved);
+                if keys.is_empty() {prelude.push_str(if before_link {"var "}else{"let "});}
+                else {prelude.push(',');}
+                prelude.push_str(&name);
+                field_keys.push((m.key,name.clone()));
+                keys.push(name);
+            }
+        }
+        field_keys.sort_unstable();
+    }
+    let mut pass=Pass{src,t:&t,plan,edits:Vec::new(),prefix,legacy,apply,param,default_name,before_link,field_keys,
         parameter_helper:false,key_helper:false,member_helper:false,captures:Vec::new()};
+    if !prelude.is_empty() {
+        prelude.push(';');
+        let start=crate::defines::prelude_offset(src,&t);
+        pass.edits.push((start,start,prelude));
+    }
     for c in &classes {pass.class(c)?;}
     pass.edits.sort_unstable();
     let mut out=String::new();

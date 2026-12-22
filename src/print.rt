@@ -990,6 +990,13 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             out.push(';');
             previous = "";
         }
+        if !t.hidden && t.var_tail!=0 {
+            if pretty {out.push('\n');}
+            out.push_str("var ");
+            out.push_str(spelling(src,&tokens[t.var_tail],pool));
+            out.push(';');
+            previous="";
+        }
         if !t.hidden && t.properties > 0 {
             let fields = text == "}";
             if text == ")" && !out.ends_with(';') { out.push(';'); }

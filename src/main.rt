@@ -4,6 +4,7 @@ use std::os::linux;
 
 mod diagnostics;
 mod annotations;
+mod inline;
 mod lexer;
 mod unicode;
 mod jsx;
@@ -98,7 +99,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            if compat>15 {return Err("Invalid JS feature header");}
+            if compat>31 {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -312,8 +313,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options=if ts_options & 16777216!=0 && ts_options & 536870912==0 && source.contains('@') {
         ts_options | 2147483648u32
     } else {ts_options};
+    let mut field_keys=Vec::new();
     let decorated = if !jsx.preserve && source.contains('@') {
-        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0)?
+        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0,&mut field_keys)?
     } else { None };
     let source = if let Some(ref js) = decorated {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering decorators"); }
@@ -461,7 +463,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         // Parser-only mangling can run independently of printer shortening.
-        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,records,&block_symbols)?
+        let fields=if compat & 16!=0 {lower_class::NATIVE_STATIC}else{0};
+        lower::apply(js,features | fields | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,records,&block_symbols,&field_keys)?
     };
     let code = if let Some(result) = lowered { result }
         else {
@@ -476,7 +479,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if !es5 {return Ok(converted);}
         // Format conversion can introduce getter and wrapper arrows.
         let result=if converted.contains("=>") {
-            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets,false,&[])?.unwrap_or(converted)
+            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets,false,&[],&[])?.unwrap_or(converted)
         } else {converted};
         return if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) {es5::ascii(result)} else {Ok(result)};
     }

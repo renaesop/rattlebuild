@@ -2322,7 +2322,7 @@ impl<'a> Flow<'a> {
         // Keep the boundary of a removed invocation and avoid copying an
         // inferred call annotation into a different callee position.
         if head.no_side==crate::annotations::EFFECTS || next.no_side==crate::annotations::EFFECTS ||
-            self.tokens[start..next.statement_end].iter().any(|t|t.no_side==crate::annotations::CALL) {return;}
+            self.tokens[start..next.statement_end].iter().any(|t|matches!(t.no_side,crate::annotations::CALL|crate::annotations::EFFECTS)) {return;}
         // Keep a direct SuperCall at a statement boundary. Field lowering
         // inserts initializers immediately after it, before the next effect.
         if self.text(start)=="super" && self.text(start+1)=="(" ||

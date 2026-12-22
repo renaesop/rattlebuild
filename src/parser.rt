@@ -401,13 +401,21 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
 // Reparse emitted JavaScript to include erased type syntax, generated
 // code and lowered scopes in the same name analysis as ordinary JS.
 pub(crate) fn rename_scope(src:&str,t:&mut [Token],closed:bool)->Result<crate::requests::Graph,&'static str> {
+    rename_bindings(src,t,closed,&[])
+}
+
+pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str])->Result<crate::requests::Graph,&'static str> {
     let fold=crate::fold::Fold::new(src,t,false,false);
     let mut graph=crate::requests::Graph::new(false);
     graph.track_imports();
     let mut p=Parser::new(src,t,fold,false,0,graph);
     program(&mut p,false)?;
     p.requests.leave(p.tokens.len());
-    if closed && !src.contains("export") && !src.contains("import") {
+    if !linked.is_empty() {
+        // The linker has already removed import declarations. Their
+        // local names still bind reads in this module and nested scopes.
+        for key in linked {p.requests.top_name(key);}
+    } else if closed && !src.contains("export") && !src.contains("import") {
         for (name,_,_) in p.declarations.module_declarations() {p.requests.top_name(name);}
     }
     p.requests.collect_names();
@@ -480,7 +488,8 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     p.bundle=bundle;
     p.default_name=default_name;
     let annotations = p.tokens.iter().any(|t|t.no_side==crate::annotations::RAW);
-    let ranges = program(&mut p,shake || annotations)?;
+    let inline=syntax && (src.contains("function") || keep.contains('~'));
+    let ranges = program(&mut p,shake || annotations || inline)?;
     if !p.requests.active && ts_options & CHECK_IMPORT!=0 && p.tokens.iter().enumerate().any(|(i,t)|
         t.atom && !t.hidden && !t.key && t.right>i+2 && token_text(src,p.tokens,i)=="import" && token_text(src,p.tokens,i+1)=="(") {
         for (name,i,_) in p.declarations.module_declarations() {
@@ -552,6 +561,10 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         t.module_marker && !t.hidden && &src[t.start..t.end]=="import") {
         p.plan.push_str("M\n");
     }
+    if inline && (shake || p.module || p.requests.active) {
+        crate::inline::run(src,p.tokens,&ranges,&mut p.fold.pool,compact,
+            p.requests.active && !shake && ts_options & 2!=0,keep,&mut p.plan);
+    }
     if annotations {crate::annotations::mark(src,p.tokens,&ranges,syntax || shake);}
     if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold,original); }
     if shake {
@@ -593,6 +606,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options);
         p.classes.prune_blocks(src,p.tokens);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
+        if inline {crate::inline::finish(src,p.tokens,&ranges,&mut p.fold.pool,p.requests.active);}
         if annotations {crate::annotations::join(src,p.tokens,&ranges,&mut p.fold.pool);}
     } else if optimize {
         crate::syntax::normal(src,p.tokens,&mut p.fold);

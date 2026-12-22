@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 
-**887,643 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**906,739 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -199,6 +199,8 @@ The Rattle parser recognizes relative paths assembled with string concatenation 
 
 For a single output file, equivalent templates and concatenations can [share a lookup table](test/glob61.test.mjs). Each call evaluates its own path. A successful CommonJS load can serve both `require()` and `import()`. Repeated imports get the same namespace. Different import attributes keep separate modules even when they select the same file.
 
+With ESM splitting, [cyclic re-exports](test/bindings67.test.mjs) can share a live binding. For example, if two entries both re-export a counter, calling its increment function through either entry updates both views. The linker checks for name collisions before combining module scopes.
+
 With `splitting: true` and ESM output, separate entries and dynamic imports can [share a CommonJS factory](test/split66.test.mjs) for the same leaf module. A successful load initializes that module once. A failed synchronous load can be retried. Static imports run before the entry body, while a `require()` inside a callback waits for that callback.
 
 The CLI [limits input reads](test/cli66.test.mjs) to 256 KiB per file or stdin stream. It rejects a longer stream as soon as it reads one extra byte, even if the writer is still open. Existing outputs survive this error. Input paths must stay inside the working directory.
@@ -260,12 +262,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.66 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.67 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 2,092,632 | 13,978,850 |
-| Wasm, gzip | 771,759 | 3,726,180 |
-| Wasm + JS | 2,496,192 | 14,032,885 |
-| Wasm + JS, gzip | 887,643 | 3,741,507 |
+| Wasm | 2,138,996 | 13,978,850 |
+| Wasm, gzip | 788,660 | 3,726,180 |
+| Wasm + JS | 2,550,260 | 14,032,885 |
+| Wasm + JS, gzip | 906,739 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -302,7 +304,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - [Object rest lowering](test/rest-bindings54.test.mjs) supports default parameters, catch bindings and loop heads. Generator parameters and some computed patterns remain unsupported.
 - With `platform: 'node'`, bundles leave built-ins external. Use `node-colon-prefix-import` and `node-colon-prefix-require` in `supported` to override the target defaults. Unknown names and modules such as `node:test` keep the prefix so that an old runtime cannot resolve them to a package of the same name. [Node module tests](test/node-modules36.test.mjs) also exercise dynamic imports lowered to host loads.
 - A literal `require` in a `try` block can fall back to a host call if lookup fails. A required call elsewhere in the same file still needs to resolve. Errors from plugins and from an existing dependency still fail the build. See the [optional dependency tests](test/optional-require33.test.mjs).
-- The `binary` loader returns a `Uint8Array` with an exact-length buffer. Use `supported: { 'from-base64': true }` to emit `Uint8Array.fromBase64` when available in your runtime.
+- The [binary loader](test/bytes67.test.mjs) returns a `Uint8Array` with an exact-length buffer. It uses `Uint8Array.fromBase64` when all explicit targets support it. Override detection with `supported: { 'from-base64': true }` or `false`. Without a target or override, executable builds use a portable byte array.
 - Standalone JS and TS transforms now default to ASCII escapes for strings and identifiers. Use `charset: "utf8"` for literal Unicode. Regular expressions and tagged template raw strings retain their original characters. For browser output, tagged templates with a literal `</script>` or `<!--` use [cached template objects](test/template42.test.mjs) to preserve raw strings. Node and neutral targets skip this rewrite by default. Escaping does not cover all syntax. Use a separate script file when embedding generated code in HTML.
 - Browser targets select vendor prefixes for 33 CSS properties. For example, `target: 'safari16'` adds `-webkit-user-select` before `user-select`. The `local-css` loader reports invalid `composes` selectors at their original locations. When composed classes set the same property in different files, `undefined-composes-from` points to the conflicting declarations.
 - Use `supported: { "color-functions": false }` for sRGB output from static `lab()`, `lch()`, `oklab()`, `oklch()` and selected `color()` values. An out-of-gamut color can generate a fallback before the original declaration. Dynamic channels and custom properties stay intact.
@@ -358,7 +360,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev66-linux-test-run) records 16,273 passing and 247 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev67-linux-test-run) records 16,291 passing and 229 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

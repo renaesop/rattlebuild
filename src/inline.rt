@@ -1,0 +1,414 @@
+// Inlining is restricted to ordinary declarations with no parameter
+// initialization work. A raw argument is a value, never a Reference.
+use crate::lexer::Token;
+
+const EMPTY:u8=1;
+const IDENTITY:u8=2;
+
+fn word<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    if i<t.len() {&src[t[i].start..t[i].end]} else {""}
+}
+
+fn hide(t:&mut [Token]) {
+    for x in t { x.hidden=true;x.semi=false;x.finish=false; }
+}
+
+fn put(t:&mut Token,pool:&mut Vec<String>,s:&str) {
+    pool.push(String::from(s));
+    t.replacement=pool.len();
+    t.pure=false;
+    t.atom=false;
+    t.no_side=crate::annotations::EFFECTS;
+    t.unreachable=true;
+}
+
+fn kind(src:&str,t:&[Token],i:usize,end:usize)->u8 {
+    let w=|j:usize|word(src,t,j);
+    if i+6>end || end>i+10 || w(i)!="function" || w(i+2)!="(" || w(end-1)!="}" ||
+        t[i..end].iter().any(|x|x.hidden || x.replacement!=0 || x.jsx || x.escaped) {return 0;}
+    let b=if w(end-2)==";" {end-2}else{end-1};
+    if w(i+3)==")" && w(i+4)=="{" &&
+        (b==i+5 || b==i+6 && w(i+5)=="return") {return EMPTY;}
+    if b==i+8 && crate::parser::binding_name(w(i+3)) && w(i+4)==")" && w(i+5)=="{" &&
+        w(i+6)=="return" && !t[i+7].newline && t[i+7].atom && w(i+3)==w(i+7) {return IDENTITY;}
+    0
+}
+
+fn literal(s:&str)->bool {
+    matches!(s,"true"|"false"|"null") || s.starts_with('"') || s.starts_with('\'') ||
+        !s.is_empty() && s.as_bytes()[0].is_ascii_digit()
+}
+
+// Split only the outer argument list. A template substitution has its own
+// delimiter rules, so it must not be scanned as a comma-separated list.
+fn parts(src:&str,t:&[Token],mut a:usize,b:usize)->Option<Vec<(usize,usize)>> {
+    let mut list=Vec::new();
+    let mut depth=0usize;
+    for i in a..b {
+        match word(src,t,i) {
+            "("|"["|"{"=>depth+=1,
+            ")"|"]"|"}"=>depth=depth.checked_sub(1)?,
+            "," if depth==0=>{if i==a {return None;}list.push((a,i));a=i+1;}
+            s if s.ends_with("\x24{")=>return None,
+            _=>{}
+        }
+    }
+    if depth!=0 {return None;}
+    if a<b {list.push((a,b));}
+    Some(list)
+}
+
+fn receiver(src:&str,t:&[Token],i:usize)->bool {
+    matches!(word(src,t,i),"("|"?.") || word(src,t,i).starts_with('`')
+}
+
+fn member(src:&str,t:&[Token],a:usize,b:usize)->bool {
+    t[a].atom && a+2<b && t[a+1].left==a && t[a+1].right==b &&
+        matches!(word(src,t,a+1),"."|"["|"?.")
+}
+
+fn single_call(src:&str,t:&[Token],a:usize,b:usize)->bool {
+    a+2<b && t[a].atom && word(src,t,a+1)=="(" && t[a+1].left==a && t[a+1].right==b
+}
+
+// Removing the initial call in (empty(), value) must still apply GetValue.
+// In particular a following invocation of eval must stay indirect.
+fn sequence(src:&str,t:&mut [Token],pool:&mut Vec<String>,i:usize,end:usize)->bool {
+    if i==0 || word(src,t,i-1)!="(" || word(src,t,end)!="," {return false;}
+    let stop=t[i-1].paren_end;
+    if stop<end+3 || stop>=t.len() || stop-i>256 || word(src,t,stop-1)!=")" {return false;}
+    let a=end+1;
+    let b=stop-1;
+    if i>1 && word(src,t,i-2)=="new" {return false;}
+    let delete=i>1 && word(src,t,i-2)=="delete";
+    let direct=a+1==b && t[a].atom && crate::parser::binding_name(word(src,t,a));
+    let path=member(src,t,a,b);
+    if (direct || path) && (delete || receiver(src,t,stop) && (path || word(src,t,a)=="eval")) {
+        put(&mut t[i],pool,"0");
+        hide(&mut t[i+1..end]);
+    } else if direct && receiver(src,t,stop) || single_call(src,t,a,b) {
+        let tail=t[b];
+        t[i].no_side=crate::annotations::EFFECTS;
+        hide(&mut t[i-1..=end]);
+        hide(&mut t[b..stop]);
+        t[b-1].finish=tail.finish;
+        t[b-1].semi=tail.semi;
+    } else if parts(src,t,a,b).map_or(false,|xs|xs.len()>1) {
+        hide(&mut t[i..=end]);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn apply(src:&str,t:&mut [Token],pool:&mut Vec<String>,i:usize,kind:u8,compact:bool) {
+    let end=t[i+1].right;
+    if t[i].hidden || end<i+3 || end>=t.len() || end-i>256 || word(src,t,end-1)!=")" ||
+        t[i..end].iter().any(|x|x.hidden || x.jsx || x.module_marker || x.properties!=0 || x.replacement!=0 ||
+            x.pure || x.block || x.function_end!=0) {return;}
+    let a=i+2;
+    let b=end-1;
+    let Some(args)=parts(src,t,a,b) else {return;};
+    let statement=t[i].expr_stmt && (t[i].statement_end==end ||
+        t[i].statement_end==end+1 && word(src,t,end)==";");
+    let stop=t[i].statement_end;
+    let next=word(src,t,end);
+    let before=if i>0 {word(src,t,i-1)}else{""};
+    let delete=before=="delete";
+    let call=receiver(src,t,end);
+    let tail=t[end-1];
+    if kind==IDENTITY {
+        if args.len()!=1 || args[0].1!=b || word(src,t,a)=="..." {return;}
+        let name=a+1==b && t[a].atom && crate::parser::binding_name(word(src,t,a));
+        let path=member(src,t,a,b);
+        let scalar=a+1==b && literal(word(src,t,a));
+        let grouped=a+3<b && word(src,t,a)=="(" && t[a].paren_end==b &&
+            parts(src,t,a+1,b-1).map_or(false,|xs|xs.len()>1);
+        if statement && matches!(word(src,t,a),"{"|"[") {
+            if let Some((x,y))=effect(src,t,a,b,word(src,t,i),0) {
+                if y==0 {
+                    put(&mut t[i],pool,"void 0");
+                    hide(&mut t[i+1..end]);
+                    t[i].finish=tail.finish;
+                    t[i].semi=tail.semi;
+                } else {
+                    hide(&mut t[i..x]);
+                    hide(&mut t[y..end]);
+                    t[y-1].finish=tail.finish;
+                    t[y-1].semi=tail.semi;
+                }
+                return;
+            }
+        }
+        if statement && scalar && t[i].in_list && !matches!(word(src,t,stop).as_bytes().first(),Some(34|39)) {
+            hide(&mut t[i..stop]);
+            return;
+        }
+        if (delete || call && (path || word(src,t,a)=="eval")) && (name || path) {
+            put(&mut t[i],pool,"(");
+            put(&mut t[i+1],pool,"0,");
+            return;
+        }
+        // A syntactic group around the original call can carry a Reference
+        // into a later call, tag or delete expression. Leave ambiguous
+        // contexts intact, especially under typeof and new.
+        if !(name && call && !delete || grouped && delete ||
+            (scalar || single_call(src,t,a,b)) && (statement || matches!(next,","|";"|"]"|")"|"")) && !delete) {
+            return;
+        }
+        t[i].no_side=crate::annotations::EFFECTS;
+        hide(&mut t[i..a]);
+        hide(&mut t[b..end]);
+        t[b-1].finish=tail.finish;
+        t[b-1].semi=tail.semi;
+        return;
+    }
+
+    if a==b && sequence(src,t,pool,i,end) {return;}
+    let spread=args.iter().any(|&(x,_)|word(src,t,x)=="...");
+    if spread {
+        // Array spread consumes the iterator in the same order as an
+        // argument list. Keep all surrounding arguments, including throws.
+        if statement {
+            put(&mut t[i],pool,"[");
+            hide(&mut t[i+1..a]);
+            put(&mut t[b],pool,"]");
+        } else {
+            put(&mut t[i],pool,"(");
+            put(&mut t[i+1],pool,"[");
+            put(&mut t[b],pool,if compact {"],void 0)"}else{"], void 0)"});
+            t[b].tight=true;
+        }
+        return;
+    }
+    // Keep complex argument expressions intact until their precedence
+    // and statement grammar can both be preserved.
+    if args.iter().any(|&(x,y)|!(y==x+1 && (literal(word(src,t,x)) ||
+        t[x].atom && crate::parser::binding_name(word(src,t,x)) && !matches!(word(src,t,x),"let"|"async")) ||
+        single_call(src,t,x,y))) {return;}
+    let mut first=b;
+    let mut last=b;
+    for &(x,y) in &args {
+        if x+1==y && literal(word(src,t,x)) {continue;}
+        if first==b {first=x;}
+        else {hide(&mut t[last+1..x]);}
+        last=y;
+    }
+    if first==b {
+        if statement && t[i].in_list && !matches!(word(src,t,stop).as_bytes().first(),Some(34|39)) {
+            hide(&mut t[i..stop]);
+            return;
+        }
+        let value=if delete {if compact {"(0,void 0)"}else{"(0, void 0)"}}
+            else if call || matches!(next,"."|"["|"**") {"(void 0)"} else {"void 0"};
+        put(&mut t[i],pool,value);
+        hide(&mut t[i+1..end]);
+        t[i].finish=tail.finish;
+        t[i].semi=tail.semi;
+    } else if statement {
+        hide(&mut t[i..first]);
+        hide(&mut t[last..end]);
+        t[last-1].finish=tail.finish;
+        t[last-1].semi=tail.semi;
+    } else {
+        hide(&mut t[i..i+1]);
+        hide(&mut t[a..first]);
+        hide(&mut t[last..b]);
+        put(&mut t[b],pool,if compact {",void 0)"}else{", void 0)"});
+        t[b].tight=true;
+    }
+}
+
+pub fn run(src:&str,t:&mut [Token],ranges:&[(usize,usize)],pool:&mut Vec<String>,compact:bool,
+    publish:bool,keep:&str,plan:&mut String) {
+    if src.contains("/*!") || src.contains("//!") || src.contains("@license") || src.contains("@preserve") ||
+        t.iter().any(|x|x.with_stmt || x.escaped || x.jsx) {return;}
+    for i in 0..t.len()-1 {
+        if matches!(word(src,t,i),"globalThis"|"window"|"global") ||
+            word(src,t,i)=="eval" && (word(src,t,i+1)=="(" || i>0 && t[i-1].paren_end==i+2) {return;}
+    }
+    let mut budget=2000000usize;
+    // Emit only immutable, direct named function exports. The importer
+    // repeats all local reference checks before making a substitution.
+    if publish {
+        for &(start,stop) in ranges {
+            if word(src,t,start)!="export" || word(src,t,start+1)!="function" {continue;}
+            let k=kind(src,t,start+1,stop);
+            if k==0 || budget<t.len() {continue;}
+            budget-=t.len();
+            let name=word(src,t,start+2);
+            if (0..t.len()).any(|i|i!=start+2 && word(src,t,i)==name) {continue;}
+            plan.push_str("F ");
+            plan.push_str(name);
+            plan.push_str(if k==EMPTY {" 1\n"}else{" 2\n"});
+        }
+    }
+    for hint in keep.split_ascii_whitespace() {
+        let k=if hint.starts_with("~1") {EMPTY} else if hint.starts_with("~2") {IDENTITY} else {continue;};
+        if budget<t.len() {break;}
+        budget-=t.len();
+        let name=&hint[2..];
+        let mut calls=Vec::new();
+        let mut valid=true;
+        for &(a,b) in ranges {
+            if word(src,t,a)=="import" && t[a].hidden {continue;}
+            for i in a..b {
+                if word(src,t,i)!=name {continue;}
+                if !t[i].atom || t[i].key || t[i].hidden || t[i+1].left!=i || word(src,t,i+1)!="(" ||
+                    i>0 && matches!(word(src,t,i-1),"new"|"."|"?."|"@") {
+                    valid=false;
+                    break;
+                }
+                calls.push(i);
+            }
+        }
+        if valid {
+            if k==EMPTY {discard_empty(src,t,ranges,name);}
+            for i in calls {apply(src,t,pool,i,k,compact);}
+        }
+    }
+    for &(start,stop) in ranges {
+        let k=kind(src,t,start,stop);
+        if k==0 || budget<t.len() {continue;}
+        budget-=t.len();
+        let id=start+1;
+        let name=word(src,t,id);
+        if matches!(name,"eval"|"arguments"|"require"|"module"|"exports") {continue;}
+        let mut calls=Vec::new();
+        let mut valid=true;
+        for i in 0..t.len()-1 {
+            if i==id || word(src,t,i)!=name {continue;}
+            // Last declaration wins for adjacent script-level functions.
+            if i<start && i>0 && word(src,t,i-1)=="function" && t[i-1].statement_end==start {continue;}
+            if !t[i].atom || t[i].key || t[i].hidden || t[i+1].left!=i || word(src,t,i+1)!="(" ||
+                i>0 && matches!(word(src,t,i-1),"new"|"."|"?."|"@") {
+                valid=false;
+                break;
+            }
+            calls.push(i);
+        }
+        if valid {
+            if k==EMPTY {discard_empty(src,t,ranges,name);}
+            for i in calls {apply(src,t,pool,i,k,compact);}
+        }
+    }
+}
+// A sequence of calls can lose its empty operands except for the final
+// value. Only flatten when the survivor is itself a call, not a reference.
+fn comma(src:&str,t:&mut [Token],a:usize,b:usize,name:&str,discard:bool) {
+    if b<a+7 || b-a>256 || t[a..b].iter().any(|x|x.hidden || x.replacement!=0 || x.jsx || x.module_marker) {return;}
+    let Some(list)=parts(src,t,a,b) else {return;};
+    if list.len()<2 || list.iter().any(|&(x,y)|y!=x+3 || !single_call(src,t,x,y)) {return;}
+    let mut live=Vec::new();
+    for (x,y) in list {
+        if word(src,t,x)!=name || !discard && y==b {live.push((x,y));}
+    }
+    if live.is_empty() {return;}
+    let mut begin=a;
+    for &(x,y) in &live {
+        hide(&mut t[begin..x]);
+        begin=y+1;
+    }
+    if begin<=b {
+        let tail=t[b-1];
+        hide(&mut t[begin-1..b]);
+        t[begin-2].finish=tail.finish;
+        t[begin-2].semi=tail.semi;
+    }
+    if !discard && live.len()==1 && (a<2 || word(src,t,a-2)!="new") {
+        let tail=t[b];
+        hide(&mut t[a-1..a]);
+        hide(&mut t[b..b+1]);
+        t[b-1].finish=tail.finish;
+        t[b-1].semi=tail.semi;
+    }
+}
+
+fn zero(src:&str,t:&[Token],i:usize,end:usize,name:&str)->bool {
+    end==i+3 && word(src,t,i)==name && single_call(src,t,i,end)
+}
+
+fn discard_empty(src:&str,t:&mut [Token],ranges:&[(usize,usize)],name:&str) {
+    for &(a,end) in ranges {
+        if t[a].hidden {continue;}
+        let b=if word(src,t,end-1)==";" {end-1}else{end};
+        if t[a].expr_stmt {comma(src,t,a,b,name,true);}
+        if word(src,t,a)=="if" && b>=a+5 && word(src,t,b-4)=="else" &&
+            t[b-3].expr_stmt && zero(src,t,b-3,b,name) {
+            hide(&mut t[b-4..end]);
+        }
+        if word(src,t,a)=="for" && t[a].control_body>a+2 {
+            let body=t[a].control_body;
+            if body>a+6 && word(src,t,a+5)==";" && zero(src,t,a+2,a+5,name) {hide(&mut t[a+2..a+5]);}
+            if body>a+6 && word(src,t,body-5)==";" && zero(src,t,body-4,body-1,name) {hide(&mut t[body-4..body-1]);}
+            if b<end && zero(src,t,body,b,name) {hide(&mut t[body..b]);t[b].pad=true;}
+        }
+    }
+    for i in 0..t.len()-1 {
+        let end=t[i].paren_end;
+        if end>i+4 && end<t.len() && word(src,t,i)=="(" && word(src,t,end-1)==")" {
+            comma(src,t,i+1,end-1,name,false);
+        }
+    }
+}
+
+// Keep at most one dynamic value in a discarded literal. Element reads,
+// spreads, computed property names and coercions require their own effects.
+fn effect(src:&str,t:&[Token],a:usize,b:usize,name:&str,depth:usize)->Option<(usize,usize)> {
+    if a>=b || depth>10 {return None;}
+    if a+1==b && literal(word(src,t,a)) {return Some((0,0));}
+    if single_call(src,t,a,b) {
+        if word(src,t,a)!=name {return Some((a,b));}
+        let args=parts(src,t,a+2,b-1)?;
+        if args.len()!=1 {return None;}
+        return effect(src,t,args[0].0,args[0].1,name,depth+1);
+    }
+    let object=t[a].object_end==b && word(src,t,a)=="{";
+    if !object && !(word(src,t,a)=="[" && word(src,t,b-1)=="]") {return None;}
+    let mut result=(0,0);
+    for (mut x,y) in parts(src,t,a+1,b-1)? {
+        if object {
+            if x+2>=y || !t[x].key || word(src,t,x+1)!=":" {return None;}
+            x+=2;
+        }
+        let found=effect(src,t,x,y,name,depth+1)?;
+        if found.1!=0 {
+            if result.1!=0 {return None;}
+            result=found;
+        }
+    }
+    Some(result)
+}
+
+// Keep adjacent exported variable statements in one declaration. The
+// original initializer order, export visibility and lexical scope agree.
+pub fn finish(src:&str,t:&mut [Token],ranges:&[(usize,usize)],pool:&mut Vec<String>,bundle:bool) {
+    let mut previous="";
+    for &(a,end) in ranges {
+        let stop=if word(src,t,end-1)==";" {end-1}else{end};
+        let current=if a+3<stop && !t[a].hidden && !t[a+1].hidden && word(src,t,a)=="export" &&
+            matches!(word(src,t,a+1),"let"|"const"|"var") &&
+            t[a..stop].iter().any(|x|x.no_side==crate::annotations::EFFECTS)
+            {word(src,t,a+1)}else{""};
+        if !current.is_empty() && current==previous && t[a].replacement==0 && t[a+1].replacement==0 {
+            if word(src,t,a-1)==";" {hide(&mut t[a-1..a]);}
+            else {t[a-1].finish=false;t[a-1].semi=false;}
+            put(&mut t[a],pool,",");
+            t[a].newline=false;
+            t[a].in_list=false;
+            hide(&mut t[a+1..a+2]);
+        }
+        previous=current;
+        // Top-level var is hoisted out of a linked loop. Retain the
+        // assignment in the initializer, before the first condition.
+        if bundle && end>=a+10 && word(src,t,a)=="for" && !t[a].hidden &&
+            word(src,t,a+2)=="var" && !t[a+2].hidden && !t[a+3].hidden &&
+            crate::parser::binding_name(word(src,t,a+3)) && word(src,t,a+4)=="=" &&
+            t[a].control_body==end-1 && word(src,t,end-1)==";" &&
+            t[a+5].no_side==crate::annotations::EFFECTS &&
+            t[a+6].right>a+6 && t[a+6].right<end && word(src,t,t[a+6].right)==";" {
+            hide(&mut t[a+2..a+3]);
+            t[end-1].var_tail=a+3;
+        }
+    }
+}

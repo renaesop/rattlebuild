@@ -9,6 +9,8 @@ const ASSIGN_FIELDS: u32 = 16777216;
 // The parser and printer expose helper references before runtime linking.
 const BEFORE_LINK: u32 = 1<<23;
 const NATIVE_INSTANCE:u32=1<<31;
+// The format bits are free once the initial parse has consumed them.
+pub const NATIVE_STATIC:u32=1<<20;
 
 fn join(parts: &[&str]) -> String {
     let mut s = String::new();
@@ -85,6 +87,7 @@ struct Lower<'a> {
     serial: usize,
     temps: String,
     key_helper: String,
+    field_keys: &'a [String],
     link_key: bool,
     public_field: String,
     link_field: bool,
@@ -1135,46 +1138,64 @@ impl<'a> Lower<'a> {
         if self.t[start+1..close].iter().any(|t|t.class_body!=0 || t.escaped || t.with_stmt) ||
             (start+1..close).any(|i|self.raw(i)=="eval" || self.raw(i).starts_with('#')) {return Ok(None);}
         let mut ctor=0;
+        let mut reads_value=false;
+        let mut fields=false;
         let mut last_method=elements.len();
         let mut last_field=elements.len();
         let mut has_static=false;
         for (i,e) in elements.iter().enumerate() {
             if e.accessor==4 || e.block {return Ok(None);}
             let key=self.raw(e.key);
-            if e.body!=0 {
+            // A retained static field is also a legal site for pending
+            // key evaluations. Its value still runs after all names.
+            if e.body!=0 || self.native_static(e) {
                 if key=="[" {last_method=i;}
                 if !e.static_ && matches!(key,"constructor"|"\"constructor\""|"'constructor'") {ctor=e.start;}
                 continue;
             }
             // The initializers must not capture a constructor parameter.
-            if key!="[" {return Ok(None);}
+            if key!="[" && (assign || self.features & NATIVE_STATIC==0 ||
+                crate::unicode::name_end(key,0)!=key.len()) {return Ok(None);}
             if self.raw(e.after)=="=" {
                 let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
                 let v=self.raw(e.after+1);
-                if end!=e.after+2 || !(numeric_key(v) || v.starts_with('\'') || v.starts_with('"') ||
+                if end!=e.after+2 {return Ok(None);}
+                if !e.static_ && crate::parser::binding_name(v) && !matches!(v,"arguments"|"await"|"yield") {
+                    reads_value=true;
+                } else if !(numeric_key(v) || v.starts_with('\'') || v.starts_with('"') ||
                     matches!(v,"true"|"false"|"null")) {return Ok(None);}
             }
-            last_field=i;
+            fields=true;
+            if key=="[" {last_field=i;}
             if e.static_ && (!assign || self.raw(e.after)=="=") {has_static=true;}
         }
-        if last_field==elements.len() {return Ok(None);}
+        if !fields || reads_value && ctor!=0 {return Ok(None);}
         let native=assign && self.features & 4==0;
         let standalone=last_method==elements.len();
         // Updating a static TS property can invoke an inherited setter.
         // Keep those writes in a strict class environment when available.
         if !before && has_static && assign && !native {return Ok(None);}
-        if standalone && !before && (has_static || elements.iter().any(|e|e.static_)) {
+        if standalone && last_field!=elements.len() && !before && (has_static || elements.iter().any(|e|e.static_)) {
             return Ok(None);
         }
         let mut n=self.serial;
         let mut temps=String::new();
         let mut names=vec![String::new();elements.len()];
+        let mut shared=vec![false;elements.len()];
         let mut i=elements.len();
         while i>0 {
             i-=1;
-            let e=elements[i];
-            if e.body==0 && (!assign || self.raw(e.after)=="=") ||
-                i==last_method && last_field>last_method {
+            let e=&elements[i];
+            // The legacy decorator pass already assigned this key once
+            // at its original evaluation site. Never reuse a user binding.
+            if e.body==0 && !self.native_static(e) && self.raw(e.key)!="[" {
+                names[i]=quoted(self.raw(e.key));
+            } else if e.body==0 && e.after>=e.key+5 && self.raw(e.key+2)=="=" &&
+                self.field_keys.iter().any(|name|name==self.raw(e.key+1)) {
+                shared[i]=true;
+                if !assign || self.raw(e.after)=="=" {names[i]=String::from(self.raw(e.key+1));}
+            } else if e.body==0 && !self.native_static(e) && (!assign || self.raw(e.after)=="=") ||
+                i==last_method && last_field<elements.len() && last_field>last_method {
                 names[i]=self.temp(&mut n,&mut temps);
             }
         }
@@ -1184,9 +1205,19 @@ impl<'a> Lower<'a> {
         for (i,e) in elements.iter().enumerate() {
             if self.raw(e.key)!="[" {continue;}
             let expr=&self.src[self.t[e.key].end..self.t[e.after-1].start];
-            if e.body!=0 && names[i].is_empty() {
+            if shared[i] {
+                pending.push_str(expr);
+                pending.push(',');
+                continue;
+            }
+            if (e.body!=0 || self.native_static(e)) && names[i].is_empty() {
                 if !pending.is_empty() {
-                    methods[i]=join(&["(",&pending,expr,")"]);
+                    // The combined expression already supplies the group
+                    // required by a comma expression in a computed name.
+                    let tail=if self.raw(e.key+1)=="(" && self.pairs[e.key+1]==e.after-2 {
+                        &self.src[self.t[e.key+1].end..self.t[e.after-2].start]
+                    }else{expr};
+                    methods[i]=join(&["(",&pending,tail,")"]);
                     pending.clear();
                 }
                 continue;
@@ -1237,7 +1268,7 @@ impl<'a> Lower<'a> {
             head.push_str(&join(&["const ",&owner,"="]));
         }
         for (i,e) in elements.iter().enumerate() {
-            if e.body!=0 {
+            if e.body!=0 || self.native_static(e) {
                 if e.start==ctor {continue;}
                 if methods[i].is_empty() {
                     body.push_str(&self.src[self.t[e.start].start..self.t[e.end-1].end]);
@@ -1403,6 +1434,11 @@ impl<'a> Lower<'a> {
         Ok(result)
     }
 
+    fn native_static(&self,e:&Element)->bool {
+        self.features & (NATIVE_STATIC|ASSIGN_FIELDS)==NATIVE_STATIC && e.static_ &&
+            !e.block && e.body==0 && e.accessor==0 && !self.raw(e.key).starts_with('#')
+    }
+
     fn element_plan(&self,e:&Element,depth:usize) -> ResultOf<ElementPlan> {
         if depth>96 {return Err("Class lowering nesting limit exceeded");}
         // Removing an empty block does not require changing a declaration
@@ -1411,7 +1447,7 @@ impl<'a> Lower<'a> {
             return Ok(ElementPlan::Remove);
         }
         let raw=self.raw(e.key);
-        let feature=if raw.starts_with('#') {2} else if e.block {4} else if e.body==0 {1} else {0};
+        let feature=if raw.starts_with('#') {2} else if e.block {4} else if e.body==0 && !self.native_static(e) {1} else {0};
         if self.features & feature!=0 || e.accessor==4 || !self.parameters(e)?.is_empty() {
             return Ok(ElementPlan::Lower);
         }
@@ -1595,7 +1631,8 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                 }
-                if depth==0 && !self.public_field.is_empty() && init.is_empty() && slots.is_empty() {
+                let mixed_static=elements.iter().any(|e|self.native_static(e));
+                if depth==0 && !mixed_static && !self.public_field.is_empty() && init.is_empty() && slots.is_empty() {
                     if let Some((first,after,code))=self.simple(i,open,&elements)? {
                         if first<start || self.t[first].start<copied {return Err("Invalid class lowering range");}
                         out.push_str(&self.src[copied..self.t[first].start]);
@@ -1606,7 +1643,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 if (self.features & ASSIGN_FIELDS!=0 || !self.public_field.is_empty()) && slots.is_empty() && init.is_empty() {
-                    let code=self.direct(i,open,&elements)?;
+                    let code=if mixed_static {None}else{self.direct(i,open,&elements)?};
                     let code=if code.is_none() && depth==0 {self.ordered(i,open,&elements)?}else{code};
                     if let Some(direct)=code {
                         out.push_str(&self.src[copied..self.t[i].start]);
@@ -2019,7 +2056,7 @@ fn private_helpers(prefix: &str, fixed: &str, targets: u32) -> String {
     }".replace("@call",call).replace("const ",fixed).replace("$",prefix)
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> ResultOf<Option<String>> {
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_keys:&[String]) -> ResultOf<Option<String>> {
     if features & 65543 == 0 || !tokens.iter().any(|t| t.class_body != 0) { return Ok(None); }
     let mut stack = Vec::new();
     let mut pairs = Vec::new();
@@ -2072,7 +2109,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     } else {String::new()};
     taken.sort_unstable();
     let key_helper=fresh(src,tokens,"__classKey");
-    let mut pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false,
+    let mut pass = Lower { src,t:tokens,field_keys,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false,
         can_link_private,link_private:false,link_methods:false,aliases:Vec::new(),taken,top,serial:0,temps:String::new(),key_helper,link_key:false };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
@@ -2113,6 +2150,20 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     }
     if !pass.temps.is_empty() {
         let at=crate::defines::prelude_offset(src,tokens);
+        // Share the declaration emitted by the decorator pass when it
+        // survived intervening transforms in the same scope.
+        if targets & BEFORE_LINK!=0 && !field_keys.is_empty() {
+            let mut declaration=String::from("var ");
+            for key in field_keys {
+                if declaration.len()>4 {declaration.push_str(", ");}
+                declaration.push_str(key);
+            }
+            declaration.push(';');
+            if output[at..].starts_with(&declaration) {
+                output.insert_str(at+declaration.len()-1,&pass.temps);
+                return Ok(Some(output));
+            }
+        }
         let mut head=String::from(if targets & BEFORE_LINK!=0 {"var "} else {"let "});
         head.push_str(&pass.temps[1..]);
         head.push(';');

@@ -25,22 +25,6 @@ function @(){
     failed=true;
     failure=e;
   }
-  function use(v,mode){
-    if(v===null||v===void 0){
-      if(mode)stack.push([v,null,3]);
-      return v;
-    }
-    if(typeof v!=='object'&&typeof v!=='function')throw new g.TypeError('Object expected');
-    var f;
-    if(mode)f=v[g.Symbol.asyncDispose||g.Symbol.for('Symbol.asyncDispose')];
-    if(f===null||f===void 0){
-      f=v[g.Symbol.dispose||g.Symbol.for('Symbol.dispose')];
-      if(mode)mode=2;
-    }
-    if(typeof f!=='function')throw new g.TypeError('Object not disposable');
-    stack.push([v,f,mode]);
-    return v;
-  }
   function next(){
     while(stack.length){
       var item=stack[stack.length-1],kind=item[2],result;
@@ -58,8 +42,25 @@ function @(){
     if(needs&&!awaited){needs=false;return [void 0]}
     if(failed)throw failure;
   }
-  return {use:use,record:record,next:next};
+  return {g:g,stack:stack,record:record,next:next};
 }
+function #(scope,v,mode){
+    var g=scope.g,stack=scope.stack;
+    if(v===null||v===void 0){
+      if(mode)stack.push([v,null,3]);
+      return v;
+    }
+    if(typeof v!=='object'&&typeof v!=='function')throw new g.TypeError('Object expected');
+    var f;
+    if(mode)f=v[g.Symbol.asyncDispose||g.Symbol.for('Symbol.asyncDispose')];
+    if(f===null||f===void 0){
+      f=v[g.Symbol.dispose||g.Symbol.for('Symbol.dispose')];
+      if(mode)mode=2;
+    }
+    if(typeof f!=='function')throw new g.TypeError('Object not disposable');
+    stack.push([v,f,mode]);
+    return v;
+  }
 ";
 
 struct Region {
@@ -70,9 +71,97 @@ struct Region {
     asynchronous:bool,
     loop_body:bool,
     register:String,
+    suffix:String,
+    promise:String,
 }
 
 type Edits=Vec<(usize,usize,usize,String)>;
+
+// Assign slots in completion order within each function. Nested blocks
+// finish before their parent. Sibling functions may use the same slots
+// but never a slot already used by an enclosing scope.
+fn slots(regions:&mut [Region],functions:&[usize],parents:&[usize],limit:usize) {
+    let mut order=Vec::new();
+    for (index,r) in regions.iter().enumerate() {
+        order.push((functions[r.owner],r.end,limit-r.start,index));
+    }
+    order.sort_unstable();
+    let mut counts=vec![(0usize,0usize);parents.len()];
+    for (scope,_,_,index) in order {
+        let r=&mut regions[index];
+        if scope!=0 && counts[scope].0==0 {
+            let mut parent=parents[scope];
+            while parent>0 && counts[parent].0==0 {parent=parents[parent];}
+            counts[scope]=counts[parent];
+        }
+        counts[scope].0+=1;
+        if r.asynchronous {counts[scope].1+=1;}
+        r.suffix=if counts[scope].0==1 {String::new()} else {counts[scope].0.to_string()};
+        r.promise=if counts[scope].1<=1 {String::new()} else {counts[scope].1.to_string()};
+        r.name=String::from("_stack");
+        r.name.push_str(&r.suffix);
+    }
+}
+
+// The pre-link helper accepts a stack and an explicit completion. A
+// caught value may be undefined, so its presence needs a separate flag.
+// Only an asynchronous result introduces a suspension point.
+fn external(region:&Region,edits:&mut Edits,limit:usize) {
+    let mut enter=String::new();
+    if region.loop_body {enter.push('{');}
+    enter.push_str("var _stack@=[];try{".replace("@",&region.suffix).as_str());
+    enter.push_str(&region.register);
+    let mut leave=String::from("}catch(_@){var _error@=_@,_hasError@=true;}finally{");
+    if region.asynchronous {leave.push_str("var _promise#=");}
+    leave.push_str("__callDispose(_stack@,_error@,_hasError@);");
+    if region.asynchronous {leave.push_str("_promise#&&await _promise#;");}
+    leave.push('}');
+    if region.loop_body {leave.push('}');}
+    edits.push((region.start,limit+1+region.owner,region.start,enter));
+    edits.push((region.end,limit-region.owner,region.end,leave.replace("@",&region.suffix).replace("#",&region.promise)));
+}
+
+// A top-level function must remain in the module environment, outside
+// the generated try. A binding can become a var only when no source
+// reference can observe its initialization or mutability. Otherwise
+// retain lexical declarations and the normal TDZ-preserving path.
+fn movable(src:&str,t:&[Token],start:usize,names:&[&str])->Vec<usize> {
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    if names.is_empty() || t.iter().enumerate().any(|(i,_)|
+        (i==0 || !t[i-1].resource) && names.binary_search(&word(i)).is_ok()) {return Vec::new();}
+    let mut moves=Vec::new();
+    let mut i=0;
+    while i<t.len()-1 {
+        let end=t[i].statement_end;
+        if end<=i || end>=t.len() || matches!(word(i),"let"|"const"|"class"|"export") {
+            return Vec::new();
+        }
+        if !t[i].expr_stmt && (word(i)=="function" || word(i)=="async" && word(i+1)=="function") {
+            if t[i].start<start {return Vec::new();}
+            moves.push(t[i].start);
+            moves.push(t[end-1].end);
+        }
+        i=end;
+    }
+    moves
+}
+
+// Function ranges refer to original byte offsets. Translate them as
+// edits are applied, including nested resource blocks inside a function.
+fn hoist(src:&str,start:usize,moves:&[usize])->String {
+    let mut out=String::from(&src[..start]);
+    for span in moves.chunks(2) {
+        out.push_str(&src[span[0]..span[1]]);
+        out.push('\n');
+    }
+    let mut from=start;
+    for span in moves.chunks(2) {
+        out.push_str(&src[from..span[0]]);
+        from=span[1];
+    }
+    out.push_str(&src[from..]);
+    out
+}
 
 fn wrap(region:&Region,helper:&str,edits:&mut Edits,limit:usize) {
     let name=&region.name;
@@ -102,7 +191,7 @@ fn loop_declaration(src:&str,t:&[Token],first:usize)->bool {
         first>=3 && text(first-2)=="await" && text(first-3)=="for")
 }
 
-pub fn lower(src:&str,t:&[Token],features:u32,records:bool) -> Result<String,&'static str> {
+pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Result<String,&'static str> {
     let text=|i:usize| &src[t[i].start..t[i].end];
     // Reserve a short prefix for the whole family of generated names.
     // A very long user identifier must not grow every generated call.
@@ -127,6 +216,9 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool) -> Result<String,&'s
     let mut regions:Vec<Region>=Vec::new();
     let mut module=false;
     let mut parents=Vec::new();
+    let mut declarations=Vec::new();
+    let mut functions=vec![0usize;t.len()+1];
+    let mut enclosing=vec![0usize;t.len()+1];
     let mut ends=vec![0usize;t.len()+1];
     let mut region_at=vec![0usize;t.len()+1];
     let mut selected=vec![false;t.len()+1];
@@ -141,7 +233,13 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool) -> Result<String,&'s
                 selected[parents.last().copied().unwrap_or(0)]=true;
             }
         }
+        let parent=parents.last().copied().unwrap_or(0);
+        functions[i+1]=functions[parent];
         if !t[i].block {continue;}
+        if text(i)=="{" && t[i].function_end>i {
+            enclosing[i+1]=functions[parent];
+            functions[i+1]=i+1;
+        }
         if text(i)=="{" {parents.push(i+1);}
         if text(i)=="}" {
             if let Some(open)=parents.pop(){ends[open]=i;}
@@ -216,21 +314,72 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool) -> Result<String,&'s
             if start>=end {return Err("Invalid using scope");}
             let end_pos=if loop_head {t[end-1].end} else {t[end].start};
             regions.push(Region {owner,start:t[start].start,end:end_pos,name,asynchronous:false,
-                loop_body:loop_head,register:String::new()});
+                loop_body:loop_head,register:String::new(),suffix:String::new(),promise:String::new()});
             region_at[owner]=regions.len();
         }
         let region=&mut regions[region_at[owner]-1];
         region.asynchronous=region.asynchronous || asynchronous;
-        edits.push((t[first].start,2*limit+2,t[i].end,String::from("const")));
-        let mode=if asynchronous {",1)"} else {",0)"};
-        let mut call=region.name.clone();
-        call.push_str(".use(");
+        declarations.push((i,first,owner,iteration,asynchronous));
+    }
+    // Avoid capturing a source name. The private prefix also covers
+    // module declarations whose cleanup runs across multiple try blocks.
+    let public_names=!module && !src.contains("\\") && !t.iter().any(|tok|
+        tok.with_stmt || matches!(&src[tok.start..tok.end],"eval"|"__using"|"__callDispose") ||
+        src[tok.start..tok.end].starts_with('_'));
+    let imported=unlinked && public_names;
+    if public_names {slots(&mut regions,&functions,&enclosing,limit);}
+    let mut top=Vec::new();
+    let mut moves=Vec::new();
+    let mut prefix=0;
+    if imported && region_at[0]!=0 {
+        for &(i,_,owner,_,_) in &declarations {
+            if owner!=0 {continue;}
+            if text(t[i+2].right)=="," {top.clear();break;}
+            top.push(text(i+1));
+        }
+        top.sort_unstable();
+        prefix=regions[region_at[0]-1].start;
+        moves=movable(src,t,prefix,&top);
+    }
+    let register=crate::lower_class::fresh(src,t,"__using");
+    for (i,first,owner,iteration,asynchronous) in declarations {
+        let region=&mut regions[region_at[owner]-1];
+        let mode=if asynchronous {",true)"} else {")"};
+        let mut call=register.clone();
+        call.push('(');
+        call.push_str(&region.name);
+        call.push(',');
         if iteration {
-            call.push_str(text(i+1));
+            let name=text(i+1);
+            // The iteration declaration has a TDZ on the RHS. A plain
+            // reference to a different name cannot observe this binding.
+            // An early reference, closure or direct eval keeps the original
+            // lexical head instead of a function-scoped temporary.
+            if public_names && (imported || functions[owner]!=0) && i+4<t.len() &&
+                text(i+4)==")" && text(i+3)!=name && crate::parser::binding_name(text(i+3)) &&
+                !name.starts_with("stack") && !name.starts_with("promise") &&
+                !name.starts_with("hasError") && !name.starts_with("error") {
+                let mut head=String::from("var _");
+                head.push_str(name);
+                edits.push((t[first].start,2*limit+2,t[i+1].end,head));
+                region.register.push_str("const ");
+                region.register.push_str(name);
+                region.register.push('=');
+                call.push('_');
+            } else {
+                edits.push((t[first].start,2*limit+2,t[i].end,String::from("const")));
+            }
+            call.push_str(name);
             call.push_str(mode);
             call.push(';');
-            region.register=call;
+            region.register.push_str(&call);
         } else {
+            let wide=owner==0 && !moves.is_empty();
+            edits.push((t[first].start,2*limit+2,t[i].end,String::from(if wide {"var"} else {"const"})));
+            if !moves.is_empty() && functions[owner]!=0 && top.binary_search(&text(i+1)).is_ok() {
+                let name=crate::lower_class::fresh(src,t,text(i+1));
+                edits.push((t[i+1].start,2*limit+2,t[i+1].end,name));
+            }
             // The parser records a range per initializer, including nested
             // calls, destructuring defaults and comma expressions.
             let mut eq=i+2;
@@ -269,12 +418,19 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool) -> Result<String,&'s
         }
     }
     for region in &regions {
-        if region.owner!=0 || !module {wrap(region,&helper,&mut edits,limit);}
+        if imported {external(region,&mut edits,limit);}
+        else if region.owner!=0 || !module {wrap(region,&helper,&mut edits,limit);}
     }
     edits.sort_unstable();
     let mut output=String::new();
     let mut from=0;
+    let mut marker=0;
     for (at,_,end,s) in edits {
+        while marker<moves.len() && (moves[marker]<at || moves[marker]==at && marker%2!=0) {
+            if moves[marker]<from {return Err("Invalid resource scope boundary");}
+            moves[marker]=output.len()+moves[marker]-from;
+            marker+=1;
+        }
         if at<from {return Err("Overlapping resource declarations");}
         output.push_str(&src[from..at]);
         output.push_str(&s);
@@ -282,10 +438,14 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool) -> Result<String,&'s
         from=end;
     }
     output.push_str(&src[from..]);
+    if !moves.is_empty() {
+        if marker!=moves.len() {return Err("Missing resource scope boundary");}
+        output=hoist(&output,prefix,&moves);
+    }
     if module {
         output=module_scope(&output,&regions[region_at[0]-1],&helper)?;
     }
-    output.push_str(&HELPER.replace("@",&helper));
+    if !imported {output.push_str(&HELPER.replace("@",&helper).replace("#",&register));}
     Ok(output)
 }
 

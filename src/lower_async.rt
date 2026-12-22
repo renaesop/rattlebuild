@@ -91,7 +91,11 @@ function @gen(receiver,args,body){
 ";
 
 // GetIterator(async) caches the next method. Only Async-from-Sync
-// iterators unwrap the value of each iterator result.
+// iterators unwrap the value of each iterator result. In particular,
+// AsyncFromSyncIteratorPrototype.throw uses IteratorClose when throw
+// is missing. This validates the object without reading done or value.
+// Errors in that adapter reject its promise before the outer yield*
+// can resume. A native async iterator has no such extra adapter.
 const ITERATOR: &str = "
 function @object(value){
   if(value===null||(typeof value!=='object'&&typeof value!=='function'))throw new TypeError();
@@ -124,7 +128,16 @@ function @iter(source){
       try{
         const method=verb==='next'?next:it[verb];
         if(verb!=='next'&&method==null){
-          if(verb==='return'){accept('return',input);return}
+          if(verb==='return'){
+            if(sync)Promise.prototype.then.call(Promise.resolve(),()=>accept('return',input),fail);
+            else Promise.prototype.then.call(Promise.resolve(input),v=>accept('return',v),fail);
+            return
+          }
+          if(sync){
+            const cleanup=it.return;
+            if(cleanup!=null)@object(Reflect.apply(cleanup,it,[]));
+            throw new TypeError()
+          }
           const close=this.close();
           if(close)Promise.prototype.then.call(Promise.resolve(close()),r=>{try{@object(r);fail(new TypeError())}catch(e){fail(e)}},fail);
           else fail(new TypeError());
@@ -136,7 +149,10 @@ function @iter(source){
             accept(done?(verb==='return'?'return':'next'):'yield',result.value)
           }catch(e){fail(e)}
         },fail)
-      }catch(e){fail(e)}
+      }catch(e){
+        if(sync)Promise.prototype.then.call(Promise.reject(e),void 0,fail);
+        else fail(e)
+      }
     },
     close(){
       let fn;

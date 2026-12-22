@@ -80,7 +80,7 @@ fn histogram(original:&[&str])->Option<[i32;128]> {
 // Keep a spelling if any use could resolve outside the scopes that
 // bind it. This also protects top-level exports and references in
 // default parameters that precede the function's var environment.
-fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,wrappers:bool,original:&[&str],styles:&[(&str,&str)])->Vec<String> {
+fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,wrappers:bool,original:&[&str],styles:&[(&str,&str)],linked:&[&str])->Vec<String> {
     let mut replacements=vec![String::new();graph.names.len()];
     let observed=compact_only && src.contains(".name");
     if src.contains("eval") || t.iter().any(|v|v.with_stmt || v.escaped) {
@@ -189,7 +189,10 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
         for &c in spelling.as_bytes() {
             if c<128 {freq[c as usize]-=reads;}
         }
-        order.push((-count,start[i],i+1));
+        // Non-top-level slots are allocated before the chunk's module
+        // bindings. Preserve that order for ties in reference count.
+        let position=if linked.binary_search(&spelling).is_ok() {start[i]+t.len()}else{start[i]};
+        order.push((-count,position,i+1));
     }
     order.sort_unstable();
     let mut chars=Vec::new();
@@ -240,6 +243,15 @@ pub fn run(input:&str)->Result<String,&'static str> {
             src=&src[width..];
         }
     }
+    let mut linked=Vec::new();
+    if mode&128!=0 {
+        if mode&1==0 {return Err("Missing rename mode");}
+        for key in fields.next().ok_or("Missing chunk names")?.split(',') {
+            if !identifier(key) {return Err("Invalid chunk binding");}
+            linked.push(key);
+        }
+        linked.sort_unstable();
+    }
     let mut t=lexer::scan(src)?;
     // Resolve escaped names with the same spelling as the parser, but
     // copy unmodified output from the original (possibly ASCII) text.
@@ -251,7 +263,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
         lexer::normalize(src,&mut t,&mut normalized)?;
     }
     let src=if ends.is_empty() {printed} else {normalized.as_str()};
-    let graph=parser::rename_scope(src,&mut t,mode&8!=0)?;
+    let graph=parser::rename_bindings(src,&mut t,mode&8!=0,&linked)?;
     let mut kinds=Vec::new();
     let mut out=String::new();
     for i in 0..t.len()-1 {
@@ -276,7 +288,20 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     pairs.sort_unstable();
     let mut labels=Vec::new();
-    let renamed=if mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0,&original,&styles)}else{Vec::new()};
+    let renamed=if mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0,&original,&styles,&linked)}else{Vec::new()};
+    if !linked.is_empty() {
+        // Only return bindings visible at the chunk boundary. The host
+        // uses this map for export lists and local import aliases.
+        for (i,key) in graph.names.iter().enumerate() {
+            if linked.binary_search(&key.as_str()).is_ok() && !renamed[i].is_empty() {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&renamed[i]);
+                out.push(' ');
+            }
+        }
+        out.push('\n');
+    }
     let mut next=0;
     let mut visible=vec![0usize;graph.names.len()];
     let mut offset=0;

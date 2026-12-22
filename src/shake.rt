@@ -225,6 +225,24 @@ fn type_test(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str],bundle:bool)->boo
     word(guarded)==name && word(safe)!="undefined" && key(src,t,safe,safe+1,false)
 }
 
+// Evaluating an untagged template calls ToString on each substitution.
+// A local read can still yield an object with conversion hooks. Only the
+// test of a conditional with primitive branches can use a known binding.
+fn template(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str])->bool {
+    if t[a].template_end!=b || b<=a+2 || b-a>256 {return false;}
+    let mut i=a+1;
+    while i<b {
+        if scalar(src,t,i,false) {i+=1;}
+        else if i+5<b && read(src,t,i,ready) && text(src,t[i+1])=="?" && t[i+1].left==i &&
+            t[i+1].right==i+5 && text(src,t[i+3])==":" && scalar(src,t,i+2,false) && scalar(src,t,i+4,false) {
+            i+=5;
+        } else {return false;}
+        if i>=b || !text(src,t[i]).starts_with('}') || text(src,t[i]).len()<2 {return false;}
+        i+=1;
+    }
+    true
+}
+
 // Collect all names owned by one statement. Retaining any name keeps
 // the complete declaration so the remaining bindings stay in scope.
 fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,ready:&mut Vec<&'a str>,
@@ -252,7 +270,7 @@ fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,ready:&
         if i<b && word(i)=="=" {
             i+=1;
             if i>=b || !(value(src,t,i,b) || inert_call(src,&t[i..b],i) ||
-                type_test(src,t,i,b,ready,bundle)) {names.clear();return;}
+                template(src,t,i,b,ready) || type_test(src,t,i,b,ready,bundle)) {names.clear();return;}
             i=b;
         }
         if i<b && word(i)!="," {names.clear();return;}
@@ -344,7 +362,7 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
     }
     for name in imports.split_ascii_whitespace() {
         if keep.split_ascii_whitespace().any(|s| s == name) ||
-            tokens.iter().any(|t| !t.hidden && text(src, *t) == name) {
+            tokens.iter().any(|t| !t.hidden && !(t.unreachable && t.no_side==crate::annotations::EFFECTS) && text(src, *t) == name) {
             mark_imports(name, plan);
         }
     }

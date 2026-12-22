@@ -3,7 +3,7 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
-pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, records:bool, symbols:&[(String,String)]) -> Result<Option<String>, &'static str> {
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, records:bool, symbols:&[(String,String)],field_keys:&[String]) -> Result<Option<String>, &'static str> {
     let features = if code.contains("accessor") { features | 65536 } else { features };
     let mut bigint = false;
     let mut pass = 0;
@@ -46,7 +46,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
         if pass==0 && features & (32768|384) != 0 && tokens.iter().any(|token| token.resource_targets & features != 0) {
             if lowered_resources {return Err("Incomplete resource lowering");}
             lowered_resources=true;
-            code=crate::resources::lower(&code,&tokens,features,records)?;
+            code=crate::resources::lower(&code,&tokens,features,records,targets & (1<<23)!=0)?;
             changed=true;
             continue;
         }
@@ -54,7 +54,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
             pass += 1;
             let result = match pass {
                 1 => basic(&code,&tokens,features,targets,&mut bigint)?,
-                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets)?,
+                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets,field_keys)?,
                 4 if features & 384 != 0 => lower_async::lower(&code,&tokens,features,targets)?,
                 5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features,targets)?,
                 // Destructure parameters before async lowering can move
