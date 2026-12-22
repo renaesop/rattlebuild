@@ -488,6 +488,22 @@ impl<'a> Flow<'a> {
         let a = self.tokens[q].left;
         let b = self.tokens[q].right;
         if a >= q || b <= q+3 || b-a > 256 { return; }
+        // An unused conditional can disappear even when its dead arm
+        // contains a nested function. Keep nested choices and module
+        // markers intact and only discard a single selected literal.
+        if q==a+1 && self.discarded(a,b) && !self.tokens[a..b].iter().any(|t|t.module_marker || t.jsx) {
+            if let Some(truth)=crate::fold::literal_truth(self.text(a)) {
+                let colon=if truth {q+2}else{b-2};
+                let value=if truth {q+1}else{b-1};
+                if self.tokens[colon].pad && self.text(colon)==":" &&
+                    crate::fold::literal_truth(self.text(value)).is_some() &&
+                    !(q+1..b).any(|j|j!=colon && self.text(j)==":") {
+                    self.out.clear();
+                    self.remove(a,self.tokens[a].statement_end);
+                    return;
+                }
+            }
+        }
         // Folded unary literals occupy more than one source token. Keep
         // the condition's GetValue, including reference errors and getters.
         if q==a+1 && self.tokens[a].atom && !self.discarded(a,b) && b<=q+6 {
@@ -854,6 +870,10 @@ impl<'a> Flow<'a> {
         let expr = selected.kind == Kind::Expr;
         if expr {
             let head = self.text(selected.value);
+            if selected.value+1==selected.stop && crate::fold::literal_truth(head).is_some() {
+                self.remove(start,end);
+                return;
+            }
             if head.starts_with("'") || head.starts_with('"') { return; }
         } else { self.put(start,if selected.kind == Kind::Return { "return" } else { "throw" }); }
         if selected.value < selected.stop && !self.value(selected.value,selected.stop,0) { return; }

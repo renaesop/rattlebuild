@@ -38,9 +38,93 @@ fn number(s:&str)->bool {
     !s.is_empty() && (s.as_bytes()[0].is_ascii_digit() || s.starts_with('.') && s.len()>1 && s.as_bytes()[1].is_ascii_digit())
 }
 
+// ECMA-262 20.4. Verify the global binding independently of Fold's
+// prototype assumptions. Mentioning Symbol can itself indicate a custom
+// conversion hook, so this must not enable any other intrinsic folding.
+pub fn symbol_source(src:&str,t:&[Token])->bool {
+    src.contains("Symbol") && !src.contains("eval") && !src.contains("with") &&
+        !src.contains("global") && !src.contains("window") && !src.contains("self") &&
+        !src.contains("this") && !src.contains("Function") && !src.contains("definePropert") &&
+        !src.contains("prototype") && !src.contains("Prototype") && !src.contains("__proto__") &&
+        !src.contains("\\u") && !t.iter().any(|v|v.escaped || v.jsx)
+}
+
+// Class and object keys are checked during parsing. Only mark a
+// well-known symbol if all occurrences are property bases. This rejects
+// declarations, destructuring, aliases and assignments even later in
+// the source. Unknown properties can still have getters.
+pub fn symbol_keys(src:&str,t:&mut [Token],disposal:bool) {
+    let word=|i:usize|text(src,t[i]);
+    let mut uses=Vec::new();
+    for i in 0..t.len()-1 {
+        if word(i)!="Symbol" {continue;}
+        if t[i].hidden || t[i+1].newline || i+3>=t.len() {return;}
+        let (key,end)=if word(i+1)=="." {
+            (String::from(word(i+2)),i+3)
+        } else if i+4<t.len() && word(i+1)=="[" && word(i+3)=="]" &&
+            matches!(word(i+2).as_bytes()[0],34|39) {
+            let Some(s)=crate::fold::string_value(word(i+2)) else {return;};
+            (s,i+4)
+        } else {return;};
+        if !matches!(word(end),"]"|";"|","|")"|"}"|"") && !t[end].newline {return;}
+        if disposal && matches!(key.as_str(),"asyncDispose"|"dispose") ||
+            matches!(key.as_str(),"hasInstance"|
+            "isConcatSpreadable"|"iterator"|"match"|"replace"|"search"|"species"|
+            "split"|"toPrimitive"|"toStringTag"|"unscopables") {uses.push((i,end));}
+    }
+    for (i,end) in uses {t[i].inert_end=end;}
+}
+
+fn scalar(src:&str,t:&[Token],i:usize,undefined:bool)->bool {
+    let word=text(src,t[i]);
+    number(word) || word.starts_with('"') || word.starts_with('\'') ||
+        matches!(word,"false"|"true"|"null") || undefined && word=="undefined" && t[i].atom
+}
+
+// Symbol and Symbol.for can call user code or throw during ToString.
+// Mark the call separately from the evaluation of its argument. A
+// conditional producing two literals is safe to convert, but the test
+// must still execute unless it is an explicitly pure zero-argument IIFE.
+pub fn symbol_calls(src:&str,t:&mut [Token]) {
+    let word=|i:usize|text(src,t[i]);
+    let undefined=t.iter().all(|v|text(src,*v)!="undefined" || v.atom && !v.key && !v.hidden);
+    let mut calls=Vec::new();
+    for i in 0..t.len()-1 {
+        if word(i)!="Symbol" {continue;}
+        if !t[i].atom || t[i].key || t[i].hidden || t[i].replacement!=0 {return;}
+        let open=if word(i+1)=="(" {i+1}
+            else if i+3<t.len() && word(i+1)=="." && word(i+2)=="for" && word(i+3)=="(" {i+3}
+            else {return;};
+        if t[open].left!=i || t[open].right<open+2 {return;}
+        if i>0 && word(i-1)=="new" {continue;}
+        let end=t[open].right;
+        if end>=t.len() || end-i>128 || t[i..end].iter().any(|v|v.hidden || v.jsx || v.module_marker || v.replacement!=0) {continue;}
+        // A purity annotation on a chained expression may be interpreted
+        // as applying to the final invocation by a subsequent optimizer.
+        if matches!(word(end),"."|"?."|"["|"(") || word(end).starts_with('`') {continue;}
+        let a=open+1;
+        let b=end-1;
+        if a==b && open==i+1 || a+1==b && scalar(src,t,a,undefined) {
+            calls.push((i,end,true));
+        } else if b>=a+5 {
+            let q=b-4;
+            if word(q)!="?" || t[q].left!=a || t[q].right!=b || word(q+2)!=":" ||
+                !scalar(src,t,q+1,undefined) || !scalar(src,t,q+3,undefined) {continue;}
+            let pure=t[a].pure && q>=a+5 && t[a].group_end==q-2 && t[a+1].function_end==q-3 &&
+                word(q-2)=="(" && t[q-2].left==a && t[q-2].right==q && word(q-1)==")";
+            calls.push((i,end,pure));
+        }
+    }
+    for (i,end,inert) in calls {
+        t[i].pure=true;
+        if inert {t[i].inert_end=end;}
+    }
+}
+
 // Index bounds are exclusive. The surrounding parser records only the
 // primary expression, so an access, call, or other tail cannot disappear.
 pub fn key(src:&str,t:&[Token],a:usize,b:usize,static_:bool)->bool {
+    if a<b && t[a].inert_end==b && t[a].atom && !t[a].key && !t[a].hidden && text(src,t[a])=="Symbol" {return true;}
     if a+1!=b || t[a].hidden || t[a].jsx {return false;}
     let s=text(src,t[a]);
     if number(s) || matches!(s,"true"|"false"|"null"|"undefined") {return true;}
@@ -130,6 +214,10 @@ fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,ready:&
     if word(a)=="function" || word(a)=="class" && t[a].inert_end==b {
         let index=if word(a+1)=="*" {a+2}else{a+1};
         if index<b && crate::parser::binding_name(word(index)) {names.push(word(index));}
+        return;
+    }
+    if t[a].resource && word(a)=="using" && t[a].inert_end==b {
+        names.push(word(a+1));
         return;
     }
     if !matches!(word(a),"var"|"let"|"const") {return;}

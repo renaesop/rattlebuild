@@ -290,16 +290,7 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint:
             out.push_str(&src[from..token.start]);
         } else if features & 1024 != 0 && word == "catch" && next == "{" {
             // Do not shadow an outer binding used by the catch body.
-            if binding.is_empty() && !tokens.iter().any(|t| raw(src,*t) == "e") { binding.push('e'); }
-            if binding.is_empty() {
-                binding = String::from("__rbCatch");
-                for t in tokens {
-                    let s = raw(src,*t);
-                    if s.starts_with("__rbCatch") {
-                        while binding.len() <= s.len() { binding.push('_'); }
-                    }
-                }
-            }
+            if binding.is_empty() {binding=lower_class::fresh(src,tokens,"e");}
             out.push_str(&src[from..token.end]);
             out.push('(');
             out.push_str(&binding);

@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.59'
+export const version = '0.3.0-dev.60'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -385,6 +385,7 @@ const featureTargets = [
   // These thresholds follow the pinned esbuild JS compatibility table.
   ['typeof-exotic-object-is-object',0,2020,0,0,0,0,0,0,0,0],
   ['function-or-class-property-access',0,0,0,0,0,0,0,16.3,0,0,0],
+  ['export-star-as',0,2020,72,79,80,14.5,13.2,14.1,1,60],
   ['arrow',134217728,2015,49,13,45,10,6,10,1,36],
   ['class',0,2015,49,13,45,10,6,10,1,36],
   ['default-argument',0,2015,49,14,53,10,6,10,1,36],
@@ -606,7 +607,7 @@ function globalPrefix(module, name, format, features, compact, charset) {
 }
 
 // Bit positions shared with the Rattle target passes.
-const compatibilityFeatures=new Map([['typeof-exotic-object-is-object',1],['function-or-class-property-access',2]])
+const compatibilityFeatures=new Map([['typeof-exotic-object-is-object',1],['function-or-class-property-access',2],['export-star-as',4]])
 const extraFeatures=new Map([
   'import-assertions','import-attributes','generator','const-and-let',
   'class','default-argument','destructuring','for-of','rest-argument',

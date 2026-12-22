@@ -168,6 +168,22 @@ pub fn normal(src: &str, tokens: &mut [Token], fold: &mut Fold) {
     for i in 0..tokens.len()-1 {
         let t = tokens[i];
         if t.hidden || t.jsx { continue; }
+        if t.expr_stmt && t.in_list && !t.directive && t.statement_end>i+2 {
+            // A short circuit can leave just the unused literal. Only
+            // discard an entire statement, never an operand of a call.
+            let end=t.statement_end;
+            let b=if raw(src,tokens[end-1],&fold.pool)==";" {end-1}else{end};
+            let op=tokens[i+1];
+            if op.left==i && op.right==b && matches!(raw(src,op,&fold.pool),"&&"|"||") &&
+                crate::fold::literal_truth(raw(src,t,&fold.pool))==Some(raw(src,op,&fold.pool)=="||") &&
+                !tokens[i..end].iter().any(|v|v.module_marker || v.jsx) {
+                // A following string expression must stay outside the
+                // directive prologue even when another pass hid a sibling.
+                if end<tokens.len() && (tokens[end].hidden || quoted(raw(src,tokens[end],&fold.pool))) {continue;}
+                clean(&mut tokens[i..end]);
+                continue;
+            }
+        }
         if t.expr_stmt && !t.in_list && raw(src,t,&fold.pool)=="[" {tokens[i].pad=true;}
         if t.key && i>0 && raw(src,t,&fold.pool)=="[" && matches!(raw(src,tokens[i-1],&fold.pool),"get"|"set"|"async") {tokens[i].pad=true;}
         if t.group_end>i { empty_call(src,tokens,fold,i,false); }
@@ -317,7 +333,9 @@ fn empty_call(src:&str,t:&mut [Token],fold:&mut Fold,i:usize,minify:bool) {
         let text=|j:usize|raw(src,t[j],&fold.pool);
         let end=t[args].right;
         if text(args)=="(" && text(args-4)=="=>" && text(args-3)=="{" && text(args-2)=="}" &&
-            (i==0 || !t[i-1].hidden && text(i-1)!="new") &&
+            // A complete expression statement cannot be the constructor
+            // operand of a preceding new, even after a sibling disappears.
+            (i==0 || t[i].expr_stmt && t[i].in_list || !t[i-1].hidden && text(i-1)!="new") &&
             matches!(text(end),""|";"|","|"}"|")"|"]"|":") &&
             !t[i..args].iter().any(|x|x.hidden || x.jsx || x.module_marker || x.pure) &&
             !(args+1..end).any(|j|matches!(text(j),"..."|"=")) {

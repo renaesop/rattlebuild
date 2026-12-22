@@ -142,3 +142,102 @@ pub fn convert(src:&str,compact:bool)->Option<String> {
     }
     Some(out)
 }
+
+// ECMA-262 ExportEntries. The namespace import and local export refer
+// to the same binding. Keep the request, including its attributes, in
+// place to preserve evaluation order relative to the other imports.
+pub fn lower_stars(src:&str,compact:bool)->Option<String> {
+    let mut t=lexer::scan(src).ok()?;
+    if !(0..t.len().saturating_sub(2)).any(|i| &src[t[i].start..t[i].end]=="export" &&
+        &src[t[i+1].start..t[i+1].end]=="*" && &src[t[i+2].start..t[i+2].end]=="as") {return None;}
+    // Parse canonical identifiers while retaining the printed byte ranges
+    // and spellings for ASCII output.
+    let mut spans=Vec::new();
+    for token in &t {spans.push((token.start,token.end));}
+    let mut normalized=String::new();
+    if t.iter().any(|v|v.escaped) {lexer::normalize(src,&mut t,&mut normalized).ok()?;}
+    let text=if normalized.is_empty() {src}else{normalized.as_str()};
+    let (_,_,ranges)=parser::link_scope(text,&mut t,requests::Graph::new(false)).ok()?;
+    let word=|i:usize| &text[t[i].start..t[i].end];
+    let mut stars=Vec::new();
+    let mut taken=Vec::new();
+    let mut locals=Vec::new();
+    for &(a,end) in &ranges {
+        if end>=a+6 && word(a)=="export" && word(a+1)=="*" && word(a+2)=="as" && word(a+4)=="from" {
+            stars.push((a,end));
+            continue;
+        }
+        for i in a..end {taken.push(word(i));}
+        // A literal initializer has no inferred name. The only other
+        // references we can rename without changing an observable name
+        // here are the local sides of explicit export aliases.
+        let stop=if word(end-1)==";" {end-1}else{end};
+        if stop==a+4 && matches!(word(a),"let"|"const"|"var") && word(a+2)=="=" &&
+            (quoted(word(a+3)) || matches!(word(a+3),"true"|"false"|"null") ||
+                word(a+3).as_bytes()[0].is_ascii_digit()) {locals.push((word(a+1),a+1,true));}
+        if word(a)=="export" && word(a+1)=="{" && word(stop-1)=="}" {
+            let mut i=a+2;
+            while i<stop-1 {
+                if i+2<stop && word(i+1)=="as" {
+                    locals.push((word(i),i,false));
+                    i+=3;
+                } else {i+=1;}
+                if i<stop && word(i)=="," {i+=1;}
+            }
+        }
+    }
+    if stars.is_empty() {return None;}
+    taken.sort_unstable();
+    locals.sort_unstable();
+    let mut generated=Vec::new();
+    let mut edits=Vec::new();
+    let eval=taken.binary_search(&"eval").is_ok();
+    for (a,end) in stars {
+        let alias=word(a+3);
+        let spelling=&src[spans[a+3].0..spans[a+3].1];
+        let fallback=quoted(alias) || alias!=spelling && taken.binary_search(&alias).is_ok();
+        let mut local=allocate(if fallback {"imported"} else {alias},&taken,&mut generated);
+        if !eval && !fallback && local!=alias && local_name(alias) {
+            if let Ok(mid)=locals.binary_search_by_key(&alias,|x|x.0) {
+                let mut lo=mid;
+                let mut hi=mid;
+                let mut count=0;
+                while lo>0 && locals[lo-1].0==alias {lo-=1;}
+                while hi<locals.len() && locals[hi].0==alias {hi+=1;}
+                if let Ok(pos)=taken.binary_search(&alias) {
+                    let mut k=pos;
+                    while k>0 && taken[k-1]==alias {k-=1;}
+                    while k<taken.len() && taken[k]==alias {k+=1;count+=1;}
+                }
+                let mut declarations=0;
+                for &(_,_,decl) in &locals[lo..hi] {if decl {declarations+=1;}}
+                if count==hi-lo && declarations==1 {
+                    for &(_,i,_) in &locals[lo..hi] {edits.push((spans[i].0,spans[i].1,local.clone()));}
+                    local=String::from(alias);
+                    generated.push(local.clone());
+                }
+            }
+        }
+        let mut value=String::from(if compact {"import*as "}else{"import * as "});
+        let printed=if local==alias {spelling}else{local.as_str()};
+        value.push_str(printed);
+        value.push(' ');
+        value.push_str(&src[spans[a+4].0..spans[end-1].1]);
+        if word(end-1)!=";" {value.push(';');}
+        value.push_str(if compact {"export{"}else{"\nexport { "});
+        value.push_str(printed);
+        if local!=alias {value.push_str(" as ");value.push_str(spelling);}
+        value.push_str(if compact {"};"}else{" };"});
+        edits.push((spans[a].0,spans[end-1].1,value));
+    }
+    edits.sort_unstable();
+    let mut out=String::new();
+    let mut cursor=0;
+    for (start,end,value) in edits {
+        out.push_str(&src[cursor..start]);
+        out.push_str(&value);
+        cursor=end;
+    }
+    out.push_str(&src[cursor..]);
+    Some(out)
+}

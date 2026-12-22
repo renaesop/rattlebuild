@@ -97,7 +97,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            if compat>3 {return Err("Invalid JS feature header");}
+            if compat>7 {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -299,7 +299,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options = ts_options |
         (if format!=0 {parser::FORMAT_IMPORT} else {0}) |
         (if lower_calls {parser::CHECK_IMPORT} else {0});
-    let ts_options = ts_options | phases | (compat<<16) | (if extra & 8 != 0 { 1048576 } else { 0 }) |
+    let ts_options = ts_options | phases | ((compat&3)<<16) | (if extra & 8 != 0 { 1048576 } else { 0 }) |
         (if explicit_module {parser::FILE_MODULE} else {0});
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
@@ -353,7 +353,10 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options=if to_esm && !bundle && original_positions {ts_options | parser::WARN_REQUIRE} else {ts_options};
     if ignored {for t in &mut tokens {t.pure=false;}}
     let reference_policy=if targets & (1<<23)!=0 {syntax::UNLINKED_REFERENCES} else {0};
-    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure,host);
+    let symbols=shake && flags & 128==0 && !es5 && targets & es5::OBJECT==0 &&
+        source==original && shake::symbol_source(source,&tokens);
+    if symbols {shake::symbol_keys(source,&mut tokens,features & 32768==0);}
+    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure,host,symbols);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     if syntax && flags & 128 == 0 {
@@ -463,6 +466,15 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     if to_esm && !bundle && flags & 192==0 && !jsx.preserve && code.contains("export") {
         if let Some(result)=esm_output::convert(&code,flags & 2!=0) {return Ok(result);}
+    }
+    if !bundle && compat&4!=0 && !jsx.preserve && code.contains("export") {
+        if flags & 192!=0 {
+            if tokens.iter().enumerate().any(|(i,t)| !t.hidden && i+2<tokens.len() && t.statement_end>i+2 &&
+                &source[t.start..t.end]=="export" && &source[tokens[i+1].start..tokens[i+1].end]=="*" &&
+                &source[tokens[i+2].start..tokens[i+2].end]=="as") {
+                return Err("Cannot preserve source positions when lowering namespace re-exports");
+            }
+        } else if let Some(lowered)=esm_output::lower_stars(&code,flags&2!=0) {return Ok(lowered);}
     }
     if !bundle { return Ok(code); }
     if let Some(ref config)=definitions {config.injected_plan(&mut plan);}

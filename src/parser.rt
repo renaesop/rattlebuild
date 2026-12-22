@@ -458,11 +458,11 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"")
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"",false)
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str,symbols:bool) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
     let requests=crate::requests::Graph::new(bundle && ts_options & 67108864 != 0);
@@ -551,6 +551,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     }
     if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold,original); }
     if shake {
+        if symbols {crate::shake::symbol_calls(src,p.tokens);}
         let mut roots = String::new();
         if keep == "*" {
             for line in p.plan.lines() {
@@ -1896,6 +1897,14 @@ impl<'a> Parser<'a> {
                 }
                 nullable = nullable && simple;
                 let terminal = token_text(self.src,self.tokens,last);
+                // Only one bare synchronous nullish initializer can be
+                // discarded together with its binding. An async nullish
+                // resource still introduces an asynchronous disposal step.
+                if !asynchronous && !in_loop && names.len()==1 && self.pos==value+1 &&
+                    (terminal=="null" || terminal=="undefined" && self.tokens[last].atom &&
+                        self.fold.unbound(terminal) && self.fold.enabled) {
+                    self.tokens[start].inert_end=self.pos;
+                }
                 if simple && terminal == "undefined" && self.tokens[last].atom && self.fold.unbound(terminal) && self.fold.enabled {
                     self.fold.pool.push(String::from("void 0"));
                     self.tokens[last].replacement = self.fold.pool.len();
