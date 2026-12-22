@@ -48,7 +48,7 @@ test('do not merge a conditional layer across an external sheet or strip license
 
 test('an import ending at EOF still has a layer prefix, including charset and escaped names',()=>{
   const entry='@import "https://cdn.example/a";@import "./end.css";'
-  const result=prefix=>bundle(entry,'','',{files:{'entry.css':entry,
+  const result=prefix=>bundle(entry,'','',{legalComments:'inline',files:{'entry.css':entry,
     'end.css':prefix+'@import "https://cdn.example/b"'}})
   for(const prefix of ['@layer utils;','@layer 蓝;','@\\6c ayer utils;','/*! keep */@layer utils;']){
     const text=result('@charset "utf-8";'+prefix)
@@ -73,7 +73,7 @@ test('different nested guards retain each complete inner import',()=>{
 })
 
 test('a license notice alone does not create a stylesheet request under a condition',()=>{
-  assert.equal(bundle('@import "./a.css" screen;','/*! @license */',''),
+  assert.equal(bundle('@import "./a.css" screen;','/*! @license */','',{legalComments:'inline'}),
     '/*! @license */@import"https://cdn.example/a"screen;')
 })
 

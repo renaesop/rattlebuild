@@ -546,11 +546,11 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"",false,false)
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"",false,false,false)
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str,symbols:bool,mangle_keys:bool) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str,symbols:bool,mangle_keys:bool,prelink:bool) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
     fold.mangle_keys=mangle_keys;
@@ -571,7 +571,8 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     p.default_name=default_name;
     let annotations = p.tokens.iter().any(|t|t.no_side==crate::annotations::RAW);
     let inline=syntax && (src.contains("function") || keep.contains('~'));
-    let ranges = program(&mut p,shake || annotations || inline)?;
+    let hoisted=syntax && !ts && src.contains("var") && src.contains('{');
+    let ranges = program(&mut p,shake || annotations || inline || hoisted)?;
     if namespace_calls {p.requests.namespace_calls(src,p.tokens,ts,origins,warnings);}
     // ECMA-262 16.2 ModuleItem uses StatementListItem[~Yield,+Await,~Return].
     // A later import or export can change the goal of an earlier statement.
@@ -769,12 +770,16 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         // Only standalone scripts with no imported or retained bindings
         // can drop file-scope constants after linking has selected roots.
         let linked=p.requests.active && shake && !p.module && keep.is_empty() && imports.is_empty();
-        if linked && src.contains("const") || !bundle && !shake && (src.contains("const") || src.contains("let")) {
+        if linked && src.contains("const") || !bundle && !shake && (src.contains("const") || src.contains("let") || hoisted) {
             let undefined=p.fold.unbound("undefined");
             crate::inline::constants(src,p.tokens,&mut p.fold.pool,undefined,linked);
         }
         crate::syntax::unused(src,p.tokens,&mut p.fold,ts_options,compact);
-        crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options);
+        // Module var declarations are initialized before evaluation.
+        // An executable script global could instead be an accessor.
+        let vars=if hoisted && (p.module || prelink) && !p.declarations.dynamic &&
+            !p.tokens.iter().any(|t|t.escaped) {p.declarations.module_declarations()}else{Vec::new()};
+        crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options,&ranges,&vars);
         p.classes.prune_blocks(src,p.tokens);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
         if inline {crate::inline::finish(src,p.tokens,&ranges,&mut p.fold.pool,p.requests.active);}
@@ -1212,7 +1217,13 @@ impl<'a> Parser<'a> {
                     if !legacy && !binding_name(self.text(0)) {
                         return self.token_error("Expected identifier but found ",self.text(0),"");
                     }
+                    // A bare decorator is a read of the surrounding
+                    // binding, even when the next class element has
+                    // the very same spelling.
+                    let head=self.pos;
                     self.name()?;
+                    self.tokens[head].atom=true;
+                    self.strict.name(head,token_text(self.src,self.tokens,head),false);
                 }
                 let mut called=false;
                 loop {
@@ -1236,10 +1247,16 @@ impl<'a> Parser<'a> {
                             return self.decorator_error(self.pos-1,"JavaScript decorator syntax does not allow \".\" after a call expression",
                                 Some(at),"Wrap this decorator in parentheses to allow arbitrary expressions:");
                         }
-                        self.member_name(at)?;
+                        let dot=self.pos-1;
+                        self.member_name(at+1)?;
+                        self.tokens[dot].left=at+1;
+                        self.tokens[dot].right=self.pos;
                     } else if self.eat("(") {
                         if called && !legacy {return Err("Invalid decorator call");}
+                        let call=self.pos-1;
                         self.list(")",false)?;
+                        self.tokens[call].left=at+1;
+                        self.tokens[call].right=self.pos;
                         called=true;
                     } else {break;}
                 }
@@ -2286,6 +2303,7 @@ impl<'a> Parser<'a> {
                 self.tokens[eq].right=self.pos;
             }
             if !self.eat(",") { self.need(")")?; break; }
+            if self.ts && self.fold.enabled && self.text(0)==")" {self.tokens[self.pos-1].hidden=true;}
         }
         for (name,_) in &names { self.requests.bind(name,false); }
         if names.len()>1 { self.strict.parameters(self.tokens,&mut names,unique)?; }
@@ -4459,7 +4477,12 @@ impl<'a> Parser<'a> {
                     self.origins.jsx_module && matches!(self.context,Context::Top)) &&
                     suffix==start+1 && !self.tokens[start].escaped && first==self.origins.jsx_dev &&
                     self.pos>=suffix+4 && token_text(self.src,self.tokens,self.pos-2)=="this" &&
-                    token_text(self.src,self.tokens,self.pos-3)=="," {
+                    token_text(self.src,self.tokens,self.pos-3)=="," &&
+                    // With globals or defines the callee may be user-written.
+                    // Prefer the original span over matching its name.
+                    (self.origins.imports.1!=0 && !self.origins.mapped_keys ||
+                        crate::jsx::original(self.origins.spans,self.origins.imports,
+                            self.tokens[self.pos-2].original).is_none()) {
                     self.tokens[self.pos-3].hidden=true;
                     self.tokens[self.pos-2].hidden=true;
                 }

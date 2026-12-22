@@ -2,6 +2,73 @@
 // regular expression, string, template chunk or hashbang as a comment.
 use crate::{data,js_string,lexer};
 
+// Collect comments before tree shaking and lowering can discard the
+// statements that follow them. Keep byte offsets and line breaks intact
+// for the printer, diagnostics and source map generation.
+pub fn extract(source:&str,tokens:&mut [lexer::Token],notices:&mut String)->String {
+    let b=source.as_bytes();
+    let mut cursor=lexer::hashbang(source);
+    let mut start=0;
+    let mut code=String::new();
+    for index in 0..tokens.len() {
+        let token=tokens[index];
+        let mut i=cursor;
+        cursor=token.end;
+        let end=token.start;
+        if end<=i {continue;}
+        let statement=token.in_list || token.block && &source[token.start..token.end]=="}" || end==source.len();
+        while i+1<end {
+            if b[i].is_ascii_whitespace() || b[i]==11 {i+=1;continue;}
+            if b[i]>=128 {
+                let n=crate::unicode::space(source,i);
+                if n==0 {break;}
+                i+=n;
+                continue;
+            }
+            if lexer::html_marker(b,i,true)!=0 {i=lexer::line_end(b,i);continue;}
+            if b[i]!=b'/' || !matches!(b[i+1],b'/'|b'*') {break;}
+            let begin=i;
+            i+=2;
+            if b[begin+1]==b'/' {i=lexer::line_end(b,i);}
+            else {
+                while i+1<end && !(b[i]==b'*' && b[i+1]==b'/') {i+=1;}
+                if i+1>=end {break;}
+                i+=2;
+            }
+            if i>end || begin<start {break;}
+            let raw=&source[begin..i];
+            if raw.as_bytes().get(2)!=Some(&33) && !raw.contains("@license") && !raw.contains("@preserve") {continue;}
+            if statement {
+                // A trailing legal comment occupies a statement position.
+                // Commit the pending terminator before the closing brace.
+                if index>0 && token.block && &source[token.start..token.end]=="}" {
+                    let prev=&mut tokens[index-1];
+                    if prev.finish && !prev.hidden && !prev.block && &source[prev.start..prev.end]!=";" {
+                        prev.semi=true;
+                    }
+                }
+                if !notices.is_empty() {notices.push(',');}
+                data::quote(&crate::css_text::comment(source,begin,raw,0,false),notices);
+            }
+            code.push_str(&source[start..begin]);
+            for c in raw.chars() {
+                if matches!(c,'\r'|'\n'|'\u{2028}'|'\u{2029}') {code.push(c);}
+                else {for _ in 0..c.len_utf8() {code.push(' ');}}
+            }
+            start=i;
+        }
+    }
+    code.push_str(&source[start..]);
+    notices.push('\n');
+    code
+}
+
+pub fn frame(mut notices:String,code:String)->String {
+    if notices.is_empty() {return code;}
+    notices.push_str(&code);
+    notices
+}
+
 fn gap(s:&str,out:&mut String,notices:&mut String) {
     let bytes=s.as_bytes();
     let mut start=0;

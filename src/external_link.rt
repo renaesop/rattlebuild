@@ -102,7 +102,14 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     let mut offset=0;
     let mut out=String::from("=");
     let mut shadow=vec![0usize;edits.len()];
+    let mut decorators=Vec::new();
     for i in 0..t.len()-1 {
+        if decorators.last()==Some(&i) {
+            decorators.pop();
+            out.push_str(&src[offset..t[i-1].end]);
+            out.push(')');
+            offset=t[i-1].end;
+        }
         graph.advance(&mut next,i,&mut shadow);
         let raw=word(i);
         if t[i].escaped || t[i].with_stmt || matches!(raw,"eval"|"export") {return Ok(String::new());}
@@ -156,13 +163,18 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             // EvaluateNew does not pass a receiver. In new (f()) the
             // inner call still needs to lose its reference.
             let construct=script && start>0 && word(start-1)=="new" && word(end)=="(";
-            let direct=kind!="alias" && !construct && (word(end)=="(" || word(end).starts_with('`') ||
+            let direct=kind!="alias" && value!="(void 0)" && !construct && (word(end)=="(" || word(end).starts_with('`') ||
                 word(end)=="?." && end+1<t.len() && word(end+1)=="(");
             // An isolated argument or array element accepts a unary
             // expression. Keep the grouping for member access, new,
             // exponentiation and all other expression contexts.
             let isolated=value=="(void 0)" && !t[i].key && i>0 &&
                 matches!(word(i-1),"("|"["|",") && matches!(word(i+1),")"|"]"|",");
+            if i>0 && word(i-1)=="@" && t[i-1].right>i &&
+                (direct || value.starts_with('(') && t[i-1].right>i+1 || value.contains('[')) {
+                decorators.push(t[i-1].right);
+                out.push('(');
+            }
             if direct {out.push_str("(0,");}
             out.push_str(if isolated {"void 0"}else{value});
             if direct {out.push(')');}

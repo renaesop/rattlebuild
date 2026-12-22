@@ -97,13 +97,14 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let mut compat=0u32;
     let targets=if flags & 32 == 0 && features & 65536 != 0 {
         let tag=crate::lexer::at(source.as_bytes(),0);
-        if tag==64 || tag==65 || tag==66 {
-            let end=if tag==64 {7}else if tag==65 {9}else{11};
+        if tag==64 || tag==65 || tag==66 || tag==67 {
+            let end=if tag==64 {7}else if tag==65 {9}else if tag==66 {11}else{13};
             if source.len()<end {return Err("Invalid JS feature header");}
-            let start=if tag==66 {3}else{1};
+            let start=if tag==67 {5}else if tag==66 {3}else{1};
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
+            if tag==67 && compat & !255!=256 {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -319,7 +320,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         let names=if preserve_names {
             Some(ts_runtime::Names{before_link:compat&8!=0 || targets & (1<<23)!=0,blocks:features&4==0})
         }else{None};
-        ts_runtime::lower(source,&tokens,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans,names,jsx.runtime.development_import(),jsx_imports)?
+        ts_runtime::lower(source,&tokens,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans,names,jsx.runtime.development_callee(),jsx_imports)?
     } else { None };
     let source = if let Some(ref result) = runtime {
         let js=&result.js;
@@ -401,15 +402,18 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let symbols=flags & 128==0 && !es5 && targets & es5::OBJECT==0 &&
         source==original && shake::symbol_source(source,&tokens);
     if shake && symbols {shake::symbol_keys(source,&mut tokens,features & 32768==0);}
-    if definitions.is_none() {
-        origins.jsx_dev=jsx.runtime.development_import();
+    // Defines restore each token's original position. Later reparses
+    // without this map can still rely on a fresh private runtime import.
+    if runtime.is_none() && decorated.is_none() && no_blocks ||
+        !jsx.runtime.globals && definitions.is_none() {
+        origins.jsx_dev=jsx.runtime.development_callee();
     }
     let ts_options=if !records && !to_esm && features & 8192!=0 {ts_options | parser::STRIP_AWAIT}else{ts_options};
     let ts_options=if features & 32768!=0 {ts_options | parser::LOWER_USING}else{ts_options};
     let ts_options=if to_esm || bundle && !sync_bundle && ts_options&67108864!=0 {
         ts_options|parser::STRICT_OUTPUT
     }else{ts_options};
-    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 81),&mut jsx.log.records,original,origins,&pure,host,symbols,compat&128!=0);
+    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 81),&mut jsx.log.records,original,origins,&pure,host,symbols,compat&128!=0,omit_helpers!=0);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     // Bundlers decide which names survive linking. A plain transform
@@ -559,6 +563,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let inline=targets & template::NO_INLINE==0 && template::needs_inline(source,&tokens);
     // Data loaders have already returned. The printer can now use
     // their flag to keep property keys until the graph-wide rename pass.
+    let mut notices=String::new();
+    let stripped=if compat&256!=0 {Some(js_output::extract(source,&mut tokens,&mut notices))}else{None};
+    let source=if let Some(ref text)=stripped {text.as_str()}else{source};
     let flags=if compat&128!=0 {flags | print::KEEP_KEYS}else{flags};
     let lowered = if !inline && !split && features == 0 && targets & (es5::REWRITE | lower_import::TARGET)==0 && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
@@ -579,6 +586,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         }
         lowered?
     };
+    // Mangling must not treat generated reads of named exports as
+    // authored unquoted property accesses.
+    let direct=if format==1048576 && lowered.is_none() && !es5 && !syntax &&
+        flags&(2|print::KEEP_KEYS)==0 && meta_name.is_empty() && !shake && !preserve_names {
+        module_format::direct_imports(&plan,source,&mut tokens,&mut pool)
+    }else{None};
     let code = if let Some(result) = lowered { result }
         else {
             block_functions::display(source,&mut tokens,&mut pool,&block_symbols);
@@ -606,6 +619,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         out.push_str(&code[at..]);
         out
     };
+    if let Some(mut prefix)=direct {
+        if !jsx.log.records.is_empty() {write_all(2,jsx.log.records.as_bytes());}
+        prefix.push_str(&code);
+        return Ok(prefix);
+    }
     if format != 0 || to_esm && plan=="C\n" {
         if to_esm && flags & 192 != 0 {return Err("Cannot preserve source positions across module format conversion");}
         let converted=module_format::convert(&plan,&code,output_format,node_mode,flags & (2 | print::KEEP_KEYS),jsx.ascii || ascii,print_syntax,es5 || extra & 8 != 0)?;
@@ -617,11 +635,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         // A failed conversion can return a plain error. Never prepend
         // diagnostic JSON to that message on the shared error stream.
         if !jsx.log.records.is_empty() {write_all(2,jsx.log.records.as_bytes());}
-        return Ok(result);
+        return Ok(js_output::frame(notices,result));
     }
     if !jsx.log.records.is_empty() {write_all(2,jsx.log.records.as_bytes());}
     if to_esm && !bundle && flags & 192==0 && !jsx.preserve && code.contains("export") {
-        if let Some(result)=esm_output::convert(&code,flags & 2!=0) {return Ok(result);}
+        if let Some(result)=esm_output::convert(&code,flags & 2!=0) {return Ok(js_output::frame(notices,result));}
     }
     if !bundle && compat&4!=0 && !jsx.preserve && code.contains("export") {
         if flags & 192!=0 {
@@ -630,9 +648,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
                 &source[tokens[i+2].start..tokens[i+2].end]=="as") {
                 return Err("Cannot preserve source positions when lowering namespace re-exports");
             }
-        } else if let Some(lowered)=esm_output::lower_stars(&code,flags&2!=0) {return Ok(lowered);}
+        } else if let Some(lowered)=esm_output::lower_stars(&code,flags&2!=0) {return Ok(js_output::frame(notices,lowered));}
     }
-    if !bundle { return Ok(code); }
+    if !bundle { return Ok(js_output::frame(notices,code)); }
     if let Some(ref config)=definitions {config.injected_plan(&mut plan);}
     // A module containing only reads and calls can share the script
     // wrapper when linking removes all of its side-effect imports. Be
@@ -654,7 +672,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if plan.is_empty() { plan.push('\n'); }
     plan.push('\n');
     plan.push_str(&code);
-    Ok(plan)
+    Ok(js_output::frame(notices,plan))
 }
 
 // Wasm only needs two imports for stream I/O. Keep the read loop byte based

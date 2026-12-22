@@ -12,6 +12,9 @@ const loaders=Object.fromEntries([
 ].map(([name,value])=>['config.Loader'+name,value]))
 const formats={'config.FormatPreserve':undefined,'config.FormatESModule':'esm',
   'config.FormatCommonJS':'cjs','config.FormatIIFE':'iife'}
+const legalModes={'config.LegalCommentsNone':'none','config.LegalCommentsInline':'inline',
+  'config.LegalCommentsEndOfFile':'eof','config.LegalCommentsLinkedWithComment':'linked',
+  'config.LegalCommentsExternalWithoutComment':'external'}
 const platforms={'config.PlatformBrowser':'browser','config.PlatformNode':'node','config.PlatformNeutral':'neutral'}
 function lookup(table,value) {
   assert.ok(Object.hasOwn(table,value),'Unknown bundler setting')
@@ -113,6 +116,10 @@ export function snapshotOptions(row) {
     if(['MinifySyntax','MinifyWhitespace','MinifyIdentifiers','TreeShaking','KeepNames','CodeSplitting','ExternalPackages','IgnoreDCEAnnotations'].includes(name)) assert.equal(typeof v,'boolean')
     else if(['AbsOutputDir','AbsOutputFile','AbsOutputBase','PublicPath','Mode','OutputFormat','Platform'].includes(name)) assert.equal(typeof v,'string')
     else if(['ExtensionOrder','MainFields','Conditions'].includes(name)) assert.ok(strings(v))
+    else if(name==='LegalComments') {
+      assert.equal(typeof v,'string')
+      properties.legalComments=lookup(legalModes,v)
+    }
     else if(name==='MangleProps') properties.mangleProps=propertyFilter(v)
     else if(name==='ReserveProps') properties.reserveProps=propertyFilter(v)
     else if(name==='MangleQuoted') {

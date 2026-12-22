@@ -522,6 +522,12 @@ The parser uses the operand ranges of a [conditional expression](https://tc39.es
 
 The [comment tests](../test/comments62.test.mjs) check legal comments, purity annotations and expressions that need grouping. A [multiline comment](https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-comments) containing a line terminator can affect automatic semicolon insertion. The printer keeps the opening parenthesis on the same line as a restricted keyword such as `return` or `throw`.
 
+## License notices in bundles
+
+[ECMA-262 comments](https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-comments) and [CSS Syntax comment consumption](https://www.w3.org/TR/css-syntax-3/#consume-comments) establish the lexical boundaries. The [legal comment option](https://esbuild.github.io/api/#legal-comments) determines which notices move and where they appear. The Rattle passes in [js_output.rt](../src/js_output.rt) and [css.rt](../src/css.rt) use parser positions to separate notices from strings, regular expressions and URL data. When suppressing JS comments, they preserve source offsets and line terminators for the printer.
+
+The linker groups notices per output after resolving dependencies. It keeps the suffix after the last `node_modules` component for package attribution. [Build tests](../test/legal81.test.mjs) check literal sidecar bytes, closing tags in HTML, duplicate notices, shared chunks, source maps and CLI output collisions. [Decorator tests](../test/ts81.test.mjs) cover evaluation order and imported calls. The [constant substitution tests](../test/props81.test.mjs) check [binding initialization](https://tc39.es/ecma262/multipage/executable-code-and-execution-contexts.html#sec-declarative-environment-records) and [ToPropertyKey](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-topropertykey) for observable coercions.
+
 ## Node entry identity and CSS entries
 
 In [Node CommonJS](https://nodejs.org/api/modules.html#accessing-the-main-module), a directly executed entry can compare its module object with `require.main`. A bundled dependency still has its own module. A circular load can see an entry's replacement exports before initialization finishes. The [entry tests](../test/commonjs63.test.mjs) run real programs directly and through a second module. They exercise direct evaluation, cache identity and a setter that counts assignments.

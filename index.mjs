@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.78'
+export const version = '0.3.0-dev.79'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -467,7 +467,7 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     const extended = extra > 0xffffff || compat
     // B carries one additional byte of printer and optimizer settings
     // before the standard 32-bit syntax feature word.
-    const tag=compat?'B'+compat.toString(16).padStart(2,'0'):extended?'A':'@'
+    const tag=compat>255?'C'+compat.toString(16).padStart(4,'0'):compat?'B'+compat.toString(16).padStart(2,'0'):extended?'A':'@'
     header=(!compat && extra<16 ? String.fromCharCode(48+extra) :
       tag+extra.toString(16).padStart(extended?8:6,'0'))+header
   }
@@ -1063,16 +1063,80 @@ function cssSourceMap(code,parts,o) {
   return {version:3,sourceRoot:o.sourceRoot,sources,sourcesContent:o.sourcesContent===false?undefined:contents,mappings,names:[]}
 }
 
-function cssTransformResult(result,options,warnings,finish,source,sourcefile,fragment) {
+// The native JS and CSS parsers supply a JSON string list followed by
+// a newline. Preserve module ownership until after chunk partitioning.
+function takeNotices(result,sink) {
+  const end=result.indexOf('\n')
+  if(end<0) throw new Error('Missing comment metadata')
+  for(const text of JSON.parse('['+result.slice(0,end)+']')) sink.add(text)
+  return result.slice(end+1)
+}
+
+function collectNotices(env,node) {
+  if(env.legal && env.legal!=='inline' && (node.css || !dataLoaders.includes(node.loader)) &&
+     /\/[/*]!|@license|@preserve/.test(node.source)) return node.notices=new Set()
+}
+
+function scriptNotices(graph) {
+  const files=new Map()
+  if(!graph.queue.some(n=>n.notices?.size)) return files
+  const pending=new Set(graph.queue)
+  function visit(node) {
+    if(!pending.delete(node)) return
+    for(const edge of node.requests) if(!graph.edges || graph.edges.has(edge)) visit(edge.dep)
+    if(node.notices?.size && !node.css) files.set(node,node.notices)
+  }
+  for(const node of graph.queue) visit(node)
+  return files
+}
+
+function legalText(options,type,files,embedded) {
+  const inline=options.supported?.[type==='css'?'inline-style':'inline-script']??
+    (options.platform!=='node' && options.platform!=='neutral')
+  const escape=text=>!embedded || !inline?text:text.replace(type==='css'?/<\/style/ig:/<\/script/ig,s=>'<\\'+s.slice(1))
+  const local=new Set(),packages=new Map()
+  for(const [node,comments] of files) {
+    if(!comments.size) continue
+    const parts=node.namespace==='dataurl'?[]:node.path.split(/[\\/]/)
+    const index=parts.lastIndexOf('node_modules')
+    const path=index<0?'':parts.slice(index+1).join('/')
+    if(path) {
+      if(!packages.has(path)) packages.set(path,new Set())
+      for(const comment of comments) packages.get(path).add(comment)
+    } else for(const comment of comments) local.add(comment)
+  }
+  let text=''
+  for(const comment of local) text+=escape(comment)+'\n'
+  if(!packages.size) return text
+  const groups=new Map()
+  for(const path of [...packages.keys()].sort()) {
+    const comments=[...packages.get(path)],key=JSON.stringify(comments)
+    if(!groups.has(key)) groups.set(key,{paths:[],comments})
+    groups.get(key).paths.push(path)
+  }
+  text+=(embedded?'/*! ':text?'\n':'')+'Bundled license information:\n'
+  // Package paths and single-line notices are not necessarily safe
+  // inside the generated block comment. Sidecars contain plain text.
+  const block=line=>embedded?escape(line).replaceAll('*/','* /'):line
+  for(const {paths,comments} of groups.values()) {
+    text+='\n'
+    for(const path of paths) text+=block(path)+':\n'
+    for(let comment of comments) {
+      if(embedded) comment=comment.startsWith('//')?'(*'+comment.slice(2)+' *)':'('+comment.slice(1,-1)+')'
+      text+='  '+block(comment).replaceAll('\n','\n  ')+'\n'
+    }
+  }
+  return text+(embedded?'*/\n':'')
+}
+
+function cssTransformResult(result,options,warnings,finish,source,sourcefile,fragment,sink) {
   let legalComments
   if(options.legalComments==='external' || options.legalComments==='eof') {
     // Only the native rule parser identifies legal comments. Keep the
     // first occurrence of each normalized notice, in source order.
-    const end=result.indexOf('\n')
-    if(end<0) throw new Error('Missing CSS comment metadata')
-    const notices=new Set(JSON.parse('['+result.slice(0,end)+']'))
-    result=result.slice(end+1)
-    if(notices.size) {
+    const notices=sink??new Set()
+    result=takeNotices(result,notices)
+    if(!sink && notices.size) {
       const text=[...notices].join('\n')+'\n'
       if(options.legalComments==='external') legalComments=text
       else result+=(result && !result.endsWith('\n')?'\n':'')+text
@@ -1107,7 +1171,7 @@ function cssTransformResult(result,options,warnings,finish,source,sourcefile,fra
 // An explicit "ts" loader always keeps the regular TS grammar.
 const tsModuleLoader=Symbol('ts-module')
 const noAmbiguousLessThan=1<<22
-function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment,omitRuntime=false,packagePoint,strictNote,graphKeys=false) {
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment,omitRuntime=false,packagePoint,strictNote,graphKeys=false,notices) {
   if (options.loader==='default' && typeof (options.sourcefile??'')==='string') {
     const loader=projectLoader({},options.sourcefile??'')
     if(!loader) fail(scope,'No loader is configured for this file type')
@@ -1122,6 +1186,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if(options.platform!==undefined && !['browser','node','neutral'].includes(options.platform)) fail(scope,'Invalid platform')
   const definitions=buildDefinitions??defineHeader(options,scope)
   const css=['css','local-css','global-css'].includes(options.loader)
+  if(notices && css) options={...options,legalComments:'external'}
   if(options.legalComments==='linked') fail(scope,'Cannot transform with linked legal comments')
   let features = css ? targetFeatures(options,frame) | cssTransformFeatures(options,scope) : compilerFeatures(options,'Transform',config,frame)
   const {format,globalName} = options
@@ -1186,7 +1251,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if(parserOnly && !css) frame.extra |= parserOnly==='printer'?1<<29:1<<23
   if(tsModule && loader==='ts') frame.extra |= noAmbiguousLessThan
   if(!css && !dataModule && (nodeMode || /\.m[jt]s$/.test(sourcefile))) frame.extra |= 1<<27
-  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope),frame.compat | (omitRuntime?omitLinkedHelpers:0) | ((graphKeys || renamer.filter) && !parserOnly?preservePropertyKeys:0))
+  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope),frame.compat | (notices && !css?256:0) | (omitRuntime?omitLinkedHelpers:0) | ((graphKeys || renamer.filter) && !parserOnly?preservePropertyKeys:0))
   if(dataModule && options.charset==='utf8') input[input.flagIndex]|=1
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8' && !(dataModule && options.charset==='ascii')) {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
@@ -1201,13 +1266,14 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     const finish=scope==='Transform' && !parserOnly && (!preserveFormatting || compact)
     if(finish && options.charset===undefined) input[input.flagIndex]|=1
     try {
-      return cssTransformResult(run(module,input,warnings,sourcefile,policy),options,warnings,finish,source,sourcefile,cssFragment)
+      return cssTransformResult(run(module,input,warnings,sourcefile,policy),options,warnings,finish,source,sourcefile,cssFragment,notices)
     } catch(error) {
       if(error.partialCode && features & 131072) error.partialCode=cssTransformResult(error.partialCode,options,warnings,finish,source,sourcefile,cssFragment).code
       throw error
     }
   }
   let result = run(module, input, warnings, sourcefile, moduleDiagnostics(policy,sourcefile,loader,packagePoint,scope==='Build'?(omitRuntime?'go':'js'):undefined,strictNote))
+  if(notices) result=takeNotices(result,notices)
   if(jsonIIFE) {
     if(frame.extra&4096 && result.includes('["__proto__"]:')) result='module.exports='+jsonParsed(source,/^var JSON\b/.test(prefix))+';'
     result=jsonClosure(module,result,sourcefile,!!prefix,compact,features,frame,omitRuntime)
@@ -2050,7 +2116,8 @@ function projectSnapshot(options) {
 const configName=name=>/(?:^|[\\/])[tj]sconfig\.json$/.test(name)
 
 function projectRequired(o) {
-  if(o.tsconfig!==undefined || o.absPaths!==undefined) return true
+  if(o.tsconfig!==undefined || o.absPaths!==undefined || o.legalComments!==undefined) return true
+  if(o.bundle && o.stdin && (o.stdin.contents instanceof Uint8Array || /\/[/*]!|@license|@preserve/.test(o.stdin.contents))) return true
   if(o.files && o.tsconfigRaw!==undefined) {
     const config=rawConfig(o.tsconfigRaw,'Build')
     if(config.paths!==undefined || config.baseUrl!==undefined) return true
@@ -2397,7 +2464,10 @@ function projectSystem(o) {
 
 function projectOptions(o) {
   checkAbsPaths(o.absPaths,'Build')
-  const keys = ['absPaths',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
+  if(![undefined,'none','inline','eof','external','linked'].includes(o.legalComments)) fail('Build','Invalid legalComments option')
+  if((o.legalComments==='linked' || o.legalComments==='external') && !o.outfile && !o.outdir)
+    fail('Build','Cannot use linked or external legal comments without an output path')
+  const keys = ['absPaths','legalComments',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
     'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','preserveSymlinks','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
     'logLevel','logOverride','target','supported','keepNames','charset','tsconfig','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveFormatting']
@@ -4092,7 +4162,7 @@ function projectData(env,item,contents) {
 function projectCSS(env,roots,output) {
   const {sys,options:o}=env
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
-  const files=new Set(),inlineURLs=new Set(),origins=new Map()
+  const files=new Set(),inlineURLs=new Set(),origins=new Map(),notices=new Map()
   function origin(node) {
     if(!origins.has(node)) origins.set(node,{
       source:node.source,name:node.namespace==='file' && !node.stdin && output!=='<stdout>'
@@ -4107,10 +4177,11 @@ function projectCSS(env,roots,output) {
   }
   function print(text,node,part) {
     if (!text) return ''
+    if(env.legal!=='inline' && /\/\*!|@license|@preserve/.test(text) && !notices.has(node)) notices.set(node,new Set())
     const result=transformWith(env.module,text,{loader:'css',charset:env.options.charset,
       minifyWhitespace:env.compact,minifySyntax:env.syntax,sourcefile:displayPath(node,'log'),logOverride:env.options.logOverride,
       target:env.options.target,supported:env.options.supported,sourcemap:part && o.sourcemap?'external':false},
-      false,'Build',undefined,false,false,part)
+      false,'Build',undefined,false,false,part,false,undefined,undefined,false,notices.get(node))
     // Only the scan has the original selector positions. The output
     // pass can see the same input inside multiple conditional wrappers.
     for(const warning of result.warnings)
@@ -4539,7 +4610,7 @@ function projectCSS(env,roots,output) {
       }
     }
   }
-  return {code:result,map:o.sourcemap?cssSourceMap(result,outputParts,o):undefined,contributions,imports:references}
+  return {notices,code:result,map:o.sourcemap?cssSourceMap(result,outputParts,o):undefined,contributions,imports:references}
 }
 
 // Parse a flat ECMA-426 map before using any of its segments. Only map
@@ -4676,8 +4747,9 @@ function projectRecords(env,node,roots='',live=true) {
     annotations=(paths[0]==='1'?'3':'2')+env.hostRequire+'\0'+paths.slice(1)
   }
   const definitions=env.injected?.providers.has(node.id)?env.injected.original:env.definitions
+  const notices=collectNotices(env,node)
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),definitions,extra,annotations,env.frame.compat | (env.omitRuntime?omitLinkedHelpers:0) | (env.format==='cjs'?bundleCommonJS:0) | (env.renamer?.filter?preservePropertyKeys:0))
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),definitions,extra,annotations,env.frame.compat | (notices?256:0) | (env.omitRuntime?omitLinkedHelpers:0) | (env.format==='cjs'?bundleCommonJS:0) | (env.renamer?.filter?preservePropertyKeys:0))
   if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
@@ -4685,8 +4757,9 @@ function projectRecords(env,node,roots='',live=true) {
     input[input.flagIndex]|=64
   }
   const file=displayPath(node,'log')
-  const result=run(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,file,
+  let result=run(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,file,
     moduleDiagnostics(env.policy,file,node.loader,node.typePoint,env.omitRuntime?'go':'js',config?.strictNote))
+  if(notices) result=takeNotices(result,notices)
   const split=result.indexOf('\n\n')
   if (split<0) throw new Error('Missing module header')
   const lines=result.slice(0,split).split('\n').filter(Boolean)
@@ -5198,7 +5271,7 @@ function* projectVisit(env,ref,depth=0,kind,importer,request) {
     const loader=node.css?'css':node.loader
     let transformed
     try {
-      transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,undefined,env.omitRuntime,node.typePoint,node.config?.strictNote,!!env.renamer.filter)
+      transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,undefined,env.omitRuntime,node.typePoint,node.config?.strictNote,!!env.renamer.filter,collectNotices(env,node))
     } catch(error) {
       // A pass-through transform performs its own output checks. Keep
       // these separate until all entry files have parsed successfully.
@@ -6273,10 +6346,12 @@ function projectLazyScope(env,root,modules,graph) {
 // reserving shared names. No module is edited until all consumers have been
 // checked: an escaped object can be changed by an entirely different module.
 function projectLinkedConstants(env,schedule,exports,captured) {
-  if(env.renamer?.pairs || env.options.define || env.options.splitting) return
+  if(env.options.define || env.options.splitting) return
   const candidates=new Map()
   for(const [node,part] of schedule) {
     if(node.requests.some(edge=>edge.dep===node)) return
+    if(env.syntax && node.esm && node.loader==='js' && part.source?.includes('const ') && !candidates.has(node))
+      candidates.set(node,new Map())
     for(const origin of part.references.values()) {
       if(!origin.node || !(origin.node.loader==='ts' && origin.node.source?.includes('enum') ||
           env.syntax && schedule.get(origin.node)?.source?.includes('const '))) continue
@@ -6286,9 +6361,6 @@ function projectLinkedConstants(env,schedule,exports,captured) {
     }
   }
   if(!candidates.size) return
-  for(const item of exports) candidates.get(item.node)?.delete(item.local)
-  for(const ns of captured.values()) for(const {origin} of ns.members)
-    candidates.get(origin.node)?.delete(origin.name)
   function analyze(header,source) {
     const input=encoder.encode('w#'+header+'\n'+source)
     if(input.length>maxInput) return ''
@@ -6297,16 +6369,21 @@ function projectLinkedConstants(env,schedule,exports,captured) {
   const sites=new Map()
   try {
     for(const [node,names] of candidates) {
-      if(!names.size) continue
       const source=schedule.get(node)?.source
       if(!source) return
       if(env.syntax && source.includes('const ')){
         for(const line of analyze('constants',source).split('\n')) if(line){
-          const [name,value]=JSON.parse(line)
+          const [name,value,prefix]=JSON.parse(line)
+          if(prefix && node.esm && node.loader==='js') {
+            if(!names.has(name)) names.set(name,{values:new Map(),edits:[]})
+            names.get(name).local=true
+          }
           names.get(name)?.values.set(null,value)
         }
       }
-      const result=node.loader==='ts' && node.source.includes('enum')?
+      // Enum member names can be changed by property renaming. Primitive
+      // reads below are resolved against the already-renamed source.
+      const result=!env.renamer?.pairs && node.loader==='ts' && node.source.includes('enum')?
         analyze(env.compact?'enums!':'enums',node.source):''
       for(const line of result.split('\n')) if(line) {
         const [name,key,literal]=JSON.parse(line)
@@ -6319,8 +6396,16 @@ function projectLinkedConstants(env,schedule,exports,captured) {
       }
       for(const [name,item] of names) if(!item.values.size || item.blocked) names.delete(name)
     }
+    // Exported constants still need storage for outside importers.
+    for(const {node,local} of exports) {
+      const entry=candidates.get(node)?.get(local)
+      if(entry?.values.has(null)) entry.runtime=true
+      else candidates.get(node)?.delete(local)
+    }
+    for(const ns of captured.values()) for(const {origin} of ns.members)
+      candidates.get(origin.node)?.delete(origin.name)
     for(const [node,part] of schedule) {
-      const table=new Map(candidates.get(node)),keys=[...table.keys()].map(name=>'+'+name)
+      const table=new Map(candidates.get(node)),keys=[...table].map(([name,item])=>(item.local?'+*':'+')+name)
       for(const [name,origin] of part.references) {
         const entry=candidates.get(origin.node)?.get(origin.name)
         if(!entry) continue
@@ -6333,13 +6418,22 @@ function projectLinkedConstants(env,schedule,exports,captured) {
       const result=analyze('enum-sites '+keys.join(' '),part.source)
       if(!result.startsWith('S\n')) return
       for(const line of result.slice(2).split('\n')) if(line) {
-        const [name,start,end,key]=JSON.parse(line)
+        const [name,start,end,key,shorthand,close]=JSON.parse(line)
         const entry=table.get(name)
         if(start===undefined) entry.blocked=true
         else if(key===undefined) entry.declaration={part,name,start,end,value:''}
         else if(!entry.values.has(key)) entry.blocked=true
-        else if(entry.values.get(key)!==undefined)
-          entry.edits.push({part,name,start,end,value:entry.values.get(key),runtime:entry.runtime})
+        else if(shorthand==='decorator' && entry.values.get(key)!==undefined) {
+          const literal=entry.values.get(key)
+          const value=close===end?'('+literal+')':'('+(literal.startsWith('-')?'('+literal+')':literal)
+          entry.edits.push({part,name,start,end,value})
+          if(close!==end) entry.edits.push({part,name,start:close,end:close,value:')'})
+        } else if(entry.values.get(key)!==undefined) {
+          let value=entry.values.get(key)
+          if(shorthand===true) value=(name==='__proto__'?'["__proto__"]':name)+(env.compact?':':': ')+value
+          else if(shorthand===false && value.startsWith('-')) value='('+value+')'
+          entry.edits.push({part,name,start,end,value,runtime:entry.runtime})
+        }
       }
     }
   } catch(error) {
@@ -6427,6 +6521,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     root.requests.every(edge=>edge.kind==='import-statement' && edge.dep!==root && edge.dep.esm)
   let cyclic=false
   const conversion=!env.bundle && common && root.imports.size
+  // A CommonJS entry with no exports needs no namespace facade.
+  // Bind ordinary named imports to live reads of one require result.
+  const namedHost=env.bundle && format==='cjs' && !common && root.esm && !root.common && !root.exports.size
   const bridges=new Map(),hostEdits=[]
   const schedule=new Map(),externals=new Map(),hostImports=new Map(),styleBindings=new Set()
   const requiredJSON=new Set(),importedJSON=new Set()
@@ -6568,6 +6665,19 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         if(!bridges.has(node.nodeMode)) bridges.set(node.nodeMode,allocate(node,'__toESM'))
         const load=bridges.get(node.nodeMode)+'(require('+spec(edge.dep)+'))'
         hostEdits.push('call '+edge.local+' Promise.resolve().then(()=>'+load+')')
+        continue
+      }
+      if(namedHost && node===root && edge.dep.external && edge.kind==='import-statement' &&
+          !edge.star && !edge.assert && !Object.keys(edge.with??{}).length) {
+        if(!graph.edges.has(edge)) continue
+        const bindings=[...node.imports].filter(([,b])=>b.edge===edge)
+        if(bindings.some(([,b])=>b.key===null || b.key==='default' || b.key==='__esModule')) return
+        let item=hostImports.get(edge.dep)
+        if(!item) hostImports.set(edge.dep,item={host:true})
+        if(bindings.length) item.local??=allocate(root,'import_'+projectDefaultName(env,edge.dep).slice(0,-8))
+        for(const [local,{key}] of bindings)
+          hostEdits.push('read '+local+' '+item.local+(exportName(key)===key?'.'+key:'['+jsQuoted(key)+']'))
+        externals.set(edge,item)
         continue
       }
       if((common && edge.dep.external || (common || facade) && factories.has(edge.dep)) &&
@@ -6837,8 +6947,19 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       // ordinary imports. No getters or namespace objects escape this pass.
       const context=env.injected?{...env,definitions:env.injected.direct}:env
       const lines=projectRecords(context,copy,roots,false)
-      if(conversion && hostEdits.length && copy.code) {
-        const input=hostEdits.join('\n')+'\n\n'+copy.code
+      const readsForNode=node===root && (conversion || namedHost)?hostEdits.slice():[]
+      const emptyReads=new Set()
+      for(const [local,{key,edge}] of node.imports) {
+        const dep=edge.dep
+        // Empty scripts have no named exports. A namespace or default
+        // import can still observe the CommonJS object's identity.
+        if(key===null || key==='default' || dep.external || !schedule.has(dep) || dep.common ||
+            !projectNoExports(dep) || dep.requests.length || dep.code.trim()) continue
+        emptyReads.add(local)
+        readsForNode.push('read '+local+' (void 0)')
+      }
+      if(readsForNode.length && copy.code) {
+        const input=readsForNode.join('\n')+'\n\n'+copy.code
         if(encoder.encode(input).length>=maxInput) return
         const linked=projectExternalEdit(env,input)
         if(!linked) return
@@ -6863,9 +6984,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       const edits=[]
       part.externalNames=[]
       for(const [local,{edge,key}] of node.imports) {
-        if(shake && !used.has(local)) continue
+        if(shake && !used.has(local) || emptyReads.has(local)) continue
         if(externals.has(edge)) {
-          if(common || facade) continue
+          if(common || facade || externals.get(edge).host) continue
           if(owners.has(local)) return
           owners.set(local,node)
           externals.get(edge).push({local,key})
@@ -7221,7 +7342,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           continue
         }
         const path=spec(edge.dep,false,edge)
-        if(common || facade) {
+        if(common || facade || externals.get(edge).host) {
           const item=externals.get(edge)
           const factory=factories.get(edge.dep)
           if(factory?.unused) continue
@@ -8619,7 +8740,7 @@ function projectJS(env,root,out,graph) {
     }
     const options=projectTransformOptions(o,root.loader,displayPath(root,'log'),root.config)
     delete options.format
-    const code=transformWith(env.module,root.source,options,false,'Build',undefined,root.tsModule).code
+    const code=transformWith(env.module,root.source,options,false,'Build',undefined,root.tsModule,false,undefined,false,undefined,undefined,false,collectNotices(env,root)).code
     return (compact?'':projectComment(root))+code+(compact && code && !code.endsWith('\n')?'\n':'')
   }
   const modules=[],seen=new Set()
@@ -9076,7 +9197,8 @@ function projectEnv(module,options,hooks,externalSettings,internal=false) {
   const write=options.write ?? (!sys.virtual && !!(options.outfile || options.outdir))
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
-  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),...projectPackages(sys,options,result,config,module,externalSettings,internal),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
+  const legal=options.legalComments??(bundle && !internal?'eof':'inline')
+  return {module,options,hooks,sys,legal,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),...projectPackages(sys,options,result,config,module,externalSettings,internal),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
     frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build',frame),...minification(options)}
 }
@@ -9176,10 +9298,20 @@ function projectEntryName(env,entry,node,base) {
   return input.replace(/\\/g,'/').replace(/\.[^./]*$/,'')
 }
 
-function projectSignature(node) {
+// Hash extracted notices independently of the body so that changing
+// just the license also invalidates a linked or external file's URL.
+function noticeSignature(env,node) {
+  if(env.legal==='none') return []
+  if(node.notices?.size) return [env.legal,...node.notices]
+  // Bundled sheets are printed only after the destination is known.
+  if(node.css && env.bundle && /\/\*!|@license|@preserve/.test(node.source)) return [env.legal,node.source]
+  return []
+}
+
+function projectSignature(env,node) {
   // Use logical labels instead of the absolute build directory. Bindings
   // have already been separated from the printed body by the parser.
-  return [node.label,node.code,node.classCode,node.common,node.esm,node.loader,node.suffix,
+  return [node.label,node.code,node.classCode,node.common,node.esm,node.loader,node.suffix,...noticeSignature(env,node),
     [...node.imports].map(([name,b])=>[name,b.key,b.edge.dep.label]),
     [...node.exports].map(([key,b])=>[key,b?.local,b?.key,b?.edge?.dep.label]),
     node.requests.map(e=>[e.kind,e.dep.label,e.with,e.local,e.star,e.dep.external,e.assert]),
@@ -9203,6 +9335,8 @@ function projectIsolatedHash(env,records,pattern,logical,ext,pieces) {
     data.push(span.replace(/\[(dir|name|ext)\]/g,(_,key)=>fields[key]))
   if(env.options.publicPath) data.push(env.options.publicPath)
   for(const piece of pieces) data.push(piece)
+  for(const node of new Set(records.map(item=>item.node)))
+    for(const text of noticeSignature(env,node)) data.push(text)
   data.push('','','') // no source map prefix, mappings or suffix
   let size=0
   for(let i=0;i<data.length;i++) {
@@ -9349,7 +9483,7 @@ function projectDestination(env,entry,node,base,graph) {
     const hash=projectFileEntryHash(env,node,graph,logical,suffix)
     if(hash) return projectPath(env,o.entryNames,logical,suffix,hash)
   }
-  const hash=o.entryNames?.includes('[hash]')?projectContentHash([graph.queue.map(projectSignature),
+  const hash=o.entryNames?.includes('[hash]')?projectContentHash([graph.queue.map(n=>projectSignature(env,n)),
     ...(node.hashbang?[node.hashbang]:[]),
     o.banner,o.footer,o.format,o.publicPath,env.compact,o.outExtension]):''
   return projectPath(env,o.entryNames??'[dir]/[name]',projectEntryName(env,entry,node,base),o.outExtension?.[ext]??ext,hash)
@@ -10215,7 +10349,7 @@ function projectSplit(env,entries,base) {
   // The loader names and exported symbols are part of the actual bytes.
   // Build digests after all consumers have registered what they import.
   for(const part of parts) {
-    const members=part.queue.map(n=>[ids.get(n),projectSignature(n),[...graph.needed.get(n)],
+    const members=part.queue.map(n=>[ids.get(n),projectSignature(env,n),[...graph.needed.get(n)],
       n.requests.map(e=>graph.edges.has(e)?ids.get(e.dep):null)])
     part.digest=projectContentHash([part.pattern,part.name,part.root?.label,members,[...part.symbols],
       ...(part.root?.hashbang?[part.root.hashbang]:[]),
@@ -10330,6 +10464,23 @@ function* projectBuild(env) {
     paths.set(path,output)
     files.push(output)
     return output
+  }
+  function appendNotices(path,code,type,notices) {
+    if(env.legal==='inline' || env.legal==='none' || !notices.size) return code
+    const text=legalText(o,type,notices,env.legal==='eof')
+    if(!text) return code
+    let suffix=text
+    if(env.legal!=='eof') {
+      const file=add(path+'.LEGAL.txt',text)
+      if(result.metafile) {
+        const info={imports:[],exports:[],inputs:{},bytes:file.contents.length}
+        Object.defineProperty(result.metafile.outputs,metaPath(env,file.path),{value:info,enumerable:true,configurable:true})
+      }
+      if(env.legal==='external') return code && !code.endsWith('\n')?code+'\n':code
+      const name=file.path.split(/[\\/]/).pop().replace(/[\r\n\u2028\u2029]/g,encodeURIComponent)
+      suffix='/*! For license information please see '+name+' */\n'
+    }
+    return code+(code && !code.endsWith('\n')?'\n':'')+suffix
   }
   function attachMap(path,code,parsed,css,banner,before) {
     parsed.mappings=projectShift(';'.repeat(before)+parsed.mappings,banner,code)
@@ -10507,6 +10658,8 @@ function* projectBuild(env) {
       before=gap?2:1
       code=node.hashbang+(gap?'\n':'')+code
     }
+    const notices=type==='js'?scriptNotices(graph):sheet?.notices??(node.notices?new Map([[node,node.notices]]):new Map())
+    code=appendNotices(path,code,type,notices)
     code=projectDecorate(code,banner,footer)
     const outputMap=sheet?.map??(o.splitting?graph.map:node.map)
     if(outputMap) {
@@ -10523,7 +10676,7 @@ function* projectBuild(env) {
       if(path==='<stdout>') throw new Error('Cannot import CSS into JavaScript without an output path')
       const cssPath=path.replace(/(\.[^./]*)?$/,o.outExtension?.['.css']??'.css')
       const css=projectCSS(env,styles,cssPath)
-      let text=projectDecorate(css.code,o.banner?.css,o.footer?.css)
+      let text=projectDecorate(appendNotices(cssPath,css.code,'css',css.notices),o.banner?.css,o.footer?.css)
       if(css.map) text=attachMap(cssPath,text,css.map,true,o.banner?.css,0)
       const file=add(cssPath,text)
       if(result.metafile) {

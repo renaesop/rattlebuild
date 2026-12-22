@@ -539,6 +539,36 @@ fn class_script(src:&str,t:&[lexer::Token],ranges:&[(usize,usize)],classes:&[usi
     true
 }
 
+// The pre-runtime printer can link a script containing private helper
+// declarations and calls. Exclude anything that depends on its wrapper
+// or could expose the function (including a read instead of a call).
+fn local_functions(src:&str,t:&[lexer::Token],ranges:&[(usize,usize)])->bool {
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut names=Vec::new();
+    for &(a,b) in ranges {
+        if word(a)=="function" {
+            if b<a+6 || !name(word(a+1)) || word(a+2)!="(" || word(a+3)!=")" ||
+                word(a+4)!="{" || word(b-1)!="}" {return false;}
+            names.push(word(a+1));
+        } else if !t[a].expr_stmt {return false;}
+    }
+    if names.is_empty() {return false;}
+    names.sort_unstable();
+    for &(a,b) in ranges {
+        let function=word(a)=="function";
+        let start=if function {a+5}else{a};
+        let stop=if function {b-1}else{b};
+        for i in start..stop {
+            let raw=word(i);
+            if raw.ends_with('=') || matches!(raw,"this"|"super"|"arguments"|"__dirname"|"__filename"|
+                "require"|"module"|"exports"|"throw"|"new"|"++"|"--"|"delete"|"yield"|"await"|
+                "function"|"class"|"return"|"{"|"for"|"var"|"const"|"let") {return false;}
+            if names.binary_search(&raw).is_ok() && word(i+1)!="(" {return false;}
+        }
+    }
+    true
+}
+
 // In a static block a reference to the surrounding class resolves to
 // the immutable inner binding, even after a later outer reassignment.
 // Limit widening to static blocks with direct member reads and static
@@ -917,8 +947,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         pos+=1;
         let visible=if key==synthetic {allocated}else{key};
         // References after every hoisted function cannot be inside one
-        // of those functions. Any earlier read still needs the TDZ.
-        if !early && (pos<used.len() && used[pos].0==key && used[pos].1<hoisted_end ||
+        // of those functions. Executable output needs the TDZ for earlier
+        // calls. The pre-link view renders primitive declarations as var
+        // but reads inside hoisted functions still reference the binding.
+        let print_var=before && kind=="const" && simple && !deferred && !local;
+        if !early && (!print_var && pos<used.len() && used[pos].0==key && used[pos].1<hoisted_end ||
             exposed.binary_search(&visible).is_ok()) {continue;}
         if !simple && !single(src,&t[a+3..end]) {continue;}
         let mut safe=true;
@@ -947,7 +980,8 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
     }
     let isolated_classes=class_script(src,&t,&ranges,&classes);
-    if isolated_classes {script=true;receiver=false;}
+    let helpers=before && !script && !receiver && graph.writes.is_empty() && local_functions(src,&t,&ranges);
+    if helpers || isolated_classes {script=true;receiver=false;}
     out.push('F');
     if !directives.is_empty() {out.push('S');}
     if script {out.push('P');}
@@ -984,7 +1018,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             crate::fold::literal_truth(word(a+2))==Some(false) &&
             !(body..b).any(|i|word(i)=="function")
     });
-    if !simple_default && !pure_prefix && !inert && !isolated_classes && (!script || (0..t.len()-1).any(|i| {
+    if !simple_default && !pure_prefix && !inert && !isolated_classes && !helpers && (!script || (0..t.len()-1).any(|i| {
         let raw=word(i);
         // A plain object literal creates its own data properties in
         // either mode. A method body can inherit strictness, and writes
@@ -1130,16 +1164,24 @@ fn constants(src:&str)->Result<String,&'static str> {
     let (_,_,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
     let word=|i:usize| &src[t[i].start..t[i].end];
     let mut out=String::new();
+    // Before the first effect no call into a hoisted closure can have
+    // observed a later declaration's temporal dead zone. Only propagate
+    // reads inside the producer for this prefix of literal initializers.
+    let mut prefix=true;
     for (a,b) in ranges {
-        if b!=a+5 || word(a)!="const" || !name(word(a+1)) || word(a+2)!="=" || word(a+4)!=";" {continue;}
-        let value=word(a+3);
+        let negative=b==a+6 && word(a+3)=="-";
+        if b!=a+5 && !negative || word(a)!="const" || !name(word(a+1)) || word(a+2)!="=" ||
+            word(b-1)!=";" {prefix=false;continue;}
+        let value=word(b-2);
         let quote=value.starts_with('"') || value.starts_with('\'');
-        if !(quote && value.is_ascii() && value.len()<=5 && !value.contains('<') && !value.contains('\\') ||
+        if !(!negative && quote && value.is_ascii() && value.len()<=5 && !value.contains('<') && !value.contains('\\') ||
             value.len()<=9 && value.as_bytes()[0].is_ascii_digit() && !value.ends_with('n') &&
-            crate::number::value(value).is_some()) {continue;}
+            crate::number::value(value).is_some()) {prefix=false;continue;}
         out.push('[');
         crate::data::quote(word(a+1),&mut out);out.push(',');
-        crate::data::quote(value,&mut out);out.push_str("]\n");
+        if negative {out.push_str("\"-");out.push_str(value);out.push('"');}
+        else {crate::data::quote(value,&mut out);}
+        out.push_str(if prefix {",true]\n"}else{",false]\n"});
     }
     Ok(out)
 }
@@ -1152,7 +1194,8 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
     let mut defs=Vec::new();
     let mut literals=Vec::new();
     for raw in header.split_ascii_whitespace() {
-        let key=if let Some(key)=raw.strip_prefix('+') {defs.push(key);key}
+        let key=if let Some(key)=raw.strip_prefix("+*") {defs.push(key);literals.push(key);key}
+            else if let Some(key)=raw.strip_prefix('+') {defs.push(key);key}
             else if let Some(key)=raw.strip_prefix('*') {literals.push(key);key}
             else {raw};
         if !name(key) {return Ok(String::new());}
@@ -1168,7 +1211,8 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
     for (s,i,_) in &bindings {
         let Ok(slot)=graph.names.binary_search(s) else {continue;};
         if defs.binary_search(&s.as_str()).is_err() || declarations[slot].1!=0 {return Ok(String::new());}
-        let Some(&(a,b))=ranges.iter().find(|&&(a,_)|a+1==*i) else {return Ok(String::new());};
+        let Ok(k)=ranges.binary_search_by_key(i,|r|r.0+1) else {return Ok(String::new());};
+        let (a,b)=ranges[k];
         if !matches!(word(a),"var"|"const") || word(*i+1)!="=" || word(b-1)!=";" || !single(src,&t[a..b]) ||
             matches!(word(b).as_bytes().first(),Some(34)|Some(39)) {return Ok(String::new());}
         declarations[slot]=(a,b);
@@ -1203,12 +1247,24 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
         let end=op.right;
         // Keep receivers, writes, directives, optional chains and dynamic
         // keys intact. A namespace or object which escapes can be mutated.
-        if literals.binary_search(&raw).is_ok() {
-            if !write && !t[i].key && !t[i].expr_stmt && t[i].property_name==0 &&
+        // The grammar permits a decorator identifier or a final call,
+        // but substituting a literal needs a group around the whole
+        // expression. Keep arguments independent for nested substitutions.
+        if !write && i>0 && word(i-1)=="@" && literals.binary_search(&raw).is_ok() &&
+            (t[i-1].right==i+1 || word(i+1)=="(" && op.left==i && end==t[i-1].right) {
+            out.push(',');out.push_str(&t[i].start.to_string());
+            out.push(',');out.push_str(&t[i].end.to_string());
+            out.push_str(",null,\"decorator\",");
+            out.push_str(&t[t[i-1].right-1].end.to_string());
+        } else if literals.binary_search(&raw).is_ok() {
+            let shorthand=t[i].property_name==2 && matches!(word(i+1),","|"}");
+            if !write && (shorthand || !t[i].key && t[i].property_name==0) && !t[i].expr_stmt &&
                 !(i>0 && matches!(word(i-1),"new"|"@"|"delete"|"++"|"--")) &&
                 !matches!(word(i+1),"("|"?."|"."|"["|"++"|"--") && !word(i+1).starts_with('`') {
                 out.push(',');out.push_str(&t[i].start.to_string());
                 out.push(',');out.push_str(&t[i].end.to_string());out.push_str(",null");
+                if shorthand {out.push_str(",true");}
+                else if word(i+1)=="**" || i>0 && matches!(word(i-1),"-"|"extends") {out.push_str(",false");}
             }
         } else if b==0 && !write && !t[i].key && !t[i].expr_stmt && op.left==i && end>i+2 && end<t.len() &&
             !(i>0 && matches!(word(i-1),"new"|"@"|"delete"|"++"|"--")) &&

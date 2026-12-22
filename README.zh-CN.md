@@ -266,6 +266,8 @@ console.log(code)
 - `minifyWhitespace` 控制紧凑排版，`minifyIdentifiers` 缩短局部变量名和标签。`minify: true` 请求同时启用三项。单项可显式关闭，例如 `--minify --minify-identifiers=false`。涉及 `eval`、`with`、`keepNames`、公开声明和转义名称时会保守处理。显式改名暂不能与源码映射、保留排版或保留 JSX 同时使用。
 - `mangleProps: /_$/` 适合只在项目内使用的属性。用 `reserveProps` 排除名称，用 `mangleQuoted: true` 纳入支持的字符串键。目前只处理符合标识符语法的名称。传入 `mangleCache: {}`，下次转换可复用返回的缓存。值为 `false` 的名称不会改动。外部代码或动态拼接的键仍可能依赖原名。
 - `pure: ['trace']` 可删除结果未使用的调用，并保留实参中的副作用。`ignoreAnnotations` 忽略纯调用注解和包的副作用提示。命令行可用 `--pure:trace` 和 `--ignore-annotations`。
+- [构建和命令行](test/legal81.test.mjs)可用 `legalComments` 或 `--legal-comments=` 选择 `inline`、`none`、`eof`、`linked` 和 `external`。打包时默认把许可证注释放到文件末尾，其他构建默认原位保留。指定输出路径后，`linked` 和 `external` 会把声明写入同目录的 `.LEGAL.txt` 文件，前者还会在代码中添加引用。共享分块和样式表各自收集声明。
+- [保留 JSX](test/jsx81.test.mjs) 时会保留子表达式里的注释。链接器支持[装饰器的具名导入](test/ts81.test.mjs)与[对象简写属性中的常量读取](test/props81.test.mjs)。
 - JavaScript 与 CSS 转换支持 `legalComments` 的 `inline`、`eof`、`external` 和 `none` 模式。`external` 模式可从返回的 `legalComments` 读取声明。JavaScript 提取注释暂不能与源码映射、保留排版或保留 JSX 同时使用。`inline-style` 和 `inline-script` 分别控制 CSS 和普通 JS 字符串中结束标签的转义。
 - 单文件 CSS 转换默认采用 ASCII 转义，非空输出即使压缩也以换行结束。需要原样输出 Unicode 字符时可设 `charset: 'utf8'`。保留排版模式下保留源文本。
 - 显式指定 `format: 'esm'` 可以把具名重导出和命名空间重导出写成静态导入与排序后的导出列表。打包时，部分 JSON、文本和文件导入可与入口共享作用域。文件 URL 保留查询参数和片段。JavaScript 的数据 URL 可在百分号编码和 base64 间选择，CSS 资源继续使用 base64。
@@ -314,10 +316,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.2 测量，v0.3.0-dev.78 的 Wasm 为 2,594,759 字节，gzip 后为 948,147 字节。加上单独压缩的 JavaScript 接口共 1,102,958 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.2 测量，v0.3.0-dev.79 的 Wasm 为 2,621,538 字节，gzip 后为 957,998 字节。加上单独压缩的 JavaScript 接口共 1,115,304 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev78-linux-test-run)中 16,640 项通过，102 项失败，已执行用例的通过率为 99.39%。其中 Unix 打包检查通过 956/982。与 dev.77 共同执行的 16,674 项中，25 项由失败转为通过，没有新增回退。新增的 68 项中，56 项通过，12 项失败。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev79-linux-test-run)中 16,662 项通过，96 项失败，已执行用例的通过率为 99.43%。其中 Unix 打包检查通过 978/998。与 dev.78 共同执行的 16,742 项中，6 项由失败转为通过，没有新增回退。新接入的 16 项许可证注释用例全部通过。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

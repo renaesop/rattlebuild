@@ -351,3 +351,14 @@ test('computed property filters, arbitrary regexes and non-boolean quoting stay 
   assert.deepEqual(report.Checks,[])
   assert.equal(report.Pending.length,fields.length)
 })
+
+test('literal legal comment modes require the matching config enum',t=>{
+  const {write,read}=suite(t)
+  const item=mode=>call(fixture.replace('Mode:config.ModeBundle','Mode:config.ModeBundle,LegalComments:'+mode))
+  write(declaration+fn('Legal',item('config.LegalCommentsLinkedWithComment'))+
+    fn('Unknown',item('config.LegalCommentsOther'))+fn('Foreign',item('other.LegalCommentsInline')),
+    'TestLegal\n---------- /out.js ----------\n')
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(x=>x.Options.LegalComments),['config.LegalCommentsLinkedWithComment'])
+  assert.equal(Pending.length,2)
+})

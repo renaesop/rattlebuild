@@ -179,7 +179,7 @@ impl State {
         let mut t = crate::lexer::token(self.start,end,self.newline);
         t.jsx = true;
         t.jsx_more = more;
-        t.tight = out.starts_with("}");
+        t.tight = out.starts_with("}") || out.starts_with("\0-}");
         self.pool.push(std::mem::take(out));
         t.replacement = self.pool.len();
         tokens.push(t);
@@ -418,6 +418,47 @@ fn expression_start(src:&str,state:&mut State,mut start:usize)->Position {
     }
 }
 
+// Mark generated line breaks only. JSX text and quoted attributes may
+// contain arbitrary newlines or NUL bytes, so double literal NULs here.
+// Render the layout in the printer once the enclosing JS indent is known.
+fn literal(out:&mut String,raw:&str) {
+    if raw.contains('\0') {out.push_str(&raw.replace("\0","\0\0"));}
+    else {out.push_str(raw);}
+}
+
+pub fn render(out:&mut String,text:&str,indent:&mut usize) {
+    let mut tail=text;
+    while let Some((part,rest))=tail.split_once('\0') {
+        out.push_str(part);
+        match rest.as_bytes().first() {
+            Some(0)=>out.push('\0'),
+            Some(b'+')|Some(b'-')|Some(b'=')=>{
+                if rest.starts_with('+') {*indent+=1;}
+                if rest.starts_with('-') && *indent>0 {*indent-=1;}
+                out.push('\n');
+                for _ in 0..*indent {out.push_str("  ");}
+            }
+            _=>{out.push('\0');tail=rest;continue;}
+        }
+        tail=&rest[1..];
+    }
+    out.push_str(tail);
+}
+
+fn leading_comments(gap:&str,out:&mut String,mode:u8,empty:bool,after_dots:bool)->bool {
+    if mode&2!=0 || !gap.contains('/') {return false;}
+    let mut comments=String::new();
+    crate::print::comments(gap,0,false,true,Some(&mut comments));
+    if comments.is_empty() {return false;}
+    for (n,line) in comments.lines().enumerate() {
+        if n>0 {out.push_str("\0=");}
+        else if !after_dots {out.push_str("\0+");}
+        literal(out,line);
+    }
+    out.push_str(if empty {"\0-"} else {"\0="});
+    true
+}
+
 fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
               tokens: &mut Vec<Token>, state: &mut State, child: bool, spread: bool) -> Position {
     let b = src.as_bytes();
@@ -426,12 +467,7 @@ fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
         if !child { return Err("Missing JSX expression"); }
         if state.preserve {
             out.push('{');
-            let comment = src[i+1..begin].trim();
-            if mode & 2 == 0 && !comment.is_empty() {
-                out.push_str("\n  ");
-                out.push_str(comment);
-                out.push('\n');
-            }
+            leading_comments(&src[i+1..begin],out,mode,true,false);
             out.push('}');
         }
         return Ok(begin+1);
@@ -445,11 +481,22 @@ fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
     }
     if state.preserve {
         out.push('{');
-        if dots { out.push_str("..."); }
+        let comments=leading_comments(&src[i+1..prefix],out,mode,false,false);
+        let from=if dots {
+            out.push_str("...");
+            leading_comments(&src[prefix+3..begin],out,mode,false,true);
+            prefix+3
+        }else{i+1};
         state.part(tokens,out,begin,true);
-        let end = walk(src,begin,mode,depth,tokens,out,state)?;
+        // Layout omits annotation comments because the JS lexer binds
+        // them to a real expression. Start it before these annotations.
+        let gap=&src[from..begin];
+        let annotated=crate::lexer::pure_comment(gap) || crate::lexer::no_side_comment(gap) ||
+            crate::lexer::key_comment(gap);
+        let end = walk(src,if annotated {from}else{begin},mode,depth,tokens,out,state)?;
         state.start = end;
         state.newline = false;
+        if comments {out.push_str("\0-");}
         out.push('}');
         return Ok(end+1);
     }
@@ -669,7 +716,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
             while i < b.len() && b[i] != quote { i += 1; }
             if i == b.len() { return Err("Unterminated JSX attribute"); }
             if i>begin && b[i-1]==b'\\' {backslash=Some((begin-1,i-1));}
-            if preserve { out.push_str(&src[begin-1..i+1]); }
+            if preserve { literal(out,&src[begin-1..i+1]); }
             else { quoted(&src[begin..i],out); }
             i += 1;
         } else { return Err(state.expected(src,i,"\"{\"")); }
@@ -699,13 +746,13 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
             while i < breaks.len() && breaks[i].0 == part {
                 let pos = breaks[i].1;
                 value.push_str(&raw[last..pos]);
-                value.push_str("\n ");
-                last = pos;
+                value.push_str(if i==0 {"\0+"}else{"\0="});
+                last = pos+1;
                 i += 1;
             }
             value.push_str(&raw[last..]);
         }
-        out.push('\n');
+        out.push_str("\0-");
     }
     if !preserve {
         if props { out.push('}'); } else { out.push_str(",null"); }
@@ -774,7 +821,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
                 // Report TSX errors there too, keeping JSX warnings for
                 // replay so each is emitted exactly once.
                 if tsx || !state.collecting {state.log.jsx_text(begin,&src[begin..i],tsx,state.arrow_hint.as_ref());}
-                if preserve { out.push_str(&src[begin..i]); }
+                if preserve { literal(out,&src[begin..i]); }
                 else { text_child(&src[begin..i],out); }
             }
             if out.len() > before { count += 1; }

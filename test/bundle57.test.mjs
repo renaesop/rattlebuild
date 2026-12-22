@@ -26,7 +26,9 @@ test('a converted script keeps hashbang and directives outside its IIFE',()=>{
 test('bundling keeps entry directives and drops dependency directives without moving notices across modules',()=>{
   const entry='//! one\n"use client"; //! two\n"next"; import "./dep"; entry()'
   const other={'dep.js':'//! inner\n"use server"; dep()'}
-  const text=build(entry,{minifySyntax:true},other)
+  const text=build(entry,{minifySyntax:true,legalComments:'inline'},other)
+  assert.equal(build(entry,{minifySyntax:true},other),
+    '"use client";\n"next";\n(() => {\n  // dep.js\n  dep();\n\n  // entry.js\n  entry();\n})();\n//! inner\n//! one\n//! two\n')
   assert.equal(text,'"use client";\n"next";\n(() => {\n  // dep.js\n  //! inner\n  dep();\n\n  // entry.js\n  //! one\n  //! two\n  entry();\n})();\n')
   const order=[]
   Function('entry','dep',text)(()=>order.push('entry'),()=>order.push('dep'))

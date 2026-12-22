@@ -2192,8 +2192,15 @@ pub fn unused_expression_names(src:&str,t:&mut [Token],pool:&[String]) {
         // redeclaration. Keep it if dynamic code can inspect the name.
         let shadowed=!class && at+4<end && raw(src,t[at+2],pool)==name &&
             raw(src,t[at+3],pool)==")" && raw(src,t[at+4],pool)=="{" && !src.contains(".name");
-        if t[at+1..end].iter().any(|x|!x.hidden && (x.escaped || x.with_stmt || x.jsx || x.replacement!=0 ||
-            !shadowed && raw(src,*x,pool)==name || raw(src,*x,pool)=="eval")) {continue;}
+        // A dotted IdentifierName may have used a Unicode escape.
+        // The lexer already normalized its spelling and it cannot be
+        // a lexical reference to the class or function binding.
+        if (at+1..end).any(|i| {
+            let x=t[i];
+            !x.hidden && (x.escaped && !matches!(raw(src,t[i-1],pool),"."|"?.") ||
+                x.with_stmt || x.jsx || x.replacement!=0 ||
+                !shadowed && raw(src,x,pool)==name || raw(src,x,pool)=="eval")
+        }) {continue;}
         t[at].hidden=true;
     }
 }

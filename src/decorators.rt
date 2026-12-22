@@ -121,7 +121,7 @@ impl<'a> Pass<'a> {
         out
     }
 
-    fn key(&mut self,m:&Member,head:&mut String)->String {
+    fn key(&mut self,m:&Member,head:&mut String,slot:&str)->String {
         let raw=self.raw(m.key);
         if let Some(i)=literal_key(self.src,self.t,m) {
             let tag=if self.t[i].key_annotation {crate::print::KEY_COMMENT}
@@ -133,6 +133,19 @@ impl<'a> Pass<'a> {
             // before static initializers and decorator factories.
             let begin=self.t[m.key].end;
             let end=self.t[m.after-1].start;
+            if !slot.is_empty() && self.t[m.key].hidden && !m.method && !m.decorators.is_empty() {
+                // An erased declaration still supplies a decorator key.
+                // Evaluate it in the lexical context and order of computed
+                // names, without ever installing the declared field.
+                let name=join(&[&self.prefix,"key",&m.key.to_string()]);
+                head.push_str(&join(&["let ",&name,";"]));
+                self.key_helper=true;
+                let first=self.t[m.decorators[m.decorators.len()-1]].right;
+                let replacement=join(&["static [(",&name,"=",&self.prefix,"key((",
+                    &self.src[begin..end],")),",slot,")](){}"]);
+                self.edits.push((self.t[first].start,self.t[m.end-1].end,replacement));
+                return name;
+            }
             let temp=if let Ok(i)=self.field_keys.binary_search_by_key(&m.key,|item|item.0) {
                 let name=self.field_keys[i].1.clone();
                 if self.before_link {
@@ -276,6 +289,20 @@ impl<'a> Pass<'a> {
                 crate::data::quote(if anonymous {"default"}else{raw},&mut label);
                 tail.push_str(&join(&[&self.name_helper,"(",&name,",",&label,");"]));
             }
+            let mut slot=String::new();
+            if c.members.iter().any(|m|self.t[m.key].hidden && !m.method && !m.decorators.is_empty() &&
+                self.raw(m.key)=="[" && literal_key(self.src,self.t,m).is_none()) {
+                // All placeholders share a unique, non-public key. Remove
+                // the last one before any user static initializer can see it.
+                slot=join(&[&self.prefix,"slot",&index]);
+                // Array.prototype owns @@iterator in ES2015. Obtain
+                // the intrinsic symbol constructor without capturing a
+                // user's local Symbol or globalThis binding.
+                head.push_str(&join(&["const ",&slot,
+                    "=({}).constructor.getOwnPropertySymbols([].constructor.prototype)[0].constructor();"]));
+                let open=self.t[self.t[c.class].class_body].end;
+                self.edits.push((open,open,join(&["static{delete this[",&slot,"];}"])));
+            }
             // TS Handbook: instance members first, then static members,
             // constructor parameters and finally the class itself.
             for static_ in [false,true] {
@@ -283,7 +310,7 @@ impl<'a> Pass<'a> {
                     if m.static_!=static_ {continue;}
                     if m.constructor {params=&m.params;continue;}
                     if self.before_link {self.parameter_names(m);}
-                    let key=self.key(m,&mut head);
+                    let key=self.key(m,&mut head,&slot);
                     let list=self.list(&m.decorators,&m.params,true);
                     let target=if static_ {""} else {".prototype"};
                     tail.push_str(&join(&[&self.apply,"(",&list,",",&name,target,",",&key,
@@ -578,7 +605,7 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_
         for c in &classes {
             if !c.top || c.expression {continue;}
             for m in c.members.iter().rev() {
-                if m.method || m.static_ || &src[t[m.key].start..t[m.key].end]!="[" || literal_key(src,&t,m).is_some() {continue;}
+                if m.method || m.static_ || t[m.key].hidden || &src[t[m.key].start..t[m.key].end]!="[" || literal_key(src,&t,m).is_some() {continue;}
                 let name=crate::lower_class::temporary_name(&mut serial,&reserved);
                 if keys.is_empty() {prelude.push_str(if before_link {"var "}else{"let "});}
                 else {prelude.push(',');}

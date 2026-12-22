@@ -130,11 +130,12 @@ fn spelling<'a>(src: &'a str, token: &Token, pool: &'a [String]) -> &'a str {
 }
 
 // Quote properties outside the interoperable IdentifierName subset.
+// The additional kana and kana digraphs arrived in Unicode 3.2.
 // U+30FB and U+FF65 were added to Other_ID_Continue in Unicode 15.1.
 // Private names have no bracket notation.
 fn quote_key(name: &str) -> bool {
     !name.starts_with('#') && !name.is_ascii() &&
-        name.chars().any(|c| c as u32>65535 || matches!(c,'\u{30fb}'|'\u{ff65}')) &&
+        name.chars().any(|c| c as u32>65535 || matches!(c,'\u{3095}'|'\u{3096}'|'\u{309f}'|'\u{30ff}'|'\u{30fb}'|'\u{ff65}')) &&
         crate::unicode::name_end(name,0) == name.len()
 }
 
@@ -889,7 +890,25 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             decorators.pop();
             if t.newline { newline = true; }
         }
-        if pretty && !t.hidden && raw == "@" && t.right > index { decorators.push(t.right); }
+        if !t.hidden && raw=="@" && t.right>index+1 && t.right<=tokens.len() {
+            if pretty {decorators.push(t.right);}
+            // DecoratorMemberExpression only accepts dotted names.
+            // A bracket access or an import getter followed by a call
+            // must be grouped around the complete decorator expression.
+            let head=index+1;
+            if !preserve && !tokens[head].hidden && tokens[head].atom {
+                let mut group=tokens[head].replacement!=0 && t.right>head+1;
+                let mut dot=head+1;
+                while dot+1<t.right && spelling(src,&tokens[dot],pool)=="." {
+                    if quote_key(spelling(src,&tokens[dot+1],pool)) {group=true;break;}
+                    dot+=2;
+                }
+                if group {
+                    ctor[head]|=OPEN_POWER;
+                    ctor[t.right-1]|=CLOSE_CTOR;
+                }
+            }
+        }
         // Keep an immediately invoked function expression visibly
         // grouped on the RHS of an assignment. Calls inside arguments
         // already have surrounding delimiters.
@@ -1075,6 +1094,8 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 js_string::literal(text,allow_template,syntax,ascii,&mut out);
             } else if ascii && !t.jsx && !text.is_ascii() && !matches!(first,47 | 96 | 125) {
                 ascii_text(text,&mut out);
+            } else if t.jsx && text.contains('\0') {
+                crate::jsx::render(&mut out,text,&mut indent);
             } else if pretty && text=="{}" && previous=="=>" {
                 out.push_str("{\n");
                 for _ in 0..indent {out.push_str("  ");}

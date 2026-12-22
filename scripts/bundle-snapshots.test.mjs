@@ -301,3 +301,16 @@ test('the snapshot adapter applies both property filters and still checks exact 
   assert.equal(compareBundle(input,printBundle),undefined)
   assert.equal(compareBundle({...input,Expected:'---------- /out.js ----------\nsend(obj.keep, obj._both_, obj.b);\n'},printBundle),'Output differs')
 })
+
+test('legal comment modes compare every sidecar in order, including the link text',()=>{
+  for(const [go,js] of [['None','none'],['Inline','inline'],['EndOfFile','eof'],
+    ['LinkedWithComment','linked'],['ExternalWithoutComment','external']]) {
+    assert.equal(snapshotOptions({...fixture,Options:{LegalComments:'config.LegalComments'+go}}).legalComments,js)
+  }
+  assert.throws(()=>snapshotOptions({...fixture,Options:{LegalComments:'toString'}}))
+  const row={...fixture,Options:{...fixture.Options,LegalComments:'config.LegalCommentsLinkedWithComment'},
+    Files:{'/src/demo.js':'//! Sample\nconsole.log(42)'},
+    Expected:'---------- /out.js.LEGAL.txt ----------\n//! Sample\n\n---------- /out.js ----------\n// src/demo.js\nconsole.log(42);\n/*! For license information please see out.js.LEGAL.txt */\n'}
+  assert.equal(compareBundle(row,printBundle),undefined)
+  assert.equal(compareBundle({...row,Expected:fixture.Expected},printBundle),'Output differs')
+})

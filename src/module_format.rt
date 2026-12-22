@@ -34,6 +34,91 @@ fn print_js(src: &str,flags: u8,ascii: bool,syntax: bool) -> Result<String,&'sta
     Ok(print::emit(src,&tokens,flags,"",&pool,src,ascii,syntax))
 }
 
+// An import-only module whose body is a list of simple declarations can
+// read named imports directly from require(). Keep a strict wrapper for
+// exports, nested scopes, writes, host parameters and observable receivers.
+// Only replace the parser's resolved import reads, never user call text.
+pub fn direct_imports(plan:&str,src:&str,t:&mut [lexer::Token],pool:&mut [String])->Option<String> {
+    if !plan.starts_with("I ") || lexer::hashbang(src)>0 {return None;}
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut taken=Vec::new();
+    for (i,token) in t.iter().enumerate() {
+        if token.hidden {continue;}
+        let raw=word(i);
+        if raw.starts_with("import_") {taken.push(raw);}
+        if token.in_list && !matches!(raw,"const"|"let"|"var"|";") ||
+            token.directive || token.jsx || token.block || token.function_close || token.escaped ||
+            matches!(raw,"function"|"class"|"=>"|"this"|"arguments"|"eval"|"require"|"module"|"exports"|
+                "__dirname"|"__filename"|"delete"|"++"|"--"|"import"|"await"|"yield"|"super") {return None;}
+        if raw=="=" {
+            if i<2 || !matches!(word(i-2),"let"|"const"|"var") || !parser::binding_name(word(i-1)) {return None;}
+        } else if raw.ends_with('=') && !matches!(raw,"=="|"==="|"!="|"!=="|"<="|">=") {return None;}
+    }
+    taken.sort_unstable();
+    let mut paths=Vec::new();
+    let mut names=Vec::new();
+    let mut allocated=Vec::new();
+    let mut bindings=Vec::new();
+    let mut slot=0;
+    let mut prefix=String::new();
+    for line in plan.lines() {
+        if let Some(path)=line.strip_prefix("I ") {
+            if let Some(index)=paths.iter().position(|&value|value==path) {slot=index;continue;}
+            let file=path.split('/').last()?;
+            let stem=file.split('.').next()?;
+            if stem.is_empty() || !stem.as_bytes().iter().all(|&c|lexer::word(c) || c==b'-') {return None;}
+            let base=join(&["import_",&stem.replace("-","_")]);
+            let mut name=base.clone();
+            let mut n=2;
+            loop {
+                if taken.binary_search(&name.as_str()).is_err() {
+                    if let Err(at)=allocated.binary_search(&name) {allocated.insert(at,name.clone());break;}
+                }
+                name=join(&[&base,&n.to_string()]);
+                n+=1;
+            }
+            prefix.push_str(&join(&["var ",&name," = require(",&quoted(path),");\n"]));
+            slot=paths.len();
+            paths.push(path);
+            names.push(name);
+        } else if let Some(item)=line.strip_prefix("B ") {
+            let (key,alias)=item.split_once(' ')?;
+            if !parser::binding_name(key) || !key.is_ascii() {return None;}
+            bindings.push((alias,slot,key));
+        } else {return None;}
+    }
+    if bindings.is_empty() {return None;}
+    bindings.sort_unstable();
+    if bindings.windows(2).any(|w|w[0].0==w[1].0) {return None;}
+    let mut edits=Vec::new();
+    for i in 0..t.len()-1 {
+        let token=t[i];
+        if token.hidden || !token.atom {continue;}
+        let raw=word(i);
+        let Ok(k)=bindings.binary_search_by_key(&raw,|b|b.0) else {continue;};
+        if token.replacement==0 || pool[token.replacement-1]!=join(&["(",raw,"())"]) {return None;}
+        let (_,index,key)=bindings[k];
+        let value=join(&[&names[index],".",key]);
+        // GetValue must detach imported functions from the namespace
+        // receiver, including grouped calls, optional calls and tags.
+        // Type arguments and non-null assertions can disappear between
+        // the identifier and its call suffix.
+        let mut after=i+1;
+        while after+1<t.len() && t[after].hidden {after+=1;}
+        let next=word(after);
+        let value=if matches!(next,"("|")"|"?.") || next.starts_with('`') {
+            join(&["(0, ",&value,")"])
+        }else{value};
+        edits.push((token.replacement-1,value,if next=="(" {after}else{0}));
+    }
+    if edits.is_empty() {return None;}
+    for (slot,value,open) in edits {
+        pool[slot]=value;
+        if open!=0 {t[open].tight=true;}
+    }
+    Some(prefix)
+}
+
 pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: bool,syntax: bool,es5:bool) -> Result<String,&'static str> {
     let iife=format==2097152;
     if plan=="C\n" && !iife && format!=3145728 {return Ok(String::from(code));}

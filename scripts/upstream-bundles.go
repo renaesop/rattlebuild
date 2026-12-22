@@ -484,6 +484,8 @@ func (src source) propertyFilter(x ast.Expr) (any, bool) {
 
 func (src source) option(k string, x ast.Expr) (any, bool) {
 	switch k {
+	case "LegalComments":
+		return enum(x, "LegalCommentsNone LegalCommentsInline LegalCommentsEndOfFile LegalCommentsLinkedWithComment LegalCommentsExternalWithoutComment")
 	case "MangleProps", "ReserveProps":
 		return src.propertyFilter(x)
 	case "MangleQuoted":

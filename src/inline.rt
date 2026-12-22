@@ -675,14 +675,14 @@ pub fn constants(src:&str,t:&mut [Token],pool:&mut Vec<String>,undefined:bool,li
         for (open,end) in blocks {one_expression(src,t,open,end);}
     }
     if linked {return;}
-    // Merging adjacent lexical declarations preserves initializer order
-    // and creates all bindings before evaluating the first initializer.
-    // Leave simple let declarations separate for local propagation.
+    // Joining adjacent declarations preserves initializer order.
+    // Keep simple mutable declarations separate for local propagation.
     for a in (0..t.len()).rev() {
         let b=t[a].statement_end;
         let decl=word(src,t,a);
-        if b<=a || b+1>=t.len() || !matches!(decl,"const"|"let") || word(src,t,b)!=decl ||
-            decl=="let" && !matches!(word(src,t,b+1),"{"|"[") ||
+        if b<=a || b+1>=t.len() || !matches!(decl,"const"|"let"|"var") || word(src,t,b)!=decl ||
+            decl=="var" && !matches!(word(src,t,a+1),"{"|"[") ||
+            decl!="const" && !matches!(word(src,t,b+1),"{"|"[") ||
             !t[a].in_list || !t[b].in_list || t[a].hidden || t[b].hidden || t[b].replacement!=0 ||
             t[a].module_marker || t[b].module_marker || t[b].statement_end<=b {continue;}
         if word(src,t,b-1)==";" {hide(&mut t[b-1..b]);}

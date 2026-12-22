@@ -313,6 +313,7 @@ impl Config {
         }
         let offset=prelude_offset(src,t);
         let mut changes=Vec::new();
+        let mut groups=false;
         let mut errors=crate::diagnostics::Log::new();
         let mut i=0;
         let mut total=0;
@@ -469,6 +470,20 @@ impl Config {
                     text.push_str("(void 0)");
                 } else { text.push_str("void 0"); }
             } else { continue; }
+            // A decorator head can become a literal, bracket access,
+            // or live import getter. Group its whole expression and
+            // let the argument list receive its own substitutions.
+            if start>0 && raw(src,t,start-1)=="@" && t[start-1].right>=i &&
+                !(identifier(&text) && parser::binding_name(&text)) {
+                text.insert(0,'(');
+                let last=t[start-1].right-1;
+                if last==i-1 {text.push(')');}
+                else {
+                    groups=true;
+                    total+=1;
+                    changes.push((t[last].end,t[last].end,String::from(")")));
+                }
+            }
             if start>0 && start!=removed && t[start-1].semi && text.starts_with('(') { text.insert(0,';'); }
             total+=text.len();
             if total>1048576 { return Err("Expanded define data exceeds limit"); }
@@ -486,6 +501,7 @@ impl Config {
             out.push_str(&prelude);
             self.spans.push((offset,out.len(),offset,offset));
         }
+        if groups {changes.sort_unstable();}
         for (start,end,value) in changes {
             out.push_str(&src[copied..start]);
             let pos=out.len();
