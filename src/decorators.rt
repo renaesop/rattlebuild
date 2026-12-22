@@ -131,6 +131,18 @@ impl<'a> Pass<'a> {
     }
 
     fn class(&mut self,c:&Class)->Result<(),&'static str> {
+        // Removing @dec before a computed name can turn [key] into a
+        // continuation of the previous field initializer. Materialize
+        // the class element boundary before erasing any decorators.
+        for m in &c.members {
+            if self.raw(m.key)=="[" && !m.decorators.is_empty() {
+                let first=m.decorators[0];
+                if first>0 && !matches!(self.raw(first-1),"{"|";") {
+                    let at=self.t[first].start;
+                    self.edits.push((at,at,String::from(";")));
+                }
+            }
+        }
         if !self.legacy && self.plan.emit(c,&mut self.edits) {return Ok(());}
         let raw=self.raw(c.class+1);
         let anonymous=matches!(raw,"{" | "extends" | "<" | "implements");

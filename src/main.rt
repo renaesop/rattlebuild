@@ -283,7 +283,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let runtime = if flags & 1 != 0 && !jsx.preserve &&
         (source.contains("enum") || source.contains("namespace") || source.contains("module") ||
             source.contains("export") && source.contains('=')) {
-        ts_runtime::lower(source,&tokens,syntax,es5,extra & 8 != 0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
+        ts_runtime::lower(source,&tokens,syntax,es5,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
     } else { None };
     let source = if let Some(ref result) = runtime {
         let js=&result.js;
@@ -298,6 +298,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         (if explicit_module {parser::FILE_MODULE} else {0});
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
+    // Assignment-style field initialization changes the class body.
+    // Capture decorator metadata before the class pass moves those fields.
+    let ts_options=if ts_options & 16777216!=0 && ts_options & 536870912==0 && source.contains('@') {
+        ts_options | 2147483648u32
+    } else {ts_options};
     let decorated = if !jsx.preserve && source.contains('@') {
         decorators::lower(source,&tokens,ts_options,flags & 1 != 0,targets & (1<<23)!=0)?
     } else { None };
@@ -435,7 +440,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         // Parser-only mangling can run independently of printer shortening.
-        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets)?
+        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets,records)?
     };
     let code = if let Some(result) = lowered { result }
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };
@@ -447,7 +452,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if !es5 {return Ok(converted);}
         // Format conversion can introduce getter and wrapper arrows.
         let result=if converted.contains("=>") {
-            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets)?.unwrap_or(converted)
+            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets,false)?.unwrap_or(converted)
         } else {converted};
         return if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) {es5::ascii(result)} else {Ok(result)};
     }

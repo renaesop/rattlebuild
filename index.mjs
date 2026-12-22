@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.52'
+export const version = '0.3.0-dev.53'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3062,8 +3062,13 @@ function projectCSS(env,roots,output) {
   }
   function hoist(imports,item,outer) {
     if (item.raw!==undefined) {
-      if (outer?.conditions) throw new Error('Cannot hoist conditional layer statements before external CSS imports')
-      imports.push({raw:add(item.raw)})
+      // CSS Cascade 5 §2.1. A conditional group before @import would
+      // invalidate later imports. The scanner admits only comments and
+      // layer ordering statements here, so the prefix is base-independent.
+      if(outer?.conditions && item.raw.includes('@')) {
+        const url='data:text/css;base64,'+inlineBase64(item.raw)
+        imports.push({url,conditions:outer.conditions,text:add(external(url,outer.conditions))})
+      } else imports.push({raw:add(item.raw)})
       return
     }
     let {url,conditions}=item

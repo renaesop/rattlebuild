@@ -490,12 +490,55 @@ fn regexp(pattern:&str,flags:&str,targets:u32)->bool {
     false
 }
 
+// Resolve a generated RegExp reference against lexical scope intervals.
+// A direct eval can observe a parameter's spelling, and declarations at
+// file scope may be visible externally. Use the intrinsic prototype's
+// constructor in those cases instead of changing the binding.
+fn regexp_binding(src:&str,t:&[Token],targets:u32,marks:&mut [u16])->Result<String,&'static str> {
+    if targets & REGEXP==0 || !src.contains("RegExp") || !t.iter().any(|tok|{
+        let raw=&src[tok.start..tok.end];
+        if raw.len()<3 || !raw.starts_with('/') {return false;}
+        let n=raw.rfind('/').unwrap_or(0);
+        n>0 && regexp(&raw[1..n],&raw[n+1..],targets)
+    }) {return Ok(String::new());}
+    let mut copy=crate::lexer::scan(src)?;
+    let graph=crate::parser::rename_scope(src,&mut copy,false)?;
+    let slot=graph.names.binary_search(&String::from("RegExp")).ok();
+    let mut visible=vec![0usize;graph.names.len()];
+    let mut next=0;
+    let mut rename=false;
+    let mut dynamic=false;
+    for i in 0..t.len()-1 {
+        graph.advance(&mut next,i,&mut visible);
+        let name=text(src,t,i);
+        if copy[i].with_stmt || name=="eval" && copy[i].atom {dynamic=true;}
+        if name!="RegExp" || copy[i].label_slot!=0 {continue;}
+        let tag=crate::rename::kind(src,&copy,i);
+        if tag==1 {continue;}
+        if copy[i].module_alias || copy[i].module_marker ||
+            i>0 && matches!(text(src,t,i-1),"function"|"class") {dynamic=true;}
+        if let Some(key)=slot {
+            if i<visible[key] {
+                marks[i]|=if tag==2 {4096}else{8192};
+                rename=true;
+                continue;
+            }
+        }
+        if !copy[i].atom && tag==0 {dynamic=true;}
+    }
+    if dynamic {return Ok(String::from("/./.constructor"));}
+    if rename {return Ok(crate::lower_class::fresh(src,t,"RegExp"));}
+    Ok(String::new())
+}
+
 pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<Option<String>,&'static str> {
     let arrows=features & TARGET!=0;
     if !arrows && targets & OBJECT==0 && (targets & TEMPLATE==0 || !src.contains('\x60')) &&
         (targets & REGEXP==0 || !src.contains('/')) {return Ok(None);}
     let links=if arrows {pairs(src,t)}else{Vec::new()};
     let mut marks=if arrows {captures(src,t,&links)?}else{vec![0u16;t.len()]};
+    let local_regexp=regexp_binding(src,t,targets,&mut marks)?;
+    let intrinsic=local_regexp=="/./.constructor";
     let receiver=fresh(src,"_this");
     let args=fresh(src,"_arguments");
     let new_target=fresh(src,"_newTarget");
@@ -544,6 +587,7 @@ pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<
             } else {
                 out.push('(');
                 if marks[first]&8!=0 {out.push_str(&args);}
+                else if !intrinsic && marks[first]&12288!=0 {out.push_str(&local_regexp);}
                 else {out.push_str(text(src,t,first));}
                 out.push(')');
                 offset=t[first].end;
@@ -575,16 +619,17 @@ pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<
             if tok.key {out.push_str(word);out.push(':');}
             out.push_str(if marks[i]&4!=0 {&receiver}else{&args});
             offset=tok.end;
+        } else if !intrinsic && marks[i]&12288!=0 {
+            out.push_str(&src[offset..tok.start]);
+            if marks[i]&4096!=0 {out.push_str("RegExp:");}
+            out.push_str(&local_regexp);
+            offset=tok.end;
         } else if targets & REGEXP!=0 && word.len()>2 && word.starts_with('/') {
             if let Some(at)=word.rfind('/') {
                 let flags=&word[at+1..];
                 if at!=0 && regexp(&word[1..at],flags,targets) {
-                    if (0..t.len()).any(|j| text(src,t,j)=="RegExp" && !t[j].atom && !t[j].key &&
-                        (j==0 || !matches!(text(src,t,j-1),"."|"?."))) {
-                        return Err("Cannot lower a regular expression with a shadowed RegExp binding");
-                    }
                     out.push_str(&src[offset..tok.start]);
-                    out.push_str("new RegExp(");
+                    out.push_str(if intrinsic {"new (/./).constructor("}else{"new RegExp("});
                     crate::data::quote(&word[1..at],&mut out);
                     if !flags.is_empty() {
                         out.push(',');

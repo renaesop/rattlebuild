@@ -39,6 +39,7 @@ struct Runtime<'a> {
     floor: usize,
     changed: bool,
     unsupported_lexical: bool,
+    link_names:bool,
     options:u32,
     angles:Vec<(usize,usize,usize)>,
     strict: crate::strict::Rules<'a>,
@@ -57,6 +58,10 @@ fn join(parts: &[&str]) -> String {
     let mut value = String::new();
     for part in parts { value.push_str(part); }
     value
+}
+
+fn short_name(path:&str)->&str {
+    if let Some(at)=path.rfind('.') {&path[at+1..]} else {path}
 }
 
 fn property(name: &str) -> String {
@@ -108,7 +113,7 @@ fn number(n: f64) -> String {
     n.to_string()
 }
 
-pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,unsupported_lexical:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>) -> Result<Option<Lowered>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>) -> Result<Option<Lowered>, &'static str> {
     if tokens.len()<4 {return Ok(None);}
     if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
         !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
@@ -132,7 +137,7 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,unsupported_le
     if !stack.is_empty() { return Ok(None); }
     let mut work=Vec::new();
     work.extend_from_slice(tokens);
-    let mut rt = Runtime { src, tokens, work, pairs, syntax,legacy,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None };
+    let mut rt = Runtime { src, tokens, work, pairs, syntax,legacy,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0,tokens[0].start)?);
@@ -394,6 +399,11 @@ impl<'a> Runtime<'a> {
         if conflict {
             s=join(&["_",key]);
             while self.src.contains(s.as_str()) { s=join(&["_",&s]); }
+        } else if self.link_names && !self.src.contains("eval") {
+            // A runtime namespace introduces both a file binding and
+            // an IIFE parameter. Reserve user bindings before assigning
+            // the parameter. Independent declarations can reuse the name.
+            s=crate::lower_class::fresh(self.src,self.tokens,key);
         }
         s
     }
@@ -494,6 +504,7 @@ impl<'a> Runtime<'a> {
             }
             if t.function_end<=pos { continue; }
             let mut a=i;
+            if self.text(i)=="async" && self.work[i+1].single_param && self.text(i+1)==word {return true;}
             if self.text(i)=="{" {
                 if i==0 { continue; }
                 let mut j=i-1;
@@ -535,10 +546,26 @@ impl<'a> Runtime<'a> {
                 return Err("A return statement cannot be used here:");
             }
             if word=="this" && t.atom && i>=ordinary && !(i<class_end && initializer) { return Err("Cannot use \"this\" here:"); }
-            if word=="await" && t.unary && i>=function { return Err("\"await\" can only be used inside an \"async\" function"); }
+            if word=="await" && (t.unary || self.work[i+1].resource) && i>=function { return Err("\"await\" can only be used inside an \"async\" function"); }
             let shorthand=t.key && matches!(self.text(i+1),"," | "}" | "=");
-            if !(t.atom || shorthand) || self.locals.iter().any(|entry| entry.0==owner && entry.1==word) {continue;}
+            if t.single_param || !(t.atom || shorthand) || self.locals.iter().any(|entry| entry.0==owner && entry.1==word) {continue;}
             let mut target=param;
+            if self.link_names && self.known(owner,word).is_none() {
+                let mut receiver="";
+                if short_name(owner)==word {receiver=param;}
+                else {
+                    for (path,name) in self.parents.iter().rev() {
+                        if short_name(path)==word {receiver=name;break;}
+                    }
+                }
+                if !receiver.is_empty() && receiver!=word && !self.shadowed(start,i,word) {
+                    out.push_str(&self.src[cursor..self.tokens[i].start]);
+                    if shorthand {out.push_str(word);out.push(':');}
+                    out.push_str(receiver);
+                    cursor=self.tokens[i].end;
+                    continue;
+                }
+            }
             if self.known(owner,word).is_none() {
                 let mut j=self.parents.len();
                 target="";

@@ -80,7 +80,7 @@ test('regexp fallback uses explicit flags and distinguishes escaped text and cha
   assert.equal(code('x=/\\\\p{Letter}/','es5'),'x = /\\\\p{Letter}/;\n')
   assert.equal(code('x=/./s','es2017',{supported:{'regexp-dot-all-flag':true}}),'x = /./s;\n')
   assert.equal(code('x=/a/d','esnext',{supported:{'regexp-match-indices':false}}),'x = new RegExp("a", "d");\n')
-  assert.throws(()=>code('function f(RegExp){return /a/s}','es2017'),/shadowed RegExp/)
+  assert.equal(code('function f(RegExp){return /a/s}','es2017'),'function f(RegExp2) {\n  return new RegExp("a", "s");\n}\n')
   assert.throws(()=>code('x=/bad','es2017'),SyntaxError)
 })
 
@@ -128,7 +128,7 @@ test('regular expression syntax errors keep the original bytes before conversion
     assert.equal(code('x=/foo/x',target),'x = new RegExp("foo", "x");\n')
   }
   assert.equal(code('obj.RegExp=/./s','es2017'),'obj.RegExp = new RegExp(".", "s");\n')
-  assert.throws(()=>code('function f(RegExp){return /a/s}','es2017'),/shadowed RegExp/)
+  assert.equal(Function(code('function f(RegExp){return /a/s} return f(null).dotAll','es2017'))(),true)
 })
 
 test('target errors name the oldest engines and count implied syntax overrides',()=>{

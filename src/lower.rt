@@ -3,7 +3,7 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
-pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32) -> Result<Option<String>, &'static str> {
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, records:bool) -> Result<Option<String>, &'static str> {
     let features = if code.contains("accessor") { features | 65536 } else { features };
     let mut bigint = false;
     let mut pass = 0;
@@ -43,10 +43,10 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 }
             }
         }
-        if pass==0 && features & 32768 != 0 && tokens.iter().any(|token| token.resource) {
+        if pass==0 && features & (32768|384) != 0 && tokens.iter().any(|token| token.resource_targets & features != 0) {
             if lowered_resources {return Err("Incomplete resource lowering");}
             lowered_resources=true;
-            code=crate::resources::lower(&code,&tokens,features)?;
+            code=crate::resources::lower(&code,&tokens,features,records)?;
             changed=true;
             continue;
         }

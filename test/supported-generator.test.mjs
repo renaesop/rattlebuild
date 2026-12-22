@@ -65,7 +65,7 @@ test('TypeScript import assignments select var only for an unsupported generated
   assert.equal(print(src,noLexical,'ts'),'var x = require("pkg");\n')
   assert.equal(print(src,undefined,'ts'),'const x = require("pkg");\n')
   const ns='namespace tools{import x=require("pkg");x}'
-  assert.equal(print(ns,noLexical,'ts'),'var tools;\n((tools) => {\n  var x = require("pkg");\n  x;\n})(tools || (tools = {}));\n')
+  assert.equal(print(ns,noLexical,'ts'),'var tools;\n((tools2) => {\n  var x = require("pkg");\n  x;\n})(tools || (tools = {}));\n')
   assert.match(print(ns,undefined,'ts'),/const x = require/)
   assert.equal(print('import root=box;import run=root.run;run()',noLexical,'ts'),
     'var root = box;\nvar run = root.run;\nrun();\n')

@@ -20,9 +20,9 @@ test('constant enum reads work before declaration, in closures and with literal 
 test('enum aliases and partial constants retain names and evaluate the remainder once', () => {
   const source = 'let n=0; enum Count { Start=2, Twice=Start, Sum=Start+Count.Twice+(++n) } enum Copy { Value=Count.Start } return [n,Count.Sum,Copy.Value]'
   const code = compile(source)
-  assert.match(code,/Count\["Twice"\] = 2 \/\* Start \*\//)
-  assert.match(code,/Count\["Sum"\] = 4 \+ /)
-  assert.match(code,/Copy\["Value"\] = 2 \/\* Start \*\//)
+  assert.match(code,/Count2\["Twice"\] = 2 \/\* Start \*\//)
+  assert.match(code,/Count2\["Sum"\] = 4 \+ /)
+  assert.match(code,/Copy2\["Value"\] = 2 \/\* Start \*\//)
   assert.deepEqual(Function(code)(),[1,5,2])
   assert.throws(()=>compile('enum X { A=1 B=2 }'), SyntaxError)
 })
@@ -64,7 +64,7 @@ test('quoted enum keys cannot inject content into printed comments',()=>{
 
 test('legacy enum initializers use expression-position functions without changing lexical captures', () => {
   const code = compile('enum Size { Small=3 }', {target:'es5'})
-  assert.equal(code, 'var Size = /* @__PURE__ */ function(Size) {\n  Size[Size["Small"] = 3] = "Small";\n  return Size;\n}(Size || {});\n')
+  assert.equal(code, 'var Size = /* @__PURE__ */ function(Size2) {\n  Size2[Size2["Small"] = 3] = "Small";\n  return Size2;\n}(Size || {});\n')
   const legacy = compile('function load(n){enum Id { FromArg=arguments[0] } return Id.FromArg} return load(9)', {supported:{arrow:false}})
   assert.equal(Function(legacy)(),9)
 })

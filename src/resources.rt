@@ -96,7 +96,13 @@ fn wrap(region:&Region,helper:&str,edits:&mut Edits,limit:usize) {
     edits.push((region.end,limit-region.owner,region.end,leave.replace("@",name)));
 }
 
-pub fn lower(src:&str,t:&[Token],features:u32) -> Result<String,&'static str> {
+fn loop_declaration(src:&str,t:&[Token],first:usize)->bool {
+    let text=|i:usize| &src[t[i].start..t[i].end];
+    first>=2 && text(first-1)=="(" && (text(first-2)=="for" ||
+        first>=3 && text(first-2)=="await" && text(first-3)=="for")
+}
+
+pub fn lower(src:&str,t:&[Token],features:u32,records:bool) -> Result<String,&'static str> {
     let text=|i:usize| &src[t[i].start..t[i].end];
     // Reserve a short prefix for the whole family of generated names.
     // A very long user identifier must not grow every generated call.
@@ -119,11 +125,22 @@ pub fn lower(src:&str,t:&[Token],features:u32) -> Result<String,&'static str> {
     helper.push('_');
     let mut edits=Edits::new();
     let mut regions:Vec<Region>=Vec::new();
+    let mut module=false;
     let mut parents=Vec::new();
     let mut ends=vec![0usize;t.len()+1];
     let mut region_at=vec![0usize;t.len()+1];
+    let mut selected=vec![false;t.len()+1];
     ends[0]=t.len()-1;
     for i in 0..t.len()-1 {
+        // A scope has one LIFO stack, including synchronous declarations
+        // before and after the first await-using. Loop heads own a separate
+        // lifetime and are selected individually below.
+        if t[i].resource_targets & features != 0 {
+            let first=if i>0 && text(i-1)=="await" {i-1} else {i};
+            if !loop_declaration(src,t,first) {
+                selected[parents.last().copied().unwrap_or(0)]=true;
+            }
+        }
         if !t[i].block {continue;}
         if text(i)=="{" {parents.push(i+1);}
         if text(i)=="}" {
@@ -143,10 +160,12 @@ pub fn lower(src:&str,t:&[Token],features:u32) -> Result<String,&'static str> {
         if asynchronous && t[first].module_marker && features&8192!=0 {
             return Err("Top-level await is not available in the configured target environment");
         }
-        let loop_head=first>=2 && text(first-1)=="(" &&
-            (text(first-2)=="for" || (first>=3 && text(first-2)=="await" && text(first-3)=="for"));
+        let loop_head=loop_declaration(src,t,first);
         let iteration=loop_head && text(i+2)=="of";
         let owner=if loop_head {i+1} else {parents.last().copied().unwrap_or(0)};
+        if loop_head {
+            if t[i].resource_targets & features == 0 {continue;}
+        } else if !selected[owner] {continue;}
         if region_at[owner]==0 {
             let mut name=helper.clone();
             name.push_str(&owner.to_string());
@@ -183,9 +202,13 @@ pub fn lower(src:&str,t:&[Token],features:u32) -> Result<String,&'static str> {
                     else {break;}
                 }
                 if owner==0 {
+                    // Linker records may already hold the export clauses.
+                    // Their getters are emitted outside any generated try.
+                    module=records;
                     for j in start..end {
                         if t[j].in_list && matches!(text(j),"export"|"import") && !t[j].expr_stmt {
-                            return Err("Cannot lower top-level using across module declarations");
+                            module=true;
+                            break;
                         }
                     }
                 }
@@ -245,7 +268,9 @@ pub fn lower(src:&str,t:&[Token],features:u32) -> Result<String,&'static str> {
             }
         }
     }
-    for region in &regions {wrap(region,&helper,&mut edits,limit);}
+    for region in &regions {
+        if region.owner!=0 || !module {wrap(region,&helper,&mut edits,limit);}
+    }
     edits.sort_unstable();
     let mut output=String::new();
     let mut from=0;
@@ -257,6 +282,233 @@ pub fn lower(src:&str,t:&[Token],features:u32) -> Result<String,&'static str> {
         from=end;
     }
     output.push_str(&src[from..]);
+    if module {
+        output=module_scope(&output,&regions[region_at[0]-1],&helper)?;
+    }
     output.push_str(&HELPER.replace("@",&helper));
     Ok(output)
+}
+
+// In an assignment pattern the exported let bindings already exist.
+// During BindingInitialization, an eager read of a later name or the
+// current element must still observe an uninitialized lexical binding.
+// A block-local let after the assignment gives us a real TDZ, even for
+// typeof, writes and lazy defaults that may never be evaluated.
+fn mutable_pattern(out:&mut String,src:&str,t:&[Token],work:&[Token],item:&crate::parser::NamespaceVariable,temp:&str)->bool {
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut names=Vec::new();
+    for &j in &item.names {names.push((word(j),j));}
+    names.sort_unstable();
+    let mut offset=t[item.start].start;
+    let mut used=false;
+    let mut i=item.start;
+    let mut until=0;
+    let mut first=0;
+    while i<item.pattern_end {
+        // Closures retain the live binding. A later call must see writes
+        // made after destructuring and can itself update the export.
+        if work[i].function_end>i {
+            i=work[i].function_end;
+            continue;
+        }
+        if word(i)=="=" && work[i].right>i && t[i].right==0 {
+            first=work[i].left;
+            until=work[i].right;
+        }
+        if t[i].atom && !t[i].single_param && t[i].property_name!=1 {
+            let raw=word(i);
+            if let Ok(n)=names.binary_search_by(|v|v.0.cmp(raw)) {
+                let j=names[n].1;
+                if j>i || i<until && j>=first {
+                    out.push_str(&src[offset..t[i].start]);
+                    if t[i].property_name==2 {out.push_str(raw);out.push(':');}
+                    out.push_str(temp);
+                    out.push('u');
+                    offset=t[i].end;
+                    used=true;
+                }
+            }
+        }
+        i+=1;
+    }
+    out.push_str(&src[offset..t[item.pattern_end-1].end]);
+    used
+}
+
+// A try statement cannot contain ImportDeclaration or ExportDeclaration.
+// Keep module bindings in their original lexical environment. Only move
+// evaluation into guarded regions. Staging an initializer before declaring
+// its binding preserves the TDZ, including through reentrant module reads.
+// The catch unwinds immediately. On normal completion the module unwinds
+// once, after its last statement.
+fn module_scope(src:&str,region:&Region,helper:&str)->Result<String,&'static str> {
+    let mut t=crate::lexer::scan(src)?;
+    let (_,_,ranges)=crate::parser::link_scope(src,&mut t,crate::requests::Graph::new(false))?;
+    let mut work=Vec::new();
+    work.extend_from_slice(&t);
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let span=|i:usize,end:usize| &src[t[i].start..t[end-1].end];
+    let stack=region.name.as_str();
+    let temp="@v".replace("@",stack);
+    let cleanup=if region.asynchronous {
+        "{let @r;while((@r=@.next())){try{await @r[0]}catch(@e){@.record(@e)}}}"
+    } else {"@.next();"};
+    let mut fail=String::from("}catch(@e){@.record(@e);");
+    fail.push_str(cleanup);
+    fail.push('}');
+    let fail=fail.replace("@",stack);
+    let mut out=String::new();
+    let mut active=false;
+    let mut offset=0;
+    for (a,b) in ranges {
+        out.push_str(&src[offset..t[a].start]);
+        offset=t[b-1].end;
+        let export=word(a)=="export";
+        let default=export && word(a+1)=="default";
+        let first=a+if default {2}else if export {1}else{0};
+        let keyword=word(first);
+        if !active && t[a].start<region.start {
+            out.push_str(span(a,b));
+            continue;
+        }
+        if !active {
+            active=true;
+            out.push_str("const ");
+            out.push_str(stack);
+            out.push('=');
+            out.push_str(helper);
+            out.push_str("();let ");
+            out.push_str(&temp);
+            out.push(';');
+        }
+        if keyword=="function" || keyword=="async" && word(first+1)=="function" ||
+            keyword=="import" && !t[first].expr_stmt || export && !default && matches!(keyword,"{"|"*") {
+            out.push_str(span(a,b));
+            continue;
+        }
+        if matches!(keyword,"const"|"let"|"var") && !default {
+            let (end,items)=crate::parser::declaration_parts(src,&mut work,first,false,0,true)?;
+            if end!=b {return Err("Invalid module resource declaration");}
+            for item in items {
+                let pattern=span(item.start,item.pattern_end);
+                let simple=item.pattern_end==item.start+1;
+                // A closure created by a destructuring default must keep
+                // the module's mutable binding. Stage the RHS while the
+                // names are still uninitialized, then destructure by
+                // assignment so no second set of bindings is captured.
+                if !simple && keyword=="let" && !item.names.is_empty() &&
+                    t[item.start..item.end].iter().any(|tok|tok.function_end!=0 || tok.class_body!=0) {
+                    out.push_str("try{");
+                    out.push_str(&temp);
+                    out.push_str("=(");
+                    out.push_str(span(item.value,item.end));
+                    out.push_str(");");
+                    out.push_str(&fail);
+                    if export {out.push_str("export ");}
+                    out.push_str("let ");
+                    for (n,&j) in item.names.iter().enumerate() {
+                        if n!=0 {out.push(',');}
+                        out.push_str(word(j));
+                    }
+                    out.push_str(";try{(");
+                    let tdz=mutable_pattern(&mut out,src,&t,&work,&item,&temp);
+                    out.push('=');
+                    out.push_str(&temp);
+                    out.push_str(");");
+                    if tdz {out.push_str("let ");out.push_str(&temp);out.push_str("u;");}
+                    out.push_str(&fail);
+                    continue;
+                }
+                if item.value<item.end {
+                    out.push_str("try{");
+                    let expr=span(item.value,item.end);
+                    if simple {
+                        staged(&mut out,&temp,pattern,expr);
+                    } else {
+                        // Destructuring itself can throw (iterators, getters,
+                        // defaults). Keep it inside the cleanup boundary.
+                        out.push_str(keyword);
+                        out.push(' ');
+                        out.push_str(span(item.start,item.end));
+                        out.push(';');
+                        if keyword!="var" {
+                            out.push_str(&temp);
+                            out.push_str("={");
+                            for &j in &item.names {out.push_str(word(j));out.push(',');}
+                            out.push_str("};");
+                        }
+                    }
+                    out.push_str(&fail);
+                }
+                if !simple && keyword=="var" {
+                    if export {
+                        out.push_str("export{");
+                        for &j in &item.names {out.push_str(word(j));out.push(',');}
+                        out.push_str("};");
+                    }
+                    continue;
+                }
+                if export {out.push_str("export ");}
+                out.push_str(keyword);
+                out.push(' ');
+                if simple {out.push_str(pattern);}
+                else {
+                    out.push('{');
+                    for &j in &item.names {out.push_str(word(j));out.push(',');}
+                    out.push('}');
+                }
+                if item.value<item.end {
+                    out.push('=');
+                    out.push_str(&temp);
+                }
+                out.push(';');
+            }
+        } else if keyword=="class" || default {
+            let named=keyword=="class" && !matches!(word(first+1),"{"|"extends");
+            let end=if word(b-1)==";" {b-1}else{b};
+            out.push_str("try{");
+            let key=if named {word(first+1)}else{"default"};
+            staged(&mut out,&temp,key,span(first,end));
+            out.push_str(&fail);
+            if named {
+                if export && !default {out.push_str("export ");}
+                out.push_str("let ");
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&temp);
+                out.push(';');
+                if default {
+                    out.push_str("export{");
+                    out.push_str(key);
+                    out.push_str(" as default};");
+                }
+            } else {
+                out.push_str("export default ");
+                out.push_str(&temp);
+                out.push(';');
+            }
+        } else {
+            out.push_str("try{");
+            out.push_str(span(a,b));
+            out.push_str(&fail);
+        }
+        if out.len()>4194304 {return Err("Target lowering output limit exceeded");}
+    }
+    out.push_str(&src[offset..]);
+    out.push('\n');
+    out.push_str(&cleanup.replace("@",stack));
+    Ok(out)
+}
+
+// Computed property initialization performs NamedEvaluation before any
+// class static block, even for an anonymous default export or __proto__.
+fn staged(out:&mut String,temp:&str,key:&str,expr:&str) {
+    out.push_str(temp);
+    out.push_str("=({[");
+    crate::data::quote(key,out);
+    out.push_str("]:");
+    out.push_str(expr);
+    out.push_str("})[");
+    crate::data::quote(key,out);
+    out.push_str("];");
 }

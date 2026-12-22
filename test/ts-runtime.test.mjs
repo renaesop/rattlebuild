@@ -20,7 +20,7 @@ test('numeric enum members auto-increment, evaluate constants and retain reverse
     assert.deepEqual([F[12],F[22],C.ok,C.more,C[11.5],C.negative,C.next],['Both','End',10.5,11.5,'more',-1,0])
   }
   assert.equal((await transform('enum Foo { A, B }',ts)).code,
-    'var Foo = /* @__PURE__ */ ((Foo) => {\n  Foo[Foo["A"] = 0] = "A";\n  Foo[Foo["B"] = 1] = "B";\n  return Foo;\n})(Foo || {});\n')
+    'var Foo = /* @__PURE__ */ ((Foo2) => {\n  Foo2[Foo2["A"] = 0] = "A";\n  Foo2[Foo2["B"] = 1] = "B";\n  return Foo2;\n})(Foo || {});\n')
 })
 
 test('string enums are one-way, computed initializers run once and in order',async()=>{

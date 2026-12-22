@@ -192,6 +192,7 @@ struct Parser<'a> {
     // Last token boundary after an erased "as" or "satisfies" clause.
     // Outer precedence levels must respect the same expression boundary.
     assertion_end: usize,
+    binding_ranges: bool,
     depth: usize,
     jumps: Vec<usize>,
     strict: Rules<'a>,
@@ -218,7 +219,10 @@ pub fn ts_end(src: &str, tokens: &mut [Token], pos: usize, statement: bool, opti
     p.pos=pos;
     // Namespace members are a statement list even when parsed singly
     // to locate the next member on the scratch token stream.
-    if statement { p.statement_at(StatementSite::List)?; } else { p.expr(1)?; }
+    if statement {
+        p.tokens[pos].in_list=true;
+        p.statement_at(StatementSite::List)?;
+    } else { p.expr(1)?; }
     p.check_angles()?;
     Ok(p.pos)
 }
@@ -235,10 +239,19 @@ pub struct NamespaceVariable {
 
 pub fn namespace_variables(src:&str,tokens:&mut [Token],keyword:usize,ambient:bool,options:u32)
     -> Result<(usize,Vec<NamespaceVariable>),&'static str> {
+    declaration_parts(src,tokens,keyword,ambient,options,false)
+}
+
+// Return the binding, BoundNames and initializer separately. Module
+// initializers admit Await while a TypeScript namespace body does not.
+pub(crate) fn declaration_parts(src:&str,tokens:&mut [Token],keyword:usize,ambient:bool,options:u32,module:bool)
+    -> Result<(usize,Vec<NamespaceVariable>),&'static str> {
     let fold=crate::fold::Fold::new("",&tokens[..1],false,false);
-    let mut p=Parser::new(src,tokens,fold,true,options,crate::requests::Graph::new(false));
+    let mut p=Parser::new(src,tokens,fold,!module,options,crate::requests::Graph::new(false));
     p.pos=keyword+1;
-    p.await_mode=0;
+    p.module=module;
+    p.await_mode=if module {2}else{0};
+    p.binding_ranges=module;
     let mut vars=Vec::new();
     loop {
         let start=p.pos;
@@ -632,7 +645,7 @@ impl<'a> Parser<'a> {
     fn new(src:&'a str,tokens:&'a mut [Token],fold:crate::fold::Fold,ts:bool,
            ts_options:u32,requests:crate::requests::Graph) -> Self {
         Self {
-            src,original:src,origins:Origins::empty(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,
+            src,original:src,origins:Origins::empty(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,binding_ranges:false,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
             angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
@@ -885,6 +898,7 @@ impl<'a> Parser<'a> {
                     if arrow {return self.error_at(self.pos,"Invalid binding pattern");}
                     return self.fail_at(self.pos,"Expected identifier but found ",self.text(0),"");
                 }
+                let element=self.pos;
                 if object && !rest {self.tokens[self.pos].property_name=1;}
                 if object && !rest && self.eat("[") {
                     self.expr(1)?;
@@ -917,7 +931,16 @@ impl<'a> Parser<'a> {
                 if rest && self.text(0) == "," {
                     return self.error_at(self.pos,if arrow {"Invalid binding pattern"} else {"Unexpected \",\" after rest pattern"});
                 }
-                if self.eat("=") { self.expr(1)?; }
+                if self.eat("=") {
+                    let eq=self.pos-1;
+                    self.expr(1)?;
+                    if self.binding_ranges {
+                        // Only record on the module declaration scratch tokens.
+                        // A nested pattern default runs before any of its names.
+                        self.tokens[eq].left=element;
+                        self.tokens[eq].right=self.pos;
+                    }
+                }
                 if !self.eat(",") { self.need(close)?; break; }
             }
         } else {
@@ -1234,6 +1257,10 @@ impl<'a> Parser<'a> {
                     field_value=self.pos;
                     let saved=self.begin_body(field_value,false,false);
                     self.expr(1)?;
+                    if self.binding_ranges && !is_static {
+                        // The implicit field initializer runs during construction.
+                        self.tokens[field_value-1].function_end=self.pos;
+                    }
                     self.restore_body(saved);
                 }
                 else if assign && annotations.is_empty() && !auto && !key.starts_with('#') && !dynamic {
@@ -1817,6 +1844,14 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         self.need("using")?;
         self.tokens[start].resource = true;
+        // A moved async body becomes a synchronous generator. Its
+        // await-using declarations must be lowered before that move.
+        let mut targets=32768;
+        if asynchronous && self.await_mode==1 {
+            targets|=if self.generator {256}else{128};
+        }
+        if for_await {targets|=256;}
+        self.tokens[start].resource_targets=targets;
         let mut names = Vec::new();
         let mut nullable = self.fold.syntax && !asynchronous && !in_loop;
         loop {
@@ -3822,16 +3857,23 @@ impl<'a> Parser<'a> {
                 else { self.member_name(start)?; }
             } else if !updated && self.eat("(") {
                 self.requests.check_eval(self.src,self.tokens,start,suffix);
-                if token_text(self.src,self.tokens,suffix-1).starts_with('#') {self.tokens[suffix].tight=true;}
+                if token_text(self.src,self.tokens,suffix-1).starts_with('#') ||
+                    suffix>=2 && matches!(token_text(self.src,self.tokens,suffix-2),"."|"?.") {
+                    self.tokens[suffix].tight=true;
+                }
                 self.list(")", false)?;
                 target = Target::Invalid;
             } else if !updated && self.eat("[") {
+                if suffix>=2 && matches!(token_text(self.src,self.tokens,suffix-2),"."|"?.") {
+                    self.tokens[suffix].tight=true;
+                }
                 self.sequence(true)?;
                 self.need("]")?;
                 if !chain { target = Target::Simple; }
             } else if !updated && !self.tokens[self.pos].newline && (self.eat("++") || self.eat("--")) {
                 if !matches!(target,Target::Simple) { return Err("Invalid assignment target"); }
                 self.protect_target(start,suffix);
+                if token_text(self.src,self.tokens,suffix-1).starts_with('#') {self.tokens[suffix].tight=true;}
                 target = Target::Invalid;
                 updated = true;
             } else if !updated && self.text(0).starts_with("\x60") {
