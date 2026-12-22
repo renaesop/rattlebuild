@@ -528,7 +528,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         t.module_marker && !t.hidden && &src[t.start..t.end]=="import") {
         p.plan.push_str("M\n");
     }
-    if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold); }
+    if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold,original); }
     if shake {
         let mut roots = String::new();
         if keep == "*" {
@@ -1043,6 +1043,9 @@ impl<'a> Parser<'a> {
         let mut static_init=false;
         let mut computed=false;
         let named=self.pos==class+2;
+        // Moving fields into a synthetic constructor is only valid if
+        // there is no competing constructor or field evaluation site.
+        let mut direct=lowering && !legacy && named && !expression;
         let assign = self.ts && self.ts_options & 16777216 != 0;
         self.type_parameters(true,true)?;
         let derived = self.eat("extends");
@@ -1095,6 +1098,7 @@ impl<'a> Parser<'a> {
             }
             if !legacy && erased && !annotations.is_empty() {return Err("Decorators are not valid here");}
             if self.text(0) == "static" && self.text(1) == "{" {
+                direct=false;
                 static_init=true;
                 self.pos += 1;
                 if !annotations.is_empty() {return self.module_need(";");}
@@ -1231,7 +1235,10 @@ impl<'a> Parser<'a> {
                 }
                 field_end=self.pos;
                 self.end()?;
-                if self.pos==field_end && self.tokens[self.pos-1].block {self.tokens[self.pos-1].semi=true;}
+                if self.pos==field_end && self.tokens[self.pos-1].block {
+                    if self.text(0)=="}" {self.tokens[self.pos-1].field_tail=true;}
+                    else {self.tokens[self.pos-1].semi=true;}
+                }
             }
             self.context = outer;
             if !erased {
@@ -1244,6 +1251,17 @@ impl<'a> Parser<'a> {
                 self.properties.add(self.src,self.tokens,class,if is_static {2} else {1},key_at,after_key,kind,false);
                 if self.fold.syntax {
                     crate::class_rules::shorten(self.src,self.tokens,&mut self.fold.pool,key_at,after_key,is_static,is_method);
+                }
+            }
+            if direct && !erased {
+                // Keep computed names, private environments, and static
+                // expressions using lexical "this" in the original class.
+                if constructor || !module_name(key) || (!is_method && annotations.is_empty()) ||
+                    (field_value!=0 && (is_static && (field_end!=field_value+1 ||
+                        !literal(token_text(self.src,self.tokens,field_value))) ||
+                        self.tokens[field_value..field_end].iter().any(|t| matches!(&self.src[t.start..t.end],
+                            "arguments"|"eval"|"new"|"await"|"yield"|"function"|"class"|"=>")))) {
+                    direct=false;
                 }
             }
             if !annotations.is_empty() || !decorated_params.is_empty() {
@@ -1266,7 +1284,7 @@ impl<'a> Parser<'a> {
         self.tokens[self.pos - 1].block = true;
         if self.requests.defining || !self.requests.names.is_empty() { self.requests.leave(self.pos); }
         if (legacy || lowering) && (!members.is_empty() || !decorators.is_empty()) {
-            self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,heritage:(heritage_start,heritage_end)});
+            self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,direct:direct && !derived,top:self.depth==1,heritage:(heritage_start,heritage_end)});
         }
         self.classes.leave(self.tokens);
         self.strict.ranges.push((class_start,self.pos,class));
@@ -3628,6 +3646,12 @@ impl<'a> Parser<'a> {
                 self.strict.name(self.pos,name,true);
                 self.requests.bind(self.text(0),false);
                 self.name()?;
+            }
+            // Class expressions stay inline even when the decorator
+            // list in the source spanned multiple lines.
+            for at in &annotations {
+                let after=self.tokens[*at].right;
+                self.tokens[after].newline=false;
             }
             self.class_body(class,start,false,false,annotations,true)?;
             self.requests.leave(self.pos);

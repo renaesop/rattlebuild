@@ -27,6 +27,8 @@ pub struct Class {
     pub expression:bool,
     pub static_init:bool,
     pub computed:bool,
+    pub direct:bool,
+    pub top:bool,
     pub heritage:(usize,usize),
 }
 
@@ -51,6 +53,7 @@ struct Pass<'a> {
     key_helper:bool,
     parameter_helper:bool,
     member_helper:bool,
+    plan:crate::decorator_plan::Plan<'a>,
     captures:Vec<(String,String)>,
 }
 
@@ -128,6 +131,7 @@ impl<'a> Pass<'a> {
     }
 
     fn class(&mut self,c:&Class)->Result<(),&'static str> {
+        if !self.legacy && self.plan.emit(c,&mut self.edits) {return Ok(());}
         let raw=self.raw(c.class+1);
         let anonymous=matches!(raw,"{" | "extends" | "<" | "implements");
         let index=c.class.to_string();
@@ -276,6 +280,8 @@ impl<'a> Pass<'a> {
 
     fn helpers(&self,out:&mut String) {
         let p=self.prefix.as_str();
+        self.plan.helpers(out,self.before_link);
+        if !self.legacy && !self.plan.scoped {return;}
         if self.parameter_helper && !self.before_link {
             out.push_str(&join(&["\nfunction ",&self.param,"(i,d){return (target,key)=>{d(target,key,i)}}"]));
         }
@@ -291,7 +297,7 @@ impl<'a> Pass<'a> {
             out.push_str(&join(&["\nfunction ",p,"member(items,kind,isStatic,list,key){
                 const O=({}).constructor,o={[key]:0};
                 key=O.getOwnPropertyNames(o)[0] ?? O.getOwnPropertySymbols(o)[0];
-                items.push({kind,isStatic,list,key,init:[],extra:[]});
+                items.push({kind,isStatic,list,key});
                 return key
             }"]));
         }
@@ -309,69 +315,22 @@ impl<'a> Pass<'a> {
                 return value
             }");
         } else {
-            out.push_str("(list,value,name,items,state){
-                const O=({}).constructor, extra=[], meta=Symbol.metadata||Symbol.for('Symbol.metadata');
-                const parent=O.getPrototypeOf(value), metadata=O.create(parent&&parent[meta]||null);
-                function check(fn){
-                    if(typeof fn!=='function')throw new TypeError('Expected a function');
-                    return fn
-                }
-                function call(d,v,ctx,queue){
-                    let active=true;
-                    ctx.metadata=metadata;
-                    ctx.addInitializer=fn=>{
-                        if(!active)throw new TypeError('Decorator already finished');
-                        queue.push(check(fn))
-                    };
-                    try{return d(v,ctx)}finally{active=false}
-                }
-                function run(queue,self){for(const fn of queue)fn.call(self)}
-                const statics=[],instances=[];
-            ");
-            if self.member_helper {
-                out.push_str("
-                state.instance=self=>run(instances,self);
-                state.init=(n,self,v)=>{for(const fn of items[n].init)v=fn.call(self,v);return v};
-                state.after=(n,self)=>run(items[n].extra,self);
+            let h=&self.plan.helper;
+            out.push_str(&"(list,value,name,items,state){
+                const queues=@decoratorStart(({}).constructor.getPrototypeOf(value));
+                state.instance=self=>@runInitializers(queues,5,self);
+                state.init=(n,self,v)=>@runInitializers(queues,items[n].slot,self,v);
+                state.after=(n,self)=>@runInitializers(queues,items[n].slot+3,self);
                 for(const field of [false,true])for(const s of [true,false])for(const m of items){
-                    const kind=m.kind,key=m.key;
-                    if(s!==m.isStatic||field!==(kind==='field'))continue;
-                    const target=s?value:value.prototype;
-                    const desc=field?void 0:O.getOwnPropertyDescriptor(target,key);
-                    const prop=kind==='getter'?'get':kind==='setter'?'set':'value';
-                    const accessor=kind==='accessor';
-                    const queue=field||accessor?m.extra:s?statics:instances;
-                    for(let i=m.list.length-1;i>=0;i--){
-                        const access={has:obj=>key in obj};
-                        if(kind!=='setter')access.get=obj=>obj[key];
-                        if(kind!=='getter'&&kind!=='method')access.set=(obj,v)=>{obj[key]=v};
-                        const ctx={kind,name:key,static:s,private:false,access};
-                        const v=field?void 0:accessor?{get:desc.get,set:desc.set}:desc[prop];
-                        const next=call(m.list[i],v,ctx,queue);
-                        if(next===void 0)continue;
-                        if(field)m.init.unshift(check(next));
-                        else if(accessor){
-                            if(!next||typeof next!=='object')throw new TypeError('Expected an accessor descriptor');
-                            const get=next.get,set=next.set,init=next.init;
-                            if(get!==void 0)desc.get=check(get);
-                            if(set!==void 0)desc.set=check(set);
-                            if(init!==void 0)m.init.unshift(check(init))
-                        }else desc[prop]=check(next)
-                    }
-                    if(desc)O.defineProperty(target,key,desc)
-                }");
-            }
-            out.push_str("
-                for(let i=list.length-1;i>=0;i--){
-                    const next=call(list[i],value,{kind:'class',name},extra);
-                    if(next!==void 0)value=check(next)
+                    if(s!==m.isStatic||field!==(m.kind==='field'))continue;
+                    const k=m.kind==='method'?1:m.kind==='getter'?2:m.kind==='setter'?3:m.kind==='accessor'?4:5;
+                    m.slot=queues.length*2;
+                    @decorateElement(queues,s?k+8:k,m.key,m.list,value)
                 }
-                O.defineProperty(value,meta,{value:metadata,configurable:true,writable:true});
-                state.value=value;
-                state.finish=()=>run(extra,value);
-                run(statics,value)
-            }");
-
+                state.value=@decorateElement(queues,0,name,list,value);
+                state.finish=()=>@runInitializers(queues,1,state.value);
+                @runInitializers(queues,3,state.value)
+            }".replace("@",h));
         }
     }
 }
@@ -400,7 +359,8 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool)->Res
     let apply=if legacy {crate::lower_class::fresh(src,&t,"__decorateClass")} else {join(&[&prefix,"apply"])};
     let param=if legacy {crate::lower_class::fresh(src,&t,"__decorateParam")} else {String::new()};
     let default_name=if legacy {crate::lower_class::fresh(src,&t,"stdin_default")} else {String::new()};
-    let mut pass=Pass{src,t:&t,edits:Vec::new(),prefix,legacy,apply,param,default_name,before_link,
+    let plan=crate::decorator_plan::new(src,&t,&prefix);
+    let mut pass=Pass{src,t:&t,plan,edits:Vec::new(),prefix,legacy,apply,param,default_name,before_link,
         parameter_helper:false,key_helper:false,member_helper:false,captures:Vec::new()};
     for c in &classes {pass.class(c)?;}
     pass.edits.sort_unstable();

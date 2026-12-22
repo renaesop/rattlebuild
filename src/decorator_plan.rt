@@ -1,0 +1,286 @@
+// Standard decorators on named class declarations. Keep evaluation of the
+// expressions in source order, application in element order, and execution
+// of field initializers in source order. These are three different walks.
+use crate::decorators::{Class,Member};
+use crate::lexer::Token;
+
+fn join(parts:&[&str])->String {
+    let mut out=String::new();
+    for part in parts {out.push_str(part);}
+    out
+}
+
+pub struct Plan<'a> {
+    src:&'a str,
+    t:&'a [Token],
+    occupied:Vec<&'a str>,
+    prefix:String,
+    names:Vec<String>,
+    pub helper:String,
+    pub direct:bool,
+    pub scoped:bool,
+    fields:bool,
+    accessors:bool,
+    shadow_map:bool,
+}
+
+pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str)->Plan<'a>{
+    let mut helper=String::from("__");
+    let mut shadow_map=false;
+    let mut occupied=Vec::new();
+    for token in t {
+        let name=&src[token.start..token.end];
+        if name.starts_with('_') {occupied.push(name);}
+        if matches!(name,"__decorateElement"|"__runInitializers"|"__decoratorStart"|
+            "__decoratorMetadata"|"__privateAdd"|"__publicField") {helper=String::from(prefix);}
+        if name=="WeakMap" {shadow_map=true;}
+    }
+    occupied.sort_unstable();
+    Plan{src,t,occupied,prefix:String::from(prefix),names:Vec::new(),helper,direct:false,scoped:false,fields:false,accessors:false,shadow_map}
+}
+
+// Bit 3 distinguishes static from instance elements. The low bits are
+// the kind consumed by the pre-link runtime calls.
+pub fn kind(m:&Member)->usize {
+    let n=match m.kind {"method"=>1,"getter"=>2,"setter"=>3,"accessor"=>4,_=>5};
+    if m.static_ {n+8} else {n}
+}
+
+fn push_list(out:&mut String,text:&str){
+    if !out.is_empty() {out.push(',');}
+    out.push_str(text);
+}
+
+impl<'a> Plan<'a>{
+    fn raw(&self,i:usize)->&'a str {&self.src[self.t[i].start..self.t[i].end]}
+
+    fn temp(&mut self,base:&str,decls:&mut String)->String {
+        // Never derive a helper name from a user's field spelling.
+        // Bound searches and name growth for large or repetitive classes.
+        let mut name=String::from(base);
+        let mut n=2usize;
+        loop {
+            if base.starts_with("__") || base.len()>96 || self.names.len()>=128 || n>32 {
+                name=join(&[&self.prefix,"temp",&self.names.len().to_string()]);
+                break;
+            }
+            if self.occupied.binary_search(&name.as_str()).is_err() && !self.names.contains(&name) {break;}
+            name=join(&[base,&n.to_string()]);
+            n+=1;
+        }
+        self.names.push(name.clone());
+        push_list(decls,&name);
+        name
+    }
+
+    fn evaluate(&self,out:&mut String,items:&[usize],name:&str){
+        if !out.is_empty(){out.push(',');}
+        out.push_str(name);
+        out.push_str("=[");
+        for (i,&at) in items.iter().enumerate(){
+            if i!=0 {out.push(',');}
+            out.push_str(&self.src[self.t[at+1].start..self.t[self.t[at].right-1].end]);
+        }
+        out.push(']');
+    }
+
+    pub fn emit(&mut self,c:&Class,edits:&mut Vec<(usize,usize,String)>)->bool {
+        if !c.direct || self.shadow_map && c.members.iter().any(|m|m.kind=="accessor") {
+            self.scoped=true;
+            return false;
+        }
+        self.direct=true;
+        let name=self.raw(c.class+1);
+        let mut decls=String::new();
+        let mut lists=vec![String::new();c.members.len()];
+        for i in (0..c.members.len()).rev(){
+            let m=&c.members[i];
+            let base=join(&["_",self.raw(m.key),"_dec"]);
+            lists[i]=self.temp(&base,&mut decls);
+        }
+        let mut evals=String::new();
+        let mut class_list=String::new();
+        if !c.decorators.is_empty() {
+            class_list=self.temp(&join(&["_",name,"_decorators"]),&mut decls);
+            self.evaluate(&mut evals,&c.decorators,&class_list);
+        }
+        let state=self.temp("_init",&mut decls);
+        let p=self.helper.clone();
+        let run=join(&[&p,"runInitializers(",&state,","]);
+        let apply=join(&[&p,"decorateElement(",&state,","]);
+        let mut tail=join(&[&state,"=",&p,"decoratorStart(null);"]);
+        let mut storage=vec![String::new();c.members.len()];
+        for (i,m) in c.members.iter().enumerate(){
+            self.evaluate(&mut evals,&m.decorators,&lists[i]);
+            let from=self.t[m.decorators[0]].start;
+            let end=if m.field_end==0 {
+                self.t[self.t[m.decorators[m.decorators.len()-1]].right].start
+            } else if self.raw(m.field_end)==";" {self.t[m.field_end].end}
+                else {self.t[m.field_end-1].end};
+            edits.push((from,end,String::from(" ")));
+            if m.kind=="accessor" {
+                self.accessors=true;
+                storage[i]=self.temp(&join(&["_",self.raw(m.key)]),&mut decls);
+                tail.push_str(&join(&[&storage[i],"=new WeakMap();"]));
+            }
+        }
+        let mut head=join(&[if c.top {"var "} else {"let "},&decls,";",&evals,";"]);
+        if c.export && !c.default {head.push_str("export ");}
+        edits.push((self.t[c.start].start,self.t[c.class].start,head));
+
+        // The first three queues are for class, static and instance
+        // initializers. Slot 3 is metadata. Each field or accessor gets
+        // two more queues, allocated in decorator application order.
+        let mut slots=vec![0usize;c.members.len()];
+        let mut next=8usize;
+        let mut ctor=String::new();
+        let mut statics=String::new();
+        for field in [false,true] {
+            for static_ in [true,false] {
+                let mut methods=false;
+                for (i,m) in c.members.iter().enumerate(){
+                    if (m.kind=="field")!=field || m.static_!=static_ {continue;}
+                    let key=self.raw(m.key);
+                    tail.push_str(&join(&[&apply,&kind(m).to_string(),",\"",key,"\",",&lists[i],",",name]));
+                    if !storage[i].is_empty(){tail.push(',');tail.push_str(&storage[i]);}
+                    tail.push_str(");");
+                    if m.field_end!=0 {slots[i]=next;next+=4;} else {methods=true;}
+                }
+                if methods {
+                    if static_ {statics.push_str(&join(&[&run,"3,",name,");"]));}
+                    else {ctor.push_str(&join(&[&run,"5,this);"]));}
+                }
+            }
+        }
+        if class_list.is_empty(){
+            tail.push_str(&join(&[&p,"decoratorMetadata(",&state,",",name,");"]));
+        }else{
+            tail.push_str(&join(&[name,"=",&apply,"0,\"",name,"\",",&class_list,",",name,");"]));
+        }
+        for (i,m) in c.members.iter().enumerate(){
+            if m.field_end==0 {continue;}
+            let receiver=if m.static_ {name} else {"this"};
+            let dest=if m.static_ {&mut statics} else {&mut ctor};
+            if m.kind=="accessor" {
+                dest.push_str(&join(&[&p,"privateAdd(",receiver,",",&storage[i],","]));
+            } else {
+                self.fields=true;
+                dest.push_str(&join(&[&p,"publicField(",receiver,",\"",self.raw(m.key),"\","]));
+            }
+            dest.push_str(&join(&[&run,&slots[i].to_string(),",",receiver]));
+            if m.field_value!=0 {
+                dest.push(',');
+                dest.push_str(&self.src[self.t[m.field_value].start..self.t[m.field_end-1].end]);
+            }
+            dest.push_str(&join(&[")),",&run,&(slots[i]+3).to_string(),",",receiver,");"]));
+        }
+        if !ctor.is_empty(){
+            let here=self.t[self.t[c.class].class_body].end;
+            edits.push((here,here,join(&["constructor(){",&ctor,"}"])));
+        }
+        tail.push_str(&statics);
+        if !class_list.is_empty(){tail.push_str(&join(&[&run,"1,",name,");"]));}
+        if c.default {tail.push_str(&join(&["export{",name," as default};"]));}
+        let end=self.t[c.end-1].end;
+        edits.push((end,end,tail));
+        true
+    }
+    // Parser output stops at runtime references. In executable output
+    // both paths use the same descriptor and initializer operations.
+    pub fn helpers(&self,out:&mut String,before_link:bool) {
+        if !self.scoped && (!self.direct || before_link) {return;}
+        let p=&self.helper;
+        if self.fields {
+            out.push_str(&"
+            function @publicField(self,name,value){
+                ({}).constructor.defineProperty(self,name,{value,writable:true,enumerable:true,configurable:true})
+            }".replace("@",p));
+        }
+        if self.accessors {
+            out.push_str(&"
+            function @privateAdd(self,store,value){
+                if(store.has(self))throw new TypeError('Duplicate accessor initialization');
+                store.set(self,value)
+            }".replace("@",p));
+        }
+        out.push_str(&"
+            function @decoratorStart(base){
+                const symbol=Symbol.metadata||Symbol.for('Symbol.metadata');
+                return [[],[],[],({}).constructor.create(base&&base[symbol]||null)]
+            }
+            function @decoratorMetadata(state,value){
+                const symbol=Symbol.metadata||Symbol.for('Symbol.metadata');
+                ({}).constructor.defineProperty(value,symbol,{value:state[3],configurable:true,writable:true})
+            }
+            function @runInitializers(state,flags,self,v){
+                for(const fn of state[flags>>1]){
+                    if(flags&1)fn.call(self);
+                    else v=fn.call(self,v)
+                }
+                return v
+            }
+            function @decorateElement(state,flags,key,list,value,store){
+                'use strict';
+                const O=({}).constructor,kind=flags&7,s=!!(flags&8);
+                const owner=s||!kind?value:value.prototype;
+                const init=[],after=kind>3?[]:state[kind===0?0:s?1:2];
+                if(kind>3)state.push(init,after);
+                const prop=kind===2?'get':kind===3?'set':'value';
+                let desc;
+                if(kind===4&&store){
+                    desc=O.getOwnPropertyDescriptor({
+                        get [key](){
+                            if(!store.has(this))throw new TypeError('Invalid accessor receiver');
+                            return store.get(this)
+                        },
+                        set [key](v){
+                            if(!store.has(this))throw new TypeError('Invalid accessor receiver');
+                            store.set(this,v)
+                        }
+                    },key);
+                    desc.enumerable=false
+                }else if(kind&&kind!==5)desc=O.getOwnPropertyDescriptor(owner,key);
+                function check(fn){
+                    if(typeof fn!=='function')throw new TypeError('Expected a function');
+                    return fn
+                }
+                for(let i=list.length-1;i>=0;i--){
+                    let active=true;
+                    const ctx={
+                        kind:['class','method','getter','setter','accessor','field'][kind],
+                        name:key,metadata:state[3],
+                        addInitializer(fn){
+                            if(!active)throw new TypeError('Decorator already finished');
+                            after.push(check(fn))
+                        }
+                    };
+                    if(kind){
+                        ctx.static=s;
+                        ctx.private=false;
+                        const access=ctx.access={has:obj=>key in obj};
+                        if(kind!==3)access.get=obj=>obj[key];
+                        if(kind>2)access.set=(obj,v)=>{obj[key]=v}
+                    }
+                    const fn=list[i];
+                    const input=!kind?value:kind===5?void 0:kind===4?{get:desc.get,set:desc.set}:desc[prop];
+                    let next;
+                    try{next=fn(input,ctx)}finally{active=false}
+                    if(next===void 0)continue;
+                    if(!kind)value=check(next);
+                    else if(kind===5)init.unshift(check(next));
+                    else if(kind===4){
+                        if(!next||typeof next!=='object')throw new TypeError('Expected an accessor descriptor');
+                        const get=next.get;
+                        if(get!==void 0)desc.get=check(get);
+                        const set=next.set;
+                        if(set!==void 0)desc.set=check(set);
+                        const start=next.init;
+                        if(start!==void 0)init.unshift(check(start))
+                    }else desc[prop]=check(next)
+                }
+                if(desc)O.defineProperty(owner,key,desc);
+                if(!kind)@decoratorMetadata(state,value);
+                return value
+            }".replace("@",p));
+    }
+}

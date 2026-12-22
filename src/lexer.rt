@@ -7,6 +7,7 @@ pub struct Token {
     pub newline: bool,
     pub hidden: bool,
     pub semi: bool,
+    pub field_tail: bool,
     pub init: bool,
     pub init_var: bool,
     pub cover_name: bool,
@@ -70,6 +71,7 @@ pub struct Token {
 pub fn token(start: usize, end: usize, newline: bool) -> Token {
     Token { start, end, original: start, escaped: false, newline, hidden: false,
             semi: false,
+            field_tail: false,
             init: false,
             init_var: false,
             cover_name: false,

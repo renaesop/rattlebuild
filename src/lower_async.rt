@@ -171,6 +171,7 @@ struct Lower<'a> {
     names: Vec<&'a str>,
     prefix: String,
     run: bool,
+    task: String,
     generator: bool,
     iterator: bool,
     super_read: bool,
@@ -203,7 +204,8 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         }
         names.sort_unstable();
     }
-    let mut pass = Lower {src,tokens,features,targets,module,names,prefix,run:false,generator:false,iterator:false,
+    let task=crate::lower_class::fresh(src,tokens,"__async");
+    let mut pass = Lower {src,tokens,features,targets,module,names,prefix,task,run:false,generator:false,iterator:false,
         super_read:false,super_write:false,super_bind:false,reflect:false,captures:0,out:String::new()};
     let end = tokens.len()-1;
     pass.out.push_str(&src[..tokens[0].start]);
@@ -222,7 +224,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     pass.out.push_str(&src[tokens[end-1].end..]);
     // Declarations are hoisted. Appending them preserves the hashbang,
     // directive prologue and evaluation order of the original program.
-    if pass.run { pass.code(RUN); }
+    if pass.run && targets & (1<<23)==0 { pass.code(RUN); }
     if pass.generator { pass.code(GENERATOR); }
     if pass.iterator { pass.code(ITERATOR); }
     Ok(Some(pass.out))
@@ -239,7 +241,7 @@ impl<'a> Lower<'a> {
     // Source code, even literals spelling "const " or "let ", is emitted
     // directly through range(). These locals are private to a helper.
     fn fragment(&self, fragment: &str) -> String {
-        let expanded = fragment.replace("@",self.prefix.as_str());
+        let expanded = fragment.replace("@run",&self.task).replace("@",self.prefix.as_str());
         if self.targets & 8 == 0 { return expanded; }
         expanded.replace("const ","var ").replace("let ","var ")
     }
@@ -285,8 +287,14 @@ impl<'a> Lower<'a> {
     fn placeholders(&mut self, count: usize, arrow: bool) {
         for i in 0..count {
             if i != 0 { self.out.push(','); }
-            self.code("@p");
-            self.out.push_str(&i.to_string());
+            let mut param=String::from("_");
+            param.push_str(&i.to_string());
+            if !arrow && self.targets & (1<<23)!=0 && !self.src.contains(param.as_str()) {
+                self.out.push_str(&param);
+            } else {
+                self.code("@p");
+                self.out.push_str(&i.to_string());
+            }
         }
         if arrow {
             if count != 0 { self.out.push(','); }
@@ -302,6 +310,27 @@ impl<'a> Lower<'a> {
             i += 2;
         }
         false
+    }
+
+    // Only simple bindings with primitive literal defaults can move
+    // outside the Promise executor. A throwing initializer must reject
+    // the promise. A var redeclaration must share the parameter binding.
+    fn local_params(&self,mut i:usize,last:usize,end:usize)->bool {
+        while i<last {
+            if !crate::parser::binding_name(self.text(i)) {return false;}
+            i+=1;
+            if i<last && self.text(i)=="=" {
+                let value=self.text(i+1);
+                if value.is_empty() || !(matches!(value,"true"|"false"|"null") ||
+                    value.starts_with('"') || value.starts_with("'") || value.as_bytes()[0].is_ascii_digit()) {
+                    return false;
+                }
+                i+=2;
+            }
+            if i<last && self.text(i)!="," {return false;}
+            i+=1;
+        }
+        !(last..end).any(|n| matches!(self.text(n),"arguments"|"super"|"this"|"eval"|"new"|"var"|"function"|"class"|"with"))
     }
 
     fn function(&mut self, i: usize, end: usize, outer: Scope) -> Check {
@@ -341,6 +370,15 @@ impl<'a> Lower<'a> {
         }
         if !block && !arrow { return Err("Unsupported async function body"); }
         let count = self.arity(first,last)?;
+        if arrow && block && !generator && !outer.moved && self.local_params(first,last,end) {
+            self.run=true;
+            self.out.push('(');
+            self.range(first,last,outer)?;
+            self.code(")=>@run(null,null,function*(){");
+            self.range(body+1,end-1,Scope{kind:Kind::Task,capture:false,moved:true})?;
+            self.out.push_str("})");
+            return Ok(());
+        }
         // Fixed-arity arrows can forward only their actual bindings.
         // They do not have a local arguments object. Defaults or a rest
         // binding still require forwarding the entire argument list.
@@ -385,7 +423,8 @@ impl<'a> Lower<'a> {
         else {
             self.out.push_str("){");
             if self.strict(body+1,end-1) { self.out.push_str("\"use strict\";"); }
-            if function && !method { self.out.push_str("if(new.target)throw new TypeError();"); }
+            // The executable wrapper must still reject construction.
+            if function && !method && self.targets & (1<<23)==0 { self.out.push_str("if(new.target)throw new TypeError();"); }
         }
         let capture = arrow && !outer.capture;
         let previous = self.captures;
@@ -402,6 +441,8 @@ impl<'a> Lower<'a> {
             self.out.push_str("void 0,[");
             self.placeholders(count,tail);
             self.out.push(']');
+        } else if !generator && first==last && !(body..end).any(|n|matches!(self.text(n),"arguments"|"eval")) {
+            self.out.push_str("this,null");
         } else { self.out.push_str("this,arguments"); }
         self.out.push_str(",function*(");
         let scope = Scope {kind:if generator { Kind::Generator } else { Kind::Task },capture:arrow,moved:true};
@@ -653,9 +694,18 @@ impl<'a> Lower<'a> {
             } else if word == "await" && t.unary && t.right > i && matches!(scope.kind,Kind::Task | Kind::Generator) {
                 after = t.right;
                 if after > end { return Err("Invalid await operand"); }
-                self.suspend(scope.kind,true);
-                self.range(i+1,after,scope)?;
-                self.suspend(scope.kind,false);
+                // Yield is an AssignmentExpression, so a complete
+                // argument can use it directly. Retain grouping for
+                // partial operands such as f(await a + b).
+                if scope.kind==Kind::Task && i>0 && self.text(i-1)=="(" &&
+                    matches!(self.text(after),")"|",") {
+                    self.out.push_str("yield ");
+                    self.range(i+1,after,scope)?;
+                } else {
+                    self.suspend(scope.kind,true);
+                    self.range(i+1,after,scope)?;
+                    self.suspend(scope.kind,false);
+                }
             } else if word == "yield" && t.right > i && scope.kind == Kind::Generator {
                 after = t.right;
                 if after > end { return Err("Invalid yield operand"); }

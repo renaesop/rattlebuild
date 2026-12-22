@@ -36,6 +36,7 @@ mod lower_object;
 mod types;
 mod ts_runtime;
 mod decorators;
+mod decorator_plan;
 mod print;
 mod number;
 mod fold;
