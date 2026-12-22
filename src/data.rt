@@ -335,13 +335,28 @@ fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8,default_n
         if !parser.members.is_empty() {
             let owner=parser.keys[0].0;
             let mut members=parser.members.iter();
-            for &(parent,_,start,len) in &parser.keys {
-                if parent!=owner {continue;}
+            let gap=&src[owner+1..parser.keys[0].2];
+            if gap.contains('\n') || gap.contains('\r') {plan.push_str("D multiline\n");}
+            for (parent,printed,at,size) in &parser.keys {
+                if *parent!=owner {continue;}
+                let start=*at;
+                let len=*size;
                 if let Some(&(_,expr,end))=members.next() {
                     plan.push_str("D [");
                     plan.push_str(&src[start..start+len]);
                     plan.push(',');
                     quote(&out[expr..end],&mut plan);
+                    // Export spellings are data. Only an identifier stem
+                    // may be passed to the linker's local name allocator.
+                    let mut stem=if let Some(name)=crate::fold::decode_string(printed) {
+                        member_stem(&name)
+                    } else {String::from("_")};
+                    if !crate::parser::binding_name(&stem) || matches!(stem.as_str(),
+                        "eval"|"arguments"|"undefined"|"NaN"|"Infinity"|"module"|"exports"|"require") {
+                        stem.push('2');
+                    }
+                    plan.push(',');
+                    quote(&stem,&mut plan);
                     plan.push_str("]\n");
                 }
             }
@@ -436,6 +451,18 @@ fn allocate(names:&mut [(String,usize)],base:&str)->String {
     }
 }
 
+fn member_stem(name:&str)->String {
+    let mut base=String::new();
+    let mut pos=0;
+    for c in name.chars() {
+        if crate::unicode::identifier(name,pos,pos==0)!=0 {base.push(c);}
+        else {base.push('_');}
+        pos+=c.len_utf8();
+    }
+    if base.is_empty() {base.push('_');}
+    base
+}
+
 fn symbol(name:&str,ascii:bool)->String {
     let mut result=String::new();
     for c in name.chars() {
@@ -472,15 +499,7 @@ fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_
         let (name,id)=&keys[i];
         if i+1<keys.len() && keys[i+1].0==keys[i].0 {continue;}
         if *id==members.len() {locals[*id]=String::from(default_name);continue;}
-        let mut base=String::new();
-        let mut pos=0;
-        for c in name.chars() {
-            if crate::unicode::identifier(name,pos,pos==0)!=0 {base.push(c);}
-            else {base.push('_');}
-            pos+=c.len_utf8();
-        }
-        if base.is_empty() {base.push('_');}
-        locals[*id]=base;
+        locals[*id]=member_stem(name);
     }
     // Each member reserves at most its stem and one allocated name.
     let mut names=Vec::new();

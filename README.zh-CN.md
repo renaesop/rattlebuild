@@ -227,7 +227,8 @@ console.log(code)
 - `build` 接收标准输入、Node.js 磁盘入口或虚拟文件。支持多入口、默认和具名导入导出、命名空间、再导出、相对路径和目录入口。可输出 ESM、CommonJS 或 IIFE。副作用导入的 CSS 会单独输出。CommonJS 可变导出使用 getter，独立 ESM 入口和部分懒加载模块可读取更新后的导出值。复杂入口的再导出、部分导入和导出 `then` 的模块仍有限制。
 - 设置 `external: ['lib', './src/assets/*']` 后，包及其子路径会保留为外部依赖。文件规则也会匹配以工作目录为基准的解析结果。直接命中导入原文时保留原写法。解析后命中的文件会按 JS 或 CSS 输出文件的位置改写相对路径，见[路径测试](test/externals40.test.mjs)。
 - 无循环依赖且能确定绑定归属的静态 ES 模块可以共享作用域，转导出会追溯到原始声明。[链接器](test/scope40.test.mjs)可以直接读取部分命名空间属性，也能给初始值简单的同名变量分配独立名称。其他模块图仍可能需要包装函数。CSS 打包按输出文件计算资源相对路径，并处理循环导入。复杂条件下的层合并和外部 `composes` 的路径改写仍有限制。
-- 项目打包时，`import { item } from "./data.json"` 可以移除未使用的顶层属性。同时导入默认对象时，具名导出与默认对象的同名属性初始值共享引用。带 `with { type: "json" }` 的文件只提供默认导出。内置文件加载器也支持 `type: "text"` 和 `type: "bytes"`，插件可以自行处理其他属性。关闭打包时，JSON 和文本入口默认输出 CommonJS。
+- [静态重导出](docs/parser-specs.md#live-re-exports-and-json-namespace-access)支持通过中间模块实时读取外部 ESM 绑定。带全局名的 IIFE 在执行成功后才写入结果，内部命名空间保持独立。多个中间模块重导出同一个无依赖的 CommonJS 模块时，可以只加载一次并保留属性的实时取值。
+- 项目打包时，`icons["arrow-left"]` 这类静态访问可删去 JSON 中未使用的键。动态键访问会保留命名空间。`import { item } from "./data.json"` 可以移除未使用的顶层属性。同时导入默认对象时，具名导出与默认对象的同名属性初始值共享引用。带 `with { type: "json" }` 的文件只提供默认导出。内置文件加载器也支持 `type: "text"` 和 `type: "bytes"`，插件可以自行处理其他属性。关闭打包时，JSON 和文本入口默认输出 CommonJS。
 - 在 `node_modules` 中省略扩展名时优先查找 JavaScript，再查找 TypeScript。以斜杠、`.` 或 `..` 结尾的路径按目录解析。重复入口或资源写入同一路径时，只有输出字节完全相同才能共用该文件。
 - 项目打包会读取包内的 `sideEffects: false` 和相对路径数组。JavaScript 导入先校验再删除未读取的绑定，TypeScript 可以在解析模块路径前省略未使用的导入。`file` 导入提供资源 URL，`copy` 导入保留对复制文件的运行时引用。未指定公开路径时，每个入口按自身所在目录引用资源。
 - 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。[普通 CSS 源码映射](docs/parser-specs.md#css-source-maps-and-javascript-output)支持本地导入和 URL 改写，能跟踪选择器、声明及属性值。生成的外层规则、提升的外部导入和文件标签可能没有映射。CSS Modules 和 JSX 打包映射仍待实现。若为目标浏览器展开嵌套规则、改写属性值或添加前缀会使已记录的位置失效，构建会明确报错。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
@@ -285,10 +286,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.58 的 Wasm 为 1,925,088 字节，gzip 后为 715,470 字节。加上单独压缩的 JavaScript 接口共 817,017 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.59 的 Wasm 为 1,927,027 字节，gzip 后为 716,071 字节。加上单独压缩的 JavaScript 接口共 820,399 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev58-linux-test-run)中 16,069 项通过，451 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev59-linux-test-run)中 16,085 项通过，435 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

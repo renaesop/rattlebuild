@@ -24,15 +24,19 @@ fn runtime(name:&str)->Result<String,&'static str> {
 // The host object and the private ES namespace are different views of
 // the same bindings. Publish descriptors before executing dependencies.
 // Reading an uninitialized lexical must still throw during a circular load.
-fn facade(header:&str)->Result<String,&'static str> {
+fn facade(header:&str,isolated:bool)->Result<String,&'static str> {
     let bad="Invalid CommonJS export helper";
     let (convert,forward)=header.split_once(' ').ok_or(bad)?;
     if !valid(convert) || !forward.is_empty() && !valid(forward) {return Err(bad);}
     let mut out=String::from("function ");
     out.push_str(convert);
-    out.push_str("(s){var O=({}).constructor,t=typeof module==='undefined'&&typeof exports!=='undefined'?exports:{};");
+    out.push_str("(s){var O=({}).constructor,t=");
+    if !isolated {out.push_str("typeof module==='undefined'&&typeof exports!=='undefined'?exports:");}
+    out.push_str("{};");
     out.push_str("if(!O.prototype.hasOwnProperty.call(s,'__esModule'))O.defineProperty(t,'__esModule',{value:true});");
-    out.push_str("O.keys(s).forEach(function(k){O.defineProperty(t,k,O.getOwnPropertyDescriptor(s,k))});return t}");
+    // An IIFE publishes after evaluation. A star can have added hidden
+    // properties by then. Copy the descriptors without running getters.
+    out.push_str("O.getOwnPropertyNames(s).forEach(function(k){O.defineProperty(t,k,O.getOwnPropertyDescriptor(s,k))});return t}");
     if !forward.is_empty() {forward_exports(forward,&mut out);}
     Ok(out)
 }
@@ -92,7 +96,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         return Ok(if valid(name) && !matches!(name,"eval"|"arguments"|"module"|"exports"|"require"|
             "__filename"|"__dirname"|"undefined"|"NaN"|"Infinity") {String::from(name)}else{String::new()});
     }
-    if let Some(header)=input.strip_prefix("facade ") {return facade(header);}
+    if let Some(header)=input.strip_prefix("facade ") {return facade(header,false);}
+    if let Some(header)=input.strip_prefix("isolated ") {return facade(header,true);}
     if let Some(items)=input.strip_prefix("annotate ") {return annotate(items);}
     if let Some(name)=input.strip_prefix("runtime ") {return runtime(name);}
     let bad="Invalid CommonJS module header";

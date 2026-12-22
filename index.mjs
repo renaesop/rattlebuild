@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.58'
+export const version = '0.3.0-dev.59'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -936,7 +936,7 @@ function cssTransformResult(result,options,warnings,finish,source,sourcefile,fra
 // An explicit "ts" loader always keeps the regular TS grammar.
 const tsModuleLoader=Symbol('ts-module')
 const noAmbiguousLessThan=1<<22
-function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment) {
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment,omitRuntime=false) {
   if (options.loader==='default' && typeof (options.sourcefile??'')==='string') {
     const loader=projectLoader({},options.sourcefile??'')
     if(!loader) fail(scope,'No loader is configured for this file type')
@@ -957,7 +957,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if (format !== undefined && !['cjs','esm','iife'].includes(format)) fail('Transform','Invalid format')
   const prefix = globalPrefix(module,globalName,format,features,compact,options.charset)
   if (format === 'cjs') features |= 1048576
-  if (format === 'iife') features |= 2097152
+  const jsonIIFE=options.loader==='json' && format==='iife'
+  if (format === 'iife') features |= jsonIIFE?1048576:2097152
   const dataModule=options.loader==='json' || options.loader==='text'
   if(!css && format==='esm') features|=3145728
   // In a standalone conversion the live import bit selects Node's
@@ -1036,6 +1037,10 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     }
   }
   let result = run(module, input, warnings, sourcefile, policy)
+  if(jsonIIFE) {
+    if(frame.extra&4096 && result.includes('["__proto__"]:')) result='module.exports='+jsonParsed(source,/^var JSON\b/.test(prefix))+';'
+    result=jsonClosure(module,result,sourcefile,!!prefix,compact,features,frame,omitRuntime)
+  }
   if (prefix && loader !== 'css') {
     const offset = result.startsWith('#!') ? result.indexOf('\n') + 1 : 0
     const {directives,body}=projectPrologue(module,result.slice(offset))
@@ -1087,6 +1092,41 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     code += '//# sourceMappingURL=data:application/json;base64,' + inlineBase64(map) + '\n'
   }
   return {code, map:sourcemap === 'inline' ? '' : map, warnings}
+}
+
+// JSON has already passed the native parser. Quote its original text
+// without introducing Unicode code point escapes unsupported by ES5.
+function asciiJSON(value) {
+  return jsQuoted(value).replace(/[^\x00-\x7f]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
+}
+
+function jsonParsed(source,shadowed=false) {
+  // A global named JSON can be hoisted over the intrinsic in a script
+  // wrapper. Access the global object before publishing the new value.
+  const receiver=shadowed?'(typeof globalThis==="object"?globalThis:this).JSON':'JSON'
+  return receiver+'.parse('+asciiJSON(source)+')'
+}
+
+// A standalone JSON file is a CommonJS value. Reuse the native
+// factory printer, keeping its runtime in all executable output.
+function jsonClosure(module,body,file,expose,compact,features,frame,omitRuntime) {
+  const env={module}
+  const legacy=!!(features&134217728)
+  const name='require_'+sourceDefaultName(file).slice(0,-8)
+  if(!compact && !(frame.extra&4096)) {
+    let factory
+    try {factory=projectFactory(env,'__commonJS '+name+' '+asciiJSON(file)+'\n'+body)}
+    catch(error) {if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error}
+    if(factory) {
+      const helper=omitRuntime?'':projectFactory(env,'runtime __commonJS')
+      const code=helper+factory.slice(1).trimEnd()+'\n'+(expose?'return ':'')+name+'();'
+      const wrapped=projectIIFE(code,false,legacy)
+      if(wrapped) return wrapped
+    }
+  }
+  // An isolated one-shot module needs no method syntax or cache.
+  const code='var module={};'+body.trimEnd()+(expose?'return module.exports;':'')
+  return projectIIFE(code,true,legacy)
 }
 
 function snapshot(input) {
@@ -3674,13 +3714,19 @@ function projectBindings(node,lines) {
     const [type,key,name]=/^[BEX] /.test(line)?moduleBinding(line):line.split(' ')
     if (type==='S') node.esm=true
     else if(type==='D') {
-      const [key,value]=JSON.parse(line.slice(2))
+      if(line==='D multiline') {node.jsonMultiline=true;continue}
+      const [key,value,stem]=JSON.parse(line.slice(2))
+      // Retain every property for the default object, including keys
+      // that cannot be exported individually. Duplicate keys keep their
+      // insertion order and take their last value.
+      const fields=node.jsonFields??=new Map()
+      fields.set(key,value)
       if(key==='default' || /[\uD800-\uDFFF]/u.test(key)) continue
       // Escaped aliases denote the same property. Retain its original
       // order, but use the last value even when only this key is live.
       const members=node.jsonMembers??=new Map()
       const local=members.get(key)?.local??'__rb_member'+members.size
-      members.set(key,{local,value})
+      members.set(key,{local,value,stem})
       node.exports.set(key,{local})
     } else if(type==='W') (node.indirect??=[]).push({request:{local:key}})
     else if(type==='T') node.topLevelAwait=true
@@ -3987,7 +4033,7 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (node.sheet && o.sourcemap) throw new Error('Cannot preserve CSS source positions across local name rewriting')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
-    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode)
+    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,undefined,env.omitRuntime)
     node.code=projectReexports(env,node)??transformed.code
     node.map=transformed.map
     if(result.metafile && !node.css && !dataLoaders.includes(loader)) {
@@ -4375,6 +4421,11 @@ function projectStaticValue(env,node,out,needed) {
       const input=inputFor(node.source,'json',false,false)
       input[input.flagIndex]=127
       const value=run(env.module,input)
+      if(env.frame.extra&4096 && value.includes('["__proto__"]:')) {
+        // An ES5 object literal has no computed keys. A quoted
+        // __proto__ would invoke the prototype setter on newer engines.
+        return jsonParsed(node.source)
+      }
       return value.startsWith('({')?value.slice(1,-1):value
     }
     case 'text':return JSON.stringify(node.source)
@@ -4433,13 +4484,14 @@ function projectNamespaceRuntime(env,helper,register='') {
   return run(env.module,encoder.encode('w#namespace\n'+helper+'\n'+register))
 }
 
-// Conversion of a barrel with only static re-exports needs the same
-// live getters and early publication as a CommonJS bundle. Keep every
-// specifier verbatim. No module resolution, loader or plugin runs here.
+// Reuse the bundle's live getters for static re-exports and Node
+// entry declarations. Keep every specifier verbatim during conversion.
+// No module resolution, loader or plugin runs here.
 function projectReexports(env,node) {
   const {options:o}=env
-  if(env.format!=='cjs' || node.css || dataLoaders.includes(node.loader) || o.metafile || o.sourcemap ||
-      o.preserveFormatting || o.globalName || o.inject || o.legalComments || !node.source.includes('export') ||
+  const named=env.format==='iife' && !!o.globalName
+  if((!named && env.format!=='cjs') || node.css || dataLoaders.includes(node.loader) || o.metafile || o.sourcemap ||
+      o.preserveFormatting || o.inject || o.legalComments || !node.source.includes('export') ||
       node.source.startsWith('#!') || env.renamer?.filter || env.renamer?.identifiers) return
   const root={...node,requests:[],exports:new Map(),imports:new Map(),origins:new Map()}
   try {
@@ -4448,7 +4500,9 @@ function projectReexports(env,node) {
     if(error instanceof SyntaxError || error instanceof RangeError) return
     throw error
   }
-  if(!root.esm || root.code || root.imports.size || !root.requests.length) return
+  if(!root.esm || root.imports.size) return
+  const local=!root.requests.length && !named && o.platform==='node' && root.exports.size && !root.generatedDefault
+  if(!local && (root.code || !root.requests.length)) return
   const deps=new Map()
   for(const edge of root.requests) {
     if(edge.kind!=='import-statement' || !edge.star && !edge.bound || edge.phase ||
@@ -4458,50 +4512,96 @@ function projectReexports(env,node) {
     if(edge.star)root.dynamicStar=true
   }
   for(const [name,binding] of root.exports) {
-    if(!binding.edge || name==='__esModule') return
-    root.origins.set(name,{node:binding.edge.dep,name:binding.key==='*'?null:binding.key})
+    if(name==='__esModule') return
+    if(local) root.origins.set(name,{node:root,name:binding.local})
+    else if(binding.edge) root.origins.set(name,{node:binding.edge.dep,name:binding.key})
+    else return
   }
   const graph={edges:new Set(root.requests),needed:new Map([[root,new Set(root.exports.keys())]])}
-  return projectScopeBundle(env,root,[root],graph,'',dep=>jsQuoted(dep.path))
+  const code=projectScopeBundle(env,root,[root],graph,'',dep=>jsQuoted(dep.path))
+  if(local && code!==undefined) return code+projectNodeAnnotation(env,root,'',graph)
+  return code
 }
 
 // Link static, acyclic ES modules in dependency order. Other graphs use
 // isolated module scopes. Nothing is committed until every binding checks.
 function projectScopeBundle(env,root,modules,graph,out,spec) {
   const {format,compact,options}=env
-  if(options.metafile || options.globalName || options.sourcemap || options.preserveFormatting ||
-      !root.esm && format==='cjs') return
+  const named=format==='iife' && !!options.globalName
+  const common=(format==='cjs' || named) && root.esm && (root.exports.size || root.dynamicStar)
+  if(options.metafile || options.globalName && !(named && common) || options.sourcemap || options.preserveFormatting ||
+      !root.esm && format==='cjs' || named && (env.features&134217728)) return
   const schedule=new Map(),externals=new Map(),hostImports=new Map(),styleBindings=new Set()
-  const common=format==='cjs' && root.esm && (root.exports.size || root.dynamicStar)
-  const styleCounts=new Map()
-  let reserved,styleHelper
-  function allocate(node,hint) {
+  const requiredJSON=new Set(),importedJSON=new Set()
+  for(const item of modules) for(const edge of item.requests) if(edge.dep?.loader==='json') {
+    if(edge.kind==='require-call' && edge.local) requiredJSON.add(edge.dep)
+    else importedJSON.add(edge.dep)
+  }
+  // Lazy JSON factories do not run until the original require call.
+  // Declare these before eager data values. A shared import and require
+  // must instead keep one cached object in the isolated module loader.
+  const jsonFactories=new Set([...requiredJSON].filter(node=>!importedJSON.has(node)))
+  if(jsonFactories.size) modules=[...modules.filter(node=>jsonFactories.has(node)),...modules.filter(node=>!jsonFactories.has(node))]
+  const styleCounts=new Map(),indirectImports=new Map()
+  const counters=new Map(),factories=new Map()
+  let reserved,factoryHelper
+  function allocate(node,hint,restricted=false) {
     if(!reserved) {
       // Reserve a superset, including nested parameters and free globals.
       // The native pass separately validates every shared-scope read.
       reserved=new Set(common?['module','exports','require']:[])
       for(const item of modules) if(!item.data) {
-        for(const local of item.imports.keys()) reserved.add(local)
+        if(!factories.size || item.code.trim()) for(const local of item.imports.keys()) reserved.add(local)
         for(const m of item.code.matchAll(/[a-zA-Z_$][\w$]*/g)) reserved.add(m[0])
       }
     }
     const base=hint??projectDefaultName(env,node)
-    let local=base,n=1
+    let local=base,n=counters.get(base)??1
+    if(restricted) reserved.add(base)
     while(reserved.has(local)) local=base+(++n)
+    counters.set(base,n)
     reserved.add(local)
     return local
   }
+  // A chain of static re-exports may end in a CommonJS leaf. Declare
+  // its factory up front, then call it at the first dependency visit.
+  // Keep executable or strict barrels isolated from sloppy factories.
+  if(common && modules.some(n=>n.common)) {
+    if(compact || options.keepNames || env.renamer?.pairs || env.features&134217728 ||
+        env.frame.extra&4096 || options.charset==='ascii') return
+    for(const node of modules) {
+      if(!node.common) {
+        if(!node.esm || node.data || node.css || node.code.trim()) return
+        continue
+      }
+      if(node===root || node.esm || node.data || node.css || node.requests.length || node.indirect ||
+          node.importValues || node.injected || node.source?.startsWith('#!')) return
+      factories.set(node,{})
+    }
+    factoryHelper=allocate(root,'__commonJS')
+    for(const [node,factory] of factories) {
+      factory.name=allocate(node,'require_'+projectDefaultName(env,node).slice(0,-8))
+      const flat={...node}
+      projectRecords(env,flat,'',false)
+      const code=projectFactory(env,factoryHelper+' '+factory.name+' '+jsQuoted(displayPath(node,'code'))+'\n'+flat.code)
+      if(!code) return
+      factory.code=projectComment(node)+code.slice(1).trimEnd()
+    }
+    modules=modules.filter(node=>!factories.has(node))
+  }
   for(const node of modules) {
     if(node!==root) {
-      if(node.css && node.styleStub && !node.classes && !compact && !(env.features&134217728) &&
+      const jsonFactory=jsonFactories.has(node)
+      if((jsonFactory || node.css && node.styleStub && !node.classes) && !compact && !(env.features&134217728) &&
           !env.renamer?.pairs && options.charset!=='ascii') {
-        // A require of ordinary CSS loads a cached empty CommonJS
-        // object. The actual stylesheet is emitted separately.
-        styleHelper??=allocate(node,'__commonJS')
+        // CSS has an empty CommonJS value. JSON factories retain their
+        // full payload and never expose the ESM namespace to require.
+        factoryHelper??=allocate(node,'__commonJS')
         const local=allocate(node,'require_'+projectDefaultName(env,node).slice(0,-8))
-        const factory=projectFactory(env,styleHelper+' '+local+' '+jsQuoted(displayPath(node,'code'))+'\nmodule.exports = {};\n')
+        const body=jsonFactory?transformWith(env.module,node.source,{loader:'json',format:'cjs',charset:'utf8'}).code:'module.exports = {};\n'
+        const factory=projectFactory(env,factoryHelper+' '+local+' '+jsQuoted(displayPath(node,'code'))+'\n'+body)
         if(!factory) return
-        schedule.set(node,{local,style:true,code:factory.slice(1).trimEnd(),keep:new Set(),references:new Map(),names:[]})
+        schedule.set(node,{local,factory:true,code:factory.slice(1).trimEnd(),keep:new Set(),references:new Map(),names:[]})
         continue
       }
       if(node.sheet && !node.requests.length && !env.renamer?.pairs) {
@@ -4522,7 +4622,22 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         schedule.set(node,{local,candidates,classes:new Map(),keep:new Set(),references:new Map(),names:[]})
         continue
       }
+      if(node.jsonFields && !requiredJSON.has(node) && !env.renamer?.pairs && !(env.frame.extra&4096)) {
+        const local=allocate(node),json=new Map()
+        for(const [key,member] of node.jsonMembers??[]) if(graph.needed.get(node).has(key)) {
+          // The entry's identical import binding already reserves this
+          // spelling. The scope pass still checks shadowing and captures.
+          const direct=root.imports.get(key)
+          const hint=options.charset==='ascii' && /[^\x00-\x7f]/.test(member.stem)?'_':member.stem
+          const reuse=direct?.edge.dep===node && direct.key===key && key===hint
+          json.set(member.local,reuse?key:allocate(node,hint))
+        }
+        schedule.set(node,{local,json,keep:new Set(),references:new Map(),names:[]})
+        continue
+      }
       const value=projectStaticValue(env,node,out,graph.needed.get(node))
+      if(node.loader==='json' && value?.startsWith('JSON.parse(') &&
+          modules.some(item=>!item.data && /\bJSON\b/.test(item.code))) return
       if(value!==undefined) {
         const local=allocate(node)
         schedule.set(node,{local,value,keep:new Set(),references:new Map(),names:[]})
@@ -4534,12 +4649,12 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     for(const edge of node.requests) {
       // A self re-export doesn't advance the evaluation order.
       if(edge.dep===node && edge.kind==='import-statement' && !edge.local) continue
-      if(common && edge.dep.external && edge.kind==='import-statement' && !edge.assert &&
+      if(common && (edge.dep.external || factories.has(edge.dep)) && edge.kind==='import-statement' && !edge.assert &&
           !Object.keys(edge.with??{}).length) {
         if(!graph.edges.has(edge)) continue
         // The host's require is a synchronous evaluation boundary. A
         // forwarded binding may be read long after this call returns.
-        if([...node.imports.values()].some(b=>b.edge===edge)) return
+        if(!factories.size && [...node.imports.values()].some(b=>b.edge===edge)) return
         let item=hostImports.get(edge.dep)
         if(!item) hostImports.set(edge.dep,item={nodeMode:node.nodeMode})
         if(item.nodeMode!==node.nodeMode) return
@@ -4551,14 +4666,28 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       }
       if(edge.dep.external && format==='esm' && edge.kind==='import-statement' &&
           !edge.assert && !Object.keys(edge.with??{}).length && (!edge.star || node===root)) {
-        // Indirect named exports require a generated binding in this scope.
-        if([...node.exports.values()].some(b=>b?.edge===edge && !b.importedAs)) return
-        if(graph.edges.has(edge)) externals.set(edge,[])
+        if(!graph.edges.has(edge)) continue
+        const items=[]
+        externals.set(edge,items)
+        // Keep indirect bindings native. Reading a namespace property
+        // would lose instantiation errors and snapshot mutable exports.
+        for(const [key,b] of node.exports) {
+          if(b?.edge!==edge || b.importedAs || !graph.needed.get(node).has(key)) continue
+          if(node.imports.size || node.code.trim()) return
+          let bindings=indirectImports.get(edge.dep)
+          if(!bindings) indirectImports.set(edge.dep,bindings=new Map())
+          if(bindings.has(b.key)) continue
+          const hint=b.key??key
+          const base=/^[$A-Z_a-z][$\w]*$/.test(hint)?hint:'imported'
+          const local=allocate(node,base,!projectFactory(env,'local '+base))
+          bindings.set(b.key,local)
+          items.push({local,key:b.key,indirect:true})
+        }
         continue
       }
       // A side-effect stylesheet is emitted separately by projectStyles.
       if(edge.dep.css && !edge.dep.classes && !edge.dep.styleStub && !edge.bound && !edge.local) continue
-      if(schedule.get(edge.dep)?.style) {
+      if(schedule.get(edge.dep)?.factory) {
         if(edge.local && edge.kind==='require-call' || edge.kind==='import-statement' && !edge.bound) continue
         return
       }
@@ -4578,7 +4707,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   }
   function capture(node) {
     const part=schedule.get(node)
-    if(!part || !node.esm) return
+    if(!part || !node.esm && !part.json) return
     // An inner star can be sealed only after enumeration. A cycle or
     // a further dependency needs the isolated module loader instead.
     if(node.dynamicStar && (!common || node===root || node.requests.some(e=>!e.dep.external || !e.star))) return
@@ -4603,6 +4732,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     const origin=node.origins?.get(key)??(!node.origins && (key==='default'||node.sheet)?{node,name:key}:undefined)
     if(origin?.name===null) return capture(origin.node)
     const leaf=origin && schedule.get(origin.node)
+    if(leaf?.json?.has(origin.name)) return {node:origin.node,name:leaf.json.get(origin.name)}
     if(leaf?.classes && origin.name!=='default') {
       const key=origin.name
       if(!Object.hasOwn(origin.node.classes,key))return
@@ -4620,6 +4750,11 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   const exports=[]
   for(const key of [...graph.needed.get(root)].sort()) {
     const binding=root.origins.get(key)
+    const imported=indirectImports.get(binding?.node)?.get(binding.name)
+    if(imported) {
+      exports.push({local:imported,key})
+      continue
+    }
     const item=hostImports.get(binding?.node)
     if(item) {
       const prop=binding.name
@@ -4628,7 +4763,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           'import_'+projectDefaultName(env,binding.node).slice(0,-8)
         item.local=allocate(root,hint)
       }
-      if(prop===null || prop==='default') item.bridge=true
+      if(prop===null || prop==='default' || factories.has(binding.node)) item.bridge=true
       const field=prop===null?'':exportName(prop)===prop?'.'+prop:'['+jsQuoted(prop)+']'
       entry.members.push({key,origin:{external:item.local+field}})
       continue
@@ -4654,11 +4789,11 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   }
   // Propagate demand backwards, including through export stars. A binding
   // used by two importers must survive pruning in their shared dependency.
-  const shake=env.options.treeShaking!==false,owners=new Map()
+  const shake=env.options.treeShaking!==false && (env.bundle || !!env.options.treeShaking),owners=new Map()
   for(let i=modules.length-1;i>=0;i--) {
     const node=modules[i],part=schedule.get(node)
     if(part.local) {
-      if(part.style) {
+      if(part.factory) {
         owners.set(part.local,node)
         continue
       }
@@ -4666,7 +4801,26 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       if(owners.has(part.local)) return
       owners.set(part.local,node)
       let source=''
-      if(part.classes){
+      if(part.json) {
+        // Shared values are evaluated once. Reading a named import does
+        // not read back through the mutable default object.
+        const fields=[]
+        for(const [key,value] of node.jsonFields) {
+          const local=part.json.get(node.jsonMembers?.get(key)?.local)
+          const name=part.keep.has(local)?local:undefined
+          if(name) {
+            if(owners.has(name)) return
+            owners.set(name,node)
+            source+='var '+name+'='+value+';'
+          }
+          const label=key==='__proto__'?'["__proto__"]':exportName(key)
+          fields.push(label===name?name:label+':'+(name??value))
+        }
+        if(part.keep.has(part.local) || !shake) {
+          const object=node.jsonMultiline?'{\n'+fields.join(',\n')+'\n}':'{'+fields.join(',')+'}'
+          source+='var '+part.local+'='+object+';'
+        }
+      }else if(part.classes){
         // Named imports are separate values. Mutating the default object
         // must never mutate an imported binding (or another module).
         for(const [key,name] of part.classes){
@@ -4698,9 +4852,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     const copy={...node}
     try {
       const lines=projectRecords(env,copy,roots,false)
-      if(styleHelper) {
+      if(factoryHelper) {
         const calls=[]
-        for(const edge of node.requests) if(edge.local && schedule.get(edge.dep)?.style) {
+        for(const edge of node.requests) if(edge.local && schedule.get(edge.dep)?.factory) {
           const name=schedule.get(edge.dep).local
           part.references.set(name,{node:edge.dep,name})
           calls.push('call '+edge.local+' '+name+'()')
@@ -4719,6 +4873,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       for(const [local,{edge,key}] of node.imports) {
         if(shake && !used.has(local)) continue
         if(externals.has(edge)) {
+          if(common) continue
           if(owners.has(local)) return
           owners.set(local,node)
           externals.get(edge).push({local,key})
@@ -4732,8 +4887,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           continue
         }
         if(key===null) {
-          if(edge.dep.dynamicStar || !edge.dep.esm && !schedule.get(edge.dep)?.classes || !schedule.has(edge.dep)) return
-          edits.push(local+'=*')
+          const leaf=schedule.get(edge.dep)
+          if(!leaf || edge.dep.dynamicStar || !edge.dep.esm && !leaf.classes && !leaf.json) return
+          edits.push(local+(leaf.json?'=@':'=*'))
           continue
         }
         const origin=resolve(edge.dep,key)
@@ -4844,24 +5000,32 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     if(context.includes('T') && format!=='esm') return
     part.strict=context.includes('S') || part.directives.some(strictDirective)
     part.strictBody=context.includes('X')
-    part.code=result.slice(flags+1).trim()
-    if(common && options.platform==='node' && !options.keepNames && /\b(exports|module)\b/.test(part.code))
+    // Format conversion validates scope and strictness too, but has
+    // no linked modules that would require widening local declarations.
+    part.code=env.bundle?result.slice(flags+1).trim():part.source.trim()
+    if(common && !named && options.platform==='node' && !options.keepNames && /\b(exports|module)\b/.test(part.code))
       part.code=renameRun(env.module,compact?'34':'32',part.code)
   }
   const parts=[]
   const legacy=!!(env.features & 134217728)
   const nl=compact?'':'\n'
   let helper,register,convert,forward,target
+  let loader='require'
+  if(named && env.bundle && [...hostImports.keys()].some(dep=>dep.external)) {
+    if(['require','Error','Proxy'].some(k=>owners.has(k))) return
+    loader=allocate(root,'__require')
+    if(!env.omitRuntime) parts.push(projectExternalEdit(env,'host '+loader).trimEnd())
+  }
   const bridges=new Map()
-  if(styleHelper && !env.omitRuntime) {
-    const runtime=projectFactory(env,'runtime '+styleHelper)
+  if(factoryHelper && !env.omitRuntime) {
+    const runtime=projectFactory(env,'runtime '+factoryHelper)
     if(!runtime) return
     parts.push(runtime.trimEnd())
   }
   if(captured.size) {
     // Intrinsics used by the runtime must remain outside module scopes
     // that shadow them. In that case keep the isolated loader.
-    const privateView=!entry || captured.size>1 || entry.view && !entry.self
+    const privateView=!entry || captured.size>1 || entry.view && (named || !entry.self)
     if(privateView && ['Object','Symbol','Proxy','Reflect'].some(k=>owners.has(k))) return
     helper=privateView?allocate(root,'__namespace'):''
     register=allocate(root,'__export')
@@ -4870,11 +5034,12 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       for(const node of modules) if(node!==root && node.dynamicStar &&
           (!captured.has(node) || root.requests.some(e=>e.dep===node && e.star))) return
       forward=modules.some(n=>n.dynamicStar)?allocate(root,'__reExport'):''
-      target=env.omitRuntime?'module.exports':allocate(root,entry.name+'_cjs')
+      if(!named) target=env.omitRuntime?'module.exports':allocate(root,entry.name+'_cjs')
+      else if(entry.view && !env.omitRuntime) entry.storage=allocate(root,entry.name+'_bindings')
       for(const item of hostImports.values()) if(item.bridge && !bridges.has(item.nodeMode))
         bridges.set(item.nodeMode,allocate(root,'__toESM'))
       if(!env.omitRuntime) {
-        parts.push(projectFactory(env,'facade '+convert+' '+forward))
+        parts.push(projectFactory(env,(named?'isolated ':'facade ')+convert+' '+forward))
         for(const [nodeMode,name] of bridges) parts.push(projectModuleBridge(env,name,nodeMode).trimEnd())
       }
     }
@@ -4897,6 +5062,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     }
     if(!externals.size && !captured.size && code) parts.push((compact?'':projectComment(node))+code)
   }
+  for(const factory of factories.values()) parts.push(factory.code)
   if(externals.size || captured.size) {
     // Publish namespace getters on entry and evaluate the body on exit.
     // Interleave imports with the first visit to each dependency to
@@ -4920,12 +5086,13 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           const fields=ns.members.map(({key,origin})=>{
             const value=origin.external??emitted(origin.node,origin.name)
             const read=legacy?'function(){return '+value+'}':(compact?'()=>':'() => ')+value
-            const label=key==='__proto__'?'["__proto__"]':exportName(key)
+            const label=key==='__proto__'?'["__proto__"]':
+              node.jsonFields && options.charset==='ascii' && /[^\x00-\x7f]/.test(key)?asciiJSON(key):exportName(key)
             return label+(compact?':':': ')+read
           })
           code+=nl+register+'('+ns.name+(compact?',{':', {\n  ')+fields.join(compact?',':',\n  ')+nl+'});'
         }
-        if(ns===entry) {
+        if(ns===entry && !named) {
           const value=convert+'('+ns.name+');'
           if(env.omitRuntime) code+=nl+'module.exports'+assign+value
           else {
@@ -4935,7 +5102,10 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         }
         // An authored self re-export denotes the CommonJS entry. A
         // private namespace has separate identity and no host marker.
-        if(!env.omitRuntime && !node.dynamicStar && (ns!==entry || entry.view && !entry.self))
+        // Converting a namespace proxy would snapshot mutable values.
+        // Retain the original getters for publication at IIFE completion.
+        if(ns.storage) code+=nl+'var '+ns.storage+assign+ns.name+';'
+        if(!env.omitRuntime && !node.dynamicStar && (ns!==entry || entry.view && (named || !entry.self)))
           code+=nl+'var '+ns.name+assign+helper+'('+ns.name+');'
         append(node,code)
       }
@@ -4948,7 +5118,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         const path=spec(edge.dep)
         if(common) {
           const item=externals.get(edge)
-          let call='require('+path+')'
+          const factory=factories.get(edge.dep)
+          let call=factory?factory.name+'()':loader+'('+path+')'
           if(item.raw) {
             // An export star needs the original object even when a
             // default or namespace re-export also needs an ES facade.
@@ -4958,7 +5129,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           }
           if(edge.star) {
             const comma=compact?',':', '
-            append(node,forward+'('+ns.name+comma+call+(ns===entry?comma+target:'')+');')
+            append(node,forward+'('+ns.name+comma+call+(ns===entry && target?comma+target:'')+');')
           } else if(!item.loaded) {
             item.loaded=true
             const source=item.bridge?bridges.get(item.nodeMode)+'('+call+')':call
@@ -4982,7 +5153,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   const prologue=entryPart.directives.filter(item=>format!=='esm' || !strictDirective(item)).join('')
   if(format==='esm'){
     const names=exports.map(({key,local,node})=>{
-      const symbol=emitted(node,local)
+      const symbol=node?emitted(node,local):local
       return symbol===key?key:symbol+' as '+exportName(key)
     })
     if(names.length) text+=compact?'export{'+names.join(',')+'};':
@@ -4992,10 +5163,13 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   const directive='"use strict";'
   const explicit=prologue || (entryPart.strict?directive+nl:'')
   const strict=!entryPart.strict && modules.some(node=>node.esm && schedule.get(node).strictBody)
+  if(factories.size && (strict || entryPart.strict || prologue)) return
   if(format==='iife') {
     if(strict) text=directive+nl+text
+    if(named) text+=nl+'return '+convert+'('+(entry.storage??entry.name)+');'
     const wrapped=projectIIFE(text,compact,legacy)
-    return wrapped===undefined?undefined:explicit+wrapped
+    const prefix=named?globalPrefix(env.module,options.globalName,format,env.features,compact,options.charset):''
+    return wrapped===undefined?undefined:explicit+prefix+wrapped
   }
   if(format!=='cjs') return
   const head=explicit+(strict?directive+nl:'')
@@ -5119,9 +5293,9 @@ function projectHostCalls(env,root,spec,groups,flat) {
 
 function projectImportStatement(path,items) {
   const parts=[],named=[]
-  for(const {local,key} of items) {
+  for(const {local,key,indirect} of items) {
     if(key===null) parts.push('* as '+local)
-    else if(key==='default' && !parts.length) parts.push(local)
+    else if(key==='default' && !indirect && !parts.length) parts.push(local)
     else named.push(local===key?local:exportName(key)+' as '+local)
   }
   if(named.length) parts.push('{ '+named.join(', ')+' }')

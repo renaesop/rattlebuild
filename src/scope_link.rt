@@ -30,7 +30,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
     let mut targets=Vec::new();
     for pair in header[1..].split_ascii_whitespace() {
         let (key,value)=pair.split_once('=').ok_or("Missing link name")?;
-        if !name(key) || value!="*" && !name(value) {return Ok(String::new());}
+        if !name(key) || !matches!(value,"*"|"@") && !name(value) {return Ok(String::new());}
         targets.push((key,value));
     }
     targets.sort_unstable();
@@ -49,7 +49,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         let Ok(slot)=graph.names.binary_search(s) else {continue;};
         // A literal or a call does not infer a function or class name.
         // Keep hoisted duplicates and destructuring in separate scopes.
-        if declarations[slot]!=t.len() || targets[slot].1=="*" || i==0 ||
+        if declarations[slot]!=t.len() || matches!(targets[slot].1,"*"|"@") || i==0 ||
             !matches!(word(i-1),"let"|"const"|"var") || word(i+1)!="=" ||
             !ranges.iter().any(|&(a,b)| {
                 if a+1!=i {return false;}
@@ -79,7 +79,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
         if declarations[slot]!=i && !t[i].atom {continue;}
         body.push_str(&src[offset..t[i].start]);
-        if target=="*" {
+        if matches!(target,"*"|"@") {
             // Only extract a plain value. Parenthesized calls, optional
             // chains, tags, deletes and writes need their Reference Record.
             // Keep the original identifier for a namespace value. The
@@ -87,9 +87,19 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             // MemberAccess uses IdentifierName (including "default").
             // A second dot reads the member as a value before the next
             // property lookup, preserving the receiver of a later call.
-            if i+3>=t.len() || t[i].key || word(i+1)!="." ||
-                unicode::name_end(word(i+2),0)!=word(i+2).len() ||
-                !matches!(word(i+3),","|")"|"]"|";"|".") {
+            // A static JSON namespace read may use a string key.
+            // Restrict the wire spelling to unambiguous path segments.
+            // Other keys retain the original namespace access.
+            let bracket=target=="@" && i+4<t.len() && word(i+1)=="[" && word(i+3)=="]" &&
+                matches!(word(i+2).as_bytes()[0],34|39);
+            let literal=if bracket {crate::fold::decode_string(word(i+2))} else {None};
+            let field=if let Some(key)=&literal {
+                if key.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'_'|b'$'|b'-')) {key.as_str()} else {""}
+            } else if i+3<t.len() && word(i+1)=="." && unicode::name_end(word(i+2),0)==word(i+2).len() {
+                word(i+2)
+            } else {""};
+            let after=if bracket {i+4} else {i+3};
+            if field.is_empty() || t[i].key || !matches!(word(after),","|")"|"]"|";"|".") {
                 out.push(' ');
                 out.push_str(raw);
                 out.push_str(".*=0");
@@ -99,18 +109,18 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             let mut a=i;
             while a>0 && word(a-1)=="(" {a-=1;}
             if a>0 && matches!(word(a-1),"delete"|"++"|"--") {return Ok(String::new());}
-            let mut end=i+3;
+            let mut end=after;
             while end<t.len()-1 && word(end)==")" {end+=1;}
             if matches!(word(end),"("|"?."|"++"|"--") || word(end).starts_with('`') {return Ok(String::new());}
             out.push(' ');
             out.push_str(raw);
             out.push('.');
-            out.push_str(word(i+2));
+            out.push_str(field);
             body.push_str("__rb_ns_");
             body.push_str(&i.to_string());
             out.push('=');
             out.push_str(&i.to_string());
-            offset=t[i+2].end;
+            offset=t[after-1].end;
         } else {
             if declarations[slot]==t.len() {return Ok(String::new());}
             if t[i].key {
