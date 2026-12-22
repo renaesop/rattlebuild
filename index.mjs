@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.53'
+export const version = '0.3.0-dev.54'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -2636,6 +2636,12 @@ function* projectResolve(env, args, result, optional=false) {
     }
     return {path:path||name,namespace,suffix,external,pluginData,pluginName,sideEffects,with:args.with}
   }
+  // An unbundled forwarding provider contributes a native import. Keep
+  // its bare specifier after giving onResolve the usual opportunity.
+  if(env.passInject && kind==='import-statement' &&
+      env.loading.get(JSON.stringify([args.namespace,args.importer]))?.passInject) {
+    return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
+  }
   const css=['import-rule','url-token','composes-from'].includes(kind)
   const data=name.startsWith('data:') && name.includes(',')
   if(kind!=='entry-point' && (data || /^(?:https?:)?\/\//.test(name))) {
@@ -2751,7 +2757,7 @@ function projectAttrKey(item) {
 }
 
 function projectId(item) {
-  return JSON.stringify([item.namespace,item.path,item.suffix,projectAttrKey(item),!!item.external])
+  return JSON.stringify([item.namespace,item.path,item.suffix,projectAttrKey(item),!!item.external,item.phase])
 }
 
 function projectLocalCSS(env,node) {
@@ -3317,14 +3323,14 @@ function projectPaths(env,resolveDir,parts,deep) {
 function projectGlob(env,node,request) {
   const parts=request.segments
   if(!node.resolveDir) throw new Error('Relative import pattern needs a resolve directory')
-  const key=JSON.stringify([request.kind,parts,projectAttrKey(request)])
+  const key=JSON.stringify([request.kind,request.phase,parts,projectAttrKey(request)])
   const groups=node.patterns??=new Map()
   if(groups.has(key)){
     node.indirect.push({request,matches:groups.get(key)})
     return []
   }
   const paths=projectPaths(env,node.resolveDir,parts,parts.slice(0,-1).map(s=>s.endsWith('/')))
-  const matches=paths.map(path=>({kind:request.kind,with:request.with,assert:request.assert,local:request.local,glob:true,path}))
+  const matches=paths.map(path=>({kind:request.kind,phase:request.phase,with:request.with,assert:request.assert,local:request.local,glob:true,path}))
   groups.set(key,matches)
   ;(node.indirect??=[]).push({request,matches})
   if(!matches.length) {
@@ -3355,7 +3361,7 @@ function projectAttributeText(attrs,dynamic=false) {
 function* projectInject(env) {
   const {options:o,sys,result,bundle}=env
   const providers=new Set(), seen=new Set(), items=[]
-  const linker=bundle?env:{...env,bundle:true,format:'iife',compact:true,graph:new Map(),labels:new Map(),loading:new Map(),
+  const linker=bundle?env:{...env,bundle:true,format:'iife',passInject:!o.format||o.format==='esm',compact:true,graph:new Map(),labels:new Map(),loading:new Map(),
     options:{...o,sourcemap:false,globalName:undefined}}
   for(let path of o.inject) {
     const namespace=sys.has(sys.absolute(path))?'file':''
@@ -3399,7 +3405,10 @@ function* projectInject(env) {
   // module is initialized. All other reads go through live getters.
   const literals=!bundle && [...providers].every(dep=>dep.literal && !dep.requests.length) &&
     items.every(({dep,key})=>dep.exports.get(key).local===dep.literal.name)
+  const pass=!bundle && items.length>0 && [...providers].every(dep=>dep.passInject &&
+    dep.requests.every(edge=>edge.dep.external && !edge.dep.namespace))
   if(bundle) env.injected=injected
+  else if(pass)initializer='@imports'
   else if(!literals) {
     const root={label:'<inject>',code:'',esm:true,requests:[...edges.values()],imports:new Map(),exports:new Map()}
     for(const [i,{key,dep}] of items.entries()) root.exports.set('v'+i,{edge:edges.get(dep),key})
@@ -3409,7 +3418,8 @@ function* projectInject(env) {
   if(initializer.includes('\0')) throw new Error('Invalid null byte in injected code')
   let text=initializer+'\0'
   for(const {dep,key} of items) {
-    const value=literals?dep.literal.value:''
+    const forward=pass?dep.exports.get(key):undefined
+    const value=forward?forward.key+'\n'+forward.edge.dep.path+forward.edge.dep.suffix:literals?dep.literal.value:''
     if(key.includes('\0') || value.includes('\0')) throw new Error('Invalid null byte in injected code')
     text+=key+'\0'+value+'\0'
     if(text.length>maxInput) throw new Error('Too much inject data')
@@ -3540,6 +3550,12 @@ function* projectVisit(env,ref,depth=0,kind) {
       if(result.errors.length) return
       node.data=dataLoaders.includes(node.loader)
     }
+    if(env.passInject && depth===0 && !node.css && !node.code.trim() && node.exports.size &&
+        node.requests.every(e=>e.kind==='import-statement' && !e.star && !e.assert && !e.phase &&
+          !Object.keys(e.with??{}).length && !/^(?:\.{1,2}(?:[/\\]|$)|[/\\]|[A-Za-z]:)/.test(e.path) &&
+          [...node.exports.values()].some(b=>b.edge===e)) &&
+        [...node.exports.values()].every(b=>b.edge && b.key!==null && /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(b.key)))
+      node.passInject=true
     env.loading.set(JSON.stringify([ref.namespace,ref.path]),node)
     // Resolve once per importer. Legacy assertions affect the spelling of
     // external imports, but only "with" attributes affect plugin resolution.
@@ -3555,6 +3571,11 @@ function* projectVisit(env,ref,depth=0,kind) {
           importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result,edge.optional && !mandatory.has(edge.path))
         if(!resolved || result.errors.length) return
         resolutions.set(key,resolved)
+      }
+      if(edge.phase) {
+        if(env.format!=='esm' || !resolved.external)
+          throw new Error('Import phase "'+edge.phase+'" requires an external path and ESM output')
+        resolved={...resolved,phase:edge.phase}
       }
       if(resolved.external && edge.assert) resolved={...resolved,assert:edge.assert}
       if(resolved.secondary) {
@@ -3932,7 +3953,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         continue
       }
     }
-    if(node.common || node.importValues || node.indirect || node.injected ||
+    if(node.requests.some(e=>e.phase) || node.common || node.importValues || node.indirect || node.injected ||
         node.css || node.data || !node.origins || [...node.imports.values()].some(b=>b.injected)) return
     for(const edge of node.requests) {
       // A self re-export doesn't advance the evaluation order.
@@ -4490,7 +4511,84 @@ function projectImportStatement(path,items) {
   return 'import '+(parts.length?parts.join(', ')+' from ':'')+path+';'
 }
 
+function projectPhaseImport(phase,name,path) {
+  return 'import '+phase+' '+(phase==='defer'?'* as ':'')+name+' from '+path+';'
+}
+
+function projectImportCall(dep,path) {
+  return 'import'+(dep.phase?'.'+dep.phase:'')+'('+path+')'
+}
+
+// External phase imports are evaluated by the module host. A deferred
+// namespace must not be read to install a binding. A source import is the
+// source object itself and has no implicit .default property access.
+function projectPhasedImports(env,node,spec,edges) {
+  if(node.common || node.injected || node.exports.size || node.importValues ||
+      node.requests.some(e=>!e.dep.external || e.star || !['import-statement','dynamic-import'].includes(e.kind)))return
+  const flat={...node}
+  projectRecords(env,flat,'',false)
+  const groups=new Map(),head=[],calls=[],globs=[],names=new Set()
+  for(const [local,{edge,key}] of node.imports) {
+    if(!groups.has(edge))groups.set(edge,[])
+    groups.get(edge).push({local,key})
+  }
+  function fresh(base){
+    let name=base,i=1
+    while(names.has(name)||node.source.includes(name)||flat.code.includes(name))name=base+(++i)
+    names.add(name)
+    return name
+  }
+  for(const e of node.requests){
+    if(!edges.has(e) || e.glob)continue
+    if(e.local){
+      calls.push('call '+e.local+' '+projectImportCall(e.dep,spec(e.dep,true)))
+      continue
+    }
+    const items=groups.get(e)??[]
+    if(e.phase && !items.length)return
+    head.push(e.phase?projectPhaseImport(e.phase,items[0].local,spec(e.dep)):
+      projectImportStatement(spec(e.dep),items))
+  }
+  const helper=fresh('__glob')
+  const label=env.compact?'':projectComment(node)
+  const nl=env.compact?'':'\n'
+  const byMatches=new Map()
+  for(const {request,matches} of node.indirect??[]){
+    if(!matches || request.kind!=='dynamic-import')return
+    let name=byMatches.get(matches)
+    if(!name){
+      const parts=request.segments
+      const ext=/\.([a-zA-Z0-9_$]+)$/.exec(parts.at(-1))?.[1]
+      name=fresh(ext?'globImport_'+ext:'globImport')
+      byMatches.set(matches,name)
+      let pattern=parts[0]
+      for(let i=1;i<parts.length;i++)pattern+=(parts[i-1].endsWith('/')?'**/*':'*')+parts[i]
+      const hint=env.compact?'':'// '+projectImportCall(request,jsQuoted(pattern))+' in '+label.slice(3)
+      const lines=matches.map(e=>'  '+jsQuoted(e.path)+': () => '+projectImportCall(e.dep,spec(e.dep,true)))
+      const body='var '+name+' = '+helper+'({\n'+lines.join(',\n')+'\n});'
+      globs.push(hint+print(body))
+    }
+    calls.push('alias '+request.local+' '+name)
+  }
+  function print(text) {
+    return transformWith(env.module,text,{loader:'js',minifyWhitespace:env.compact,
+      charset:env.options.charset},false,'Build').code.trimEnd()
+  }
+  if(calls.length) {
+    const edit=projectExternalEdit(env,calls.join('\n')+'\n\n'+flat.code)
+    if(!edit)return
+    flat.code=edit.slice(1)
+  }
+  const parts=[]
+  if(globs.length && !env.omitRuntime)parts.push(projectExternalEdit(env,'glob '+helper))
+  if(head.length && globs.length)parts.push(label+print(head.join('\n')))
+  parts.push(...globs)
+  parts.push(label+print((globs.length?'':head.join('\n')+'\n')+flat.code))
+  return parts.join(nl+nl)+'\n'
+}
+
 function projectNativeImports(env,root,spec,edges) {
+  if(root.requests.some(e=>e.phase))return projectPhasedImports(env,root,spec,edges)
   if(!root.requests.length || root.common && env.format!=='cjs' || root.indirect || root.injected || root.importValues ||
       root.requests.some(e=>!e.dep.external && e.dep.loader!=='copy' || e.kind!=='import-statement' && !e.local || e.star ||
         e.dep.external && (e.assert || Object.keys(e.with??{}).length)) ||
@@ -4784,6 +4882,208 @@ function projectHostRequire(env) {
   for(const node of pending) projectRecords(env,node)
 }
 
+// A split async graph can let the host evaluate its actual module records.
+// Keep a file per module so cycles, live imports, dynamic self imports and
+// parallel async branches retain their original evaluation boundaries.
+function projectAsyncChunk(env,part,owner) {
+  const node=part.queue[0],flat={...node}
+  projectRecords(env,flat,'',false)
+  const nl=env.compact?'':'\n'
+  const head=[],tail=[],calls=[],groups=new Map()
+  for(const [local,{edge,key}] of node.imports) {
+    if(!groups.has(edge)) groups.set(edge,[])
+    groups.get(edge).push({local,key})
+  }
+  const forwards=new Map()
+  for(const [key,b] of node.exports) {
+    if(!b || b.edge?.star)continue
+    if(!b.edge || b.importedAs) {
+      const name=b.local??b.importedAs
+      tail.push(name===key?name:name+' as '+exportName(key))
+    } else {
+      if(!forwards.has(b.edge)) forwards.set(b.edge,[])
+      forwards.get(b.edge).push([key,b.key])
+    }
+  }
+  for(const edge of node.requests) {
+    if(!part.edges.has(edge)) continue
+    const dep=edge.dep
+    const path=jsQuoted(dep.external?projectExternalPath(env,dep,part.path):
+      projectChunkURL(env,part.path,owner.get(dep).path))
+    const dynamic=edge.kind==='dynamic-import'
+    const attrs=dep.assert??dep.with
+    const key=dep.assert?'assert':'with'
+    const spec=path+(attrs && Object.keys(attrs).length?
+      (dynamic?', { '+key+': '+projectAttributeText(attrs,true)+' }':' '+key+' '+projectAttributeText(attrs,false)):'')
+    if(dynamic) {
+      calls.push('call '+edge.local+' '+projectImportCall(dep,spec))
+      continue
+    }
+    if(edge.phase) head.push(projectPhaseImport(edge.phase,groups.get(edge)[0].local,spec))
+    else if(edge.star) head.push('export * from '+spec+';')
+    else if(forwards.has(edge)){
+      for(const [name,key] of forwards.get(edge)) {
+        head.push('export '+(key===null?'* as '+exportName(name):'{ '+exportName(key)+' as '+exportName(name)+' }')+' from '+spec+';')
+      }
+    } else head.push(projectImportStatement(spec,groups.get(edge)??[]))
+  }
+  if(calls.length) {
+    const edit=projectExternalEdit(env,calls.join('\n')+'\n\n'+flat.code)
+    if(!edit) throw new Error('Cannot link dynamic import in asynchronous chunk')
+    flat.code=edit.slice(1)
+  }
+  if(!part.root)part.symbols=new Set(node.exports.keys())
+  part.bodyBytes=encoder.encode(flat.code).length
+  return projectJoin(env,part,part.path,[{node:flat,before:head.join(nl)+(head.length?nl:'')+
+    (!env.compact && flat.code?projectComment(node):''),after:tail.length?nl+'export{'+tail.join(',')+'};':''}],nl)
+}
+
+function projectAsyncPlan(env,modules,edges,prefix) {
+  const ids=new Map(modules.map((node,i)=>[node,i]))
+  const rows=modules.map(node=>{
+    const row=[node.topLevelAwait?'a':'s']
+    for(const e of node.requests) {
+      if(!edges.has(e) || !ids.has(e.dep)) continue
+      if(e.kind==='import-statement') row.push(ids.get(e.dep))
+      if(e.kind==='require-call') row.push('r'+ids.get(e.dep))
+    }
+    return row.join(' ')
+  })
+  const result=projectExternalEdit(env,'async '+prefix+'\n'+rows.join('\n')+'\n')
+  if(result[modules.length]!=='\n') throw new Error('Invalid asynchronous module plan')
+  return {runtime:result.slice(modules.length+1),active:node=>result[ids.get(node)]==='1'}
+}
+
+// Native await stays at entry scope. Other ES modules install their
+// namespace before visiting dependencies. Synchronous modules suspend
+// once at instantiation so a cycle can see hoisted declarations and TDZs.
+function projectAsyncBundle(env,root,modules,graph,out,spec,host) {
+  const {edges,needed}=graph
+  const taken=new Set()
+  for(const node of modules)for(const m of node.code.matchAll(/__rb\d+_/g))taken.add(m[0])
+  let serial=0
+  while(taken.has('__rb'+serial+'_'))serial++
+  const p='__rb'+serial+'_'
+  const plan=projectAsyncPlan(env,modules,edges,p)
+  const nl=env.compact?'':'\n'
+  const ids=new Map(modules.map((node,i)=>[node,p+i]))
+  const chunks=[host,plan.runtime,projectNamespaceRuntime(env,p+'view')]
+  const external=new Map()
+  const access=dep=>{
+    if(ids.has(dep))return ids.get(dep)+'.ns'
+    if(!external.has(dep))external.set(dep,p+'host'+external.size)
+    return external.get(dep)
+  }
+  function read(binding) {
+    const value=access(binding.edge.dep)
+    return binding.key===null || binding.edge.phase==='source'?value:value+'['+jsQuoted(binding.key)+']'
+  }
+  // Entry locals share a scope with the runtime and all free variables
+  // in wrapped dependencies. Ask the native binder to change only the
+  // entry declarations and their resolved references.
+  const reserved=new Set(['Object','Promise','Reflect','Symbol','Proxy','Error','TypeError','globalThis'])
+  for(const node of modules)if(node!==root){
+    for(const m of node.code.matchAll(/[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu))reserved.add(m[0])
+  }
+  const aliases=new Map(),imports=new Set(root.imports.keys())
+  for(const edge of root.requests)if(edge.local)imports.add(edge.local)
+  for(const m of root.code.matchAll(/[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu)){
+    const name=m[0]
+    if(reserved.has(name) && !aliases.has(name))aliases.set(name,p+'local'+aliases.size)
+  }
+  const local=name=>aliases.get(name)??name
+  const forwards=new Map()
+  for(const key of needed.get(root)){
+    const origin=root.origins.get(key)
+    if(!origin?.name || origin.node===root || !ids.has(origin.node))continue
+    if(!forwards.has(origin.node))forwards.set(origin.node,new Map())
+    const map=forwards.get(origin.node)
+    if(!map.has(origin.name)){
+      const shared=ids.get(origin.node)+'export'+map.size
+      map.set(origin.name,shared)
+      chunks.push('var '+shared+';')
+    }
+  }
+  let entry
+  for(const node of modules){
+    if(node.common || node.importValues || node.indirect || node.dynamicStar || node.css || node.data)
+      throw new Error('Unsupported asynchronous module graph with top-level await')
+    const id=ids.get(node),main=node===root
+    const deps=[],params=[],args=[],fields=[],tail=[],initial=[]
+    function argument(name,expr){
+      params.push(main?local(name):name)
+      args.push('()=>'+expr)
+    }
+    for(const [name,b] of node.imports)if(edges.has(b.edge))argument(name,read(b))
+    for(const e of node.requests){
+      if(!edges.has(e))continue
+      const dep=e.dep
+      if(e.kind==='import-statement'){
+        if(ids.has(dep))deps.push(ids.get(dep))
+        else if(dep.external || dep.loader==='copy')access(dep)
+      } else if(e.kind==='dynamic-import'){
+        const call=dep===root?'import(import.meta.url)':ids.has(dep)?p+'schedule.load('+ids.get(dep)+')':
+          projectImportCall(dep,spec(dep,true))
+        argument(e.local,call)
+      } else throw new Error('Unsupported require in asynchronous module graph with top-level await')
+    }
+    for(const name of needed.get(node)){
+      const b=node.exports.get(name)
+      if(!b)continue
+      const value=b.local?(main?local(b.local):b.local):read(b)
+      fields.push('get ['+jsQuoted(name)+'](){return '+value+'}')
+      if(main) {
+        const origin=root.origins.get(name)
+        let expose=origin?.node===root?local(origin.name):forwards.get(origin?.node)?.get(origin?.name)
+        if(!b.local && origin?.node!==root) {
+          if(expose)initial.push(expose+'='+value+';')
+          else {
+            expose=p+'forward'+initial.length
+            initial.push('const '+expose+'='+value+';')
+          }
+        }
+        tail.push(expose+' as '+exportName(name))
+      }
+    }
+    const init=id+'.ns='+p+'view({__proto__:null,'+fields.join(',')+'});'
+    const asyncBody=!main && !!node.topLevelAwait
+    // Resolve record references lazily so declarations can be emitted in
+    // any order, including before their own cyclic dependencies.
+    const record='const '+id+'={__proto__:null,pending:0,parents:[],async:'+asyncBody+
+      ',get deps(){return ['+[...new Set(deps)].join(',')+']},'
+    const label=env.compact?'':projectComment(node)
+    if(main){
+      const bindings=params.map((name,i)=>'const '+name+'='+args[i]+';').join(nl)
+      const start=record+'*begin(){'+init+'yield;}};'+nl+
+        'const '+p+'gate='+p+'schedule.evaluate('+id+');'+nl+
+        (plan.active(node)?'if('+p+'gate)await '+p+'gate;'+nl:'')
+      const source=aliases.size?{...node,code:projectExternalEdit(env,'entry '+
+        [...aliases].map(([name,target])=>(imports.has(name)?'+':'')+name+'='+target).join(' ')+'\n'+node.code)}:node
+      entry={node:source,before:bindings+nl+start+initial.join(nl)+nl+label,
+        after:nl+(tail.length?'export{'+tail.join(',')+'};':'')}
+      continue
+    }
+    const link=p+'link',gate=p+'wait'
+    const begin=asyncBody?'begin('+link+'){return (async function(':'begin(){return (function*('
+    const enter=asyncBody?'const '+gate+'='+link+'();if('+gate+')await '+gate+';':'yield;'
+    const writes=forwards.get(node)
+    let source=node,accessors=''
+    if(writes){
+      const entries=[...writes].map(([name,target])=>name+'='+target+'ref')
+      source={...node,code:projectExternalEdit(env,'forward '+entries.join(' ')+'\n'+node.code)}
+      for(const [name,target] of writes){
+        accessors+='const '+target+'ref={get value(){return '+name+'},set value('+p+'v){'+name+'='+p+'v;'+target+'='+name+'}};'
+      }
+    }
+    const before=label+record+begin+params.join(',')+'){'+init+accessors+enter+nl
+    const after=nl+'})('+args.join(',')+')}};'
+    chunks.push({node:source,before,after})
+  }
+  for(const [dep,name] of external)chunks.unshift(dep.phase?projectPhaseImport(dep.phase,name,spec(dep)):'import * as '+name+' from '+spec(dep)+';')
+  chunks.push(entry)
+  return projectJoin(env,root,out,chunks,nl)+nl
+}
+
 function projectJS(env,root,out,graph) {
   const {format,options:o,compact}=env
   const legacy=!!(env.features & 134217728)
@@ -4839,22 +5139,14 @@ function projectJS(env,root,out,graph) {
   }
   const imports=node=>node.css?[]:node.requests.filter(e=>edges.has(e) && !e.local && (!e.dep.css || e.dep.classes || e.dep.styleStub))
   const asynchronous=modules.some(node=>node.topLevelAwait)
-  if(asynchronous) {
-    // A dependency's await cannot serialize unrelated siblings. Only a
-    // single static chain can be concatenated in dependency order here.
-    // Requiring async modules and invoking them in sync wrappers is invalid.
-    if(format!=='esm' || split || modules.some(node=>node.common ||
-        node.requests.some(e=>edges.has(e) && e.kind!=='import-statement'))) {
-      throw new Error('Unsupported asynchronous module graph with top-level await')
-    }
-    if(modules.some(node=>node!==root && node.topLevelAwait)) {
-      for(let i=0;i<modules.length;i++) {
-        const deps=new Set(modules[i].requests.filter(e=>edges.has(e)).map(e=>e.dep))
-        if(deps.size!==(i?1:0) || i && !deps.has(modules[i-1]))
-          throw new Error('Cannot merge independent asynchronous modules with top-level await')
-      }
-    }
-  }
+  if(asynchronous && (format!=='esm' || split))
+    throw new Error('Unsupported asynchronous module graph with top-level await')
+  const independent=asynchronous && (modules.some(node=>node.common || node.requests.some(e=>edges.has(e) &&
+      e.kind!=='import-statement')) || modules.some(node=>node!==root && node.topLevelAwait) &&
+      modules.some((node,i)=>{
+        const deps=new Set(node.requests.filter(e=>edges.has(e)).map(e=>e.dep))
+        return deps.size!==(i?1:0) || i && !deps.has(modules[i-1])
+      }))
   // An explicit CommonJS self re-export aliases module.exports, including
   // the host marker. Keep this one object in the loader cache. A private
   // self import instead shares an ES namespace with dynamic imports.
@@ -4874,6 +5166,7 @@ function projectJS(env,root,out,graph) {
     }
     host=projectExternalEdit(env,'host '+mode+env.hostRequire).trimEnd()
   }
+  if(independent)return projectAsyncBundle(env,root,modules,graph,out,spec,host)
   const flatHost=asynchronous && host?host+'\n':''
   if((!host || asynchronous) && !split && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
@@ -4919,7 +5212,7 @@ function projectJS(env,root,out,graph) {
     }
     if (!root.common) return projectJoin(env,root,out,[{node:root,before:prefix+wrapper+nl+before,after:nl+'})();'+nl}],'')
   }
-  if(asynchronous) throw new Error('Cannot wrap a module with top-level await in a synchronous function')
+  if(asynchronous)return projectAsyncBundle(env,root,modules,graph,out,spec,host)
   const used=new Set()
   for (const node of modules) {
     for (const match of (node.source??node.code).matchAll(/__rb\d+_/g)) used.add(match[0])
@@ -4959,7 +5252,7 @@ function projectJS(env,root,out,graph) {
   const common=dep=>externalModule(dep)?format!=='esm':dep.common || !dep.esm && !dep.data && !dep.css && !dep.exports.size
   const ref=({edge:{dep},key},node)=>{
     const value=common(dep)?namespace(dep,node.nodeMode):load(dep)
-    return key===null?value:value+'['+jsQuoted(key)+']'
+    return key===null || dep.phase==='source'?value:value+'['+jsQuoted(key)+']'
   }
   const dynamicBridges=new Map(),dynamicLoaders=new Set()
   let needsRequire=false
@@ -4980,7 +5273,7 @@ function projectJS(env,root,out,graph) {
     if (kind==='require-resolve') return callback(dep.external?'require.resolve('+spec(dep)+')':JSON.stringify(dep.path+dep.suffix))
     if (kind==='dynamic-import') {
       if(externalModule(dep)) {
-        if(!(env.frame.extra&1<<26)) return callback('import('+spec(dep,true)+')')
+        if(dep.phase || !(env.frame.extra&1<<26)) return callback(projectImportCall(dep,spec(dep,true)))
         const name=dynamicBridge(node)
         // Attributes have already participated in resolution. The host
         // loader takes a path, even when the output file itself is ESM.
@@ -5172,7 +5465,7 @@ function projectJS(env,root,out,graph) {
       }
       if(graph.symbols.size) chunks.push('export{'+[...graph.symbols].join(',')+'};')
     }
-    for(const [dep,id] of external) chunks.unshift('import * as '+id+' from '+spec(dep)+';')
+    for(const [dep,id] of external) chunks.unshift(dep.phase?projectPhaseImport(dep.phase,id,spec(dep)):'import * as '+id+' from '+spec(dep)+';')
   } else {
     chunks.unshift(prefix+wrapper)
     chunks.push('return '+main+'})();')
@@ -5573,6 +5866,15 @@ function projectSplit(env,entries,base) {
   const input=encoder.encode(' '+nodes.length+'\n'+[...roots.keys()].map(n=>index.get(n)).join(' ')+'\n'+rows.join('\n')+'\n')
   input[0]=126 // Static dependency partition in chunks.rt
   const groups=run(env.module,input).trimEnd().split('\n')
+  const asyncChunks=nodes.some(node=>node.topLevelAwait)
+  if(asyncChunks) {
+    projectAsyncPlan(env,nodes,graph.edges,'__rb0_')
+    if(nodes.some(node=>node.common || node.data || node.css || node.injected || node.indirect ||
+        node.requests.some(e=>graph.edges.has(e) && (e.dep.loader==='copy' ||
+          !['dynamic-import','import-statement'].includes(e.kind))))) {
+      throw new Error('Unsupported asynchronous module graph with top-level await and non-ESM chunks')
+    }
+  }
   if(groups.length!==nodes.length) throw new Error('Invalid split graph')
   const used=new Set()
   for(const node of nodes) {
@@ -5585,12 +5887,14 @@ function projectSplit(env,entries,base) {
   for(const [i,node] of nodes.entries()) {
     const [group,root]=groups[i].split(' ').map(Number)
     if(!root && !shared.has(group)) shared.set(group,chunk(null,'chunk',o.chunkNames??'[name]-[hash]'))
-    const part=root?roots.get(nodes[root-1]):shared.get(group)
+    const part=asyncChunks?(roots.get(node)??chunk(null,'chunk',o.chunkNames??'[name]-[hash]')):
+      root?roots.get(nodes[root-1]):shared.get(group)
+    if(asyncChunks && !roots.has(node))shared.set(node,part)
     if(!part) throw new Error('Missing split group')
     part.queue.push(node)
     owner.set(node,part)
   }
-  const parts=[...roots.values(),...shared.values()]
+  const parts=[...roots.values(),...[...shared.values()].filter(part=>part.queue.length)]
   const link=(part,node)=>{
     const other=owner.get(node)
     if(part===other || !other) return
@@ -5621,7 +5925,7 @@ function projectSplit(env,entries,base) {
     // digest and output set, without assigning an executable chunk.
     for(const dep of copies) part.queue.push(dep)
   }
-  try {
+  if(!asyncChunks) try {
     const linked=projectBindingChunks(env,parts,owner,roots)
     if(linked) return linked
   } catch(error) {
@@ -5630,7 +5934,7 @@ function projectSplit(env,entries,base) {
   // Native module exports require lexical bindings. For a dynamic
   // facade over one or more wrapped modules, expose a private bridge
   // to the existing namespace getters. Never add names to user entries.
-  for(const part of roots.values()) {
+  if(!asyncChunks) for(const part of roots.values()) {
     const node=part.root
     if(node.common || node.css || node.data || !node.esm || !node.exports.size) continue
     if(part.queue.length===1 && part.queue[0]===node && !part.symbols.size &&
@@ -5663,6 +5967,7 @@ function projectSplit(env,entries,base) {
     const suffix=part.root?.loader==='copy'?(/\.[^./\\]+$/.exec(part.root.path)?.[0]??''):o.outExtension?.[ext]??ext
     part.path=projectPath(env,part.pattern,part.name,suffix,hash)
   }
+  if(asyncChunks) for(const part of parts) part.linked=projectAsyncChunk(env,part,owner)
   return parts
 }
 

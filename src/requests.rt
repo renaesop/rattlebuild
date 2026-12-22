@@ -380,12 +380,15 @@ impl Graph {
                 continue;
             }
             let resolve = !dynamic && raw(src, t, i + 1) == "." && raw(src, t, i + 2) == "resolve";
+            let phase=if dynamic && raw(src,t,i+1)=="." && matches!(raw(src,t,i+2),"source"|"defer") {
+                raw(src,t,i+2)
+            }else{""};
             let mut open = if module {
                 if raw(src,t,i+1) == "." && raw(src,t,i+2) == "require" { i+3 }
                 else if raw(src,t,i+1) == "[" && matches!(raw(src,t,i+2),"\"require\"" | "'require'")
                     && raw(src,t,i+3) == "]" { i+4 }
                 else { continue; }
-            } else if resolve { i+3 } else { i+1 };
+            } else if resolve || !phase.is_empty() { i+3 } else { i+1 };
             while open < t.len() && t[open].hidden {
                 open += 1;
             }
@@ -485,6 +488,7 @@ impl Graph {
                     plan.push_str(",\"length\":");
                     plan.push_str(&(last+len).saturating_sub(t[path].original).to_string());
                 }
+                if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
                 plan.push_str(",\"kind\":");
                 crate::data::quote(kind,plan);
                 plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
@@ -494,7 +498,7 @@ impl Graph {
                 plan.push_str("}\n");
             } else {
                 let optional=kind=="require-call" && !handlers.is_empty() && handlers[handlers.len()-1].1;
-                record(plan,value,kind,&attrs,&local,assertion,optional,path)?;
+                record(plan,value,kind,&attrs,&local,assertion,optional,path,phase)?;
             }
             pool.push(local);
             t[i].replacement = pool.len();
@@ -666,12 +670,13 @@ pub fn key(name: &str) -> Result<String, &'static str> {
     Ok(String::from(&decoded["string\n".len()..]))
 }
 
-fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool, position:usize) -> Check {
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool, position:usize, phase:&str) -> Check {
     plan.push_str("I {\"path\":");
     text(path, plan)?;
     plan.push_str(",\"position\":");
     plan.push_str(&position.to_string());
     if optional {plan.push_str(",\"optional\":true");}
+    if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
     plan.push_str(",\"kind\":");
     crate::data::quote(kind, plan);
     plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
@@ -763,10 +768,10 @@ pub fn options(src: &str, t: &[Token], start: usize, end: usize, out: &mut Strin
     Ok(i == end)
 }
 
-pub fn statement(src: &str, t: &[Token], path: usize, end: usize, plan: &mut String) -> Check {
+pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, plan: &mut String) -> Check {
     let mut attrs = String::new();
     if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
         attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
     }
-    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false,path)
+    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false,path,phase)
 }

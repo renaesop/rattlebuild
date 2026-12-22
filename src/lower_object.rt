@@ -37,12 +37,15 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
         exclusions.push(',');
         i += 1;
         if raw(src,tokens,i) == ":" { i += 2; }
+        if i<dots && raw(src,tokens,i)=="=" && tokens[i].right>i {i=tokens[i].right;}
         if i >= dots || raw(src,tokens,i) != "," {
             return Err("Unsupported nested or default object rest binding");
         }
         i += 1;
     }
     exclusions.push(']');
+    // A binding pattern can directly follow its keyword without a gap.
+    out.push(' ');
     out.push_str(name);
     out.push('=');
     out.push_str(&src[tokens[equals+1].start..tokens[end-1].end]);
@@ -154,10 +157,188 @@ fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut Strin
 }
 
 
-// Lower simple object rest parameters to a fresh argument and a body
-// prologue. Keep all argument slots and visit patterns left to right.
-// Defaults, nested destructuring and generators need a separate parameter
-// environment and are intentionally left to the normal diagnostic path.
+// A catch or loop creates its own lexical environment before entering the
+// original body. Keeping that body as a nested statement lets its bindings
+// shadow the pattern. A throw in the new prologue still closes the iterator.
+fn control(src:&str,t:&[Token],links:&[usize])->Result<Option<String>,&'static str>{
+    let word=|i:usize|raw(src,t,i);
+    let mut edits=Vec::new();
+    let mut serial=0;
+    let mut taken=Vec::new();
+    for token in t{
+        let s=&src[token.start..token.end];
+        if s.starts_with("__rbItem_"){taken.push(s);}
+    }
+    taken.sort_unstable();
+    for i in 0..t.len()-1{
+        let body=t[i].control_body;
+        if body<=i || !matches!(word(i),"for"|"catch"){continue;}
+        let caught=word(i)=="catch";
+        let open=if caught{i+2}else if word(i+1)=="await"{i+4}else{i+3};
+        if open>=body || word(open)!="{" || !caught && !matches!(word(open-1),"let"|"const"|"var"){continue;}
+        let dots=links[open];
+        if dots==0 || !t[dots].key || dots+3>=body || word(dots+2)!="}" {continue;}
+        let end=dots+3;
+        if caught && word(end)!=")" || !caught && !matches!(word(end),"in"|"of"){continue;}
+        if !caught && word(open-1)!="var" {
+            // ForIn/OfHeadEvaluation creates a distinct, uninitialized
+            // environment for the RHS, including functions it creates.
+            // A let after return is never initialized, even on a later call.
+            let mut names=Vec::new();
+            let mut j=open+1;
+            while j<dots {
+                if crate::unicode::identifier(word(j),0,true)==0{return Err("Unsupported object rest loop key");}
+                if word(j+1)==":"{j+=2;}
+                if j>=dots || !crate::parser::binding_name(word(j)){return Err("Unsupported nested object rest loop");}
+                names.push(word(j));
+                j+=1;
+                if word(j)=="=" && t[j].right>j {j=t[j].right;}
+                if j>=dots || word(j)!="," {return Err("Unsupported object rest loop pattern");}
+                j+=1;
+            }
+            names.push(word(dots+1));
+            names.sort_unstable();
+            let rhs=end+1;
+            if (rhs..body-1).any(|k|word(k)=="eval" || names.binary_search(&word(k)).is_ok()){
+                if (rhs..body-1).any(|k|t[k].unary && matches!(word(k),"await"|"yield")){
+                    return Err("Cannot suspend inside object rest loop TDZ");
+                }
+                let mut close=String::from(");let ");
+                for (n,name) in names.iter().enumerate(){
+                    if n!=0 {close.push(',');}
+                    close.push_str(name);
+                }
+                close.push_str(";})()");
+                edits.push((t[rhs].start,t[rhs].start,String::from("(()=>{return (")));
+                edits.push((t[body-1].start,t[body-1].start,close));
+            }
+        }
+        let stop=t[i].statement_end;
+        if stop<=body || stop>=t.len(){return Err("Invalid object rest loop or catch body");}
+        let mut name=String::new();
+        loop{
+            name.clear();
+            name.push_str("__rbItem_");
+            name.push_str(&serial.to_string());
+            serial+=1;
+            if taken.binary_search(&name.as_str()).is_err(){break;}
+        }
+        let mut init=String::from("{");
+        init.push_str(if caught{"let"}else{word(open-1)});
+        init.push_str(&src[t[open].start..t[end-1].end]);
+        init.push('=');
+        init.push_str(&name);
+        init.push(';');
+        name.insert(0,' ');
+        name.push(' ');
+        edits.push((t[open].start,t[end-1].end,name));
+        edits.push((t[body].start,t[body].start,init));
+        edits.push((t[stop-1].end,t[stop-1].end,String::from("}")));
+    }
+    if edits.is_empty(){return Ok(None);}
+    edits.sort_unstable();
+    let mut out=String::new();
+    let mut from=0;
+    for (a,b,s) in edits{
+        if a<from{return Err("Overlapping object rest patterns");}
+        out.push_str(&src[from..a]);
+        out.push_str(&s);
+        from=b;
+    }
+    out.push_str(&src[from..]);
+    Ok(Some(out))
+}
+
+// Recreate a separate parameter environment using defaults of an inner
+// arrow. The outer arguments hold raw values. The inner call supplies no
+// arguments, so native BindingInitialization runs in source order and
+// retains TDZs, closures and the original this, arguments and super.
+fn default_head(src:&str,t:&[Token],open:usize,end:usize,links:&[usize],helper:&str)
+    ->Result<(String,String),&'static str>{
+    let word=|i:usize|raw(src,t,i);
+    let mut head=String::new();
+    let mut params=String::new();
+    let mut j=open+1;
+    let mut count=0;
+    let bad="Unsupported object rest parameter pattern";
+    while j<end-1 {
+        if count>=64{return Err("Object rest parameter limit exceeded");}
+        if count>0 {head.push(',');params.push(',');}
+        let mut base=String::from("__param");
+        base.push_str(&count.to_string());
+        base.push('_');
+        let arg=crate::lower_class::fresh(src,t,&base);
+        count+=1;
+        head.push_str(&arg);
+        let start=j;
+        let dots=links[start];
+        let object=word(start)=="{";
+        if object {
+            if dots<=j || dots+2>=end || !t[dots].key || word(dots+2)!="}" {return Err(bad);}
+            j=dots+3;
+        }else{
+            if !crate::parser::binding_name(word(j)){return Err(bad);}
+            j+=1;
+        }
+        let mut value=arg.clone();
+        if word(j)=="="{
+            let stop=t[j].right;
+            if stop<=j+1 || stop>=end {return Err(bad);}
+            head.push_str("=void 0");
+            value.push_str("===void 0?(");
+            value.push_str(&arg);
+            value.push_str("=(");
+            value.push_str(&src[t[j+1].start..t[stop-1].end]);
+            value.push_str(")):");
+            value.push_str(&arg);
+            j=stop;
+        }
+        if object{
+            let mut keys=String::from("[");
+            let mut k=start+1;
+            while k<dots{
+                let key=word(k);
+                if crate::unicode::identifier(key,0,true)==0{return Err(bad);}
+                if k>start+1{keys.push(',');}
+                crate::data::quote(key,&mut keys);
+                k+=1;
+                if word(k)==":"{
+                    if k+1>=dots || !crate::parser::binding_name(word(k+1)){return Err(bad);}
+                    k+=2;
+                }
+                if word(k)=="=" && t[k].right>k {k=t[k].right;}
+                if k>=dots || word(k)!=","{return Err(bad);}
+                k+=1;
+            }
+            keys.push(']');
+            if dots>start+1{
+                params.push_str(&src[t[start].start..t[dots].start]);
+                params.push_str("}=");
+                params.push_str(&value);
+                params.push(',');
+                value=arg;
+            }
+            params.push_str(word(dots+1));
+            params.push('=');
+            params.push_str(helper);
+            params.push('(');
+            params.push_str(&value);
+            params.push(',');
+            params.push_str(&keys);
+            params.push(')');
+        }else{
+            params.push_str(word(start));
+            params.push('=');
+            params.push_str(&value);
+        }
+        if j==end-1 {break;}
+        if word(j)!="," {return Err(bad);}
+        j+=1;
+    }
+    Ok((head,params))
+}
+
+// Keep the original argument slots and visit patterns left to right.
 fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> Result<Option<String>,&'static str> {
     let mut from=0;
     let mut out=String::new();
@@ -178,6 +359,25 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> R
         if !block && stop==0 && open>0 && raw(src,t,open-1)=="async" {stop=t[open-1].function_end;}
         if stop<=body || stop>t.len()-1 {continue;}
         if !(i..end-1).any(|k|links[k]!=0 && t[links[k]].key) {continue;}
+        if (i..end-1).any(|k|raw(src,t,k)=="="){
+            if es5{return Err("Unsupported object rest defaults for this target");}
+            let (head,params)=default_head(src,t,open,end,links,&helper)?;
+            out.push_str(&src[from..t[open].end]);
+            out.push_str(&head);
+            out.push_str(&src[t[end-1].start..t[body].start]);
+            out.push_str("{return (");
+            if t[open].async_params{out.push_str("async ");}
+            out.push('(');
+            out.push_str(&params);
+            out.push_str(")=>");
+            if !block{out.push('(');}
+            out.push_str(&src[t[body].start..t[stop-1].end]);
+            if !block{out.push(')');}
+            out.push_str(")();}");
+            from=t[stop-1].end;
+            i=stop;
+            continue;
+        }
         // Instantiation of body-level functions follows parameter
         // evaluation. Read every property but do not overwrite a hoisted
         // function with the same name when inserting the prologue.
@@ -196,11 +396,37 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> R
         let mut init=String::new();
         let mut temp=0;
         let mut simple=false;
+        let mut rest_array=false;
         let mut j=open+1;
         while j<end-1 {
             let dots=links[j];
             if !head.is_empty() {head.push(',');}
-            if raw(src,t,j)=="{" && dots>j && dots+2<end && t[dots].key && raw(src,t,dots+2)=="}" {
+            if raw(src,t,j)=="..." && raw(src,t,j+1)=="[" && raw(src,t,end-2)=="]" {
+                // The final element of an array rest parameter can itself
+                // be an object pattern. Bind the earlier elements first.
+                let mut k=j+2;
+                while k<end-2 && raw(src,t,k)!="{" {
+                    if raw(src,t,k)!="," && crate::unicode::identifier(raw(src,t,k),0,true)==0 {break;}
+                    k+=1;
+                }
+                if k>=end-2 || links[k]==0 || links[k]+3!=end-2 || !t[links[k]].key {break;}
+                let argument=crate::lower_class::fresh(src,t,"__restArgs");
+                let value=crate::lower_class::fresh(src,t,"__restValue");
+                head.push_str("...");
+                head.push_str(&argument);
+                init.push_str("var ");
+                init.push_str(&src[t[j+1].start..t[k].start]);
+                init.push_str(&value);
+                init.push_str("]=");
+                init.push_str(&argument);
+                init.push_str(";var ");
+                init.push_str(&src[t[k].start..t[end-3].end]);
+                init.push('=');
+                init.push_str(&value);
+                init.push(';');
+                rest_array=true;
+                j=end-1;
+            } else if raw(src,t,j)=="{" && dots>j && dots+2<end && t[dots].key && raw(src,t,dots+2)=="}" {
                 if temp>=64 {return Err("Object rest parameter limit exceeded");}
                 if temp==temporaries.len() {
                     let mut base=String::from("_");
@@ -265,7 +491,7 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> R
         // A non-simple formal list always has an unmapped arguments
         // object, including for non-strict functions. Keep that property
         // without changing Function.length when arguments is visible.
-        if simple && !arrow && (body..stop).any(|k|raw(src,t,k)=="arguments") {
+        if simple && !rest_array && !arrow && (body..stop).any(|k|raw(src,t,k)=="arguments") {
             if es5 {return Err("Unsupported object rest with arguments on this target");}
             head.push_str(",...");
             head.push_str(&crate::lower_class::fresh(src,t,"__unused"));
@@ -324,7 +550,10 @@ pub fn lower(src: &str,tokens: &[Token],es5:bool,before_link:bool,params:bool) -
             while prefix.len() <= word.len() { prefix.push('_'); }
         }
     }
-    if params {return parameters(src,tokens,&links,es5,before_link);}
+    if params {
+        if let Some(code)=control(src,tokens,&links)?{return Ok(Some(code));}
+        return parameters(src,tokens,&links,es5,before_link);
+    }
     let mut out = String::new();
     let mut from = 0;
     let mut i = 0;

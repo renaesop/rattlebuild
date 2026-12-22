@@ -934,11 +934,11 @@ impl<'a> Parser<'a> {
                 if self.eat("=") {
                     let eq=self.pos-1;
                     self.expr(1)?;
+                    self.tokens[eq].right=self.pos;
                     if self.binding_ranges {
-                        // Only record on the module declaration scratch tokens.
+                        // Only record the start on module declaration scratch tokens.
                         // A nested pattern default runs before any of its names.
                         self.tokens[eq].left=element;
-                        self.tokens[eq].right=self.pos;
                     }
                 }
                 if !self.eat(",") { self.need(close)?; break; }
@@ -1929,6 +1929,7 @@ impl<'a> Parser<'a> {
         // bindings at invocation, before entering the suspended body.
         if result.is_ok() && !generator && self.pos>open+1 && self.tokens[open].start<self.src.len() {
             self.tokens[open].param_end=self.pos;
+            self.tokens[open].async_params=asynchronous;
         }
         self.position=position;
         self.generator=previous;
@@ -2010,7 +2011,12 @@ impl<'a> Parser<'a> {
             if self.ts && rest && self.text(0)=="," { return self.module_need(")"); }
             if rest && self.text(0) == "," { return Err("Unexpected \",\" after rest pattern"); }
             if rest && self.text(0) == "=" { return Err("A rest argument cannot have a default initializer"); }
-            if self.eat("=") { unique=true; self.expr(1)?; }
+            if self.eat("=") {
+                unique=true;
+                let eq=self.pos-1;
+                self.expr(1)?;
+                self.tokens[eq].right=self.pos;
+            }
             if !self.eat(",") { self.need(")")?; break; }
         }
         for (name,_) in &names { self.requests.bind(name,false); }
@@ -2269,7 +2275,9 @@ impl<'a> Parser<'a> {
         let deferred = phase && self.text(1) == "*" && self.eat("defer");
         let source = phase && modifier && module_name(self.text(1)) && self.eat("source");
         if deferred || source {self.import_phase(self.pos-1)?;}
-        if self.bundle && (deferred || source) { return Err("Bundling phased imports is unsupported"); }
+        if self.bundle && !self.requests.active && (deferred || source) {
+            return Err("Phased imports require external ES module output");
+        }
         let mut items = Vec::new();
         let mut named = 0;
         let side_effect = module_string(self.text(0));
@@ -2490,7 +2498,14 @@ impl<'a> Parser<'a> {
                 plan.push_str(&self.plan[cursor..m.plan]);
                 cursor = m.plan;
                 if m.path != 0 && self.requests.active {
-                    crate::requests::statement(self.src,self.tokens,m.path,m.end,&mut plan)?;
+                    // The phase is a property of the request. An ordinary
+                    // default import can itself be named source or defer.
+                    let phase=if m.kind=="B" && !m.items.is_empty() && m.items[0].start==m.start+2 {
+                        match token_text(self.src,self.tokens,m.start+1) {
+                            "source"=>"source","defer"=>"defer",_=>""
+                        }
+                    }else{""};
+                    crate::requests::statement(self.src,self.tokens,m.path,m.end,phase,&mut plan)?;
                 } else if m.path != 0 {
                     if m.path + 1 < m.end && matches!(token_text(self.src, self.tokens, m.path+1), "with" | "assert") {
                         return Err("Import attributes are unsupported in bundles");
@@ -3268,9 +3283,9 @@ impl<'a> Parser<'a> {
         }
         // Keep the argument separator on the import keyword. The opening
         // parenthesis separately carries the CallExpression bounds.
-        if import_call && !phase {
-            self.tokens[open-1].left=separator;
-            self.tokens[open-1].right=self.pos;
+        if import_call {
+            self.tokens[keyword].left=separator;
+            self.tokens[keyword].right=self.pos;
         }
         if object { self.tokens[open].object_end = self.pos; }
         if inert {self.tokens[open].inert_end=self.pos;}
@@ -3778,7 +3793,8 @@ impl<'a> Parser<'a> {
             if self.tokens[start+2].escaped { return Err("Unexpected escaped import.meta"); }
             self.pos+=3;
         } else if self.bundle && first == "import" &&
-            !((self.requests.active || self.ts_options & FORMAT_IMPORT!=0) && self.text(1)=="(") {
+            !((self.requests.active || self.ts_options & FORMAT_IMPORT!=0) && self.text(1)=="(" ||
+              self.requests.active && self.text(1)=="." && matches!(self.text(2),"source"|"defer")) {
             return Err("Dynamic imports and asynchronous modules are not supported");
         } else if identifier(first) || literal(first) {
             self.tokens[start].atom = true;

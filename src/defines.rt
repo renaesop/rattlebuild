@@ -264,11 +264,45 @@ impl Config {
         // A define value can refer to an identifier absent from the
         // input. Never capture it with another define's generated name.
         for entry in &self.entries {
+            if self.initializer=="@imports" && entry.inject!=0 {continue;}
             let end=unicode::name_end(&entry.value,0);
             if end>0 {generated.push(String::from(&entry.value[..end]));}
         }
         let mut namespace=String::new();
-        if !self.initializer.is_empty() {
+        if self.initializer=="@imports" {
+            // Only the original binding crosses the module boundary. The
+            // dotted public alias is consumed here, even on older targets.
+            let mut last=String::new();
+            for entry in &mut self.entries {
+                if entry.inject==0 {break;}
+                let (key,from)=entry.value.split_once('\n').ok_or("Invalid injected import")?;
+                if !identifier(key) || from.is_empty(){return Err("Invalid injected import");}
+                if !last.is_empty() && from!=last {
+                    prelude.push_str("}from ");
+                    data::quote(&last,&mut prelude);
+                    prelude.push(';');
+                }
+                if from!=last {
+                    prelude.push_str("import{");
+                    last=String::from(from);
+                }else{prelude.push(',');}
+                let stem=if parser::binding_name(key) && !matches!(key,"await"|"yield"|"eval"|"arguments"){key}else{"inject"};
+                entry.local=if occupied.binary_search(&stem).is_ok() || generated.iter().any(|s|s==stem) {
+                    fresh(stem,&occupied,&generated)
+                }else{String::from(stem)};
+                generated.push(entry.local.clone());
+                prelude.push_str(key);
+                if key!=entry.local {
+                    prelude.push_str(" as ");
+                    prelude.push_str(&entry.local);
+                }
+            }
+            if !last.is_empty(){
+                prelude.push_str("}from ");
+                data::quote(&last,&mut prelude);
+                prelude.push(';');
+            }
+        }else if !self.initializer.is_empty() {
             namespace=fresh("__inject",&occupied,&generated);
             generated.push(namespace.clone());
             prelude.push_str("var ");

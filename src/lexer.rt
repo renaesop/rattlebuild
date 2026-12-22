@@ -33,6 +33,7 @@ pub struct Token {
     pub group_end: usize,
     pub function_end: usize,
     pub param_end: usize,
+    pub async_params: bool,
     // Half-open token ranges for expression operators and lowering passes.
     pub left: usize,
     pub right: usize,
@@ -102,6 +103,7 @@ pub fn token(start: usize, end: usize, newline: bool) -> Token {
             group_end: 0,
             function_end: 0,
             param_end: 0,
+            async_params: false,
             left: 0,
             right: 0,
             chain_end: 0,

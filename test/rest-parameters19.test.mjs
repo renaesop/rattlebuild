@@ -55,7 +55,7 @@ test('async forms finish rest binding in the call and deliver throws as rejectio
   }
 })
 
-test('generator or overlapping default environments fail instead of deferring effects',()=>{
-  for(const src of ['function* f({...rest}){yield rest}', 'function f(x=()=>rest,{...rest}){return x()}'])
-    assert.throws(()=>transformSync(src,{target}),/object rest/)
+test('a default closure captures a later rest binding and generator parameters still reject',()=>{
+  run('function f(x=()=>rest,{...rest}){return x()}return f(undefined,{n:42})',{n:42})
+  assert.throws(()=>transformSync('function* f({...rest}){yield rest}',{target}),/object rest/)
 })

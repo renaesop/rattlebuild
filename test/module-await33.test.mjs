@@ -74,13 +74,14 @@ test('a static ES import chain waits for its dependency and propagates rejection
   await assert.rejects(moduleFor(output(entry,'esm',{},files)),/dependency failed/)
 })
 
-test('async dependencies never enter synchronous wrappers or require paths',()=>{
+test('async dependencies reject synchronous require and support independent ES imports',async()=>{
   const files={'lib.js':'export const n=await Promise.resolve(1)'}
   assert.throws(()=>output('require("./lib")','esm',{},files),/top-level await|asynchronous module/i)
   assert.throws(()=>output('import "./lib"','cjs',{},files),/top-level await/i)
-  assert.throws(()=>output('import "./lib";import "./other"','esm',{},{
-    ...files,'other.js':'await Promise.resolve(2)',
-  }),/top-level await|asynchronous module/i)
+  const mod=await moduleFor(output('import {n} from "./lib";import {m} from "./other";export const sum=n+m','esm',{},{
+    ...files,'other.js':'export const m=await Promise.resolve(2)',
+  }))
+  assert.equal(mod.sum,3)
 })
 
 test('dead for-await bodies do not force a directive but live strict-mode writes still throw',()=>{

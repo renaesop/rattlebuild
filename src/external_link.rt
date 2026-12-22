@@ -5,6 +5,9 @@ use crate::{lexer,parser,requests,lower_import,unicode};
 
 pub fn emit(input:&str)->Result<String,&'static str> {
     let bad="Invalid external module binding";
+    if let Some(data)=input.strip_prefix("entry ") {return crate::async_link::bindings(data,true);}
+    if let Some(data)=input.strip_prefix("forward ") {return crate::async_link::bindings(data,false);}
+    if let Some(data)=input.strip_prefix("async ") {return crate::async_link::emit(data);}
     if let Some(record)=input.strip_prefix("host ") {
         let global=record.starts_with("global ");
         let name=if global {&record[7..]}else{record.strip_prefix("intrinsics ").unwrap_or(record)};
@@ -27,6 +30,10 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         if global {out.push_str("    var require = globalThis.require;\n");}
         out.push_str("    return (typeof require !== \"undefined\" ? require : fn)[key];\n  } }) : load;\n})();\n");
         return Ok(out);
+    }
+    if let Some(name)=input.strip_prefix("glob ") {
+        if !parser::binding_name(name) || unicode::name_end(name,0)!=name.len(){return Err(bad);}
+        return Ok("function @(map){return function(path){return ({}).hasOwnProperty.call(map,path)?map[path]():Promise.reject(new Error('Module not found in bundle: '+path))}}".replace("@",name));
     }
     if let Some(record)=input.strip_prefix("bridge ") {
         let (mode,name)=record.split_once(' ').ok_or(bad)?;
@@ -51,7 +58,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     for row in header.lines() {
         let (kind,record)=row.split_once(' ').ok_or(bad)?;
         let (name,value)=record.split_once(' ').ok_or(bad)?;
-        if !matches!(kind,"call"|"read") || value.is_empty() {return Err(bad);}
+        if !matches!(kind,"call"|"read"|"alias") || value.is_empty() {return Err(bad);}
+        if kind=="alias" && (!parser::binding_name(value) || unicode::name_end(value,0)!=value.len()){return Err(bad);}
         edits.push((name,kind,value));
     }
     edits.sort_unstable();
@@ -100,8 +108,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
                 start-=1;
                 end+=1;
             }
-            let direct=word(end)=="(" || word(end).starts_with('`') ||
-                word(end)=="?." && end+1<t.len() && word(end+1)=="(";
+            let direct=kind!="alias" && (word(end)=="(" || word(end).starts_with('`') ||
+                word(end)=="?." && end+1<t.len() && word(end+1)=="(");
             if direct {out.push_str("(0,");}
             out.push_str(value);
             if direct {out.push(')');}

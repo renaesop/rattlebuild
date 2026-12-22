@@ -311,7 +311,7 @@ fn mutable_pattern(out:&mut String,src:&str,t:&[Token],work:&[Token],item:&crate
             i=work[i].function_end;
             continue;
         }
-        if word(i)=="=" && work[i].right>i && t[i].right==0 {
+        if word(i)=="=" && work[i].right>i && work[i].left>0 && t[i].left==0 {
             first=work[i].left;
             until=work[i].right;
         }

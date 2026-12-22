@@ -117,7 +117,8 @@ test('nested rest assignment targets never turn into function calls', () => {
   assert.deepEqual(Function(transformSync(source,{target:'es2018'}).code)(),[1,{b:2}])
   const fn=transformSync('function f({x,...rest}){return [x,rest]}return f({x:1,b:2})',{target:'es6'}).code
   assert.deepEqual(Function(fn)(),[1,{b:2}])
-  assert.throws(()=>transformSync('function f({x,...rest},y=rest){}',{target:'es6'}),/object rest/i)
+  const later=transformSync('function f({x,...rest},y=rest){return y}return f({x:0,b:42})',{target:'es6'}).code
+  assert.deepEqual(Function(later)(),{b:42})
 })
 
 test('old targets report unsupported module syntax without changing member names', () => {
