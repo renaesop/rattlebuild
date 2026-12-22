@@ -488,6 +488,25 @@ impl<'a> Flow<'a> {
         let a = self.tokens[q].left;
         let b = self.tokens[q].right;
         if a >= q || b <= q+3 || b-a > 256 { return; }
+        // ECMA-262 ConditionalExpression evaluates just one arm and
+        // calls GetValue. In an assignment or a complete unused statement
+        // a bare selected name cannot gain a receiver, become a direct
+        // eval or acquire an inferred function name. Never erase a test
+        // with effects, even when the value it produces is always truthy.
+        let assigned=a>0 && self.text(a-1)=="=" && self.tokens[a-1].right==b;
+        if b==q+4 && (assigned || self.discarded(a,b)) && self.tokens[q+2].pad &&
+            self.text(q+2)==":" && !self.tokens[a..b].iter().any(|t|t.module_marker || t.jsx || t.hidden) {
+            if let Some(truth)=self.pure_truth(a,q) {
+                let choice=if truth {q+1}else{q+3};
+                let raw=self.text(choice);
+                if self.tokens[choice].atom && crate::unicode::name_end(raw,0)==raw.len() &&
+                    !matches!(raw,"true"|"false"|"null"|"let"|"async"|"yield"|"await"|"super"|"import") {
+                    self.out.clear();
+                    if self.value(choice,choice+1,0) {self.replace(a,b);}
+                    return;
+                }
+            }
+        }
         // An unused conditional can disappear even when its dead arm
         // contains a nested function. Keep nested choices and module
         // markers intact and only discard a single selected literal.

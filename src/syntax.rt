@@ -92,6 +92,14 @@ fn group(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize, dynamic: bo
     } else if prev != "delete" { return; }
     if a >= b || tokens[a].hidden { return; }
     let name = raw(src,tokens[a],&fold.pool);
+    // A selected function expression is already a value. When the
+    // enclosing group is immediately called, keep that pair and drop
+    // only the discarded primitive and its short-circuit operator.
+    if matches!(op,"&&"|"||"|"??") && next=="(" && tokens[end].left==i && tokens[end].right>end &&
+        tokens[a].function_end==b && name=="function" && !tokens[i..=a].iter().any(|t|t.pure) {
+        clean(&mut tokens[i+1..a]);
+        return;
+    }
     // Unary numeric expressions have already performed GetValue.
     // A later property access outside the group would change the target.
     if prev=="delete" && tokens[i-1].right==end && b==end-1 &&
@@ -202,7 +210,12 @@ pub fn normal(src: &str, tokens: &mut [Token], fold: &mut Fold) {
             raw(src,tokens[i+1],&fold.pool)=="0" {
             let end = t.statement_end;
             if end != i+2 && !(end == i+3 && raw(src,tokens[i+2],&fold.pool)==";") { continue; }
-            if end == tokens.len()-1 || raw(src,tokens[end],&fold.pool)=="}" {
+            // A following read also supplies the statement list's
+            // completion value. Never expose a string as a directive.
+            let read=end<tokens.len()-1 && tokens[end].in_list && tokens[end].expr_stmt &&
+                tokens[end].atom && !tokens[end].hidden && !tokens[end].jsx &&
+                !quoted(raw(src,tokens[end],&fold.pool)) && tokens[end].replacement==0;
+            if read || end == tokens.len()-1 || raw(src,tokens[end],&fold.pool)=="}" {
                 clean(&mut tokens[i..end]);
             }
         }
@@ -2017,9 +2030,9 @@ pub fn literals(src: &str, tokens: &mut [Token], fold: &mut Fold, print: bool, c
         let prev = if k != 0 { raw(src,tokens[k-1],&fold.pool) } else { "" };
         let wrap = parens || prev == "new" || (s.ends_with("Infinity") &&
             matches!(prev,"**" | "*" | "/" | "%" | "!" | "~" | "typeof" | "void" | "delete" | "await" | "-" | "+"));
-        // In ordinary output keep a bare global name if replacing it
-        // would introduce a new parenthesized expression.
-        if !fold.syntax && wrap && s=="undefined" {continue;}
+        // A void expression must stay grouped on the left of **.
+        // Only substitute a known global outside dynamic scopes.
+        if !fold.syntax && wrap && s=="undefined" && (next!="**" || !fold.unbound(s)) {continue;}
         let mut out = String::new();
         if wrap { out.push('('); }
         out.push_str(value);
@@ -2050,17 +2063,47 @@ pub fn object_key(src: &str, tokens: &mut [Token], fold: &mut Fold, start: usize
     }
 }
 
-// Abbreviate only unmodified data properties. This runs after linking
-// references have been classified. A renamed value needs its public key.
-pub fn shorthand(src:&str,t:&mut [Token]) {
+// ECMA-262 InstantiateOrdinaryFunctionExpression and ClassDefinitionEvaluation.
+// In an assignment or initializer the anonymous form may infer its name
+// from the target. Only remove an unused inner binding when name retention
+// is disabled. Include defaults and nested closures in the reference check.
+pub fn unused_expression_names(src:&str,t:&mut [Token],pool:&[String]) {
+    for i in 1..t.len().saturating_sub(3) {
+        if t[i].hidden || t[i].replacement!=0 || t[i-1].hidden || raw(src,t[i-1],pool)!="=" {continue;}
+        let kind=raw(src,t[i],pool);
+        let class=kind=="class";
+        let end=if class {t[i].inert_end} else if kind=="function" {t[i].function_end} else {continue;};
+        if end<i+4 || end>=t.len() || end-i>1024 || t[end-1].hidden || raw(src,t[end-1],pool)!="}" {continue;}
+        let at=if !class && raw(src,t[i+1],pool)=="*" {i+2}else{i+1};
+        let name=raw(src,t[at],pool);
+        if !crate::parser::binding_name(name) || t[at].hidden || t[at].escaped || t[at].replacement!=0 ||
+            (if class {t[i].class_body!=at+1} else {raw(src,t[at+1],pool)!="("}) {continue;}
+        // Dynamic code and rewritten token fragments may hide a reference.
+        // Even a write to the immutable inner name is observable.
+        if t[at+1..end].iter().any(|x|!x.hidden && (x.escaped || x.with_stmt || x.jsx || x.replacement!=0 ||
+            raw(src,*x,pool)==name || raw(src,*x,pool)=="eval")) {continue;}
+        t[at].hidden=true;
+    }
+}
+
+// A binding property and a data property can both use shorthand
+// when the public key is the same as the unmodified local name.
+// Keep the lexical token, including its original binding position.
+pub fn shorthand(src:&str,t:&mut [Token],pool:&[String],syntax:bool) {
     for i in 0..t.len().saturating_sub(3) {
-        if t[i].property_name!=1 || !t[i].key || !t[i+2].atom ||
-            t[i..i+3].iter().any(|k|k.hidden || k.replacement!=0 || k.escaped) {continue;}
+        if t[i].property_name!=1 || t[i].key && !t[i+2].atom ||
+            t[i..=i+3].iter().any(|k|k.hidden || k.escaped) ||
+            t[i+1..=i+3].iter().any(|k|k.replacement!=0) ||
+            raw(src,t[i+1],pool)!=":" || !matches!(raw(src,t[i+3],pool),","|"}") {continue;}
+        let name=raw(src,t[i+2],pool);
+        if name=="__proto__" || !crate::parser::binding_name(name) {continue;}
         let key=&src[t[i].start..t[i].end];
-        if key=="__proto__" || !crate::parser::binding_name(key) ||
-            &src[t[i+1].start..t[i+1].end]!=":" || &src[t[i+2].start..t[i+2].end]!=key ||
-            !matches!(&src[t[i+3].start..t[i+3].end],","|"}") {continue;}
+        if quoted(key) {
+            if !syntax || crate::fold::string_value(key).as_deref()!=Some(name) ||
+                t[i].replacement!=0 && raw(src,t[i],pool)!=name {continue;}
+        } else if t[i].replacement!=0 || key!=name {continue;}
+        t[i].hidden=true;
         t[i+1].hidden=true;
-        t[i+2].hidden=true;
+        t[i+2].property_name=2;
     }
 }

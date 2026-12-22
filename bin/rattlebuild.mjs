@@ -2,6 +2,7 @@
 import { analyzeMetafileSync, build, formatMessagesSync, version } from '../index.mjs'
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
+import { setTimeout as pause } from 'node:timers/promises'
 import { delimiter, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 // Stage all files in their destination directories before replacing any.
@@ -37,7 +38,9 @@ function writeOutputs(outputs,inputs) {
     }
     for(const t of targets) {
       if(realpathSync(dirname(t.path))!==t.parent) throw new Error('Output directory changed')
-      if(check(t.path)) {
+      const prior=check(t.path)
+      if(Object.hasOwn(t,'validate')) t.validate()
+      if(prior) {
         renameSync(t.path,resolve(t.temp,'old'))
         t.saved=true
       }
@@ -65,18 +68,36 @@ function outside(path) {
   return path === '..' || path.startsWith('..' + sep) || isAbsolute(path)
 }
 
+function reportError(error) {
+  if(args.filter(arg=>arg.startsWith('--log-level=')).at(-1)==='--log-level=silent') return
+  const messages=error.errors?.length ? error.errors : [{text:error.message}]
+  for(const formatted of formatMessagesSync(messages,{kind:'error',color})) process.stderr.write(formatted)
+}
+
 async function main(args, opts) {
+  if(args.some(arg=>/^--(?:serve(?:$|=)|servedir=|serve-fallback=)/.test(arg)))
+    throw new Error('The "serve" API is not supported when using WebAssembly')
   const entries=[]
   const building=args.some(arg=>!arg.startsWith('-') || arg==='--bundle')
+  let watch,delay=0,mangleCache
   let outfile,outdir,metafile,analyze,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--analyze[=verbose]] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--abs-paths=code,log,metafile] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--watch[=forever]] [--watch-delay=ms] [--color] [--analyze[=verbose]] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--abs-paths=code,log,metafile] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--mangle-cache=path] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace|identifiers))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : minify[1]==='identifiers'?'minifyIdentifiers':'minify'
       opts[key] = minify[2] !== 'false'
-    } else if(arg.startsWith('--mangle-props=')) opts.mangleProps=new RegExp(arg.slice(15))
+    } else if(/^--color(?:=(?:true|false))?$/.test(arg)) color=!arg.endsWith('=false')
+    else if(building && /^--watch(?:=(?:true|false|forever))?$/.test(arg)) {
+      watch=arg==='--watch=forever'?'forever':!arg.endsWith('=false')
+    }
+    else if(building && arg.startsWith('--watch-delay=')) {
+      delay=Number(arg.slice(14))
+      if(!/^\d+$/.test(arg.slice(14)) || delay>2147483647) throw new Error('Invalid watch delay')
+    }
+    else if(building && arg.startsWith('--mangle-cache=')) mangleCache=resolve(arg.slice(15))
+    else if(arg.startsWith('--mangle-props=')) opts.mangleProps=new RegExp(arg.slice(15))
     else if(arg.startsWith('--reserve-props=')) opts.reserveProps=new RegExp(arg.slice(16))
     else if(/^--mangle-quoted(?:=(?:true|false))?$/.test(arg)) opts.mangleQuoted=!arg.endsWith('=false')
     else if (arg==='--bundle'||arg==='--bundle=true') bundle=true
@@ -162,9 +183,31 @@ async function main(args, opts) {
   // NODE_PATH supplements local packages without expanding the CLI read root.
   if(process.env.NODE_PATH) opts.nodePaths=process.env.NODE_PATH.split(delimiter)
     .filter(name=>name && !outside(relative(root,resolve(root,name))))
-  function readFile(name) {
+  // Watch the same lookups as the confined input provider, including failed
+  // resolution probes. Re-check the target on every poll to catch link swaps.
+  const watched=new Map()
+  const poll=60
+  let emptyUntil
+  function stamp(path,dir=false) {
+    try {
+      const actual=realpathSync(path)
+      if(outside(relative(root,actual))) return 'outside'
+      if(dir) return JSON.stringify(readDir(path).map(item=>[item.name,item.isDirectory()]).sort())
+      const s=statSync(actual,{bigint:true})
+      if(s.isDirectory()) return 'directory:'+actual
+      return [actual,s.dev,s.ino,s.mtimeNs,s.ctimeNs,s.size].join(':')
+    } catch {return null}
+  }
+  function observe(path,dir=false) {
+    if(watch && (!watched.has(path) || dir)) watched.set(path,{dir,start:stamp(path,dir)})
+  }
+  function changed() {
+    for(const [path,{dir,start}] of watched) if(start!==stamp(path,dir)) return path
+  }
+  function readFile(name,cache=false) {
     const path = resolve(root,name)
     if (outside(relative(root,path))) throw new Error('Input escapes working directory')
+    observe(path)
     let stat
     try { stat=statSync(path,{throwIfNoEntry:false}) }
     catch(error) {
@@ -184,10 +227,17 @@ async function main(args, opts) {
       if(realpathSync(path)!==actual || realpathSync(actual)!==actual) throw new Error('Input changed during open')
       const checked=statSync(actual)
       if(checked.dev!==opened.dev || checked.ino!==opened.ino) throw new Error('Input changed during open')
-      inputs.add(actual)
-      paths.set(name,relative(root,actual))
+      if(!cache) {
+        inputs.add(actual)
+        paths.set(name,relative(root,actual))
+      }
       const bytes=readFileSync(fd)
       if(bytes.length>262144) throw new Error('Input exceeds 256 KiB')
+      // Editors may briefly truncate a watched file before writing it.
+      // Wait up to four polls before publishing an intentional empty input.
+      if(watch && !cache && !bytes.length) {
+        emptyUntil=Math.max(emptyUntil,Math.min(Date.now(),opened.ctimeMs)+4*poll)
+      }
       return bytes
     } finally { closeSync(fd) }
   }
@@ -197,8 +247,7 @@ async function main(args, opts) {
   // Only report the kind observed by the preceding lookup. This must
   // not perform a second, unchecked filesystem probe.
   readFile.isDirectory=name=>directories.has(name)
-  readFile.readDir=name=>{
-    const dir=resolve(root,name)
+  function readDir(dir) {
     if(outside(relative(root,dir))) throw new Error('Input escapes working directory')
     const stat=lstatSync(dir,{throwIfNoEntry:false})
     if(!stat) return []
@@ -209,6 +258,12 @@ async function main(args, opts) {
     const current=statSync(actual)
     if(current.dev!==stat.dev || current.ino!==stat.ino) throw new Error('Input changed during directory read')
     return list
+  }
+  readFile.readDir=name=>{
+    const dir=resolve(root,name)
+    if(outside(relative(root,dir))) throw new Error('Input escapes working directory')
+    observe(dir,true)
+    return readDir(dir)
   }
 
   if (entries.length>1 && !outdir) throw new Error('Multiple entry points require --outdir')
@@ -230,40 +285,103 @@ async function main(args, opts) {
   }
   let stdin
   if(!entries.length) {
+    if(watch) throw new Error('Watch mode requires an entry point')
     const contents=readFileSync(0)
     if(contents.length>262144) throw new Error('Input exceeds 256 KiB')
     stdin={contents,loader:loader??'js',sourcefile,resolveDir:root}
   }
   if(opts.sourcemap===true && !outfile && !outdir) opts.sourcemap='inline'
-  const result=await build({...opts,entryPoints,stdin,files,readFile,absWorkingDir:root,write:false,
-    bundle,format:format??(opts.splitting?'esm':bundle?(opts.platform==='node'?'cjs':opts.platform==='neutral'?'esm':'iife'):undefined),
-    globalName,outfile,outdir,metafile:true})
-  if(!outfile && !outdir && result.outputFiles.length>1) throw new Error('Multiple outputs require --outfile or --outdir')
-  if(opts.logLevel!=='silent' && opts.logLevel!=='error' && result.warnings.length) {
-    for(const warning of formatMessagesSync(result.warnings,{kind:'warning'})) process.stderr.write(warning)
+  const controller=new AbortController()
+  const {signal}=controller
+  async function rebuild() {
+    inputs.clear()
+    paths.clear()
+    directories.clear()
+    watched.clear()
+    emptyUntil=0
+    let before
+    if(mangleCache) {
+      if(outside(relative(root,mangleCache))) throw new Error('Input escapes working directory')
+      before=stamp(mangleCache)
+      const data=readFile(mangleCache,true)
+      try {opts.mangleCache=data===undefined?{}:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data))}
+      catch {throw new Error('Invalid mangle cache JSON')}
+    }
+    const result=await build({...opts,entryPoints,stdin,files,readFile,absWorkingDir:root,write:false,
+      bundle,format:format??(opts.splitting?'esm':bundle?(opts.platform==='node'?'cjs':opts.platform==='neutral'?'esm':'iife'):undefined),
+      globalName,outfile,outdir,metafile:!!(metafile || analyze)})
+    if(emptyUntil>Date.now()) await pause(emptyUntil-Date.now(),undefined,{signal})
+    if(signal.aborted || changed()) return
+    if(!outfile && !outdir && result.outputFiles.length>1) throw new Error('Multiple outputs require --outfile or --outdir')
+    if(opts.logLevel!=='silent' && opts.logLevel!=='error' && result.warnings.length) {
+      for(const warning of formatMessagesSync(result.warnings,{kind:'warning',color})) process.stderr.write(warning)
+    }
+    const outputs=result.outputFiles.map(file=>{
+      const path=file.path==='<stdout>'?undefined:file.path
+      let data=file.contents
+      const key=path?(opts.absPaths?.includes('metafile')?path:relative(root,path).split(sep).join('/')):'<stdout>'
+      // Only append the final line break for generated code, never for an asset.
+      const generated=!file.isAsset && (!result.metafile || Object.hasOwn(result.metafile.outputs,key))
+      if(generated && data.length && data.at(-1)!==10) data=Buffer.concat([data,Buffer.from('\n')])
+      if((metafile || analyze) && generated) result.metafile.outputs[key].bytes=data.length
+      return {path,data,executable:generated && Object.hasOwn(file,'isExecutable')}
+    })
+    if(metafile) outputs.push({path:metafile,data:JSON.stringify(result.metafile,null,2)+'\n'})
+    if(mangleCache) {
+      const data=JSON.stringify(result.mangleCache,null,2)+'\n'
+      if(Buffer.byteLength(data)>262144) throw new Error('Mangle cache exceeds 256 KiB')
+      outputs.push({path:mangleCache,data,validate(){
+        if(before!==stamp(mangleCache)) throw new Error('Mangle cache changed during build')
+      }})
+    }
+    const report=analyze && analyzeMetafileSync(result.metafile,{...analyze,color})
+    writeOutputs(outputs,inputs)
+    if(report) process.stderr.write(report+'\n')
+    // Don't react to the directory entries or cache written by this build.
+    for(const [path,item] of watched) {
+      if(item.dir || path===mangleCache) item.start=stamp(path,item.dir)
+    }
+    return true
   }
-  const outputs=result.outputFiles.map(file=>{
-    const path=file.path==='<stdout>'?undefined:file.path
-    let data=file.contents
-    const key=path?(opts.absPaths?.includes('metafile')?path:relative(root,path).split(sep).join('/')):'<stdout>'
-    // Only append the final line break for generated code, never for an asset.
-    const generated=!file.isAsset && Object.hasOwn(result.metafile.outputs,key)
-    if(generated && data.length && data.at(-1)!==10) data=Buffer.concat([data,Buffer.from('\n')])
-    if((metafile || analyze) && generated) result.metafile.outputs[key].bytes=data.length
-    return {path,data,executable:generated && Object.hasOwn(file,'isExecutable')}
-  })
-  if(metafile) outputs.push({path:metafile,data:JSON.stringify(result.metafile,null,2)+'\n'})
-  const report=analyze && analyzeMetafileSync(result.metafile,analyze)
-  writeOutputs(outputs,inputs)
-  if(report) process.stderr.write(report+'\n')
+  if(!watch) return rebuild()
+
+  const stop=()=>controller.abort()
+  process.once('SIGINT',stop)
+  process.once('SIGTERM',stop)
+  if(watch!=='forever') process.stdin.once('end',stop).resume()
+  const verbose=!['silent','error','warning'].includes(opts.logLevel)
+  let first=true
+  try {
+    // Serialize builds. A source change during compilation discards that
+    // result; a failed build keeps the previous files and can be retried.
+    while(!signal.aborted) {
+      let finished=true
+      try {finished=await rebuild()} catch(error) {
+        if(signal.aborted) break
+        if(!watched.size) throw error
+        reportError(error)
+      }
+      if(finished && !signal.aborted) {
+        if(verbose) process.stderr.write(first?'[watch] build finished, watching for changes...\n':'[watch] build finished\n')
+        first=false
+      }
+      let file
+      do {await pause(poll,undefined,{signal})} while(!(file=changed()))
+      if(delay) await pause(delay,undefined,{signal})
+      if(verbose) process.stderr.write('[watch] build started (change: '+JSON.stringify(relative(root,file))+')\n')
+    }
+  } catch(error) {
+    if(!signal.aborted) throw error
+  } finally {
+    process.off('SIGINT',stop)
+    process.off('SIGTERM',stop)
+    if(watch!=='forever') process.stdin.off('end',stop).pause()
+  }
 }
 
 const args=process.argv.slice(2)
-const options={}
-main(args,options).catch(error => {
-  if (args.filter(arg=>arg.startsWith('--log-level=')).at(-1)!=='--log-level=silent') {
-    const messages=error.errors?.length ? error.errors : [{text:error.message}]
-    for(const formatted of formatMessagesSync(messages,{kind:'error'})) process.stderr.write(formatted)
-  }
-  process.exitCode = 1
+let color=false
+main(args,{}).catch(error=>{
+  reportError(error)
+  process.exitCode=1
 })

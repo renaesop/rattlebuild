@@ -81,6 +81,14 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                     if !changed { return Ok(None); }
                     if flags & 64 != 0 { return Err("Source maps for target lowering are unsupported"); }
                     if flags & 128 != 0 { return Err("Cannot preserve formatting during target lowering"); }
+                    // Field comments move to the generated initializer statement.
+                    if features & 3!=0 && flags & 2==0 && (code.contains("//") || code.contains("/*")) {
+                        for i in 1..tokens.len() {
+                            if tokens[i].expr_stmt && code[tokens[i-1].end..tokens[i].start].contains('/') {
+                                tokens[i].argument_comment=true;
+                            }
+                        }
+                    }
                     let mut result=print::emit_lowered(&code,&tokens,flags,"",&pool,&code,ascii,syntax,bigint);
                     if imported && !result.ends_with('\n') {result.push('\n');}
                     return Ok(Some(result));

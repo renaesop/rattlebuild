@@ -19,6 +19,17 @@ fn space(left: &str, right: &str) -> bool {
         (x == b'.' && word_byte(y) && left.as_bytes()[0].is_ascii_digit())
 }
 
+fn compact_space(left:&str,right:&str,out:&str)->bool {
+    // Annex B.1.1: break the HTML opener only when the complete
+    // sequence would be emitted, including after grouping is removed.
+    if left=="<" && right=="!" {return false;}
+    if left=="!" && right.starts_with("--") && out.ends_with("<!") {return true;}
+    // The final slash belongs to the RegExp literal. A following
+    // division token can touch it, but not the next leading slash.
+    if right=="/" && left.len()>1 && left.starts_with('/') && left.ends_with('/') {return false;}
+    space(left,right)
+}
+
 fn pretty_space(left: &str, right: &str, unary: bool) -> bool {
     if left == "@" { return false; }
     if space(left, right) { return true; }
@@ -130,6 +141,31 @@ fn property(out: &mut String, name: &str, ascii: bool) {
     out.push('"');
     if ascii { ascii_text(name,out); } else { out.push_str(name); }
     out.push('"');
+}
+
+// Unary plus is an identity on a Number literal but can coerce an
+// expression, and throws on a BigInt.
+fn number_plus(src:&str,t:&[Token],pool:&[String],i:usize)->bool {
+    if i+1>=t.len() || !t[i].unary || t[i].right!=i+2 || spelling(src,&t[i],pool)!="+" ||
+        t[i+1].hidden || t[i+1].replacement!=0 {return false;}
+    let n=spelling(src,&t[i+1],pool);
+    !n.is_empty() && n.as_bytes()[0].is_ascii_digit() && !n.ends_with('n')
+}
+
+// A folded value may replace a whole parenthesized expression.
+// Consult the emitted spelling: e.g. false can be an exponentiation
+// base but its compact equivalent !1 still needs the parentheses.
+fn folded_group(src:&str,t:&[Token],pool:&[String],i:usize,pretty:bool)->bool {
+    let end=t[i].group_end;
+    if end<i+3 || end>=t.len() || end-i>256 || t[i].hidden || t[i+1].hidden ||
+        t[i].paren_end!=end || t[end-1].hidden || spelling(src,&t[end-1],pool)!=")" {return false;}
+    let power=t[end].left==i && t[end].right>end && spelling(src,&t[end],pool)=="**";
+    if pretty && power && end==i+4 && number_plus(src,t,pool,i+1) {return true;}
+    let inner=t[i+1];
+    if inner.fold_end!=end-1 || inner.replacement==0 || !t[i+2..end-1].iter().all(|x|x.hidden) {return false;}
+    let text=spelling(src,&inner,pool);
+    if power && matches!(text,"true"|"false"|"null") {return true;}
+    i>0 && spelling(src,&t[i-1],pool)=="=>" && (text.starts_with('"') || text.starts_with('\''))
 }
 
 // ParenthesizedExpression returns its Reference unchanged. An atom
@@ -246,6 +282,25 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
     if erased {return false;}
     if open.expr_stmt && (open.statement_end == end ||
         (open.statement_end == end+1 && spelling(src,&tokens[end],pool) == ";")) { return true; }
+    // The comma operator evaluates each operand with GetValue. Only
+    // flatten complete operands of a parsed sequence, never the comma
+    // separating arguments, array elements or variable declarations.
+    let after=spelling(src,&tokens[end],pool);
+    let next=tokens[end].sequence && after==",";
+    let prev=i>0 && tokens[i-1].sequence && spelling(src,&tokens[i-1],pool)==",";
+    if (open.expr_stmt && next || prev && (next || matches!(after,""|";"|")"|"]"|"}"|":"))) &&
+        !tokens[i+1..end-1].iter().any(|t|spelling(src,t,pool)=="in") {return true;}
+    // Postfix update is an UpdateExpression and binds tighter than
+    // unary signs. Follow the parsed receiver chain so a binary operand
+    // ending in an update is never mistaken for a standalone update.
+    if i>0 && tokens[i-1].unary && tokens[i-1].right==end &&
+        matches!(spelling(src,&tokens[i-1],pool),"+"|"-") && tokens[i+1].atom &&
+        matches!(spelling(src,&tokens[end-2],pool),"++"|"--") {
+        let mut j=i+2;
+        while j<end-2 && tokens[j].left==i+1 && tokens[j].right>j &&
+            matches!(spelling(src,&tokens[j],pool),"."|"["|"(") {j=tokens[j].right;}
+        if j==end-2 {return true;}
+    }
     // Multiplicative, additive and shift expressions bind more tightly
     // than equality, on either side of the comparison.
     if open.group_end != end { return false; }
@@ -699,20 +754,21 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 export_at = at;
             }
         }
-        // Unary plus is an identity for Number literals, but it throws
-        // for BigInt and may coerce other expressions.
-        let plus=pretty && raw=="+" && t.unary && t.right==index+2 && index+1<tokens.len() &&
-            !tokens[index+1].hidden && tokens[index+1].replacement==0 && {
-                let n=spelling(src,&tokens[index+1],pool);
-                !n.is_empty() && n.as_bytes()[0].is_ascii_digit() && !n.ends_with('n')
-            };
+        let plus=pretty && raw=="+" && number_plus(src,tokens,pool,index);
         let trailing=pretty && raw=="," && !t.jsx && index+1<tokens.len() &&
             (spelling(src,&tokens[index+1],pool)=="}" ||
              t.multiline && tokens[index+1].multiline && spelling(src,&tokens[index+1],pool)==")" ||
              spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
                 !matches!(spelling(src,&tokens[index-1],pool),"["|","));
         let omit = if trailing || plus || index < export_end || ctor[index]&OMIT_NEW!=0 { true }
-        else if !preserve && !keep_angle && ctor[index]&COMMENT_OPEN==0 && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index,flags & 1!=0) {
+        else if compact && raw=="(" && index+3<tokens.len() && t.param_end==index+3 &&
+            spelling(src,&tokens[index+3],pool)=="=>" && spelling(src,&tokens[index+2],pool)==")" &&
+            !tokens[index..=index+3].iter().any(|x|x.hidden || x.jsx || x.replacement!=0 || x.escaped) &&
+            crate::parser::binding_name(spelling(src,&tokens[index+1],pool)) {
+            omitted.push(index+2);
+            true
+        } else if !preserve && !keep_angle && ctor[index]&COMMENT_OPEN==0 && raw == "(" && t.paren_end > index &&
+            (folded_group(src,tokens,pool,index,pretty) || redundant_group(src,tokens,pool,index,flags & 1!=0)) {
             omitted.push(t.paren_end-1);
             true
         } else if omitted.last() == Some(&index) {
@@ -726,7 +782,19 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             if t.newline { newline = true; }
         }
         if pretty && !t.hidden && raw == "@" && t.right > index { decorators.push(t.right); }
-        if pretty && !t.hidden && raw == "switch" && t.statement_end > index {
+        // Keep an immediately invoked function expression visibly
+        // grouped on the RHS of an assignment. Calls inside arguments
+        // already have surrounding delimiters.
+        if pretty && previous=="=" && !t.hidden && !t.pure && raw=="function" {
+            let call=t.function_end;
+            if call>index+3 && call<tokens.len() && !tokens[call].hidden && !tokens[call-1].hidden &&
+                spelling(src,&tokens[call-1],pool)=="}" && spelling(src,&tokens[call],pool)=="(" &&
+                tokens[call].left==index && tokens[call].right>call {
+                ctor[index]|=OPEN_POWER;
+                ctor[call-1]|=CLOSE_CTOR;
+            }
+        }
+        if !preserve && !t.hidden && raw == "switch" && t.statement_end > index {
             switch_layout(src,tokens,pool,index,&mut switches);
         }
         let layout = if switches.is_empty() { 0 } else { switches[index] };
@@ -739,8 +807,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 for &gap in &deferred {comments(gap,0,compact,false,Some(&mut out));}
             }
             let grouped=index>0 && ctor[index-1]&COMMENT_OPEN!=0;
-            let argument=pretty && t.argument_comment && !t.hidden;
-            if t.start > gap_start && (grouped || argument || t.in_list || (t.block && raw == "}") || t.start == src.len()) {
+            let label=layout & SWITCH_LABEL != 0;
+            let argument=pretty && (t.argument_comment || label) && !t.hidden;
+            if t.start > gap_start && (grouped || label || argument || t.in_list || (t.block && raw == "}") || t.start == src.len()) {
                 let gap = &src[gap_start..t.start];
                 if gap.contains('/') {
                     if index<until {
@@ -809,7 +878,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 // Require a parsed suffix to distinguish an array literal.
                 !(text=="[" && t.left<index && t.right>index &&
                     matches!(previous.as_bytes()[0],34|39|47)) &&
-                (if compact { space(previous, text) } else { t.pad ||
+                (if compact { compact_space(previous,text,&out) } else { t.pad ||
                 (matches!(previous,"instanceof"|"yield") && index>0 && tokens[index-1].right>index && matches!(text,"("|"[")) ||
                 pretty_space(previous, text, unary) }) {
                 out.push(' ');

@@ -192,6 +192,9 @@ fn initializer(src:&str,lazy:bool)->Result<String,&'static str> {
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
     if header=="#initialize" || header=="#evaluate" {return initializer(src,header=="#initialize");}
+    if matches!(header,"#enums"|"#enums!") {return crate::ts_runtime::exported_enums(src,header=="#enums!");}
+    if let Some(keys)=header.strip_prefix("#enum-sites ") {return enum_sites(keys,src);}
+    if header=="#enum-syntax" {return enum_syntax(src);}
     if header=="#directives" {
         let mut out=String::from("[");
         for (i,item) in crate::print::directives(src).iter().enumerate() {
@@ -529,6 +532,123 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         out.push_str(target);
         offset=t[i].end;
+    }
+    out.push_str(&src[offset..]);
+    Ok(out)
+}
+
+// Report uses of selected import aliases and the declaration of each
+// defining local. A bare row disqualifies a candidate across the graph.
+// Keep byte offsets in the exact linked source, including comments.
+fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
+    let mut graph=requests::Graph::new(true);
+    let mut defs=Vec::new();
+    for raw in header.split_ascii_whitespace() {
+        let key=if let Some(key)=raw.strip_prefix('+') {defs.push(key);key}else{raw};
+        if !name(key) {return Ok(String::new());}
+        graph.names.push(String::from(key));
+    }
+    graph.names.sort_unstable();
+    defs.sort_unstable();
+    let mut t=lexer::scan(src)?;
+    let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut declarations=vec![(0usize,0usize);graph.names.len()];
+    for (s,i,_) in &bindings {
+        let Ok(slot)=graph.names.binary_search(s) else {continue;};
+        if defs.binary_search(&s.as_str()).is_err() || declarations[slot].1!=0 {return Ok(String::new());}
+        let Some(&(a,b))=ranges.iter().find(|&&(a,_)|a+1==*i) else {return Ok(String::new());};
+        if word(a)!="var" || word(*i+1)!="=" || word(b-1)!=";" || !single(src,&t[a..b]) ||
+            matches!(word(b).as_bytes().first(),Some(34)|Some(39)) {return Ok(String::new());}
+        declarations[slot]=(a,b);
+    }
+    let mut out=String::from("S\n");
+    let mut next=1;
+    let mut shadow=vec![0usize;graph.names.len()];
+    for i in 0..t.len()-1 {
+        graph.advance(&mut next,i,&mut shadow);
+        let raw=word(i);
+        if t[i].escaped || t[i].with_stmt || raw=="eval" {return Ok(String::new());}
+        if t[i].hidden || t[i].single_param || unicode::identifier(raw,0,true)==0 {continue;}
+        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        if i<shadow[slot] {continue;}
+        let (a,b)=declarations[slot];
+        if b!=0 && i>=a && i<b {
+            if i!=a+1 {continue;}
+            let mut end=t[b-1].end;
+            if src.as_bytes().get(end)==Some(&10) {end+=1;}
+            out.push('[');
+            crate::data::quote(raw,&mut out);
+            out.push(',');out.push_str(&t[a].start.to_string());
+            out.push(',');out.push_str(&end.to_string());
+            out.push_str("]\n");
+            continue;
+        }
+        let write=graph.writes.binary_search(&i).is_ok();
+        if !write && !t[i].atom {continue;}
+        out.push('[');
+        crate::data::quote(raw,&mut out);
+        let op=t[i+1];
+        let end=op.right;
+        // Keep receivers, writes, directives, optional chains and dynamic
+        // keys intact. A namespace or object which escapes can be mutated.
+        if b==0 && !write && !t[i].key && !t[i].expr_stmt && op.left==i && end>i+2 && end<t.len() &&
+            !(i>0 && matches!(word(i-1),"new"|"@"|"delete"|"++"|"--")) &&
+            !matches!(word(end),"("|"?."|"."|"["|"++"|"--") && !word(end).starts_with('`') {
+            let key=if word(i+1)=="." && end==i+3 {Some(String::from(word(i+2)))}
+                else if word(i+1)=="[" && end==i+4 && matches!(word(i+2).as_bytes().first(),Some(34|39)) {
+                    crate::fold::string_value(word(i+2))
+                }
+                else {None};
+            if let Some(key)=key {
+                out.push(',');out.push_str(&t[i].start.to_string());
+                out.push(',');out.push_str(&t[end-1].end.to_string());out.push(',');
+                crate::data::quote(&key,&mut out);
+            }
+        }
+        out.push_str("]\n");
+    }
+    Ok(out)
+}
+
+// Linked constants arrive after the file's ordinary syntax pass. Revisit
+// only postfix string keys and untagged, literal-only substitutions. In
+// particular, a computed property definition is not a property access.
+fn enum_syntax(src:&str)->Result<String,&'static str> {
+    let mut t=lexer::scan(src)?;
+    let _=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
+    let mut fold=crate::fold::Fold::new(src,&t,true,true);
+    let mut out=String::new();
+    let mut offset=0;
+    for i in 0..t.len()-1 {
+        if t[i].start<offset {continue;}
+        let end=t[i].template_end;
+        if end>i+2 && end-i<=256 && !t[i].tight && !t[i].expr_stmt {
+            let mut j=i+1;
+            while j+1<end && matches!(src.as_bytes()[t[j].start],34|39|48..=57) &&
+                src.as_bytes()[t[j+1].start]==125 {j+=2;}
+            if j!=end {continue;}
+            fold.template_literals(src,&mut t,i);
+            if t[i].replacement==0 || t[i+1..end].iter().any(|x|!x.hidden) {continue;}
+            let text=&fold.pool[t[i].replacement-1];
+            if text.contains('<') || !text.is_ascii() {continue;}
+            out.push_str(&src[offset..t[i].start]);
+            out.push_str(text);
+            offset=t[end-1].end;
+            continue;
+        }
+        if i==0 || i+3>=t.len() || src.as_bytes()[t[i].start]!=91 ||
+            !matches!(src.as_bytes()[t[i+1].start],34|39) || src.as_bytes()[t[i+2].start]!=93 {continue;}
+        let prev=&src[t[i-1].start..t[i-1].end];
+        let optional=prev=="?." && t[i-1].right==i+3;
+        if !optional && (t[i].right!=i+3 || prev.as_bytes()[0].is_ascii_digit()) {continue;}
+        let Some(key)=crate::fold::string_value(&src[t[i+1].start..t[i+1].end]) else {continue;};
+        if key.is_empty() || !key.is_ascii() || unicode::name_end(&key,0)!=key.len() {continue;}
+        out.push_str(&src[offset..t[i].start]);
+        if !optional {out.push('.');}
+        out.push_str(&key);
+        offset=t[i+2].end;
+        if offset==t[i+3].start && unicode::identifier(src,offset,true)!=0 {out.push(' ');}
     }
     out.push_str(&src[offset..]);
     Ok(out)

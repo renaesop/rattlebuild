@@ -1124,6 +1124,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let start = self.pos;
+            self.argument_comment(start);
             let mut erased = false;
             let mut annotations=Vec::new();
             if self.text(0)=="@" {self.decorators(&mut annotations,false,false)?;}
@@ -1342,6 +1343,7 @@ impl<'a> Parser<'a> {
             }
             if erased { self.hide(start); }
         }
+        self.argument_comment(self.pos-1);
         self.tokens[self.pos - 1].block = true;
         if self.requests.defining || !self.requests.names.is_empty() { self.requests.leave(self.pos); }
         if inert {self.tokens[class].inert_end=self.pos;}

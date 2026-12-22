@@ -82,6 +82,8 @@ struct Lower<'a> {
     link_field: bool,
     can_link_private: bool,
     link_private: bool,
+    link_methods: bool,
+    aliases: Vec<String>,
     targets: u32,
 }
 
@@ -426,9 +428,9 @@ impl<'a> Lower<'a> {
 
     // Direct private field reads and logical assignments can share the
     // same brand-checked operations as auto-accessors. The expression
-    // ranges must consume the whole statement. More general references
-    // (including private calls) use the class environment below.
-    fn field_method(&self,e:&Element,fields:&[&str],init:&str)->Option<String> {
+    // ranges for writes must consume the whole statement. Only extract
+    // private methods used by direct calls without arguments.
+    fn field_method(&self,e:&Element,fields:&[(&str,String,String,bool)],init:&str)->Option<String> {
         let mut out=String::from(&self.src[self.t[e.start].start..self.t[e.body].end]);
         out.push_str(init);
         let mut copied=self.t[e.body].end;
@@ -439,11 +441,19 @@ impl<'a> Lower<'a> {
         for i in e.body+1..e.end-1 {
             let key=self.raw(i);
             if !key.starts_with('#') {continue;}
-            if !fields.contains(&key) || self.raw(i-1)!="." || self.raw(i-2)!="this" ||
+            let field=fields.iter().find(|item|item.0==key)?;
+            if i<e.body+3 || self.raw(i-1)!="." || self.raw(i-2)!="this" ||
                 self.t[i-2].start<copied {return None;}
-            let slot=join(&["_",&key[1..]]);
-            let get=join(&["__privateGet(this,",&slot,")"]);
+            let slot=&field.1;
             body.push_str(&self.src[copied..self.t[i-2].start]);
+            if !field.2.is_empty() {
+                if field.3 || self.raw(i-3)=="new" || self.raw(i+1)!="(" || self.raw(i+2)!=")" ||
+                    self.t[i+1].left!=i-2 || self.t[i+1].right!=i+3 {return None;}
+                body.push_str(&join(&["__privateMethod(this,",slot,",",&field.2,").call(this)"]));
+                copied=self.t[i+2].end;
+                continue;
+            }
+            let get=join(&["__privateGet(this,",slot,")"]);
             if self.raw(i-3)=="return" && self.raw(i+1)==";" {
                 body.push_str(&get);
                 copied=self.t[i].end;
@@ -472,7 +482,7 @@ impl<'a> Lower<'a> {
                 else {body.push_str(&join(&["!==null&&",&temp,"!==void 0"]));}
                 body.push_str(&join(&["?",&temp,":"]));
             } else {body.push_str(&get);body.push_str(&op[..2]);}
-            body.push_str(&join(&["__privateSet(this,",&slot,",",rhs,")"]));
+            body.push_str(&join(&["__privateSet(this,",slot,",",rhs,")"]));
             copied=self.t[end-1].end;
         }
         out.push_str(&body);
@@ -480,35 +490,123 @@ impl<'a> Lower<'a> {
         Some(out)
     }
 
-    // A top-level declaration without heritage, computed names, static
-    // blocks or observable initializers cannot escape before all storage
-    // has been allocated. Each field gets its own WeakMap brand. Avoid
-    // moving an initializer across parameter evaluation or a direct eval.
+    // With TypeScript assignment semantics, keep the language's own
+    // private slots when supported. A public setter could observe a later
+    // private field's presence, so only move a leading run of literal
+    // private initializers. Leave static initialization in source order.
+    fn native_assignments(&self,start:usize,open:usize,elements:&[Element])->Option<String> {
+        if self.features & (ASSIGN_FIELDS|2|4)!=ASSIGN_FIELDS || open!=start+2 ||
+            !elements.iter().any(|e|self.raw(e.key).starts_with('#')) {return None;}
+        let mut init=String::new();
+        let mut members=String::new();
+        let mut public=false;
+        for e in elements {
+            let key=self.raw(e.key);
+            if e.block || e.body!=0 || e.accessor!=0 || matches!(key,"constructor"|"#constructor") {return None;}
+            let arg=self.literal_argument(e)?;
+            let private=key.starts_with('#');
+            if !private && crate::unicode::name_end(key,0)!=key.len() {return None;}
+            if e.static_ {
+                if private {
+                    members.push_str(&self.src[self.t[e.start].start..self.t[e.end-1].end]);
+                    if self.raw(e.end-1)!=";" {members.push(';');}
+                } else if !arg.is_empty() {
+                    members.push_str(&join(&["static{this.",key,"=",&arg[1..],";}"]));
+                }
+                continue;
+            }
+            if private {
+                if public {return None;}
+                members.push_str(key);
+                members.push(';');
+            } else if !arg.is_empty() {public=true;}
+            if !arg.is_empty() {init.push_str(&join(&["this.",key,"=",&arg[1..],";"]));}
+        }
+        let mut out=String::from(&self.src[self.t[start].start..self.t[open].end]);
+        if !init.is_empty() {out.push_str(&join(&["constructor(){",&init,"}"]));}
+        out.push_str(&members);
+        out.push('}');
+        Some(out)
+    }
+
+    // Allocate in the module scope only after every class element is
+    // known. An unsuccessful attempt leaves the caller's names untouched.
+    fn reserve(&self,base:&str,local:&mut String)->Option<String> {
+        if base.len()>140 || self.temps.len()+local.len()>8192 {return None;}
+        let mut key=String::from(base);
+        for n in 2..130 {
+            if self.taken.binary_search(&key.as_str()).is_err() &&
+                !self.aliases.contains(&key) && !self.temps.split(',').any(|s|s==key) && !local.split(',').any(|s|s==key) {
+                local.push(',');
+                local.push_str(&key);
+                return Some(key);
+            }
+            key=join(&[base,&n.to_string()]);
+        }
+        None
+    }
+
+    // Only direct calls of constant-return private methods are eligible
+    // for extraction. Returning the method object would expose its name,
+    // strictness, constructability and lack of a prototype.
+    fn constant_method(&self,e:&Element)->bool {
+        let head=e.start+if e.static_ {1}else{0};
+        if e.accessor>1 || head+(e.accessor as usize)!=e.key || e.body!=e.after+2 ||
+            e.end!=e.body+5 || self.raw(e.body+1)!="return" || self.raw(e.body+3)!=";" {return false;}
+        let v=self.raw(e.body+2);
+        matches!(v,"true"|"false"|"null") || v.starts_with('"') || v.starts_with('\'') || numeric_key(v)
+    }
+
+    // Fields and methods use distinct private elements. Install methods
+    // before running field initializers, then add each individual field
+    // in declaration order. A read before the corresponding add throws.
     fn private_fields(&mut self,start:usize,open:usize,elements:&[Element])->Option<String> {
+        let close=self.pairs[open];
         if !self.can_link_private || open!=start+2 || !self.top[start] || self.t[start].statement_end==0 ||
-            elements.len()>128 || self.t[start+1..self.pairs[open]].iter().any(|t|t.class_body!=0) {return None;}
+            elements.len()>128 || self.t[start+1..close].iter().any(|t|t.class_body!=0) {return None;}
         let name=self.raw(start+1);
+        let assign=self.features & ASSIGN_FIELDS!=0;
         let mut temps=String::new();
         let mut maps=String::new();
         let mut init=String::new();
         let mut statics=String::new();
+        let mut methods=String::new();
         let mut fields=Vec::new();
         let mut retained=Vec::new();
         let mut ctor=0;
+        let mut instances=String::new();
+        let mut shared=String::new();
+        let mut capture=false;
+        let mut temp_receiver=String::new();
+        let mut n=self.serial;
         for e in elements {
             let key=self.raw(e.key);
             if e.block || key=="[" {return None;}
             if e.body!=0 {
-                if key.starts_with('#') || key.starts_with('"') || key.starts_with('\'') ||
-                    (e.after..e.body).any(|i| self.raw(i).starts_with('#')) {return None;}
+                if key.starts_with('#') {
+                    if !self.constant_method(e) || key.len()>128 {return None;}
+                    let brand=if e.static_ {&mut shared}else{&mut instances};
+                    if brand.is_empty() {
+                        let base=join(&["_",name,if e.static_ {"_static"}else{"_instances"}]);
+                        *brand=self.reserve(&base,&mut temps)?;
+                        maps.push_str(&join(&[brand,"=new WeakSet();"]));
+                    }
+                    let suffix=if e.accessor==1 {"_get"}else{"_fn"};
+                    let alias=self.reserve(&join(&[&key[1..],suffix]),&mut temps)?;
+                    methods.push_str(&join(&[&alias,"=function()",&self.src[self.t[e.body].start..self.t[e.end-1].end],";"]));
+                    fields.push((key,brand.clone(),alias,e.accessor==1));
+                    continue;
+                }
+                if key.starts_with('"') || key.starts_with('\'') ||
+                    (e.after..e.body).any(|i|self.raw(i).starts_with('#')) {return None;}
                 if !e.static_ && key=="constructor" {
-                    if ctor!=0 || e.body!=e.after+2 || self.t[e.body+1].directive {return None;}
+                    if ctor!=0 || e.body!=e.after+2 || self.t[e.body+1].directive || !self.parameters(e).ok()?.is_empty() {return None;}
                     ctor=e.start;
                 }
                 continue;
             }
             let field=if e.accessor==4 {
-                if key=="constructor" || (e.static_ && key=="prototype") ||
+                if assign || key=="constructor" || e.static_ && key=="prototype" ||
                     crate::unicode::name_end(key,0)!=key.len() {return None;}
                 if !e.static_ && self.targets & NATIVE_INSTANCE!=0 {
                     if self.literal_argument(e).is_none() || retained.contains(&key) ||
@@ -518,25 +616,82 @@ impl<'a> Lower<'a> {
                 }
                 key
             } else if key.starts_with('#') && e.accessor==0 {
-                fields.push(key);
                 &key[1..]
-            } else {return None;};
+            } else {
+                if e.accessor!=0 || key=="constructor" || e.static_ && key=="prototype" ||
+                    crate::unicode::name_end(key,0)!=key.len() || self.public_field.is_empty() {return None;}
+                if e.static_ && self.raw(e.after)=="=" && self.literal_argument(e).is_none() {
+                    capture=true;
+                    if self.raw(e.after+4)=="(" && temp_receiver.is_empty() {
+                        temp_receiver=self.temp(&mut n,&mut temps);
+                        if self.temps.split(',').any(|s|s==temp_receiver) {return None;}
+                    }
+                }
+                continue;
+            };
             if field.len()>128 || field.starts_with('_') {return None;}
-            let slot=join(&["_",field]);
-            if self.taken.binary_search(&slot.as_str()).is_ok() ||
-                self.temps.split(',').any(|s|s==slot) || temps.split(',').any(|s|s==slot) {return None;}
-            temps.push(',');
-            temps.push_str(&slot);
+            let slot=self.reserve(&join(&["_",field]),&mut temps)?;
+            if e.accessor==4 && &slot[1..]!=field {return None;}
             maps.push_str(&join(&[&slot,"=new WeakMap();"]));
-            let receiver=if e.static_ {name} else {"this"};
-            let add=join(&["__privateAdd(",receiver,",",&slot,&self.literal_argument(e)?,");"]);
-            if e.static_ {statics.push_str(&add);} else {init.push_str(&add);}
+            fields.push((key,slot,String::new(),false));
         }
-        if temps.is_empty() {return None;}
-        let mut out=String::from(&self.src[self.t[start].start..self.t[open].end]);
+        if fields.is_empty() {return None;}
+        let alias=join(&["_",name]);
+        if capture && (assign || name.len()>128 || self.taken.binary_search(&alias.as_str()).is_ok() ||
+            self.temps.split(',').any(|s|s==alias) || temps.split(',').any(|s|s==alias) ||
+            start>0 && matches!(self.raw(start-1),"export"|"default")) {return None;}
+        let owner=if capture {alias.as_str()}else{name};
+        if !instances.is_empty() {init.push_str(&join(&["__privateAdd(this,",&instances,");"]));}
+        if !shared.is_empty() {statics.push_str(&join(&["__privateAdd(",owner,",",&shared,");"]));}
+        let mut public=false;
+        for e in elements {
+            if e.body!=0 {continue;}
+            let key=self.raw(e.key);
+            let receiver=if e.static_ {owner}else{"this"};
+            let code=if e.static_ {&mut statics}else{&mut init};
+            let gap=&self.src[self.t[e.start-1].end..self.t[e.start].start];
+            if gap.contains('/') {code.push_str(gap);}
+            if key.starts_with('#') || e.accessor==4 {
+                if retained.contains(&key) {continue;}
+                let field=fields.iter().find(|item|item.0==key)?;
+                code.push_str(&join(&["__privateAdd(",receiver,",",&field.1,&self.literal_argument(e)?,");"]));
+            } else {
+                let arg=if let Some(value)=self.literal_argument(e) {value} else {
+                    let i=e.after+1;
+                    let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
+                    if self.raw(e.after)!="=" || i+3>end || self.raw(i+1)!="." ||
+                        !(self.raw(i)=="this" || e.static_ && self.raw(i)==name) {return None;}
+                    let field=fields.iter().find(|item|item.0==self.raw(i+2) && item.0.starts_with('#'))?;
+                    if field.2.is_empty() && i+3==end {
+                        join(&[",__privateGet(",receiver,",",&field.1,")"])
+                    } else if field.3 && i+3==end {
+                        join(&[",__privateGet(",receiver,",",&field.1,",",&field.2,")"])
+                    } else if !field.2.is_empty() && !field.3 && i+5==end &&
+                        self.raw(i+3)=="(" && self.raw(i+4)==")" {
+                        let saved=if e.static_ {temp_receiver.as_str()}else{receiver};
+                        let target=if e.static_ {join(&[saved,"=",receiver])}else{String::from(receiver)};
+                        join(&[",__privateMethod(",&target,",",&field.1,",",&field.2,").call(",saved,")"])
+                    } else {return None;}
+                };
+                if assign {
+                    if arg.is_empty() {continue;}
+                    if e.static_ && matches!(key,"name"|"length"|"caller"|"arguments"|"__proto__") {return None;}
+                    if e.static_ && self.targets & BEFORE_LINK==0 {return None;}
+                    code.push_str(&join(&[receiver,".",key,"=",&arg[1..],";"]));
+                } else {
+                    public=true;
+                    code.push_str(&join(&[&self.public_field,"(",receiver,",",&quoted(key),&arg,");"]));
+                }
+            }
+        }
+        let mut out=if capture {
+            let inner=if self.targets & BEFORE_LINK!=0 {owner}else{name};
+            join(&["const ",owner,"=class ",inner,"{"])
+        } else {String::from(&self.src[self.t[start].start..self.t[open].end])};
         if ctor==0 && !init.is_empty() {out.push_str(&join(&["constructor(){",&init,"}"]));}
         for e in elements {
             if e.body!=0 {
+                if self.raw(e.key).starts_with('#') {continue;}
                 out.push_str(&self.field_method(e,&fields,if ctor==e.start {&init} else {""})?);
             } else if e.accessor==4 {
                 let key=self.raw(e.key);
@@ -551,11 +706,18 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        out.push('}');
+        out.push_str(&self.src[self.t[close-1].end..self.t[close].end]);
+        if capture {out.push(';');}
         out.push_str(&maps);
+        out.push_str(&methods);
         out.push_str(&statics);
+        if capture {out.push_str(&join(&["let ",name,"=",owner,";"]));}
         self.temps.push_str(&temps);
+        self.serial=n;
+        if capture {self.aliases.push(alias);}
         self.link_private=true;
+        if public {self.link_field=true;}
+        if !methods.is_empty() {self.link_methods=true;}
         Some(out)
     }
 
@@ -1211,11 +1373,17 @@ impl<'a> Lower<'a> {
                     self.raw(next).starts_with("\x60")) && !(left > 0 && self.raw(left-1) == "new");
                 out.push_str(&self.src[copied..self.t[i].start]);
                 if first != 0 { out.push_str(&join(&["((",&arg,")=>",&arg,"==null?void 0:"])); }
+                // In new receiver.#key(), the constructor is the value
+                // read from the private slot. Without grouping, new would
+                // construct the reference helper and then call its getter.
+                let construct=i>0 && self.raw(i-1)=="new";
+                if construct {out.push('(');}
                 out.push_str(&join(&[&self.prefix,"ref(",&receiver,",",&self.id(slot.id),
                     if slot.method && slot.accessor==0 {
                         if optional { ",true,true)?." } else { ",false,true)." }
                     } else if optional { ",true)?." } else { ")." },
                     if call { "f" } else { "v" }]));
+                if construct {out.push(')');}
                 i = dot+2;
                 if first != 0 {
                     let close = self.t[first].chain_end;
@@ -1286,6 +1454,7 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                     let native=self.native_accessors(i,open,&elements)
+                        .or_else(||self.native_assignments(i,open,&elements))
                         .or_else(||self.private_fields(i,open,&elements));
                     if let Some(native)=native {
                         out.push_str(&self.src[copied..self.t[i].start]);
@@ -1728,11 +1897,11 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     let mut shadow_global=false;
     let mut taken=Vec::new();
     let mut top=Vec::new();
-    let mut can_link_private=features & (2 | ASSIGN_FIELDS)==2 && targets & 8==0;
+    let mut can_link_private=features & 2!=0 && targets & 8==0;
     for (i,t) in tokens.iter().enumerate() {
         let raw = &src[t.start..t.end];
-        if raw.starts_with('_') || i>0 && tokens[i-1].class_body!=0 {taken.push(raw);}
-        if t.with_stmt || matches!(raw,"eval"|"TypeError"|"WeakMap"|"__privateAdd"|"__privateGet"|"__privateSet") {
+        if raw.starts_with('_') || raw.contains("_fn") || raw.contains("_get") || i>0 && tokens[i-1].class_body!=0 {taken.push(raw);}
+        if t.with_stmt || matches!(raw,"eval"|"TypeError"|"WeakMap"|"WeakSet"|"__privateMethod"|"__privateAdd"|"__privateGet"|"__privateSet") {
             can_link_private=false;
         }
         if features & 2!=0 {
@@ -1767,13 +1936,13 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         }
     }
     if !stack.is_empty() { return Err("Unclosed class delimiter"); }
-    let public_field=if features & 1!=0 && !tokens.iter().any(|t|t.with_stmt) {
+    let public_field=if features & 3!=0 && !tokens.iter().any(|t|t.with_stmt) {
         fresh(src,tokens,"__publicField")
     } else {String::new()};
     taken.sort_unstable();
     let key_helper=fresh(src,tokens,"__classKey");
     let mut pass = Lower { src,t:tokens,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false,
-        can_link_private,link_private:false,taken,top,serial:0,temps:String::new(),key_helper,link_key:false };
+        can_link_private,link_private:false,link_methods:false,aliases:Vec::new(),taken,top,serial:0,temps:String::new(),key_helper,link_key:false };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
     let original = &src[tokens[0].start..tokens[end-1].end];
@@ -1784,9 +1953,15 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     let mut output=join(&[&src[..tokens[0].start],&result,&src[tokens[end-1].end..]]);
     if pass.link_private && targets & BEFORE_LINK==0 {
         let at=crate::defines::prelude_offset(src,tokens);
-        output.insert_str(at,"function __privateAdd(obj,state,value){if(state.has(obj))throw new TypeError(\"Cannot add the same private member more than once\");state.set(obj,value);}
-            function __privateGet(obj,state){if(!state.has(obj))throw new TypeError(\"Cannot read private member\");return state.get(obj);}
-            function __privateSet(obj,state,value){if(!state.has(obj))throw new TypeError(\"Cannot write private member\");state.set(obj,value);return value;}");
+        let helper=if pass.link_methods {
+            "function __privateAdd(obj,state,value){if(state.has(obj))throw new TypeError(\"Cannot add the same private member more than once\");if(state instanceof WeakSet)state.add(obj);else state.set(obj,value);}
+            function __privateGet(obj,state,getter){if(!state.has(obj))throw new TypeError(\"Cannot read private member\");return getter?getter.call(obj):state.get(obj);}
+            function __privateMethod(obj,state,method){if(!state.has(obj))throw new TypeError(\"Cannot access private method\");return method;}"
+        } else {
+            "function __privateAdd(obj,state,value){if(state.has(obj))throw new TypeError(\"Cannot add the same private member more than once\");state.set(obj,value);}
+            function __privateGet(obj,state){if(!state.has(obj))throw new TypeError(\"Cannot read private member\");return state.get(obj);}"
+        };
+        output.insert_str(at,&join(&[helper,"function __privateSet(obj,state,value){if(!state.has(obj))throw new TypeError(\"Cannot write private member\");state.set(obj,value);return value;}"]));
     }
     if pass.link_field && targets & BEFORE_LINK==0 {
         // DefineField creates an own data property even for __proto__ or

@@ -464,7 +464,7 @@ impl<'a> Runtime<'a> {
                 if i==begin+1 && first.starts_with('`') {template=first;}
                 let val=self.constant(begin,i,owner,0);
                 if matches!(val,Value::Unknown) {
-                    if i!=begin+1 || first!=param {pure=false;}
+                    if i!=begin+1 || first!=param && !matches!(first,"true"|"false"|"null") {pure=false;}
                     // Fold a whole left operand, never reassociate a sum
                     // across a dynamic operand (which can coerce to text).
                     for op in begin+2..i {
@@ -949,9 +949,14 @@ pub struct Lowered {
     comments:Vec<(usize,String)>,
 }
 
+fn safe_comment(name:&str)->bool {
+    !name.is_empty() && !name.contains("*/") && !name.contains('<') &&
+        (crate::unicode::name_end(name,0)==name.len() || name.bytes().all(|b|b>=32 && b<127))
+}
+
 fn annotate(t:&mut Token,pool:&mut Vec<String>,name:&str) {
     // Quoted keys can contain arbitrary source, including "*/".
-    if name.is_empty() || crate::unicode::name_end(name,0)!=name.len() {return;}
+    if !safe_comment(name) {return;}
     pool.push(String::from(name));
     t.enum_comment=pool.len();
 }
@@ -967,9 +972,7 @@ impl Lowered {
             index.push((e.name.as_str(),k));
             // Dynamic initializers can escape or mutate the enum. Numeric
             // keys can collide with the generated reverse mappings.
-            valid.push((1..e.values.len()).all(|i|e.values[i-1].name!=e.values[i].name) &&
-                e.values.iter().all(|v|v.name!="__proto__" && v.name.parse::<f64>().is_err() &&
-                match v.value {Value::Number(n)=>n.is_finite(),Value::Text(_)=>true,_=>false}));
+            valid.push(static_enum(e));
         }
         index.sort_unstable();
         for i in 1..index.len() {
@@ -1085,4 +1088,50 @@ impl Lowered {
             for token in &mut t[i+1..end] {token.hidden=true;}
         }
     }
+}
+
+
+// Unknown values may escape the object or overwrite a forward mapping
+// via a computed reverse key. Use the same test for local and linked reads.
+fn static_enum(e:&Enum)->bool {
+    (1..e.values.len()).all(|i|e.values[i-1].name!=e.values[i].name) &&
+        e.values.iter().all(|v|v.name!="__proto__" && v.name.parse::<f64>().is_err() &&
+        match v.value {Value::Number(n)=>n.is_finite(),Value::Text(_)=>true,_=>false})
+}
+
+// Only TS declarations supply constants. A user-authored IIFE, even with
+// a purity annotation, is not evidence that a JS object is an enum.
+pub(crate) fn exported_enums(src:&str,compact:bool)->Output {
+    let tokens=crate::lexer::scan(src)?;
+    if tokens.iter().any(|t|t.escaped) {return Ok(String::new());}
+    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,true,0,&mut Vec::new())? else {
+        return Ok(String::new());
+    };
+    let mut out=String::new();
+    for e in &lowered.enums {
+        if e.scope!=tokens[0].start || e.parts.len()!=1 || !static_enum(e) {continue;}
+        for v in &e.values {
+            let mut literal=match &v.value {
+                Value::Text(s)=>property(s),
+                Value::Number(n)=>{
+                    let text=number(*n);
+                    if text.starts_with('-') {join(&["(",&text,")"])}else{text}
+                }
+                _=>continue,
+            };
+            if !compact && safe_comment(&v.name) {
+                literal.push_str(" /* ");
+                literal.push_str(&v.name);
+                literal.push_str(" */");
+            }
+            out.push('[');
+            crate::data::quote(&e.name,&mut out);
+            out.push(',');
+            crate::data::quote(&v.name,&mut out);
+            out.push(',');
+            crate::data::quote(&literal,&mut out);
+            out.push_str("]\n");
+        }
+    }
+    Ok(out)
 }

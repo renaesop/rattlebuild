@@ -97,7 +97,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            if compat>7 {return Err("Invalid JS feature header");}
+            if compat>15 {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -303,13 +303,16 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         (if explicit_module {parser::FILE_MODULE} else {0});
     let ts_options = if flags & 9 == 9 { ts_options | 268435456 }
         else if restricted {ts_options | parser::NO_AMBIGUOUS} else { ts_options };
+    // Omitting the runtime affects generated helpers only. Preserve
+    // normal binding resolution and validation for the linker.
+    let omit_helpers=if compat&8!=0 {1<<23} else {0};
     // Assignment-style field initialization changes the class body.
     // Capture decorator metadata before the class pass moves those fields.
     let ts_options=if ts_options & 16777216!=0 && ts_options & 536870912==0 && source.contains('@') {
         ts_options | 2147483648u32
     } else {ts_options};
     let decorated = if !jsx.preserve && source.contains('@') {
-        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,targets & (1<<23)!=0)?
+        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0)?
     } else { None };
     let source = if let Some(ref js) = decorated {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering decorators"); }
@@ -361,6 +364,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let (mut plan,mut pool)=parsed?;
     if syntax && flags & 128 == 0 {
         flow::bodies(source,&mut tokens,&mut pool,features & 1024 == 0);
+        if !keep_names {syntax::unused_expression_names(source,&mut tokens,&pool);}
     }
     if bundle && ts_options & 67108864!=0 && tokens.iter().any(|t| t.init) {
         plan.push_str("G ");
@@ -439,7 +443,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         }
     }
     if flags & 192==0 && !es5 && targets & es5::OBJECT==0 && source.contains(':') {
-        syntax::shorthand(source,&mut tokens);
+        syntax::shorthand(source,&mut tokens,&pool,syntax);
     }
     let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
     let features = features | (if ts_options & 2147483648u32 != 0 && source.contains("accessor") && tokens.iter().any(|t| t.class_body!=0) {65536} else {0});
@@ -448,7 +452,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         // Parser-only mangling can run independently of printer shortening.
-        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets,records)?
+        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,records)?
     };
     let code = if let Some(result) = lowered { result }
         else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };

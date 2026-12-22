@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.63'
+export const version = '0.3.0-dev.64'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -642,6 +642,8 @@ function globalPrefix(module, name, format, features, compact, charset) {
 }
 
 // Bit positions shared with the Rattle target passes.
+// The pre-link printer shares the build pipeline up to runtime linking.
+const omitLinkedHelpers=8
 const compatibilityFeatures=new Map([['typeof-exotic-object-is-object',1],['function-or-class-property-access',2],['export-star-as',4]])
 const extraFeatures=new Map([
   'import-assertions','import-attributes','generator','const-and-let',
@@ -1051,7 +1053,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if(parserOnly && !css) frame.extra |= parserOnly==='printer'?1<<29:1<<23
   if(tsModule && loader==='ts') frame.extra |= noAmbiguousLessThan
   if(frame.extra & 1<<26 && (nodeMode || /\.m[jt]s$/.test(sourcefile))) frame.extra |= 1<<27
-  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope),frame.compat)
+  const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope),frame.compat | (omitRuntime?omitLinkedHelpers:0))
   if(dataModule && options.charset==='utf8') input[input.flagIndex]|=1
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8' && !(dataModule && options.charset==='ascii')) {
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
@@ -3721,7 +3723,7 @@ function projectRecords(env,node,roots='',live=true) {
     annotations=(paths[0]==='1'?'3':'2')+env.hostRequire+'\0'+paths.slice(1)
   }
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,annotations,env.frame.compat)
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),env.definitions,extra,annotations,env.frame.compat | (env.omitRuntime?omitLinkedHelpers:0))
   if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
@@ -4080,7 +4082,8 @@ function* projectVisit(env,ref,depth=0,kind) {
     const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,undefined,env.omitRuntime)
     node.code=projectReexports(env,node)??transformed.code
     node.map=transformed.map
-    if(result.metafile && !node.css && !dataLoaders.includes(loader)) {
+    const nodeCJS=o.format==='cjs' && o.platform==='node'
+    if((result.metafile || nodeCJS) && !node.css && !dataLoaders.includes(loader)) {
       // Keep the input's format separate from conversion of the output.
       // Discovery never resolves or loads dependencies in pass-through mode.
       const input={...node,requests:[],imports:new Map(),exports:new Map()}
@@ -4088,6 +4091,7 @@ function* projectVisit(env,ref,depth=0,kind) {
         projectBindings(input,projectRecords({...env,format:'esm'},input,'',false))
         node.esm=input.esm
         node.common=input.common
+        if(nodeCJS && input.esm && !input.common) node.nodeHint=projectNodeAnnotation(env,input)
         if(!o.format || o.format==='esm') {
           node.outputExports=input.common?(o.format==='esm'?['default']:[]):[...input.exports.keys()].sort()
           node.outputImports=input.requests.filter(e=>e.path!==undefined).map(({path,kind,with:attrs})=>({
@@ -4547,7 +4551,7 @@ function projectNamespaceRuntime(env,helper,register='') {
 function projectReexports(env,node) {
   const {options:o}=env
   const named=env.format==='iife' && !!o.globalName
-  if((!named && env.format!=='cjs') || node.css || dataLoaders.includes(node.loader) || o.metafile || o.sourcemap ||
+  if((!named && o.format!=='cjs') || node.css || dataLoaders.includes(node.loader) || o.metafile || o.sourcemap ||
       o.preserveFormatting || o.inject || o.legalComments || !node.source.includes('export') ||
       node.source.startsWith('#!') || env.renamer?.filter || env.renamer?.identifiers) return
   const root={...node,requests:[],exports:new Map(),imports:new Map(),origins:new Map()}
@@ -4575,9 +4579,7 @@ function projectReexports(env,node) {
     else return
   }
   const graph={edges:new Set(root.requests),needed:new Map([[root,new Set(root.exports.keys())]])}
-  const code=projectScopeBundle(env,root,[root],graph,'',dep=>jsQuoted(dep.path))
-  if(local && code!==undefined) return code+projectNodeAnnotation(env,root,'',graph)
-  return code
+  return projectScopeBundle(env,root,[root],graph,'',dep=>jsQuoted(dep.path))
 }
 
 // A local require or import() makes its ESM dependencies lazy too. Keep
@@ -4775,6 +4777,106 @@ function projectLazyScope(env,root,modules,graph) {
   } catch(error) {
     if(error instanceof SyntaxError || error instanceof RangeError) return
     throw error
+  }
+}
+
+// Resolve enum identities after re-exports and namespace projections, before
+// reserving shared names. No module is edited until all consumers have been
+// checked: an escaped object can be changed by an entirely different module.
+function projectEnums(env,schedule,exports,captured) {
+  if(env.renamer?.pairs || env.options.define || env.options.splitting) return
+  const candidates=new Map()
+  for(const [node,part] of schedule) {
+    if(node.requests.some(edge=>edge.dep===node)) return
+    for(const origin of part.references.values()) {
+      if(!origin.node || origin.node.loader!=='ts' || !origin.node.source?.includes('enum')) continue
+      let names=candidates.get(origin.node)
+      if(!names) candidates.set(origin.node,names=new Map())
+      if(!names.has(origin.name)) names.set(origin.name,{values:new Map(),edits:[]})
+    }
+  }
+  if(!candidates.size) return
+  for(const item of exports) candidates.get(item.node)?.delete(item.local)
+  for(const ns of captured.values()) for(const {origin} of ns.members)
+    candidates.get(origin.node)?.delete(origin.name)
+  function analyze(header,source) {
+    const input=encoder.encode('w#'+header+'\n'+source)
+    if(input.length>maxInput) return ''
+    return run(env.module,input)
+  }
+  const sites=new Map()
+  try {
+    for(const [node,names] of candidates) {
+      if(!names.size) continue
+      const result=analyze(env.compact?'enums!':'enums',node.source)
+      for(const line of result.split('\n')) if(line) {
+        const [name,key,literal]=JSON.parse(line)
+        const entry=names.get(name)
+        if(!entry) continue
+        if(entry.values.has(key) || literal.includes('<') || env.options.charset==='ascii' && /[^\x00-\x7f]/.test(literal))
+          entry.blocked=true
+        entry.values.set(key,literal)
+      }
+      for(const [name,item] of names) if(!item.values.size || item.blocked) names.delete(name)
+    }
+    for(const [node,part] of schedule) {
+      const table=new Map(candidates.get(node)),keys=[...table.keys()].map(name=>'+'+name)
+      for(const [name,origin] of part.references) {
+        const entry=candidates.get(origin.node)?.get(origin.name)
+        if(!entry) continue
+        if(table.has(name)) return
+        keys.push(name)
+        table.set(name,entry)
+      }
+      if(!keys.length) continue
+      if(!part.source) return
+      const result=analyze('enum-sites '+keys.join(' '),part.source)
+      if(!result.startsWith('S\n')) return
+      for(const line of result.slice(2).split('\n')) if(line) {
+        const [name,start,end,key]=JSON.parse(line)
+        const entry=table.get(name)
+        if(start===undefined) entry.blocked=true
+        else if(key===undefined) entry.declaration={part,name,start,end,value:''}
+        else if(entry.values.has(key)) entry.edits.push({part,name,start,end,value:entry.values.get(key)})
+        else entry.blocked=true
+      }
+    }
+  } catch(error) {
+    if(error instanceof SyntaxError || error instanceof RangeError) return
+    throw error
+  }
+  for(const names of candidates.values()) for(const entry of names.values()) {
+    if(entry.blocked || !entry.declaration || !entry.edits.length) continue
+    for(const edit of [entry.declaration,...entry.edits]) {
+      if(!sites.has(edit.part)) sites.set(edit.part,[])
+      sites.get(edit.part).push(edit)
+    }
+  }
+  const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
+  const linked=new Map()
+  for(const [part,edits] of sites) {
+    const bytes=encoder.encode(part.source)
+    let source='',cursor=0
+    for(const {start,end,value} of edits.sort((a,b)=>a.start-b.start)) {
+      if(start<cursor || end>bytes.length || source.length+value.length>maxInput) return
+      source+=decoder.decode(bytes.subarray(cursor,start))+value
+      cursor=end
+    }
+    source+=decoder.decode(bytes.subarray(cursor))
+    if(encoder.encode(source).length>maxInput) return
+    if(env.syntax && edits.some(e=>e.value) && (source.includes('[') || source.includes('`')) &&
+        !/\/\*!|\/\/!|@license|@preserve/.test(source)) {
+      try {source=analyze('enum-syntax',source)||source}
+      catch(error) {if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error}
+    }
+    linked.set(part,source)
+  }
+  for(const [part,source] of linked) {
+    part.source=source
+    for(const {value,name} of sites.get(part)) {
+      if(value) part.references.delete(name)
+      else part.keep.delete(name)
+    }
   }
 }
 
@@ -5197,6 +5299,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       throw error
     }
   }
+  if(shake && env.bundle) projectEnums(env,schedule,exports,captured)
   // Only declarations surviving tree shaking can reserve a name.
   // Allocate them in dependency order before resolving any aliases.
   if(modules.length>1 && !options.keepNames && !env.renamer?.pairs) {
@@ -5855,10 +5958,13 @@ function projectNativeImports(env,root,spec,edges) {
 function projectNodeAnnotation(env,root,out,graph) {
   // Append after identifier minification so the keys describe the public
   // API. This also covers isolated modules and outputs with source maps.
-  const keys=[...graph.needed.get(root)].sort().map(key=>'n '+exportName(key))
+  // Without bundling, all names and star imports remain public and no
+  // dependencies have been resolved. Keep the original module specifier.
+  const names=graph?graph.needed.get(root):root.exports.keys()
+  const keys=[...names].sort().map(key=>'n '+exportName(key))
   if(!(env.features&512)) for(const edge of root.requests) {
-    if(edge.star && edge.dep.external && graph.edges.has(edge))
-      keys.push('s '+jsQuoted(projectExternalPath(env,edge.dep,out)))
+    if(edge.star && (!graph || edge.dep.external && graph.edges.has(edge)))
+      keys.push('s '+jsQuoted(graph?projectExternalPath(env,edge.dep,out):edge.path))
   }
   if(!keys.length) return ''
   const flags=(env.compact?'c':'')+(env.frame.extra&4096?'l':'')
@@ -6887,13 +6993,15 @@ function projectPathFields(logical,ext) {
   const emptyStem=logical==='' || logical.endsWith('/')
   const name=emptyStem?'':parts.pop()
   if(name===undefined || !name && !ext) throw new Error('Invalid output path')
-  return {dir:parts.join('/')||'.',name,ext:ext.slice(1)}
+  // [dir] begins with a separator even when it follows another placeholder.
+  return {dir:'/'+parts.join('/'),name,ext:ext.slice(1)}
 }
 
 function projectPath(env,pattern,logical,ext,hash) {
   const {sys,options:o}=env
   const fields={...projectPathFields(logical,ext),hash}
-  const file=pattern.replace(/\[(dir|name|hash|ext)\]/g,(_,key)=>fields[key])+ext
+  // Templates themselves are relative (validated in projectOptions).
+  const file=(pattern.replace(/\[(dir|name|hash|ext)\]/g,(_,key)=>fields[key])+ext).replace(/^\/+/,'')
   const base=sys.absolute(o.outdir),dest=sys.absolute(file,base)
   if (!file || /^(?:\/|[a-z]:)/i.test(file) || file.split('/').includes('..') ||
       sys.relative(dest,base).startsWith('../')) throw new Error('Invalid output path')
@@ -6945,7 +7053,6 @@ function projectContentHash(data) {
 // Include the template before normalizing slashes for filesystem access.
 function projectIsolatedHash(env,node,ranges,pattern,logical,ext,pieces) {
   const fields=projectPathFields(logical,ext)
-  fields.dir=fields.dir==='.'?'/':'/'+fields.dir
   const template=(pattern.startsWith('./')?'':'./')+pattern+ext
   const data=[]
   for(let i=0;i<ranges.length;i+=2)
@@ -7523,8 +7630,8 @@ function* projectBuild(env) {
         !env.bundle && node?.loader==='ts' && /\b(?:enum|namespace|module)\b/.test(node.source)?[node.source]:[]
       code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting,original,graph.styleSlots)
     }
-    if(type==='js' && node?.esm && !node.common && env.bundle && env.format==='cjs' && o.platform==='node') {
-      const hint=projectNodeAnnotation(env,node,path,graph)
+    if(type==='js' && node?.esm && !node.common && env.format==='cjs' && o.platform==='node') {
+      const hint=env.bundle?projectNodeAnnotation(env,node,path,graph):node.nodeHint
       if(hint) code+=(!env.compact && code && !code.endsWith('\n')?'\n':'')+hint
     }
     if(type==='js' && (env.bundle || !o.preserveFormatting) && code && !code.endsWith('\n')) code+='\n'
