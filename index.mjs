@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.75'
+export const version = '0.3.0-dev.76'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3491,8 +3491,12 @@ function projectData(env,item,contents) {
     const hash=pattern.includes('[hash]')?projectAssetHash(bytes):''
     const file=pattern.replace(/\[(name|ext|hash)\]/g,(_,key)=>key==='name'?stem:key==='hash'?hash:ext.slice(1))+ext
     if(file.startsWith('/') || file.split('/').includes('..')) throw new Error('Invalid asset path')
-    item.asset={name:file,contents:bytes}
-    item.value=(env.options.publicPath?env.options.publicPath.replace(/\/?$/,'/'):'./')+file
+    // Validate before collapsing redundant separators and dot segments.
+    // Public URLs, output files and the linker must use the same path.
+    const relative=normalize(file)
+    if(!relative || /^[a-z]:/i.test(relative)) throw new Error('Invalid asset path')
+    item.asset={name:relative,contents:bytes}
+    item.value=(env.options.publicPath?env.options.publicPath.replace(/\/?$/,'/'):'./')+relative
   } else if(loader==='dataurl' || loader==='base64' || loader==='binary' && fromBase64) {
     const base64=bytesBase64(bytes)
     item.value=loader==='dataurl'?'data:'+projectMime(item.path)+';base64,'+base64:base64
@@ -7802,7 +7806,13 @@ function projectJS(env,root,out,graph) {
     const after=nl+(named?'}})['+key+']':'})')+'.call('+
       [esm?'void 0':mod+'.exports',...args].join(',')+');'+nl+
       'return '+mod+'.exports}catch(error){'+onError+';throw error}}'+(named?'}.'+frame+';':'')
-    if(node.jsonMembers) {
+    if(graph.lifted?.direct) {
+      chunks.push({node,before:'',after:nl+before+after})
+    } else if(graph.lifted) {
+      const {header,body}=graph.lifted
+      if(header) chunks.push(header)
+      chunks.push({node:{...node,code:body},before,after})
+    } else if(node.jsonMembers) {
       const code=projectJSONBindings(node,needed.get(node),declare)
       chunks.push({node:{...node,code},before,after})
     } else if(node.loader==='file') {
@@ -7824,7 +7834,10 @@ function projectJS(env,root,out,graph) {
     }
   } else if (format==='esm') {
     if (root?.common) chunks.push('export default '+main+';')
-    else if(root) {
+    else if(graph.bindings) {
+      const exports=[...graph.bindings].map(([key,name])=>projectAlias(name,exportName(key)))
+      chunks.push(main+';'+nl+'export{'+exports.join(',')+'};')
+    } else if(root) {
       chunks.push(declare+p+'result='+main+';')
       if(graph.live) {
         // Only runtime stars still have an open getter table here. The
@@ -8010,16 +8023,103 @@ function projectLinkedHash(root) {
   const order=[],seen=new Set(),stack=[{part:root}]
   while(stack.length) {
     const {part,done}=stack.pop()
-    if(done) order.push(part.isolated)
+    if(done) order.push(part)
     else if(!seen.has(part)) {
       seen.add(part)
       stack.push({part,done:true})
       for(let i=part.dependencies.length-1;i>=0;i--) stack.push({part:part.dependencies[i]})
     }
   }
-  const bytes=new Uint8Array(order.length*8),view=new DataView(bytes.buffer)
-  order.forEach((digest,i)=>view.setBigUint64(i*8,digest))
+  let size=order.length*8,offset=0
+  for(const part of order) if(part.assetPaths)
+    for(const path of part.assetPaths) size+=4+path.length
+  const bytes=new Uint8Array(size),view=new DataView(bytes.buffer)
+  for(const part of order) {
+    if(part.assetPaths) for(const path of part.assetPaths) {
+      view.setUint32(offset,path.length,true)
+      bytes.set(path,offset+4)
+      offset+=4+path.length
+    }
+    view.setBigUint64(offset,part.isolated)
+    offset+=8
+  }
   return projectAssetHash(bytes)
+}
+
+// esbuild 0.28.2, internal/runtime/runtime.go (MIT, see licenses/esbuild-MIT).
+// The linker hashes the printed helper declarations and their source part
+// indices. These bytes are filename metadata only and never run in a bundle.
+const commonJSHashPrefix=`var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+`
+
+// For a direct file re-export each imported module contributes one URL
+// slot. Hash the surrounding code first, then link output-relative asset
+// paths in evaluation order, independently of the sorted export names.
+function projectFileEntryHash(env,node,graph,logical,ext) {
+  const {options:o,format}=env
+  if(format!=='esm' && format!=='cjs' || o.platform==='node' || o.sourcemap || o.splitting ||
+      o.keepNames || o.charset==='ascii' || o.preserveFormatting || env.renamer.identifiers ||
+      env.renamer.filter || env.compact || env.syntax || env.features || env.frame.extra ||
+      !node.esm || node.common || node.code || node.hashbang || node.indirect || node.imports.size ||
+      !node.requests.length || node.namespace!=='file' || node.stdin) return
+  const exports=new Set(),assets=new Set()
+  for(const binding of node.exports.values()) {
+    if(binding?.key!=='default' || !binding.edge) return
+    exports.add(binding.edge)
+  }
+  const records=[]
+  if(format==='cjs') {
+    records.push({node:{namespace:'',path:'<runtime>'},ranges:[3,4,5,6,7,8,10,11,29,31,33,34]})
+    records.push({node,ranges:[0,1]})
+  }
+  for(const edge of node.requests) {
+    const dep=edge.dep
+    if(edge.kind!=='import-statement' || !exports.has(edge) || edge.local || edge.assert ||
+        edge.attributeText || dep.namespace!=='file' || dep.loader!=='file' || !dep.asset ||
+        assets.has(dep) || !graph.edges.has(edge)) return
+    assets.add(dep)
+    const i=assets.size
+    // The last statement also owns the synthetic entry point part.
+    records.push({node:dep,ranges:[1,3]},{node,ranges:[i,i+(i===node.requests.length?2:1)]})
+  }
+  const code=projectJS({...env,omitRuntime:true},node,'<stdout>',graph)
+  const pieces=[],assetPaths=[]
+  let offset=0
+  for(const dep of assets) {
+    const prefix=projectComment(dep)+'var '+projectDefaultName(env,dep)+' = '
+    const literal=JSON.stringify(dep.value+(dep.suffix??''))
+    const start=code.indexOf(prefix+literal+';\n',offset)
+    if(start===-1) return
+    const quote=start+prefix.length
+    pieces.push(code.slice(offset,quote+1))
+    // Query strings and fragments are printed after the URL slot.
+    offset=quote+JSON.stringify(dep.value).length-1
+    assetPaths.push(encoder.encode(dep.asset.name))
+  }
+  pieces.push(code.slice(offset))
+  if(format==='cjs') pieces[0]=commonJSHashPrefix+pieces[0]
+  // A leading file comment has a blank separator after the banner.
+  if(o.banner?.js) pieces[0]=o.banner.js+(format==='esm'?'\n\n':'\n')+pieces[0]
+  if(o.footer?.js) pieces[pieces.length-1]+=o.footer.js+'\n'
+  const isolated=projectIsolatedHash(env,records,o.entryNames,logical,ext,pieces)
+  return projectLinkedHash({isolated,dependencies:[],assetPaths})
 }
 
 function projectDestination(env,entry,node,base,graph) {
@@ -8040,6 +8140,11 @@ function projectDestination(env,entry,node,base,graph) {
     // the synthetic entry part. No statement-level tree shaking takes place.
     const isolated=projectIsolatedHash(env,[{node,ranges:code?[1,3]:[1,2]}],o.entryNames,logical,suffix,[code])
     return projectPath(env,o.entryNames,logical,suffix,projectLinkedHash({isolated,dependencies:[]}))
+  }
+  if(env.bundle && !node.css && o.entryNames?.includes('[hash]')) {
+    const logical=projectEntryName(env,entry,node,base),suffix=o.outExtension?.[ext]??ext
+    const hash=projectFileEntryHash(env,node,graph,logical,suffix)
+    if(hash) return projectPath(env,o.entryNames,logical,suffix,hash)
   }
   const hash=o.entryNames?.includes('[hash]')?projectContentHash([graph.queue.map(projectSignature),
     ...(node.hashbang?[node.hashbang]:[]),
@@ -8543,6 +8648,60 @@ function projectSortChunks(plans,roots) {
   })
 }
 
+// A require of another entry can place its ESM body in a shared
+// loader. Import its declarations into the entry facade instead of
+// copying the getter values once. Only lift an isolated leaf whose
+// declarations the native scope analysis can separate from evaluation.
+function projectSharedESM(env,entry,owner) {
+  const node=entry.root
+  if(entry.queue.length || !owner || owner.root || owner.queue.length!==1 ||
+      !entry.imports.has(owner) || !projectDirectESM(node,entry.needed) ||
+      node.injected || node.importValues || node.hostRequire || node.wrapperConflict ||
+      env.options.preserveFormatting) return
+  const scope=(header,code)=>{
+    const input=encoder.encode('w'+header+'\n'+code)
+    return input.length>maxInput?'':run(env.module,input)
+  }
+  const [decls,,flags,...lines]=scope('',node.code).split('\n')
+  if(!decls.startsWith('D ') || !flags?.startsWith('F') || /S|T/.test(flags)) return
+  const names=new Set(decls.split(' ').slice(1))
+  // The loader and namespace helpers use these intrinsic bindings.
+  if([...names].some(name=>name.startsWith(entry.prefix) || ['Object','Proxy','Symbol','Reflect'].includes(name))) return
+  const bindings=new Map()
+  for(const key of entry.needed.get(node)) {
+    const local=node.exports.get(key).local
+    if(!names.has(local)) return
+    bindings.set(key,local)
+  }
+  let lifted={direct:true}
+  // D means only function declarations and primitive or empty initializers.
+  // Otherwise leave all effects inside the existing once-only loader,
+  // including errors cached for later require and import calls.
+  if(!flags.includes('D')) {
+    if(env.options.sourcemap) return
+    let code=lines.join('\n'),empty=''
+    // An initial bare var emitted by the scope pass has no assignment
+    // to schedule. Keep its exact declaration outside the loader.
+    for(const name of names) {
+      const declaration='var '+name+';'
+      if(!code.startsWith(declaration)) break
+      empty+=declaration
+      code=code.slice(declaration.length).trimStart()
+    }
+    const plan=scope('#initialize',code)
+    if(!plan) return
+    const [,slots,hoisted,...rest]=plan.split('\n')
+    const header=empty+JSON.parse(hoisted)+(slots?'var '+slots.split(' ').join(',')+';':'')
+    lifted={header,body:rest.join('\n')}
+  }
+  owner.lifted=lifted
+  entry.bindings=bindings
+  for(const local of bindings.values()) {
+    owner.symbols.add(local)
+    entry.imports.get(owner).add(local)
+  }
+}
+
 function projectSplit(env,entries,base) {
   const {options:o}=env
   const roots=new Map(),owner=new Map(),shared=new Map()
@@ -8654,12 +8813,20 @@ function projectSplit(env,entries,base) {
   } catch(error) {
     if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
   }
+  const requiredEntries=new Set()
+  if(!asyncChunks) for(const edge of graph.edges) {
+    if(edge.kind==='require-call' && entryRoots.has(edge.dep)) requiredEntries.add(edge.dep)
+  }
   // Native module exports require lexical bindings. For a dynamic
   // facade over one or more wrapped modules, expose a private bridge
   // to the existing namespace getters. Never add names to user entries.
   if(!asyncChunks) for(const part of roots.values()) {
     const node=part.root
     if(node.common || node.css || node.data || !node.esm || !node.exports.size) continue
+    if(requiredEntries.has(node)) {
+      try {projectSharedESM(env,part,owner.get(node))}
+      catch(error) {if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error}
+    }
     if(part.queue.length===1 && part.queue[0]===node && !part.symbols.size &&
         !part.imports.size && projectDirectESM(node,graph.needed)) {
       part.direct=true
@@ -8677,6 +8844,7 @@ function projectSplit(env,entries,base) {
     part.digest=projectContentHash([part.pattern,part.name,part.root?.label,members,[...part.symbols],
       ...(part.root?.hashbang?[part.root.hashbang]:[]),
       ...(part.direct || part.live?[part.direct,part.live]:[]),
+      ...(part.lifted?[part.lifted]:[]),...(part.bindings?[[...part.bindings]]:[]),
       o.banner,o.footer,o.publicPath,o.outExtension,env.compact,o.sourcemap,o.sourcesContent,o.sourceRoot,prefix])
   }
   // Include transitive dependencies in the digest, including lazy edges.

@@ -52,6 +52,46 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.76 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 16,520 checks. Of these, 16,429 passed and 91 failed. The pass rate of 99.45% covers executed checks only. One additional JS API assertion passed. No checks were added, removed or regressed.
+
+All 538 build tests passed, including `publicPathHashing`. The [file loader tests](../hash76.test.mjs) compare entry and asset names with independent esbuild 0.28.2 outputs. They also execute the emitted code. The new hashing path covers direct file re-exports in unminified ESM and CommonJS bundles. More complex graphs may still use different filenames.
+
+The [shared binding tests](../hybrid76.test.mjs) load an ESM entry and a CommonJS consumer in both orders. For a supported entry without dependencies, the native scope analysis separates declarations from evaluation. This keeps the exported values live through a lazy require. More complex graphs can still return a stale export. The issue 617 snapshot still fails on the chunk path and wrapper text.
+
+The 760 Unix comparisons match the [previous breakdown](#v030-dev75-linux-test-run). Of the 586 with bundling enabled, 578 passed. Of the other 174, 136 of 141 pass-through checks and all 33 format conversions passed. The 60 Go differences include 42 CSS cases and 18 JS or TypeScript cases. The archive and the strict runner are unchanged.
+
+Of the 19 [API and CLI differences recorded earlier](#remaining-javascript-api-and-cli-differences), 18 remain. Four are in the JS API, ten are in the end-to-end tests and four are in the Wasm CLI. The Linux run passed 2,439 project tests and skipped two that require a case-insensitive volume. All 2,441 passed on macOS. The macOS upstream run has four extra CLI checks and one extra failure in `serveHostCheckIPv6`. These platform differences are excluded from the Linux totals.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 76 | 0 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 110 | 0 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 4,036 | 5 |
+| Go JS, TS and JSX syntax minification | 1,804 | 8 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,910 | 1 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 566 | 2 |
+| Go TS assignment semantics | 64 | 2 |
+| Unix bundler snapshots | 747 | 13 |
+| JS API test tables | 1,269 | 4 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 9 | 4 |
+| End-to-end CLI tests | 1,460 | 10 |
+| **Executed** | **16,429** | **91** |
+
+The strict command exited with status 1. The pending inventory includes 1,400 parent Go functions and 33 Make targets. These overlap the executed checks and each other.
+
 ## v0.3.0-dev.75 Linux test run
 
 Linux x64 with Node.js 22.22.0 executed 16,520 checks. Of these, 16,428 passed and 92 failed. The pass rate of 99.44% covers executed checks only. The eight new passes include seven Unix snapshots and one Go printer case. There were no added, missing or regressed checks.
