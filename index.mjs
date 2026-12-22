@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.73'
+export const version = '0.3.0-dev.74'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','different-path-case','empty-glob','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
@@ -258,7 +258,7 @@ function renameProperties(module,settings,codes) {
   settings.pairs=pairs.join(' ')
 }
 
-function renameJS(module,settings,code,locals,properties,closed=false,original=[],css=[]) {
+function renameJS(module,settings,code,locals,properties,closed=false,original=[],css=[],layout='') {
   const pairs=properties && settings.pairs || ''
   const ids=locals && settings.identifiers
   if(!code || !pairs && !ids) return code
@@ -284,7 +284,7 @@ function renameJS(module,settings,code,locals,properties,closed=false,original=[
       sizes.push(bytes.length+':'+names.join(':'))
     }
     if(size<=maxInput) {
-      const prefix=encoder.encode(' '+(mask|64)+' '+sizes.join(',')+' '+pairs+'\n')
+      const prefix=encoder.encode(' '+(mask|64|(layout?512:0))+' '+sizes.join(',')+' '+(layout?layout+' ':'')+pairs+'\n')
       const body=encoder.encode(code)
       size+=prefix.length+body.length
       if(size<=maxInput) {
@@ -298,6 +298,7 @@ function renameJS(module,settings,code,locals,properties,closed=false,original=[
       }
     }
   }
+  if(layout) return
   return renameRun(module,mask+' '+pairs,code)
 }
 
@@ -2129,7 +2130,8 @@ function projectSystem(o) {
   }
   let physicalRoot
   function identity(file) {
-    if(o.preserveSymlinks || members.has(file) || physical(file)!==file) return file
+    if(o.preserveSymlinks && (!o.readFile || !Object.hasOwn(o.readFile,'caseIdentity'))) return file
+    if(members.has(file) || physical(file)!==file) return file
     if(fs) {
       const real=fs.realpathSync(file)
       // Keep the caller's spelling of the working directory in paths
@@ -2142,9 +2144,10 @@ function projectSystem(o) {
       return name==='..'||name.startsWith('..'+path.sep)||path.isAbsolute(name)?real:absolute(name)
     }
     // Virtual filenames are final unless the input provider has already
-    // resolved a link. Reuse the bytes from that lookup for the target.
-    if(!o.readFile || !Object.hasOwn(o.readFile,'realpath') || typeof o.readFile.realpath!=='function') return file
-    const target=o.readFile.realpath(relative(file))
+    // resolved a link or verified a case variant. Reuse the original bytes.
+    const resolveName=o.preserveSymlinks?'caseIdentity':'realpath'
+    if(!o.readFile || !Object.hasOwn(o.readFile,resolveName) || typeof o.readFile[resolveName]!=='function') return file
+    const target=o.readFile[resolveName](relative(file))
     if(target===undefined) return file
     const real=absolute(target),name=relative(real)
     if(name==='..'||name.startsWith('../')||path?.isAbsolute(name)) throw new Error('Path escapes virtual root')
@@ -2900,9 +2903,19 @@ function projectPackages(sys,o,result,raw,module,settings) {
   function finish(file,kind) {
     if(!file) return
     if(fileExternal(file,kind)) return {path:file,namespace:'file',external:true}
+    // A confined provider may know the spelling attached to the bytes
+    // it already returned. This metadata is never a resolution candidate.
+    let differentCase
+    if(kind!=='entry-point' && o.readFile && Object.hasOwn(o.readFile,'actualName') &&
+        typeof o.readFile.actualName==='function' && sys.path) {
+      const actual=o.readFile.actualName(relative(file))
+      const query=sys.path.basename(file)
+      if(typeof actual==='string' && actual!==query && actual.toLowerCase()===query.toLowerCase())
+        differentCase={query:file,actual:sys.path.join(dirname(file),actual)}
+    }
     file=sys.identity(file)
     const pkg=scope(dirname(file))
-    return {path:file,sideEffects:hasEffects(pkg,file),
+    return {path:file,differentCase,sideEffects:hasEffects(pkg,file),
       nodeMode:/\.[cm]?[jt]s$/.test(file) && (/\.(?:mts|mjs)$/.test(file) || pkg?.data.type==='module' && !/\.(?:cts|cjs)$/.test(file))}
   }
   function packageConfig(name,dir) {
@@ -3058,6 +3071,20 @@ function* projectResolve(env, args, result, optional=false, request) {
       // A resolved file external uses its final file path. A literal
       // pre-resolution match above still carries its original suffix.
       if(!ref?.external || ref.namespace!=='file') rest=name.slice(split)
+    }
+  }
+  if(ref?.differentCase && !projectDependency(resolveDir) && Number.isInteger(request?.offset)) {
+    const id='different-path-case',level=env.policy?.overrides.get(id)??'warning'
+    const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
+    if(parent && (level==='warning' || level==='error')) {
+      const pretty=file=>JSON.stringify(o.absPaths?.includes('log')?file:sys.relative(file))
+      const {actual,query}=ref.differentCase
+      const diagnostic=projectMessage('Use '+pretty(actual)+' instead of '+pretty(query)+
+        ' to avoid issues with case-sensitive file systems')
+      diagnostic.id=id
+      parent.locations??=sourceLocations(encoder.encode(parent.source),displayPath(parent,'log'),parent.css)
+      diagnostic.location=parent.locations(request.offset,request.length)
+      result[level==='error'?'errors':'warnings'].push(diagnostic)
     }
   }
   if(ref) return projectBuiltin(env,{namespace:ref.external?'':ref.disabled?'disabled':'file',external:false,
@@ -4950,7 +4977,9 @@ function projectLazyScope(env,root,modules,graph) {
   const self=env.format==='cjs' && root.esm && root.exports.size && !root.wrapperConflict && modules.length===1 &&
     root.requests.length && root.requests.every(e=>e.kind==='require-call' && e.dep===root)
   const cjs=env.format==='cjs' && (!root.esm || self) && !root.wrapperConflict
-  if(env.format!=='esm' && !cjs || env.compact || env.renamer?.pairs || o.keepNames ||
+  const iife=env.format==='iife' && root.esm && !o.globalName && !root.exports.size &&
+    modules.every(node=>node.esm) && root.requests.some(e=>e.kind==='require-call' && e.dep===root)
+  if(env.format!=='esm' && !cjs && !iife || env.compact || env.renamer?.pairs || o.keepNames ||
       o.minifyIdentifiers || o.charset==='ascii' || env.features&134217728 || env.frame.extra&4096) return
   // Static cycles can contain a later asynchronous dependency. The
   // pre-link helper printer needs the complete set of affected modules
@@ -4977,7 +5006,8 @@ function projectLazyScope(env,root,modules,graph) {
       if(e.phase || e.glob || e.assert || Object.keys(e.with??{}).length) return
       // A dynamic edge to the entry runs after the importing body.
       // Only static edges participate in the dependency order here.
-      if(!parts.has(e.dep) && !self && !(planned && e.kind==='import-statement' && modules.includes(e.dep)) &&
+      if(!parts.has(e.dep) && !self && !(iife && node===root && e.dep===root && e.kind==='require-call') &&
+          !(planned && e.kind==='import-statement' && modules.includes(e.dep)) &&
           !(e.kind==='dynamic-import' && e.dep===root)) return
       if(e.kind==='import-statement') continue
       if(!e.local || !e.dep.esm || !['require-call','dynamic-import'].includes(e.kind)) return
@@ -5001,26 +5031,33 @@ function projectLazyScope(env,root,modules,graph) {
     if(!node.esm) return
     for(const e of parts.get(node).edges) {
       if(e.local) {
-        if(!self && (e.kind!=='dynamic-import' || required.size)) return
+        if(!self && !(iife && e.kind==='require-call') && (e.kind!=='dynamic-import' || required.size)) return
       } else lazy.add(e.dep)
     }
   }
   if(cjs && !self && lazy.size!==modules.length-1) return
   const initialize=fresh('__esm'),register=fresh('__export'),convert=fresh('__toCommonJS'),view=fresh('__namespace')
-  const owners=new Map()
+  const owners=new Map(),namespaces=new Set()
+  for(const node of lazy) for(const origin of node.origins.values()) {
+    if(origin?.name===null) {
+      if(!lazy.has(origin.node)) return
+      namespaces.add(origin.node)
+    }
+  }
   for(const [node,part] of parts) {
     if(node.generatedDefault) part.defaultName=fresh(projectDefaultName(env,node))
     if(!lazy.has(node)) continue
     const base=projectDefaultName(env,node).slice(0,-8)
     part.init=fresh('init_'+base)
-    if(required.has(node) || dynamic.has(node)) part.table=fresh(base+'_exports')
-    if(dynamic.has(node)) part.view=fresh(base+'_view')
+    if(required.has(node) || dynamic.has(node) || namespaces.has(node)) part.table=fresh(base+'_exports')
+    if(dynamic.has(node) || namespaces.has(node)) part.view=fresh(base+'_view')
     if(required.has(node)) part.cache=fresh(base+'_cjs')
   }
   function symbol(origin) {
     const part=parts.get(origin?.node)
-    if(!part || !origin.name) return
-    return origin.name===origin.node.generatedDefault?part.defaultName:origin.name
+    if(!part) return
+    if(origin.name===null) return env.omitRuntime?part.table:part.view
+    return origin.name===origin.node.generatedDefault?part.defaultName:part.renamed?.get(origin.name)??origin.name
   }
   function scope(header,body) {
     const bytes=encoder.encode('w'+header+'\n'+body)
@@ -5072,18 +5109,26 @@ function projectLazyScope(env,root,modules,graph) {
       // A script can destructure the same names exported by its lazy
       // dependencies. Rename only top-level bindings proven safe by the
       // parser, preserving shorthand keys and nested shadowing.
-      if(!node.esm && node===root && owners.size && copy.code.includes('{')) {
+      // Executable ESM declarations retain their observable names in
+      // isolated scopes when a second module declares the same name.
+      const renameLazy=env.omitRuntime && part.init && !self
+      if((renameLazy || !node.esm && node===root) && owners.size && copy.code.includes('{')) {
         const names=scope('?',copy.code)
         if(!names.startsWith('D')) return
         const changes=[]
-        for(const name of new Set(names.split(' ').slice(1))) if(owners.has(name)) changes.push(name+'='+fresh(name))
+        for(const name of new Set(names.split(' ').slice(1))) if(owners.has(name) && name!==node.generatedDefault) {
+          const next=fresh(name)
+          changes.push(name+'='+next)
+          if(renameLazy) (part.renamed??=new Map()).set(name,next)
+        }
         if(changes.length) {
-          const renamed=scope('@'+changes.join(' '),copy.code)
+          const renamed=scope((renameLazy?'@:before ':'@')+changes.join(' '),copy.code)
           if(!renamed.startsWith('Q\n')) return
           copy.code=renamed.slice(2)
         }
       }
       if(self) for(const name of keep) aliases.push('!'+(name===node.generatedDefault?part.defaultName:name))
+      if(env.omitRuntime && part.init) aliases.push(':before')
       const plan=scope(aliases.join(' '),copy.code)
       if(!plan) return
       const [decls,reads,flags,...body]=plan.split('\n')
@@ -5094,7 +5139,7 @@ function projectLazyScope(env,root,modules,graph) {
       part.reads=reads.split(' ').slice(1)
       for(const name of part.names) {
         if(owners.has(name) || cjs && ['exports','module','require','__filename','__dirname'].includes(name) ||
-            dynamic.size && ['Object','Proxy','Reflect','Symbol','Promise'].includes(name)) return
+            (dynamic.size || namespaces.size) && ['Object','Proxy','Reflect','Symbol','Promise'].includes(name)) return
         owners.set(name,node)
       }
       const split=scope(part.init?'#initialize':env.omitRuntime?'#evaluate-var':'#evaluate',body.join('\n'))
@@ -5144,7 +5189,7 @@ function projectLazyScope(env,root,modules,graph) {
         for(const [key,origin] of node.origins) {
           if(!origin) continue
           const local=symbol(origin)
-          if(!local || owners.get(local)!==origin.node || key==='__esModule') return
+          if(!local || origin.name!==null && owners.get(local)!==origin.node || key==='__esModule') return
           getters.push('  '+(key==='__proto__'?'["__proto__"]':exportName(key))+': () => '+local)
         }
         text+='var '+part.table+' = {};\n'
@@ -5160,8 +5205,8 @@ function projectLazyScope(env,root,modules,graph) {
       for(const edge of part.edges) if(edge.local && !request(edits,part,edge)) return
       const hoisted=rewrite(part.hoisted,edits),body=rewrite(part.body,edits)
       if(hoisted===undefined || body===undefined || cjs && hoisted) return
-      if(part.slots.length) text+='var '+part.slots.join(', ')+';\n'
       text+=hoisted
+      if(part.slots.length) text+='var '+part.slots.join(', ')+';\n'
       text+='var '+part.init+' = '+initialize+'({\n  '+(part.async?'async ':'')+jsQuoted(displayPath(node,'code'))+'() {\n'
       if(cjs && !env.omitRuntime) text+='    "use strict";\n'
       for(const edge of part.edges) if(!edge.local) {
@@ -5210,11 +5255,14 @@ function projectLazyScope(env,root,modules,graph) {
     } else if(!visit(root)) return
     if(promise!=='Promise') blocks.unshift('var '+promise+' = Promise;\n')
     if(!env.omitRuntime) {
-      const runtime=projectExternalEdit(env,'esm '+initialize+' ')+projectNamespaceRuntime(env,dynamic.size?view:'',register)+
+      const runtime=projectExternalEdit(env,'esm '+initialize+' ')+projectNamespaceRuntime(env,dynamic.size || namespaces.size?view:'',register)+
         (required.size?projectFactory(env,(self?'facade ':'isolated ')+convert+' '):'')
       blocks.unshift(runtime+'\n')
     }
-    return blocks.join('\n')
+    const code=blocks.join('\n')
+    if(iife) return '(() => {\n'+(env.omitRuntime?'':'  "use strict";\n')+
+      code.trimEnd().split('\n').map(line=>line?'  '+line:line).join('\n')+'\n})();\n'
+    return code
   } catch(error) {
     if(error instanceof SyntaxError || error instanceof RangeError) return
     throw error
@@ -5924,7 +5972,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     // since the native pass validates all references to these parameters.
     const displaced=new Map()
     for(const [node,locals] of declarations) for(const name of locals) {
-      if(name===node.generatedDefault || name.startsWith('__rb_ns_')) continue
+      if(name===node.generatedDefault || name.startsWith('__rb_ns_') ||
+        env.omitRuntime && node.generatedDefault && name===node.generatedDefault+'_home') continue
       if(!claimed.has(name)) {claimed.add(name);continue}
       const inner=name+'2'
       const reuse=namespaces.get(name)?.some(x=>x.inner===inner && x.node!==node) &&
@@ -6020,6 +6069,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   }
   const parts=[]
   const legacy=!!(env.features & 134217728)
+  const shrinkViews=hostEntry && captured.size && !entry && !externals.size && !factories.size &&
+    env.renamer?.identifiers && !env.renamer.pairs && !legacy
   const nl=compact?'':'\n'
   let helper,register,convert,forward,target
   let loader='require'
@@ -6065,7 +6116,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       if(legacy && node.exports.has('__proto__')) return
       owners.set(name,node)
     }
-    if(!env.omitRuntime) parts.push(projectNamespaceRuntime(env,helper,register))
+    if(!env.omitRuntime && !shrinkViews) parts.push(projectNamespaceRuntime(env,helper,register))
   }
   for(const [node,{keep,references,names,code,renames}] of schedule) {
     for(const name of keep) if(owners.get(emitted(node,name))!==node) return
@@ -6193,6 +6244,15 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       graph.styleSlots??=[]
       graph.styleSlots.push({bytes:node.sheet.bytes,names})
     }
+  }
+  if(shrinkViews) {
+    const runtime=projectFactory(env,'register-runtime '+register)
+    const layout=['h:'+register,...Array.from(captured.values(),ns=>'n:'+ns.name)]
+    const renamed=renameJS(env.module,{...env.renamer,implicit:false},runtime+text,true,false,true,
+      modules.map(node=>node.source),[],layout.join(','))
+    if(!renamed) return
+    text=env.omitRuntime?renamed.slice(renamed.indexOf('\n')+1):projectNamespaceRuntime(env,helper)+'\n'+renamed
+    graph.renamed=true
   }
   const entryPart=schedule.get(root)
   const prologue=entryPart.directives.filter(item=>format!=='esm' || !strictDirective(item)).join('')
@@ -6656,16 +6716,25 @@ const nodeEntryModule='typeof module==="object"&&module&&"exports" in module&&mo
 // before the entry body, including an unused import retained for effects.
 function projectCommonJS(env,root,modules,graph,out,spec) {
   const {format,options:o}=env
+  const shrink=env.renamer?.identifiers
   const lazy=root?.indirect || root?.requests.some(edge=>edge.kind==='dynamic-import')
   const nodeHost=format==='cjs' && o.platform==='node'
   const selfImport=root?.common && root.esm && format==='cjs' && root.imports.size &&
     root.requests.every(edge=>edge.kind==='import-statement' && edge.dep===root)
   if(!root || root.exports.size || root.data || root.css || root.common && root.esm && !selfImport ||
-      env.compact || env.renamer?.pairs || o.globalName || o.keepNames || o.minifyIdentifiers ||
+      !shrink && (env.compact || o.minifyIdentifiers) || env.renamer?.pairs || o.globalName || o.keepNames ||
       env.features&134217728 || env.frame.extra&4096 || o.charset==='ascii' ||
       !lazy && !modules.some(n=>n.common || n.requests.some(e=>e.kind==='require-call'))) return
-  if(root.indirect?.some(({request,matches})=>!matches || request.phase ||
-      !['require-call','dynamic-import'].includes(request.kind))) return
+  const hostImports=format==='esm' && o.platform!=='node' && env.hostRequire && root.hostRequire &&
+    !root.wrapperConflict && !!(env.frame.extra&1<<26)
+  if(root.indirect?.some(({request,matches})=>matches
+    ?request.phase || !['require-call','dynamic-import'].includes(request.kind)
+    :!hostImports || request.kind)) return
+  // Only static local require edges can share the small factory
+  // template. Node-hosted entries retain the actual host module.
+  if(shrink && (lazy || nodeHost && root.common || env.injected?.direct ||
+      modules.some(node=>node.indirect || node.esm && !node.data || node.data && node.loader!=='json' ||
+        node.requests.some(edge=>edge.kind!=='require-call' || edge.dep.external)))) return
   // A standalone CommonJS file already has a host wrapper. Keep its
   // module object, direct return value and directive prologue intact.
   if(format==='cjs' && modules.length===1 && !root.requests.length) return
@@ -6706,13 +6775,14 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
       }
       if(edge.dep.external && nodeHost && edge.local && !edge.glob && edge.kind==='require-call' &&
           !edge.phase && !edge.assert && !Object.keys(edge.with??{}).length) continue
-      if(edge.dep.external && node===root && root.conditional && edge.local && !edge.glob &&
-          (edge.kind==='dynamic-import' && !(env.frame.extra&1<<26) ||
+      if(edge.dep.external && node===root && (root.conditional || hostImports) && edge.local && !edge.glob &&
+          !edge.phase && !edge.assert && !Object.keys(edge.with??{}).length &&
+          (edge.kind==='dynamic-import' && (hostImports || !(env.frame.extra&1<<26)) ||
           (edge.kind==='require-call' || edge.kind==='require-resolve') && env.hostRequire)) continue
       if(edge.dep.external || edge.dep.css || edge.dep.loader==='copy' || edge.star ||
           !['require-call','import-statement','dynamic-import'].includes(edge.kind)) return
       if(edge.kind==='dynamic-import') {
-        if(node!==root || !edge.local || edge.phase || edge.dep===root ||
+        if(node!==root || !edge.local || edge.phase || edge.dep===root && !(edge.glob && !root.esm && format==='esm') ||
             edge.dep.loader==='json' && !edge.dep.standardJSON) return
         dynamic.add(edge.dep)
       }
@@ -6807,9 +6877,11 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
     }
   }
   if(!loaders.size && !json.size && !root.indirect) return
+  const layout=['h:'+helper]
   const params=direct?'scoped '+fresh('exports')+' '+fresh('module')+' ':''
   const hostModule=nodeHost && root.common && !direct && !env.omitRuntime?fresh('__hostModule'):''
-  let usesBridge=false
+  let usesBridge=false,lazyTables=false,loadImport=false
+  if(hostImports && names.has(bridge+'Load')) return
   function namespace(node,load) {
     usesBridge=true
     // Executable bundles pass the factory as the runtime's cache key.
@@ -6821,7 +6893,7 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
     const value=data?'('+data.init+'(), '+data.ns+')':namespace(dep,loaders.get(dep))
     return 'Promise.resolve().then(() => '+value+')'
   }
-  const print=source=>transformWith(env.module,source,{loader:'js',charset:o.charset},false,'Build').code
+  const print=source=>transformWith(env.module,source,{loader:'js',charset:o.charset,minifySyntax:shrink && env.syntax},false,'Build').code
   try {
     for(const node of order) {
       const symbol=loaders.get(node),data=values.get(node)
@@ -6869,6 +6941,12 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
         // keeping each path expression at its original evaluation site.
         const tables=new Map()
         for(const {request,matches} of node.indirect??[]) {
+          if(!matches) {
+            usesBridge=loadImport=true
+            edits.push(env.omitRuntime?'defer '+request.local+' '+bridge+' '+env.hostRequire:
+              'alias '+request.local+' '+bridge+'Load')
+            continue
+          }
           let name=tables.get(matches)
           if(!name) {
             if(matches.some(e=>!graph.edges.has(e) || !loaders.has(e.dep) && !json.has(e.dep))) return
@@ -6880,7 +6958,16 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
             const hint='// '+(later?'import':'require')+'('+jsQuoted(pattern)+') in '+projectComment(node).slice(3)
             const rows=matches.map(e=>'  '+jsQuoted(e.path)+': () => '+(later?deferred(e.dep):loaders.get(e.dep)+'()'))
             const mode=later && !env.omitRuntime?', true':''
-            blocks.push(hint+'var '+name+' = '+dispatch+'({\n'+rows.join(',\n')+'\n}'+mode+');\n')
+            if(symbol && matches.some(e=>e.dep===node)) {
+              // A pattern may include its owner. Allocate the table once
+              // inside evaluation, after the factory cache is installed.
+              lazyTables=true
+              const init=fresh('init_')
+              const key=hint.slice(3,-1).replaceAll('\\','\\\\').replaceAll("'","\\'")
+              blocks.push(hint+'var '+name+';\nvar '+init+" = "+initialize+"({\n  '"+key+"'() {\n"+
+                '    '+name+' = '+dispatch+'({\n'+rows.map(row=>'    '+row).join(',\n')+'\n    }'+mode+');\n  }\n});\n')
+              before.push(init+'();')
+            } else blocks.push(hint+'var '+name+' = '+dispatch+'({\n'+rows.join(',\n')+'\n}'+mode+');\n')
           }
           edits.push('alias '+request.local+' '+name)
         }
@@ -6901,6 +6988,11 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
           if(edge.dep.external) {
             // A nested binding could otherwise capture the host loader.
             if(nodeHost && (node.imports.has('require') || /\brequire\b/.test(flat.code))) return
+            if(edge.kind==='dynamic-import' && hostImports) {
+              usesBridge=true
+              edits.push('call '+edge.local+' Promise.resolve().then(() => '+bridge+'('+env.hostRequire+'('+spec(edge.dep)+')))')
+              continue
+            }
             const value=edge.kind==='dynamic-import'?projectImportCall(edge.dep,spec(edge.dep,true)):
               (nodeHost?'require':env.hostRequire)+(edge.kind==='require-resolve'?'.resolve':'')+'('+spec(edge.dep)+')'
             edits.push('call '+edge.local+' '+value)
@@ -6975,7 +7067,13 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
           code=directives.join('')+before.join('\n')+'\n'+body
         }
       }
-      const prefix=hostModule && node===root?'attach '+hostModule+' ':params
+      let arrow=''
+      if(shrink && symbol) {
+        const exp=fresh('exports'),mod=fresh('module')
+        arrow='arrow scoped '+exp+' '+mod+' '
+        layout.push('e:'+exp,(node.data?'j:':'m:')+mod,(node===root?'p:':'c:')+symbol)
+      }
+      const prefix=arrow || (hostModule && node===root?'attach '+hostModule+' ':params)
       const header=symbol?prefix+helper+' '+symbol+' '+jsQuoted(displayPath(node,'code')):
         direct && node===root?'host':'entry'
       const result=native(header+'\n'+code)
@@ -6999,7 +7097,7 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
           body='(function() {\n'+(strict?'  "use strict";\n':'')+
             body.trimEnd().split('\n').map(line=>line?'  '+line:line).join('\n')+'\n})();\n'
       }
-      if(body) blocks.push(projectComment(node)+body)
+      if(body) blocks.push((env.compact?'':projectComment(node))+body)
     }
     const main=loaders.get(root)
     let code=blocks.join('\n')
@@ -7009,6 +7107,7 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
         if(env.omitRuntime) code+='module.exports = '+main+'();\n'
         else {
           const result=fresh('__entry')
+          if(shrink) layout.push('h:'+result)
           if(hostModule) code='var '+hostModule+' = '+nodeEntryModule+';\n'+code
           const publish='if(typeof module!=="undefined")module.exports='+result+
             ';else if(typeof exports!=="undefined")({}).constructor.assign(exports,'+result+');'
@@ -7016,17 +7115,30 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
         }
       } else code+=main+'();\n'
     }
-    if(!env.omitRuntime) {
+    if(shrink) {
+      // Allocate the helper and its nested names along with all live
+      // factories, including when the output omits the runtime itself.
+      const runtime=native('factory-runtime '+helper)
+      if(!runtime) return
+      code=renameJS(env.module,{...env.renamer,implicit:false},runtime+code,true,false,true,
+        order.map(node=>node.source),[],layout.join(','))
+      if(!code) return
+      if(env.omitRuntime) code=code.slice(code.indexOf('\n')+1)
+      if(env.compact) code=transformWith(env.module,code,{loader:'js',minifyWhitespace:true,minifySyntax:env.syntax},false,'Build').code
+      graph.renamed=true
+    } else if(!env.omitRuntime) {
       let runtime=loaders.size?native('runtime '+helper):''
       if(loaders.size && !runtime) return
       if(usesBridge) runtime+=dynamic.size?native('cached '+(root.nodeMode?'1 ':'0 ')+bridge):
         projectModuleBridge(env,bridge,root.nodeMode)
       if(dataView) runtime+=projectNamespaceRuntime(env,view,json.size?register:'')+'\n'
-      if(json.size || forwards.size) runtime+=projectExternalEdit(env,'esm '+initialize+' ')+'\n'
+      if(json.size || forwards.size || lazyTables) runtime+=projectExternalEdit(env,'esm '+initialize+' ')+'\n'
       if(forwards.size) runtime+=projectExternalEdit(env,'host '+injectedLoad)
-      if(root.indirect) runtime+=native('dispatch '+dispatch)
+      if(loadImport) runtime+=projectExternalEdit(env,'runtime '+bridge+' '+env.hostRequire)
+      if(root.indirect?.some(row=>row.matches)) runtime+=native('dispatch '+dispatch)
       code=runtime+'\n'+code
     }
+    if(format==='iife' && env.compact) return projectIIFE(code.trimEnd(),true,false)
     if(format==='iife') return '(() => {\n'+
       code.trimEnd().split('\n').map(line=>line?'  '+line:line).join('\n')+'\n})();\n'
     return code
@@ -7403,7 +7515,8 @@ function projectJS(env,root,out,graph) {
   }
   const standaloneHost=modules.length===1 && root?.hostRequire && !root.indirect && !root.requests.length &&
     !root.common && !root.esm && !root.wrapperConflict
-  const hostScope=asynchronous || (root?.conditional || standaloneHost) && format==='esm' && o.platform!=='node' &&
+  const hostCalls=root?.hostRequire && !root.esm && !root.wrapperConflict && root.indirect
+  const hostScope=asynchronous || (root?.conditional || standaloneHost || hostCalls) && format==='esm' && o.platform!=='node' &&
     !['Error','Proxy','require'].some(key=>root.hostBindings?.has(key) || root.imports.has(key))
   const flatHost=hostScope && host?host+'\n':''
   if((!host || hostScope) && !split && !o.sourcemap && !o.preserveFormatting) {
@@ -8769,7 +8882,12 @@ function* projectBuild(env) {
       node.expression?'module.exports = '+node.expression+';\n':node.code
     const type=node?.css?'css':'js'
     if(type==='js' && renamer.identifiers && !graph.renamed) {
-      const original=graph.styleSlots?graph.queue.filter(n=>!n.css && !n.external && !n.data).map(n=>n.source):
+      // Use one histogram per linked output before a default import
+      // acquires a filename-derived spelling.
+      const importedDefault=env.bundle && env.format==='esm' && !o.splitting &&
+        graph.queue.some(n=>n.imports?.size) && graph.queue.some(n=>n.generatedDefault && n.loader==='js')
+      const original=graph.styleSlots || importedDefault?
+        graph.queue.filter(n=>!n.css && !n.external && !n.data).map(n=>n.source):
         !env.bundle && node?.loader==='ts' && /\b(?:enum|namespace|module)\b/.test(node.source)?[node.source]:[]
       code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting,original,graph.styleSlots)
     }
@@ -9031,7 +9149,7 @@ function syncBuild(options,omitRuntime,externalSettings) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'direct-eval':12,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'import-is-undefined':50,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'direct-eval':12,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'different-path-case':46,'empty-glob':47,'import-is-undefined':50,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
   'undefined-composes-from':40,'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {

@@ -431,7 +431,7 @@ pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str]
     p.requests.collect_names();
     if let Some(names)=names {
         names.private=p.classes.private_names(src,p.tokens,None);
-        if p.module && linked.is_empty() {
+        if (p.module || names.bundle) && linked.is_empty() {
             for (_,i,_) in p.declarations.module_declarations() {names.top.push(i);}
             names.top.sort_unstable();
         }

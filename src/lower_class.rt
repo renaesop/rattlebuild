@@ -1856,6 +1856,313 @@ impl<'a> Lower<'a> {
         Ok(Some(code))
     }
 
+    // When emitting references before helper linking, represent the two
+    // components of a Super Reference separately. The class prototype is
+    // the home object of an instance method, not necessarily its receiver.
+    // Executable output keeps native super in a lexical method so getters,
+    // setters, proxy traps and prototype changes use the engine's Reference.
+    fn super_reference(&self,first:usize,end:usize,home:&str,receiver:&str)->Option<(usize,String)> {
+        if first+3>end || self.raw(first)!="super" {return None;}
+        let mut after=first+3;
+        let key=if self.raw(first+1)=="." {
+            let key=self.raw(first+2);
+            if self.t[first+2].escaped || crate::unicode::name_end(key,0)!=key.len() {return None;}
+            quoted(key)
+        } else if self.raw(first+1)=="[" && after<end && self.raw(after)=="]" {
+            let key=self.raw(first+2);
+            if !crate::parser::binding_name(key) && !numeric_key(key) &&
+                !key.starts_with('"') && !key.starts_with('\'') {return None;}
+            after+=1;
+            String::from(key)
+        } else {return None;};
+        Some((after,join(&[home,",",receiver,",",&key])))
+    }
+
+    fn super_value(&self,first:usize,end:usize,home:&str,receiver:&str)->Option<String> {
+        let (after,args)=self.super_reference(first,end,home,receiver)?;
+        let get=join(&["__superGet(",&args,")"]);
+        if after==end {return Some(get);}
+        let op=self.raw(after);
+        if matches!(op,"++"|"--") && after+1==end {
+            return Some(join(&["__superWrapper(",&args,")._",op]));
+        }
+        if op=="(" && self.pairs[after]+1==end {
+            let values=if after+2==end {String::new()}else{
+                join(&[",",&self.src[self.t[after].end..self.t[end-1].start]])
+            };
+            return Some(join(&[&get,".call(this",&values,")"]));
+        }
+        if after+2==end && matches!(op,"="|"+="|"-="|"*="|"/="|"%=") {
+            let rhs=self.raw(after+1);
+            let value=if op=="=" {String::from(rhs)}else{join(&[&get,&op[..1],rhs])};
+            return Some(join(&["__superSet(",&args,",",&value,")"]));
+        }
+        None
+    }
+
+    // A chain of parameterless lexical arrows may be nested inside an
+    // ordinary method or a field. Only move a single property operation.
+    // Unknown captures and additional evaluation contexts use the full pass.
+    fn super_arrow(&self,first:usize,end:usize,home:&str,recv:&str)->Option<String> {
+        let mut i=first;
+        let mut out=String::new();
+        let mut tail=String::new();
+        while i<end && self.raw(i)!="super" {
+            let task=self.raw(i)=="async";
+            if task {i+=1;}
+            if i+3>=end || self.raw(i)!="(" || self.raw(i+1)!=")" || self.raw(i+2)!="=>" {return None;}
+            if task && self.features & 128!=0 {
+                out.push_str("()=>__async(null,null,function*(){return ");
+                tail.push_str(";})");
+            } else {out.push_str(if task {"async ()=>"}else{"()=>"});}
+            i+=3;
+        }
+        if i>=end || (i+1..end).any(|k|self.raw(k)=="super") {return None;}
+        out.push_str(&self.super_value(i,end,home,recv)?);
+        out.push_str(&tail);
+        Some(out)
+    }
+
+    // Rebuild a static field arrow containing a return expression. An
+    // optional call must save just the function value and skip evaluation
+    // of its arguments on a nullish read. Assignment targets, in contrast,
+    // must retain a writable Reference through destructuring or an update.
+    fn super_block(&self,first:usize,end:usize,owner:&str)->Option<String> {
+        if end<=first+4 || self.raw(end-1)!="}" || self.raw(end-2)!=";" {return None;}
+        let body=self.pairs[end-1];
+        if body<=first || self.raw(body-1)!="=>" || self.raw(body+1)!="return" ||
+            (first..body).any(|i|!matches!(self.raw(i),"("|")"|","|"=>") &&
+                !crate::parser::binding_name(self.raw(i))) {return None;}
+        let params=&self.src[self.t[first].start..self.t[body].start];
+        let mut serial=0usize;
+        let mut temps=String::new();
+        let mut expr=String::new();
+        let mut i=body+2;
+        let mut copied=self.t[i].start;
+        while i<end-2 {
+            let raw=self.raw(i);
+            if matches!(raw,"{"|"}"|";"|"await"|"yield"|"delete") {return None;}
+            if raw=="[" && self.raw(self.pairs[i]+1)=="=" {
+                let (stop,_)=self.super_reference(i+1,end-2,owner,owner)?;
+                if stop!=self.pairs[i] {return None;}
+            }
+            if raw!="super" {i+=1;continue;}
+            let (mut after,args)=self.super_reference(i,end-2,owner,owner)?;
+            let read=join(&["__superGet(",&args,")"]);
+            let op=self.raw(after);
+            let target=self.raw(i-1)=="[" && self.pairs[i-1]==after && self.raw(after+1)=="=";
+            let prefix=matches!(self.raw(i-1),"++"|"--") && self.t[i-1].right==after;
+            let value=if prefix || target {
+                join(&["__superWrapper(",&args,")._"])
+            } else if op=="?." {
+                let call=self.raw(after+1)=="(";
+                let stop=if call {self.pairs[after+1]+1}else{after+2};
+                if stop>end-2 || !call && crate::unicode::name_end(self.raw(after+1),0)!=self.raw(after+1).len() ||
+                    !matches!(self.raw(stop),";"|","|"]"|")") {return None;}
+                let suffix=if call {
+                    if (after+2..stop-1).any(|j|self.raw(j)=="super") {return None;}
+                    let args=if after+3==stop {String::new()}else{
+                        join(&[",",&self.src[self.t[after+1].end..self.t[stop-1].start]])
+                    };
+                    join(&["call(this",&args,")"])
+                } else {String::from(self.raw(after+1))};
+                after=stop;
+                if self.features & 64!=0 {
+                    let slot=self.reserve(&temporary_name(&mut serial,&[]),&mut temps)?;
+                    join(&["(",&slot,"=",&read,")==null?void 0:",&slot,".",&suffix])
+                } else {join(&[&read,"?.",&suffix])}
+            } else if op.starts_with('`') {
+                join(&[&read,".bind(this)"])
+            } else if matches!(op,"("|"++"|"--"|"="|"+="|"-="|"*="|"/="|"%=") {
+                let stop=if op=="(" {self.pairs[after]+1}
+                    else if op=="++" || op=="--" {after+1}else{self.t[after].right};
+                if stop<=after || stop>end-2 || (after+1..stop).any(|j|self.raw(j)=="super") {return None;}
+                after=stop;
+                self.super_value(i,stop,owner,owner)?
+            } else if matches!(op,"."|","|"]"|")"|";") {read}
+            else {return None;};
+            if target && self.raw(i-2)=="(" && matches!(self.raw(i-3),"["|","|"return") {
+                let stop=self.pairs[i-2];
+                if stop!=self.t[after+1].right || !matches!(self.raw(stop+1),"]"|","|";") ||
+                    (after+2..stop).any(|j|self.raw(j)=="super") {return None;}
+                expr.push_str(&self.src[copied..self.t[i-2].start]);
+                expr.push('[');
+                expr.push_str(&value);
+                expr.push_str(&self.src[self.t[after].start..self.t[stop].start]);
+                copied=self.t[stop].end;
+                i=stop+1;
+                continue;
+            }
+            let mut from=i;
+            // Omit grouping around a newly generated standalone call.
+            if self.raw(i-1)=="(" && self.pairs[i-1]==after && self.raw(after)==")" &&
+                matches!(self.raw(i-2),"["|","|"return") && matches!(self.raw(after+1),"]"|","|";") {
+                from-=1;
+                after+=1;
+            }
+            expr.push_str(&self.src[copied..self.t[from].start]);
+            expr.push_str(&value);
+            copied=self.t[after-1].end;
+            i=after;
+        }
+        expr.push_str(&self.src[copied..self.t[end-2].start]);
+        let mut out=join(&[params,"{"]);
+        if !temps.is_empty() {out.push_str(&join(&["var ",&temps[1..],";"]));}
+        out.push_str(&join(&["return ",&expr,";}"]));
+        Some(out)
+    }
+
+    // Private methods lose [[HomeObject]] on extraction. Instance field
+    // arrows can instead remain inside the generated constructor. Their
+    // super references still target the original class prototype.
+    fn private_super_elements(&mut self,start:usize,open:usize,elements:&[Element],name:&str)
+        ->Option<(usize,usize,String)> {
+        if elements.len()>128 || !self.top[start] {return None;}
+        let owner=join(&[name,"_home"]);
+        let prototype=join(&[&owner,".prototype"]);
+        let mut declarations=String::new();
+        let mut maps=String::new();
+        let mut init=String::new();
+        let mut fields=String::new();
+        let mut instances=String::new();
+        let mut statics=String::new();
+        for e in elements {
+            let key=self.raw(e.key);
+            if e.accessor!=0 || e.key!=e.start+if e.static_ {1}else{0} || self.t[e.key].escaped ||
+                key.len()>128 || (e.after..e.end).any(|i|self.raw(i).starts_with('#') ||
+                    matches!(self.raw(i),"arguments"|"eval"|"this"|"class"|"function")) {return None;}
+            let home=if e.static_ {owner.as_str()}else{prototype.as_str()};
+            let member=&key[1..];
+            let body=if e.body!=0 {
+                if e.body!=e.after+2 {return None;}
+                e.body
+            } else {
+                if self.raw(e.after)!="=" || self.raw(e.after+1)!="(" || self.raw(e.after+2)!=")" ||
+                    self.raw(e.after+3)!="=>" || self.raw(e.after+4)!="{" {return None;}
+                e.after+4
+            };
+            let end=self.pairs[body];
+            if end<=body+1 || self.raw(end-1)!=";" || end+1!=e.end &&
+                (end+2!=e.end || self.raw(end+1)!=";") {return None;}
+            let first=body+1;
+            if (first+1..end).any(|i|self.raw(i)=="super") {return None;}
+            let value=self.super_value(first,end-1,home,if e.static_ && e.body==0 {&owner}else{"this"})?;
+            if e.body!=0 {
+                let brand=if e.static_ {&mut statics}else{&mut instances};
+                if brand.is_empty() {
+                    let base=if e.static_ {"_default_static"}else{"_default_instances"};
+                    *brand=self.reserve(base,&mut declarations)?;
+                    maps.push_str(&join(&[brand,"=new WeakSet();"]));
+                }
+                let method=self.reserve(&join(&[member,"_fn"]),&mut declarations)?;
+                maps.push_str(&join(&[&method,"=function(){",&value,";};"]));
+            } else {
+                let slot=self.reserve(&join(&["_",member]),&mut declarations)?;
+                maps.push_str(&join(&[&slot,"=new WeakMap();"]));
+                if e.static_ {
+                    fields.push_str(&join(&["__privateAdd(",&owner,",",&slot,",()=>{",&value,";});"]));
+                } else {
+                    let arrow=&self.src[self.t[e.after+1].start..self.t[end].end];
+                    init.push_str(&join(&["__privateAdd(this,",&slot,",",arrow,");"]));
+                }
+            }
+        }
+        let capture=!instances.is_empty() || !statics.is_empty() || !fields.is_empty();
+        let mut out=join(&["var ",&declarations[1..],";"]);
+        if capture {out.push_str(&join(&["var ",&owner,"=class ",&owner]));}
+        else {out.push_str(&join(&["const ",name,"=class"]));}
+        out.push_str(&join(&[" extends ",self.raw(open-1),"{"]));
+        if !instances.is_empty() || !init.is_empty() {
+            out.push_str("constructor(){super(...arguments);");
+            if !instances.is_empty() {out.push_str(&join(&["__privateAdd(this,",&instances,");"]));}
+            out.push_str(&init);
+            out.push('}');
+        }
+        out.push_str("};");
+        out.push_str(&maps);
+        if !statics.is_empty() {out.push_str(&join(&["__privateAdd(",&owner,",",&statics,");"]));}
+        out.push_str(&fields);
+        if capture {out.push_str(&join(&["let ",name,"=",&owner,";"]));}
+        for slot in declarations[1..].split(',') {self.aliases.push(String::from(slot));}
+        let after=self.pairs[open]+1;
+        Some((start-3,if self.raw(after)==";" {after+1}else{after},out))
+    }
+
+    fn super_elements(&mut self,start:usize,open:usize,elements:&[Element])->Option<(usize,usize,String)> {
+        if self.targets & BEFORE_LINK==0 || open<start+3 || open>start+4 || elements.is_empty() ||
+            self.public_field.is_empty() || self.features & ASSIGN_FIELDS!=0 ||
+            ["__superGet","__superSet","__superWrapper","__async"].iter().any(|s|self.taken.binary_search(s).is_ok()) {
+            return None;
+        }
+        let close=self.pairs[open];
+        let assigned=open==start+3 && start>=3 && self.raw(start-1)=="=" &&
+            matches!(self.raw(start-3),"var"|"let"|"const") && self.raw(start-2).starts_with("__rb_default");
+        if self.raw(open-2)!="extends" || !crate::parser::binding_name(self.raw(open-1)) ||
+            !assigned && (open!=start+4 || !self.t[start].in_list ||
+                start>0 && matches!(self.raw(start-1),"export"|"default")) {return None;}
+        let name=if assigned {self.raw(start-2)}else{self.raw(start+1)};
+        if !(open+1..close).any(|i|self.raw(i)=="super") {return None;}
+        if assigned && self.features & 2!=0 && self.can_link_private &&
+            elements.iter().all(|e|self.raw(e.key).starts_with('#')) {
+            return self.private_super_elements(start,open,elements,name);
+        }
+        let lift=elements.iter().any(|e|e.static_ && e.body==0);
+        if !lift && (self.features & 128==0 || !(open+1..close).any(|i|self.raw(i)=="async")) ||
+            (open+1..close).any(|i|self.t[i].escaped || self.t[i].class_body!=0 ||
+                matches!(self.raw(i),"arguments"|"eval"|"this"|"function"|"new") ||
+                self.raw(i)==name || self.raw(i).starts_with('#')) {return None;}
+        let alias=if assigned {join(&[name,"_home"])}else{join(&["_",name])};
+        let owner=if assigned || lift {alias.as_str()}else{name};
+        if owner!=name && (self.taken.binary_search(&owner).is_ok() ||
+            self.aliases.contains(&alias) || self.temps.split(',').any(|s|s==owner)) {return None;}
+        let prototype=join(&[owner,".prototype"]);
+        let mut init=String::new();
+        let mut statics=String::new();
+        let mut methods=String::new();
+        for e in elements {
+            let key=self.raw(e.key);
+            if e.accessor!=0 || e.block || key=="constructor" || crate::unicode::name_end(key,0)!=key.len() {
+                return None;
+            }
+            let home=if e.static_ {owner}else{prototype.as_str()};
+            if e.body==0 {
+                if self.raw(e.after)!="=" {return None;}
+                let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
+                let recv=if e.static_ {owner}else{"this"};
+                let value=if e.static_ && self.raw(end-1)=="}" {
+                    self.super_block(e.after+1,end,owner)?
+                } else {self.super_arrow(e.after+1,end,home,recv)?};
+                let statements=if e.static_ {&mut statics}else{&mut init};
+                statements.push_str(&join(&[&self.public_field,"(",recv,",",&quoted(key),",",&value,");"]));
+            } else {
+                let head=e.start+if e.static_ {1}else{0};
+                let task=self.raw(head)=="async";
+                if task && self.features & 128==0 || e.key!=head+if task {1}else{0} || e.body!=e.after+2 ||
+                    self.raw(e.body+1)!="return" || self.raw(e.end-2)!=";" {return None;}
+                let expr=self.super_arrow(e.body+2,e.end-2,home,"this")?;
+                if e.static_ {methods.push_str("static ");}
+                methods.push_str(&join(&[key,"(){return "]));
+                if task {methods.push_str("__async(this,null,function*(){return ");}
+                methods.push_str(&expr);
+                if task {methods.push_str(";})");}
+                methods.push_str(";}");
+            }
+        }
+        let mut code=String::new();
+        if lift {code.push_str(&join(&[if assigned {"var "}else{"const "},owner,"="]));}
+        else if assigned {code.push_str(&join(&["const ",name,"="]));}
+        code.push_str(&join(&["class ",owner," extends ",self.raw(open-1),"{"]));
+        if !init.is_empty() {code.push_str(&join(&["constructor(){super(...arguments);",&init,"}"]));}
+        code.push_str(&methods);
+        code.push('}');
+        if lift {
+            code.push_str(&join(&[";",&statics,"let ",name,"=",owner]));
+            if !assigned {code.push(';');}
+        }
+        if lift {self.aliases.push(alias);}
+        Some((if assigned {start-3}else{start},close+1,code))
+    }
+
     // Helper-reference output represents a super property as the home
     // object, receiver, and key. Preserve the Reference for updates instead
     // of applying GetValue twice. Leave calls, computed keys, and bindings
@@ -2231,6 +2538,17 @@ impl<'a> Lower<'a> {
                         ElementPlan::Keep => {}
                     }
                     elements.push(e);
+                }
+                if slots.is_empty() && init.is_empty() {
+                    if let Some((first,after,code))=self.super_elements(i,open,&elements) {
+                        if first>=start && self.t[first].start>=copied {
+                            out.push_str(&self.src[copied..self.t[first].start]);
+                            out.push_str(&code);
+                            i=after;
+                            copied=self.t[i-1].end;
+                            continue;
+                        }
+                    }
                 }
                 if !lower {
                     if init.is_empty() && native.is_empty() {i+=1;continue;}

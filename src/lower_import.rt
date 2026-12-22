@@ -27,7 +27,7 @@ pub fn bridge(out:&mut String,helper:&str,node:bool) {
     out.push_str("if(!O.prototype.hasOwnProperty.call(t,k))O.defineProperty(t,k,{get:function(){return m[k]},enumerable:O.getOwnPropertyDescriptor(m,k).enumerable})});return t};\n");
 }
 
-fn load(out:&mut String,helper:&str,specifier:&str,legacy:bool,loader:&str) {
+pub fn load(out:&mut String,helper:&str,specifier:&str,legacy:bool,loader:&str) {
     out.push_str("Promise.resolve().then(");
     out.push_str(if legacy {"function(){return "} else {"()=>"});
     out.push_str(helper);

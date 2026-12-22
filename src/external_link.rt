@@ -83,7 +83,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     for row in header.lines() {
         let (kind,record)=row.split_once(' ').ok_or(bad)?;
         let (name,value)=record.split_once(' ').ok_or(bad)?;
-        if !matches!(kind,"call"|"read"|"alias") || value.is_empty() {return Err(bad);}
+        if !matches!(kind,"call"|"read"|"alias"|"defer") || value.is_empty() {return Err(bad);}
         if kind=="alias" && (!parser::binding_name(value) || unicode::name_end(value,0)!=value.len()){return Err(bad);}
         edits.push((name,kind,value));
     }
@@ -120,7 +120,21 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         if write && !matches!(word(i+1),"."|"["|"(") {return Ok(String::new());}
         let (_,kind,value)=edits[slot];
         out.push_str(&src[offset..t[i].start]);
-        if kind=="call" {
+        if kind=="defer" {
+            // Pre-link output only. Executable imports call the runtime
+            // helper so evaluation and ToString stay in the caller's job.
+            let (helper,loader)=value.split_once(' ').ok_or(bad)?;
+            for key in [helper,loader] {
+                if !parser::binding_name(key) || unicode::name_end(key,0)!=key.len() {return Err(bad);}
+            }
+            if t[i].key || word(i+1)!="(" || t[i+1].left!=i || t[i+1].right<=i+3 {return Ok(String::new());}
+            let close=t[i+1].right-1;
+            // A nested request must still be edited in its own scope.
+            if (i+2..close).any(|j|t[j].atom && graph.names.binary_search(&String::from(word(j))).is_ok() ||
+                matches!(word(j),"await"|"yield"|"super")) {return Ok(String::new());}
+            lower_import::load(&mut out,helper,&src[t[i+1].end..t[close].start],false,loader);
+            offset=t[close].end;
+        } else if kind=="call" {
             if t[i].key || i+2>=t.len() || word(i+1)!="(" || word(i+2)!=")" ||
                 t[i+1].left!=i || t[i+1].right!=i+3 {return Ok(String::new());}
             out.push_str(value);

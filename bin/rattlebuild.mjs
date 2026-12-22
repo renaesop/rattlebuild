@@ -3,12 +3,12 @@ import { analyzeMetafileSync, build, formatMessagesSync, version } from '../inde
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
 import { setTimeout as pause } from 'node:timers/promises'
-import { delimiter, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 // Stage all files in their destination directories before replacing any.
 // Resolve symlinks on inputs only. An output must not follow a symlink
 // or overwrite any input, including a loaded package manifest.
-function writeOutputs(outputs,inputs) {
+function writeOutputs(outputs,inputs,inputIDs) {
   const targets=outputs.filter(x=>x.path)
   const seen=new Set()
   function check(path) {
@@ -17,9 +17,12 @@ function writeOutputs(outputs,inputs) {
       if(info?.isSymbolicLink()) throw new Error('Output directory is a symlink')
       if(info && !info.isDirectory()) throw new Error('Invalid output directory')
     }
-    const info=lstatSync(path,{throwIfNoEntry:false})
+    const info=lstatSync(path,{throwIfNoEntry:false,bigint:true})
     if(info && !info.isFile()) throw new Error('Invalid output file')
-    if(inputs.has(path) || info && inputs.has(realpathSync(path))) throw new Error('Refusing to overwrite an input file')
+    // On case-insensitive volumes two realpath spellings can still
+    // refer to the same input. Check the file identity at every stage.
+    if(inputs.has(path) || info && (inputs.has(realpathSync(path)) || inputIDs.has(info.dev+':'+info.ino)))
+      throw new Error('Refusing to overwrite an input file')
     return info
   }
   for(const t of targets) {
@@ -177,8 +180,8 @@ async function main(args, opts) {
     else entries.push(arg)
   }
   const root = realpathSync(process.cwd())
-  const inputs = new Set()
-  const paths = new Map()
+  const inputs = new Set(),inputIDs = new Set(),spellings = new Map()
+  const paths = new Map(),firstNames = new Map()
   const directories = new Set()
   // NODE_PATH supplements local packages without expanding the CLI read root.
   if(process.env.NODE_PATH) opts.nodePaths=process.env.NODE_PATH.split(delimiter)
@@ -222,7 +225,7 @@ async function main(args, opts) {
     if (outside(relative(root,path))) throw new Error('Input escapes working directory')
     observe(path)
     let stat
-    try { stat=statSync(path,{throwIfNoEntry:false}) }
+    try { stat=statSync(path,{throwIfNoEntry:false,bigint:true}) }
     catch(error) {
       if (error.code==='ENOTDIR') return
       throw error
@@ -234,28 +237,54 @@ async function main(args, opts) {
     if (!stat.isFile() || outside(relative(root,actual))) throw new Error('Invalid input path')
     const fd = openSync(actual,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
-      const opened = fstatSync(fd)
+      const opened = fstatSync(fd,{bigint:true})
       if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error('Input changed during open')
       if (opened.size > inputLimit) throw new Error('Input exceeds 256 KiB')
       if(realpathSync(path)!==actual || realpathSync(actual)!==actual) throw new Error('Input changed during open')
-      const checked=statSync(actual)
+      const checked=statSync(actual,{bigint:true})
       if(checked.dev!==opened.dev || checked.ino!==opened.ino) throw new Error('Input changed during open')
+      const bytes=readInput(fd)
       if(!cache) {
         inputs.add(actual)
-        paths.set(name,relative(root,actual))
+        const id=opened.dev+':'+opened.ino
+        inputIDs.add(id)
+        let target=opts.preserveSymlinks?path:actual
+        // The native lookup can recover stored case, but never authorizes
+        // a read. Match only opened files with the same directory entry.
+        // Hard links can share an inode without sharing a module identity.
+        try {
+          const physical=realpathSync.native(actual)
+          if(!outside(relative(root,physical)) && physical.toLowerCase()===actual.toLowerCase()) {
+            const entry=lstatSync(path,{bigint:true})
+            const plain=entry.isFile() && entry.dev===opened.dev && entry.ino===opened.ino
+            const leaf=basename(physical)
+            if(plain && leaf!==basename(path) && leaf.toLowerCase()===basename(path).toLowerCase())
+              spellings.set(name,leaf)
+            if(!opts.preserveSymlinks || plain) {
+              // Preserve logical directory links while folding case for
+              // ordinary files. Keep the first spelling for printed paths.
+              const dir=opts.preserveSymlinks && actual!==path?dirname(path):null
+              const key=JSON.stringify([id,physical,dir])
+              if(!firstNames.has(key)) firstNames.set(key,target)
+              target=firstNames.get(key)
+            }
+          }
+        } catch {} // A missing spelling cannot invalidate a successful read.
+        paths.set(name,relative(root,target))
       }
-      const bytes=readInput(fd)
       // Editors may briefly truncate a watched file before writing it.
       // Wait up to four polls before publishing an intentional empty input.
       if(watch && !cache && !bytes.length) {
-        emptyUntil=Math.max(emptyUntil,Math.min(Date.now(),opened.ctimeMs)+4*poll)
+        emptyUntil=Math.max(emptyUntil,Math.min(Date.now(),Number(opened.ctimeMs))+4*poll)
       }
       return bytes
     } finally { closeSync(fd) }
   }
 
   // Report only the target associated with the bytes already read.
-  readFile.realpath=name=>paths.get(name)
+  if(opts.preserveSymlinks) readFile.caseIdentity=name=>paths.get(name)
+  else readFile.realpath=name=>paths.get(name)
+  readFile.actualName=name=>spellings.get(name)
   // Only report the kind observed by the preceding lookup. This must
   // not perform a second, unchecked filesystem probe.
   readFile.isDirectory=name=>directories.has(name)
@@ -306,6 +335,9 @@ async function main(args, opts) {
   const {signal}=controller
   async function rebuild() {
     inputs.clear()
+    inputIDs.clear()
+    spellings.clear()
+    firstNames.clear()
     paths.clear()
     directories.clear()
     watched.clear()
@@ -346,7 +378,7 @@ async function main(args, opts) {
       }})
     }
     const report=analyze && analyzeMetafileSync(result.metafile,{...analyze,color})
-    writeOutputs(outputs,inputs)
+    writeOutputs(outputs,inputs,inputIDs)
     if(report) process.stderr.write(report+'\n')
     // Don't react to the directory entries or cache written by this build.
     for(const [path,item] of watched) {

@@ -374,6 +374,8 @@ impl Graph {
         let mut receiver=0;
         let mut common = false;
         let mut loose=Vec::new();
+        let mut methods=Vec::new();
+        let mut custom_loader=false;
         let mut log=crate::diagnostics::Log::new();
         if self.active && esm && positions {
             for &i in &self.eval_calls {
@@ -453,7 +455,23 @@ impl Graph {
             }
             let name = raw(src, t, i);
             let module = name == "module" && i >= shadow[1];
-            if i>=dead && (module || (name == "exports" && i >= shadow[2]) ||
+            // A direct module.require call is a loader reference. It
+            // does not read the private exports object of the factory.
+            let method=if module && self.active && !(i>0 && raw(src,t,i-1)=="new" && t[i-1].unary) {
+                let mut at=if raw(src,t,i+1)=="." && raw(src,t,i+2)=="require" {i+3}
+                    else if raw(src,t,i+1)=="[" && matches!(raw(src,t,i+2),"\"require\""|"'require'") &&
+                        raw(src,t,i+3)=="]" {i+4} else {0};
+                if at!=0 {
+                    while at<t.len() && t[at].hidden {at+=1;}
+                    if at>=t.len() || raw(src,t,at)!="(" || t[at].left!=i {
+                        if i>=dead {custom_loader=true;}
+                        at=0;
+                    }
+                }
+                at
+            } else {0};
+            if i>=dead && method!=0 {methods.push((i,method));}
+            if i>=dead && (module && method==0 || (name == "exports" && i >= shadow[2]) ||
                 self.active && !esm && name=="this" && i>=receiver) { common = true; }
             // Format conversion needs the CommonJS classification and
             // lexical references but keeps the original host calls.
@@ -489,12 +507,8 @@ impl Graph {
             let phase=if dynamic && raw(src,t,i+1)=="." && matches!(raw(src,t,i+2),"source"|"defer") {
                 raw(src,t,i+2)
             }else{""};
-            let mut open = if module {
-                if raw(src,t,i+1) == "." && raw(src,t,i+2) == "require" { i+3 }
-                else if raw(src,t,i+1) == "[" && matches!(raw(src,t,i+2),"\"require\"" | "'require'")
-                    && raw(src,t,i+3) == "]" { i+4 }
-                else { continue; }
-            } else if resolve || !phase.is_empty() { i+3 } else { i+1 };
+            if module && method==0 {continue;}
+            let mut open = if module {method} else if resolve || !phase.is_empty() { i+3 } else { i+1 };
             while open < t.len() && t[open].hidden {
                 open += 1;
             }
@@ -658,6 +672,15 @@ impl Graph {
         // Literal and glob calls now have generated request bindings.
         // The remaining reads need a host loader outside CommonJS. Delay
         // naming it until the whole graph has reserved its identifiers.
+        if !custom_loader {
+            for (i,open) in methods {
+                if t[i].hidden || t[i].replacement!=0 {continue;}
+                plan.push_str("R\n");
+                pool.push(String::from(if host.is_empty() {"require"} else {host}));
+                t[i].replacement=pool.len();
+                for item in &mut t[i+1..open] {item.hidden=true;item.finish=false;item.semi=false;}
+            }
+        }
         let mut marked=false;
         for i in loose {
             if t[i].hidden || t[i].replacement!=0 {continue;}

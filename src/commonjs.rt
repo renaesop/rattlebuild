@@ -127,6 +127,22 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     if let Some(items)=input.strip_prefix("annotate ") {return annotate(items);}
     if let Some(name)=input.strip_prefix("dispatch ") {return dispatch(name);}
     if let Some(header)=input.strip_prefix("cached ") {return cached_bridge(header);}
+    if let Some(name)=input.strip_prefix("register-runtime ") {
+        if !valid(name) {return Err("Invalid getter helper name");}
+        let mut out=String::from("var ");
+        out.push_str(name);
+        out.push_str("=(target,getters)=>{var define=({}).constructor.defineProperty;({}).constructor.keys(getters).forEach(key=>define(target,key,{enumerable:true,get:getters[key]}))};\n");
+        return Ok(out);
+    }
+    if let Some(name)=input.strip_prefix("factory-runtime ") {
+        if !valid(name) {return Err("Invalid CommonJS helper name");}
+        let mut out=String::from("var ");
+        out.push_str(name);
+        // Cache the module, not its initial exports. The closure must
+        // expose replacements during cycles and forget failed starts.
+        out.push_str("=(start,cache)=>function load(){try{if(!cache){cache={exports:{}};start(cache.exports,cache)}return cache.exports}catch(failure){cache=void 0;throw failure}};\n");
+        return Ok(out);
+    }
     if let Some(name)=input.strip_prefix("runtime ") {return runtime(name);}
     let bad="Invalid CommonJS module header";
     let (header,src)=input.split_once('\n').ok_or(bad)?;
@@ -135,7 +151,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     let factory=header!="entry" && !host && !inspect;
     let mut args=("exports","module");
     let mut attach="";
-    let mut header=header;
+    let arrow=header.starts_with("arrow ");
+    let mut header=header.strip_prefix("arrow ").unwrap_or(header);
     if let Some(record)=header.strip_prefix("attach ") {
         let (host_name,rest)=record.split_once(' ').ok_or(bad)?;
         if !valid(host_name) {return Err(bad);}
@@ -158,8 +175,10 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         out.push_str(name);
         out.push_str(" = ");
         out.push_str(helper);
-        out.push_str("({\n  ");
-        out.push_str(label);
+        if arrow {out.push('(');}else{
+            out.push_str("({\n  ");
+            out.push_str(label);
+        }
     }
     let mut t=lexer::scan(src)?;
     let mut g=requests::Graph::new(true);
@@ -227,6 +246,10 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             !factory && matches!(raw,"this"|"arguments"|"return"|"new.target") {
             return Ok(String::new());
         }
+        // Arrow functions have lexical this and arguments. If either
+        // may be observable, keep the receiver-aware wrapper.
+        if arrow && (matches!(raw,"this"|"arguments"|"super") || raw.starts_with('`') ||
+            raw=="new" && word(i+1)==".") {return Ok(String::new());}
         if t[i].hidden {continue;}
         if unicode::identifier(raw,0,true)!=0 {used.push((raw,i));}
         // Definition analysis records assignment bases separately. A
@@ -249,7 +272,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         if parameters!=0 {out.push_str(args.0);}
         if parameters==2 {out.push_str(", ");out.push_str(args.1);}
         out.push(')');
-        out.push_str(" {\n");
+        out.push_str(if arrow {" => {\n"} else {" {\n"});
     } else {
         if parameters!=0 && !host {return Ok(String::new());}
         if host && bindings.iter().any(|(key,_,_)|matches!(key.as_str(),"module"|"exports"|"require"|"__dirname"|"__filename")) {
@@ -330,11 +353,11 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             body=String::from(&linked[1..]);
         }
         for line in body.lines() {
-            if !line.is_empty() {out.push_str("    ");}
+            if !line.is_empty() {out.push_str(if arrow {"  "}else{"    "});}
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str("  }\n}");
+        out.push_str(if arrow {"}"}else{"  }\n}"});
         if !attach.is_empty() {out.push_str(", ");out.push_str(attach);}
         out.push_str(");\n");
     } else {out.push_str(&body);}

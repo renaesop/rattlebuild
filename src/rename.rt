@@ -292,6 +292,7 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
 }
 
 pub(crate) struct Bindings {
+    pub bundle:bool,
     pub private:Vec<(usize,usize,bool)>,
     pub top:Vec<usize>,
 }
@@ -393,7 +394,7 @@ fn ordinary(src:&str,t:&[Token],scope:&requests::Scope)->bool {
         !(scope.start>0 && word(src,t,scope.start-1)=="async" && t[scope.start-1].function_end==scope.end)
 }
 
-fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool)->Option<Plan> {
+fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)])->Option<Plan> {
     if t.len()>32768 || t.iter().any(|v|v.escaped || v.label_slot!=0 || v.jsx || v.module_alias) {return None;}
     let scopes=&graph.scopes;
     let w=|i:usize|word(src,t,i);
@@ -470,7 +471,10 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
     let mut positions=vec![t.len();symbols.len()];
     let mut defaults=vec![false;symbols.len()];
     let mut aliases_default=vec![false;symbols.len()];
-    let mut freq=histogram(&[src])?;
+    let linked=!layout.is_empty();
+    let host=layout.iter().any(|item|item.1=="n");
+    let runtime_end=if linked {src.find('\n')?}else{0};
+    let mut freq=if linked {histogram(original)?}else{histogram(&[src])?};
     for i in 0..t.len()-1 {
         let raw=w(i);
         if roles[i]==PUBLIC || kinds[i]==1 || meta_property(src,t,i) || !identifier(raw) || !parser::binding_name(raw) {continue;}
@@ -491,6 +495,12 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
                 break;
             }
             if j==0 || raw=="arguments" && ordinary(src,t,&scopes[j]) {
+                // CommonJS module and exports are counted as local
+                // wrapper parameters in the original source, even if
+                // linking later resolves them directly to the host.
+                if host && t[i].atom && matches!(raw,"module"|"exports") {
+                    for c in raw.bytes() {freq[c as usize]-=1;}
+                }
                 taken.push(raw);
                 break;
             }
@@ -499,14 +509,23 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
     }
     // A var redeclaration of a parameter shares its initial value. Keep
     // both spellings unless the two bindings are known to be independent.
-    for symbol in &symbols {
+    for (id,symbol) in symbols.iter_mut().enumerate() {
         let s=&scopes[symbol.scope];
+        // Named factory closures have a private inner binding, including
+        // when the only occurrence is their declaration.
+        if linked && s.start>=2 && t[s.start].start<runtime_end && w(s.start-2)=="function" &&
+            w(s.start-1)==symbol.name && symbol.count==0 {
+            symbol.count=1;
+            positions[id]=s.start-1;
+            ids[s.start-1]=id+1;
+            continue;
+        }
         // A simple catch parameter can be redeclared with var. The
         // declaration hoists outside catch, but its assignment is local.
         // A named function expression binds its own name before the
         // parameter environment, including in a generator.
         if symbol.scope!=0 && (s.var==symbol.scope && lookup(s.parent,symbol.name).is_some() ||
-            s.start>0 && w(s.start-1)=="catch" ||
+            s.start>0 && w(s.start-1)=="catch" && t[s.start].start>=runtime_end ||
             s.mask&16!=0 && s.start>=2 && w(s.start-1)==symbol.name &&
                 (w(s.start-2)=="function" || s.start>=3 && w(s.start-2)=="*" && w(s.start-3)=="function")) {
             pinned.push(symbol.name);
@@ -515,11 +534,14 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
     pinned.sort_unstable();
     let mut offsets=vec![0;scopes.len()];
     let mut counts=Vec::new();
+    let mut emitted=vec![false;layout.len()];
     // Sibling scopes can share slots. Top-level bindings are assigned
     // after all nested slots so no outer declaration can be captured.
     for n in 1..=scopes.len() {
         let j=if n==scopes.len() {0}else{n};
-        let mut slot=if j==0 {counts.len()}else{offsets[scopes[j].parent]};
+        // Wrapper parameters represent module-level bindings. They do
+        // not share slots with sibling factories or runtime variables.
+        let mut slot=if j==0 || linked {counts.len()}else{offsets[scopes[j].parent]};
         for k in starts[j]..starts[j+1] {
             let symbol=&mut symbols[k];
             if symbol.fixed || symbol.count==0 || j==0 && symbol.count==1 && !defaults[k] ||
@@ -531,9 +553,18 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
             // name. Exclude that spelling and the generated alias from
             // the histogram. The export clause adds no source read.
             let alias=if aliases_default[k] {1}else{0};
-            for c in symbol.name.bytes() {if c<128 {freq[c as usize]-=symbol.count-1+alias;}}
+            let mut role="";
+            let mut order=0;
+            if let Ok(index)=layout.binary_search_by_key(&symbol.name,|item|item.0) {
+                role=layout[index].1;
+                order=layout[index].2;
+                emitted[order]=true;
+            }
+            let runtime=positions[k]<t.len() && t[positions[k]].start<runtime_end;
+            let raw=if runtime {""}else{match role {"e"=>"exports","m"=>"module",""=>symbol.name,_=>""}};
+            for c in raw.bytes() {if c<128 {freq[c as usize]-=symbol.count-1+alias;}}
             for c in "as".bytes() {freq[c as usize]-=alias;}
-            if slot==counts.len() {counts.push((0i32,t.len(),slot));}
+            if slot==counts.len() {counts.push((0i32,t.len()*3+layout.len(),slot));}
             // Import entries link to the module namespace before its
             // default and named imports. Siblings reuse the same slot
             // order even when one of the parameters has an arrow default.
@@ -545,12 +576,27 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
                     while start>0 && w(start)!="import" {start-=1;}
                     start
                 } else {positions[k]};
+            let at=if linked {
+                if role!="" {t.len()+order}
+                else if runtime {positions[k]}
+                else {t.len()+layout.len()+positions[k]}
+            } else {at};
             counts[slot].1=counts[slot].1.min(at);
+            // A generated loader has a definition and an initialization
+            // dependency. A published entry has an explicit call instead.
+            if role=="c" || matches!(role,"e"|"m") && symbol.count>1 || role=="n" {counts[slot].0-=1;}
             counts[slot].0-=symbol.count-alias+if defaults[k] {1}else{0};
             symbol.slot=slot+1;
             slot+=1;
         }
         offsets[j]=slot;
+    }
+    // The module-level exports and module symbols are declared by the
+    // linker before it can trim trailing unused factory parameters.
+    for &(_,role,order) in layout {
+        if !emitted[order] && matches!(role,"e"|"m"|"j") {
+            counts.push((-1,t.len()+order,counts.len()));
+        }
     }
     taken.sort_unstable();
     counts.sort_unstable();
@@ -600,6 +646,16 @@ pub fn run(input:&str)->Result<String,&'static str> {
             src=&src[width..];
         }
     }
+    let mut layout=Vec::new();
+    if mode&512!=0 {
+        let error="Invalid bundle binding layout";
+        for (order,item) in fields.next().ok_or(error)?.split(',').enumerate() {
+            let (role,key)=item.split_once(':').ok_or(error)?;
+            if !identifier(key) || !matches!(role,"h"|"c"|"p"|"e"|"m"|"j"|"n") {return Err(error);}
+            layout.push((key,role,order));
+        }
+        layout.sort_unstable();
+    }
     let mut linked=Vec::new();
     if mode&128!=0 {
         if mode&1==0 {return Err("Missing rename mode");}
@@ -620,7 +676,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
         lexer::normalize(src,&mut t,&mut normalized)?;
     }
     let src=if ends.is_empty() {printed} else {normalized.as_str()};
-    let mut bindings=Bindings{private:Vec::new(),top:Vec::new()};
+    let mut bindings=Bindings{private:Vec::new(),top:Vec::new(),bundle:!layout.is_empty()};
     let graph=parser::rename_bindings(src,&mut t,mode&8!=0,&linked,if mode&1!=0 {Some(&mut bindings)}else{None})?;
     let mut kinds=Vec::new();
     let mut out=String::new();
@@ -646,11 +702,12 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     pairs.sort_unstable();
     let mut labels=Vec::new();
-    let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && original.is_empty() &&
+    let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && (original.is_empty() || !layout.is_empty()) &&
         (!bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
          src.contains("arguments") || src.contains("=>") || t.iter().any(|v|v.with_stmt)) {
-        scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0)
+        scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0,&original,&layout)
     } else {None};
+    if scoped.is_none() && !layout.is_empty() {return Ok(String::new());}
     let renamed=if scoped.is_none() && mode&289!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&288,&original,&styles,&linked)}else{Vec::new()};
     if !linked.is_empty() {
         // Only return bindings visible at the chunk boundary. The host
@@ -669,10 +726,26 @@ pub fn run(input:&str)->Result<String,&'static str> {
     let mut visible=vec![0usize;graph.names.len()];
     let fields=if mode&1!=0 {private_names(src,&t,&bindings.private,&original)}else{Vec::new()};
     let mut field=0;
+    let mut final_semi=vec![false;if mode&2!=0 && !layout.is_empty() {t.len()}else{0}];
+    if !final_semi.is_empty() {
+        for (i,v) in t.iter().enumerate() {
+            let end=v.statement_end;
+            if end>i+1 && end<t.len() && t[end].block && word(src,&t,end)=="}" &&
+                word(src,&t,end-1)==";" && (v.expr_stmt ||
+                matches!(word(src,&t,i),"var"|"let"|"const"|"return"|"throw"|"break"|"continue")) {
+                final_semi[end-1]=true;
+            }
+        }
+    }
     let mut offset=0;
     for i in 0..t.len()-1 {
         let raw=word(src,&t,i);
         let tag=kinds[i];
+        if !final_semi.is_empty() && final_semi[i] {
+            out.push_str(&printed[offset..t[i].start]);
+            offset=t[i].end;
+            continue;
+        }
         let mut local=raw;
         graph.advance(&mut next,i,&mut visible);
         if meta_property(src,&t,i) {continue;}

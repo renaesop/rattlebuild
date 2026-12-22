@@ -9,6 +9,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
     let mut bigint = false;
     let mut pass = 0;
     let mut lowered_resources=false;
+    let mut free_task=false;
     let mut imported=false;
     let mut check_await=features & 8192 != 0;
     let mut groups = 0;
@@ -63,8 +64,14 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
             pass += 1;
             let result = match pass {
                 1 => basic(&code,&tokens,features,targets,flags&4!=0,&mut bigint)?,
-                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets,field_keys,flags & 1!=0,plan.as_deref_mut())?,
-                4 if features & lower_async::ASYNC != 0 => lower_async::lower(&code,&tokens,features,targets)?,
+                2 if features & 65543 != 0 => {
+                    // Reserve the task name before a class initializer can
+                    // emit a reference to the same unlinked helper.
+                    free_task=targets & (1<<23)!=0 && features & 128!=0 &&
+                        !tokens.iter().any(|t|raw(&code,*t)=="__async");
+                    lower_class::lower(&code,&tokens,features,targets,field_keys,flags & 1!=0,plan.as_deref_mut())?
+                }
+                4 if features & lower_async::ASYNC != 0 => lower_async::lower(&code,&tokens,features,targets,free_task)?,
                 5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features,targets)?,
                 // Destructure parameters before async lowering can move
                 // them into a generator. Leave other spreads to pass 6.
@@ -188,6 +195,15 @@ fn dead_await(src:&str,t:&[lexer::Token])->Result<String,&'static str> {
         if i>=until {return Err("Top-level await is not available in the configured target environment");}
         out.push_str(&src[from..token.start]);
         from=token.end;
+        // The empty statement is still required as the body of a loop
+        // or conditional. Remove only a complete, inert literal operand.
+        if token.expr_stmt && !token.in_list && token.unary && token.right==i+2 &&
+            (token.statement_end==i+2 || token.statement_end==i+3 && raw(src,t[i+2])==";") &&
+            t[i+1].atom && crate::fold::literal_truth(raw(src,t[i+1])).is_some() {
+            if token.statement_end==i+2 {out.push(';');}
+            from=t[i+1].end;
+            continue;
+        }
         // Removing a unary operator can expose a declaration at statement
         // start, or turn delete of a value into delete of an identifier.
         let mut start=i;

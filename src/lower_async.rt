@@ -230,7 +230,7 @@ struct Lower<'a> {
     out: String,
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result<Option<String>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, free_task:bool) -> Result<Option<String>, &'static str> {
     if features & ASYNC == 0 || tokens.len() < 2 { return Ok(None); }
     let mut prefix = String::from("__ra");
     let mut n = 0;
@@ -252,7 +252,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         }
         names.sort_unstable();
     }
-    let task=crate::lower_class::fresh(src,tokens,"__async");
+    let task=if free_task {String::from("__async")}else{crate::lower_class::fresh(src,tokens,"__async")};
     // The CommonJS factory binds its receiver and exports parameter
     // to the same object. Only use the parameter if no nested receiver,
     // mapped arguments, rebinding or dynamic scope could change it.
@@ -427,6 +427,20 @@ impl<'a> Lower<'a> {
             if count != 0 { self.out.push(','); }
             self.code("...@tail");
         }
+    }
+
+    // A nested ordinary method has its own arguments binding. In
+    // particular, super(...arguments) in a synthesized constructor does
+    // not capture the surrounding async function's arguments.
+    fn uses_arguments(&self,mut i:usize,end:usize)->bool {
+        while i<end {
+            if matches!(self.text(i),"arguments"|"eval") {return true;}
+            let stop=self.tokens[i].function_end;
+            if stop>i && stop<=end && self.text(i)=="{" && i>0 && self.text(i-1)!="=>" {
+                i=stop;
+            } else {i+=1;}
+        }
+        false
     }
 
     fn strict(&self, mut i: usize, end: usize) -> bool {
@@ -620,7 +634,7 @@ impl<'a> Lower<'a> {
             self.out.push_str("void 0,[");
             self.placeholders(count,tail);
             self.out.push(']');
-        } else if first==last && !(body..end).any(|n|matches!(self.text(n),"arguments"|"eval")) {
+        } else if first==last && !self.uses_arguments(body+1,end) {
             self.out.push_str("this,null");
         } else { self.out.push_str("this,arguments"); }
         self.out.push_str(",function*(");
@@ -998,7 +1012,8 @@ impl<'a> Lower<'a> {
                 // Yield is an AssignmentExpression, so a complete
                 // argument can use it directly. Retain grouping for
                 // partial operands such as f(await a + b).
-                if (scope.kind==Kind::Task || self.external_generator) && i>0 &&
+                if scope.kind==Kind::Task && t.expr_stmt && self.text(after)==";" && self.targets & (1<<23)!=0 ||
+                    (scope.kind==Kind::Task || self.external_generator) && i>0 &&
                     matches!(self.text(i-1),"("|",") && matches!(self.text(after),")"|",") {
                     if scope.kind==Kind::Generator {self.out.push_str("yield new __await(");}
                     else {self.out.push_str("yield ");}
