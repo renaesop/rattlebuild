@@ -20,6 +20,7 @@ pub struct Token {
     pub unary: bool,
     pub tight: bool,
     pub pure: bool,
+    pub no_side: u8,
     pub multiline: bool,
     pub argument_comment: bool,
     pub cast_base: usize,
@@ -88,6 +89,7 @@ pub fn token(start: usize, end: usize, newline: bool) -> Token {
             unary: false,
             tight: false,
             pure: false,
+            no_side: 0,
             multiline: false,
             argument_comment: false,
             property_name: 0,
@@ -451,11 +453,14 @@ fn generic_arrow(src: &str, mut i: usize, state:&mut crate::jsx::State) -> Resul
     Ok(!matches!(at(b,i), b'/' | b'>' | b'=' | 0))
 }
 
-pub(crate) fn pure_comment(text:&str)->bool {
+pub(crate) fn pure_comment(text:&str)->bool { annotation(text,"__PURE__") }
+pub(crate) fn no_side_comment(text:&str)->bool { annotation(text,"__NO_SIDE_EFFECTS__") }
+
+fn annotation(text:&str, name:&str)->bool {
     let bytes=text.as_bytes();
     for i in 0..bytes.len() {
-        if matches!(bytes[i],b'#'|b'@') && text[i+1..].starts_with("__PURE__") &&
-            (i+9==bytes.len() || crate::unicode::identifier(text,i+9,false)==0) {return true;}
+        if matches!(bytes[i],b'#'|b'@') && text[i+1..].starts_with(name) &&
+            (i+1+name.len()==bytes.len() || crate::unicode::identifier(text,i+1+name.len(),false)==0) {return true;}
     }
     false
 }
@@ -472,6 +477,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
     let mut type_line = false;
     let mut after_break = false;
     let mut pure = false;
+    let mut no_side = false;
     let bytes = source.as_bytes();
     let mut i = offset;
     let mut copied = i;
@@ -523,6 +529,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
         if c == b'/' && next == b'/' {
             i=line_end(bytes,i+2);
             pure=pure || pure_comment(&source[start+2..i]);
+            no_side=no_side || no_side_comment(&source[start+2..i]);
             if jsx { state.comment(&source[start+2..i],start+2); }
             continue;
         }
@@ -543,6 +550,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             if jsx { state.comment(&source[start+2..i],start+2); }
             i += 2;
             pure=pure || pure_comment(&source[start+2..i-2]);
+            no_side=no_side || no_side_comment(&source[start+2..i-2]);
             continue;
         }
         if (c==b'<' || c==b'-') && state.html(source,i,newline || initial) {
@@ -571,6 +579,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             if !lower { state.part(tokens,output,i,false); }
             newline = false;
             pure = false;
+            no_side = false;
             type_line = false;
             prev = ")";
             copied = i;
@@ -663,9 +672,11 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             let mut t = token(start,i,newline);
             t.escaped = escaped_name;
             t.pure = pure;
+            if no_side { t.no_side = crate::annotations::RAW; }
             tokens.push(t);
             if mode == 32 { return Ok(i); }
             pure = false;
+            no_side = false;
         }
         newline = false;
     }

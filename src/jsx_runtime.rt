@@ -138,6 +138,12 @@ impl Runtime {
         (base,child_start,key_start)
     }
 
+    // Only the private import name is guaranteed fresh. A global
+    // helper can also be called directly by user code.
+    pub fn development_import(&self)->&str {
+        if !self.globals && self.used & 8 != 0 {&self.names[3]} else {""}
+    }
+
     pub fn imports(&self, out: &mut String) {
         if self.globals || self.used == 0 { return; }
         for group in 0..2 {

@@ -3,6 +3,7 @@
 use std::os::linux;
 
 mod diagnostics;
+mod annotations;
 mod lexer;
 mod unicode;
 mod jsx;
@@ -319,7 +320,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         tokens = lexer::scan(js)?;
         js.as_str()
     } else { source };
-    let origins=parser::Origins {spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
+    let mut origins=parser::Origins {jsx_dev:"",spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
     let mut block_symbols=Vec::new();
@@ -355,17 +356,23 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         }
     }
     let ts_options=if to_esm && !bundle && original_positions {ts_options | parser::WARN_REQUIRE} else {ts_options};
-    if ignored {for t in &mut tokens {t.pure=false;}}
+    if ignored {for t in &mut tokens {t.pure=false;t.no_side=0;}}
     let reference_policy=if targets & (1<<23)!=0 {syntax::UNLINKED_REFERENCES} else {0};
     let symbols=shake && flags & 128==0 && !es5 && targets & es5::OBJECT==0 &&
         source==original && shake::symbol_source(source,&tokens);
     if symbols {shake::symbol_keys(source,&mut tokens,features & 32768==0);}
+    if (records || to_esm) && definitions.is_none() {
+        origins.jsx_dev=jsx.runtime.development_import();
+    }
     let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure,host,symbols);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     if syntax && flags & 128 == 0 {
         flow::bodies(source,&mut tokens,&mut pool,features & 1024 == 0);
         if !keep_names {syntax::unused_expression_names(source,&mut tokens,&pool);}
+    }
+    if !keep_names && tokens.iter().any(|t|t.no_side==annotations::EXPRESSION) {
+        annotations::display(source,&mut tokens,&mut pool);
     }
     if bundle && ts_options & 67108864!=0 && tokens.iter().any(|t| t.init) {
         plan.push_str("G ");
@@ -390,6 +397,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             result.inline(&mut tokens,&mut pool,syntax,shake);
         }
     }
+    if syntax && print_syntax {syntax::computed_keys(source,&mut tokens,&mut pool);}
     let jsx_positions=!jsx.spans.is_empty() && runtime.is_none() && decorated.is_none() &&
         (es5 || targets & es5::CHECKS!=0 || extra & 15!=0 || features & 4096!=0);
     if jsx_positions {jsx::positions(&jsx.spans,jsx_imports,&mut tokens);}

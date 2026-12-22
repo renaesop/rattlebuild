@@ -11,11 +11,12 @@ pub struct Origins<'a> {
     pub spans:&'a [(usize,usize,usize)],
     pub imports:(usize,usize),
     pub automatic:Option<usize>,
+    pub jsx_dev:&'a str,
     pub html:Option<(usize,usize)>,
 }
 
 impl<'a> Origins<'a> {
-    pub fn empty()->Self {Self {automatic:None,spans:&[],imports:(0,0),html:None}}
+    pub fn empty()->Self {Self {automatic:None,jsx_dev:"",spans:&[],imports:(0,0),html:None}}
     pub fn offset(&self,t:Token)->usize {
         let mut point=[t];
         if !self.spans.is_empty() {crate::jsx::positions(self.spans,self.imports,&mut point);}
@@ -478,7 +479,8 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     if ts_options & 134217728!=0 && src.contains("NaN") { p.requests.watch_nan(); }
     p.bundle=bundle;
     p.default_name=default_name;
-    let ranges = program(&mut p,shake)?;
+    let annotations = p.tokens.iter().any(|t|t.no_side==crate::annotations::RAW);
+    let ranges = program(&mut p,shake || annotations)?;
     if !p.requests.active && ts_options & CHECK_IMPORT!=0 && p.tokens.iter().enumerate().any(|(i,t)|
         t.atom && !t.hidden && !t.key && t.right>i+2 && token_text(src,p.tokens,i)=="import" && token_text(src,p.tokens,i+1)=="(") {
         for (name,i,_) in p.declarations.module_declarations() {
@@ -550,6 +552,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         t.module_marker && !t.hidden && &src[t.start..t.end]=="import") {
         p.plan.push_str("M\n");
     }
+    if annotations {crate::annotations::mark(src,p.tokens,&ranges,syntax || shake);}
     if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold,original); }
     if shake {
         if symbols {crate::shake::symbol_calls(src,p.tokens);}
@@ -590,6 +593,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options);
         p.classes.prune_blocks(src,p.tokens);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
+        if annotations {crate::annotations::join(src,p.tokens,&ranges,&mut p.fold.pool);}
     } else if optimize {
         crate::syntax::normal(src,p.tokens,&mut p.fold);
         // Annex B.3.5 evaluates the initializer once before the RHS.
@@ -2631,8 +2635,11 @@ impl<'a> Parser<'a> {
                     Self::record(&mut plan, m.kind, &key, &target);
                 }
             }
-            if comma != 0 { self.tokens[comma].hidden = true; }
-            if m.kind=="B" && (self.ts || trim_js) && m.named!=0 && !named && !(empty && preserve_values && preserve_effects) {
+            // An empty NamedImports still needs the separator after a
+            // default binding, including after all type specifiers vanish.
+            let keep_empty=m.kind=="B" && m.named!=0 && !named && preserve_values && preserve_effects;
+            if comma!=0 && !(keep_empty && comma+1==m.named) {self.tokens[comma].hidden=true;}
+            if m.kind=="B" && (self.ts || trim_js) && m.named!=0 && !named && !keep_empty {
                 for t in &mut self.tokens[m.named..m.path-1] { t.hidden = true; }
             }
         }
@@ -3961,6 +3968,16 @@ impl<'a> Parser<'a> {
                     self.tokens[suffix].tight=true;
                 }
                 self.list(")", false)?;
+                // Module this is undefined. Arrows inherit it, but
+                // ordinary functions, methods and field initializers
+                // establish their own receiver for development JSX.
+                if !self.origins.jsx_dev.is_empty() && matches!(self.context,Context::Top) &&
+                    suffix==start+1 && !self.tokens[start].escaped && first==self.origins.jsx_dev &&
+                    self.pos>=suffix+4 && token_text(self.src,self.tokens,self.pos-2)=="this" &&
+                    token_text(self.src,self.tokens,self.pos-3)=="," {
+                    self.tokens[self.pos-3].hidden=true;
+                    self.tokens[self.pos-2].hidden=true;
+                }
                 target = Target::Invalid;
             } else if !updated && self.eat("[") {
                 if suffix>=2 && matches!(token_text(self.src,self.tokens,suffix-2),"."|"?.") {

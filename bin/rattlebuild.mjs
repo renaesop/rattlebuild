@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { analyzeMetafileSync, build, formatMessagesSync, version } from '../index.mjs'
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
 import { setTimeout as pause } from 'node:timers/promises'
 import { delimiter, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
@@ -204,6 +204,19 @@ async function main(args, opts) {
   function changed() {
     for(const [path,{dir,start}] of watched) if(start!==stamp(path,dir)) return path
   }
+  // Bound the read itself, even for pipes and files that grow after fstat.
+  // One extra byte distinguishes an exact-size input from an oversized one.
+  const inputLimit=256*1024
+  const buffer=Buffer.allocUnsafe(inputLimit+1)
+  function readInput(fd) {
+    let size=0
+    while(size<=inputLimit) {
+      const count=readSync(fd,buffer,size,buffer.length-size,null)
+      if(!count) return Buffer.from(buffer.subarray(0,size))
+      size+=count
+    }
+    throw new Error('Input exceeds 256 KiB')
+  }
   function readFile(name,cache=false) {
     const path = resolve(root,name)
     if (outside(relative(root,path))) throw new Error('Input escapes working directory')
@@ -223,7 +236,7 @@ async function main(args, opts) {
     try {
       const opened = fstatSync(fd)
       if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error('Input changed during open')
-      if (opened.size > 262144) throw new Error('Input exceeds 256 KiB')
+      if (opened.size > inputLimit) throw new Error('Input exceeds 256 KiB')
       if(realpathSync(path)!==actual || realpathSync(actual)!==actual) throw new Error('Input changed during open')
       const checked=statSync(actual)
       if(checked.dev!==opened.dev || checked.ino!==opened.ino) throw new Error('Input changed during open')
@@ -231,8 +244,7 @@ async function main(args, opts) {
         inputs.add(actual)
         paths.set(name,relative(root,actual))
       }
-      const bytes=readFileSync(fd)
-      if(bytes.length>262144) throw new Error('Input exceeds 256 KiB')
+      const bytes=readInput(fd)
       // Editors may briefly truncate a watched file before writing it.
       // Wait up to four polls before publishing an intentional empty input.
       if(watch && !cache && !bytes.length) {
@@ -286,8 +298,7 @@ async function main(args, opts) {
   let stdin
   if(!entries.length) {
     if(watch) throw new Error('Watch mode requires an entry point')
-    const contents=readFileSync(0)
-    if(contents.length>262144) throw new Error('Input exceeds 256 KiB')
+    const contents=readInput(0)
     stdin={contents,loader:loader??'js',sourcefile,resolveDir:root}
   }
   if(opts.sourcemap===true && !outfile && !outdir) opts.sourcemap='inline'
@@ -329,7 +340,7 @@ async function main(args, opts) {
     if(metafile) outputs.push({path:metafile,data:JSON.stringify(result.metafile,null,2)+'\n'})
     if(mangleCache) {
       const data=JSON.stringify(result.mangleCache,null,2)+'\n'
-      if(Buffer.byteLength(data)>262144) throw new Error('Mangle cache exceeds 256 KiB')
+      if(Buffer.byteLength(data)>inputLimit) throw new Error('Mangle cache exceeds 256 KiB')
       outputs.push({path:mangleCache,data,validate(){
         if(before!==stamp(mangleCache)) throw new Error('Mangle cache changed during build')
       }})

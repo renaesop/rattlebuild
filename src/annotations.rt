@@ -1,0 +1,158 @@
+use crate::lexer::Token;
+
+pub const RAW:u8=1;
+pub const DECLARATION:u8=2;
+pub const EXPRESSION:u8=3;
+pub const TAG:u8=4;
+pub const CALL:u8=5;
+pub const EFFECTS:u8=6;
+
+fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    if i<t.len() { &src[t[i].start..t[i].end] } else { "" }
+}
+
+// Only the first initializer of a const statement can inherit a leading
+// annotation. A comment on a function expression belongs to that expression.
+fn declaration(src:&str,t:&mut [Token],start:usize,end:usize)->Option<usize> {
+    let mut i=start;
+    if text(src,t,i)=="export" {
+        i+=1;
+        if text(src,t,i)=="default" {i+=1;}
+    }
+    if i>=end {return None;}
+    let annotated=t[start..=i].iter().any(|x|x.no_side==RAW);
+    if text(src,t,i)=="const" && i+3<end && text(src,t,i+2)=="=" &&
+        !matches!(text(src,t,i+1),"["|"{") && t[i+3].function_end>i+3 {
+        let init=i+3;
+        if annotated || t[init].no_side==RAW {
+            t[init].no_side=EXPRESSION;
+            let stop=t[init].function_end;
+            if stop==end || stop+1==end && text(src,t,stop)==";" {return Some(i+1);}
+        }
+    }
+    if !annotated {return None;}
+    if text(src,t,i)=="async" {i+=1;}
+    if text(src,t,i)!="function" {return None;}
+    let mut head=start;
+    while head<i && t[head].hidden {head+=1;}
+    for x in &mut t[head..=i] {x.no_side=0;}
+    t[head].no_side=DECLARATION;
+    i+=1;
+    if text(src,t,i)=="*" {i+=1;}
+    if i<end && text(src,t,i)!="(" {Some(i)} else {None}
+}
+
+// Require every other occurrence to be a direct call on this binding.
+// A write, shadow declaration, dynamic scope or escaped spelling prevents
+// propagation. Constrain references to top-level expression statements so
+// an earlier call into a closure cannot observe an uninitialized const.
+pub fn mark(src:&str,t:&mut [Token],ranges:&[(usize,usize)],optimize:bool) {
+    let mut bindings=Vec::new();
+    for &(start,end) in ranges {
+        if let Some(id)=declaration(src,t,start,end) {bindings.push((id,end));}
+    }
+    for i in 0..t.len() {
+        if t[i].no_side==RAW && t[i].statement_end>i {
+            declaration(src,t,i,t[i].statement_end);
+        }
+        if t[i].no_side==RAW && t[i].function_end>i && text(src,t,i)!="{" {
+            t[i].no_side=EXPRESSION;
+        }
+    }
+    if !optimize || bindings.is_empty() || bindings.len()>1000000/t.len() ||
+        src.contains("eval") || t.iter().any(|x|x.escaped || x.with_stmt) {return;}
+    for (id,after) in bindings {
+        let name=text(src,t,id);
+        let mut uses=Vec::new();
+        let mut valid=true;
+        for &(a,b) in ranges {
+            for i in a..b {
+                if i==id || text(src,t,i)!=name {continue;}
+                if a<after || !t[a].expr_stmt || !t[i].atom || t[i].key || i+1>=b ||
+                    t[i].hidden || t[i+1].left!=i || (i>a && matches!(text(src,t,i-1),"."|"?."|"new"|"delete")) {
+                    valid=false;
+                    break;
+                }
+                let next=text(src,t,i+1);
+                if next=="(" && t[i+1].right>i+1 {
+                    // A chained call may invoke arbitrary code. A printed
+                    // purity marker could apply to the outer invocation.
+                    let tail=text(src,t,t[i+1].right);
+                    if !matches!(tail,"."|"?."|"["|"(") && !tail.starts_with('`') {
+                        uses.push((i,false));
+                    }
+                }
+                else if next.starts_with('`') && t[i+1].tight {uses.push((i,true));}
+                else {valid=false;break;}
+            }
+            if !valid {break;}
+        }
+        if valid {
+            for (i,tag) in uses {
+                if tag {t[i].no_side=TAG;} else {t[i].pure=true;t[i].no_side=CALL;}
+            }
+        }
+    }
+}
+
+// When a named expression is printed more than once, reserve distinct
+// output names. Only change an unreferenced lexical name. A recursive
+// reference or dynamic read must keep resolving to the original binding.
+pub fn display(src:&str,t:&mut [Token],pool:&mut Vec<String>) {
+    let mut names:Vec<String>=Vec::new();
+    let mut budget=1000000usize;
+    for i in 0..t.len() {
+        if t[i].no_side!=EXPRESSION || t[i].hidden || t[i].function_end<=i {continue;}
+        let end=t[i].function_end;
+        let mut j=if text(src,t,i)=="async" {i+1}else{i};
+        if text(src,t,j)!="function" {continue;}
+        j+=1;
+        if text(src,t,j)=="*" {j+=1;}
+        let name=text(src,t,j);
+        if j+1>=end || end>t.len() || !crate::parser::binding_name(name) ||
+            text(src,t,j+1)!="(" || t[j].escaped || t[j].hidden || t[j].replacement!=0 {continue;}
+        if budget<t.len() {return;}
+        budget-=t.len();
+        if !names.iter().any(|s|s.as_str()==name) {
+            names.push(String::from(name));
+            continue;
+        }
+        if t[j+1..end].iter().any(|x|x.escaped || x.jsx || x.with_stmt || x.replacement!=0 ||
+            &src[x.start..x.end]==name || &src[x.start..x.end]=="eval") {continue;}
+        let mut suffix=2usize;
+        loop {
+            if budget<t.len() {return;}
+            budget-=t.len();
+            let mut fresh=String::from(name);
+            fresh.push_str(&suffix.to_string());
+            if !names.contains(&fresh) && !t.iter().any(|x|&src[x.start..x.end]==fresh.as_str()) {
+                names.push(fresh.clone());
+                pool.push(fresh);
+                t[j].replacement=pool.len();
+                break;
+            }
+            suffix+=1;
+        }
+    }
+}
+
+// Adjacent constant function initializers stay in declaration order and
+// retain their own annotations when compressed into one declaration.
+pub fn join(src:&str,t:&mut [Token],ranges:&[(usize,usize)],pool:&mut Vec<String>) {
+    let mut previous=false;
+    for &(a,b) in ranges {
+        let current=a+3<b && !t[a].hidden && text(src,t,a)=="const" &&
+            t[a+3].no_side==EXPRESSION && !t[a+3].hidden &&
+            (t[a+3].function_end==b || t[a+3].function_end+1==b && text(src,t,b-1)==";");
+        if previous && current && !t[a-1].hidden && t[a].replacement==0 {
+            t[a-1].finish=false;
+            t[a-1].semi=false;
+            if text(src,t,a-1)==";" {t[a-1].hidden=true;}
+            pool.push(String::from(","));
+            t[a].replacement=pool.len();
+            t[a].newline=false;
+            t[a].in_list=false;
+        }
+        previous=current;
+    }
+}

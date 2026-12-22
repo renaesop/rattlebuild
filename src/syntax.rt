@@ -2066,8 +2066,42 @@ pub fn literals(src: &str, tokens: &mut [Token], fold: &mut Fold, print: bool, c
     }
 }
 
-// An uncomputed __proto__ data property is a prototype setter. Never turn
-// a computed property into this special form (including escaped spellings).
+// ComputedPropertyName and LiteralPropertyName differ for prototype
+// setters and special class members. Never turn those into literal names.
+pub(crate) fn literal_key(key:&str)->Option<String> {
+    if key.as_bytes().first().is_some_and(|b|b.is_ascii_digit()) && !key.ends_with('n') {
+        return Some(String::from(key));
+    }
+    if !quoted(key) {return None;}
+    let name=crate::fold::string_value(key)?;
+    if matches!(name.as_str(),"__proto__"|"constructor"|"prototype") {return None;}
+    if !name.is_empty() && name.is_ascii() && crate::unicode::name_end(&name,0)==name.len() {Some(name)}
+    else {Some(String::from(key))}
+}
+
+// Local enum inlining happens after the parser's object-key pass.
+// Only consume a single literal or the result of a single enum read.
+pub fn computed_keys(src:&str,t:&mut [Token],pool:&mut Vec<String>) {
+    for a in 0..t.len().saturating_sub(3) {
+        if t[a].property_name!=1 || t[a].hidden || raw(src,t[a],pool)!="[" {continue;}
+        let i=a+1;
+        if t[i].hidden || t[i].replacement!=0 && t[i].enum_comment==0 {continue;}
+        let mut b=i+1;
+        while b<t.len()-1 && t[b].hidden {b+=1;}
+        if b+1>=t.len() || raw(src,t[b],pool)!="]" {continue;}
+        t[i].enum_comment=0;
+        if !matches!(raw(src,t[b+1],pool),":"|"="|";") {continue;}
+        let Some(name)=literal_key(raw(src,t[i],pool)) else {continue;};
+        t[a].hidden=true;
+        t[b].hidden=true;
+        t[i].atom=false;
+        t[i].key=true;
+        t[i].pad=t[a].pad;
+        pool.push(name);
+        t[i].replacement=pool.len();
+    }
+}
+
 pub fn object_key(src: &str, tokens: &mut [Token], fold: &mut Fold, start: usize, end: usize) {
     let computed = end == start+3;
     if !computed && end != start+1 { return; }

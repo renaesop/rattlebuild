@@ -1928,6 +1928,28 @@ impl<'a> Flow<'a> {
         self.value(a,b,0)
     }
 
+    // A tag receives substitution values directly. Unlike ordinary template
+    // literals, tagged templates never coerce those values to strings.
+    fn discard_tag(&mut self, start:usize) {
+        let end=self.tokens[start].statement_end;
+        if !self.tokens[start].expr_stmt || end<start+2 || end>=self.tokens.len() {return;}
+        let stop=if self.text(end-1)==";" {end-1} else {end};
+        if self.tokens[start..stop].iter().any(|t|t.hidden || t.jsx || t.module_marker) {return;}
+        self.out.clear();
+        let mut i=start+1;
+        while i<stop && self.text(i).ends_with("\x24{") {
+            if i+2>=stop || !self.tokens[i+1].atom || !self.text(i+2).starts_with('}') {return;}
+            if !self.argument_effects(i+1,i+2,0) {return;}
+            i+=2;
+        }
+        if i+1!=stop || !self.text(i).ends_with('`') {return;}
+        if self.out.is_empty() { self.remove(start,end); }
+        else {
+            self.commit(start,end,true);
+            self.tokens[start].no_side=crate::annotations::EFFECTS;
+        }
+    }
+
     // An explicit @__PURE__ annotation covers the call, not evaluation
     // of its arguments. Only simple callee paths are eligible.
     fn pure_call(&mut self, start: usize) {
@@ -2001,6 +2023,7 @@ impl<'a> Flow<'a> {
                 self.tokens[start].replacement=self.pool.len();
                 self.tokens[start].atom=false;
                 self.tokens[start].pure=false;
+                if statement {self.tokens[start].no_side=crate::annotations::EFFECTS;}
                 self.tokens[start].unary=false;
                 hide(&mut self.tokens[start+1..=open]);
                 self.pool.push(String::from("]"));
@@ -2013,7 +2036,11 @@ impl<'a> Flow<'a> {
         }
         if statement {
             if self.out.is_empty() { self.remove(start,limit); }
-            else { self.commit(start,limit,true); }
+            else {
+                let marked=self.tokens[start].no_side==crate::annotations::CALL;
+                self.commit(start,limit,true);
+                if marked {self.tokens[start].no_side=crate::annotations::EFFECTS;}
+            }
         } else {
             // Retain the comma, since removing it could turn a value
             // into a Reference and give a following method call a receiver.
@@ -2292,6 +2319,10 @@ impl<'a> Flow<'a> {
         if !head.expr_stmt || next.hidden || !next.in_list || next.statement_end <= end ||
             next.statement_end-start > 2048 || self.text(start).starts_with("'") ||
             self.text(start).starts_with('"') { return; }
+        // Keep the boundary of a removed invocation and avoid copying an
+        // inferred call annotation into a different callee position.
+        if head.no_side==crate::annotations::EFFECTS || next.no_side==crate::annotations::EFFECTS ||
+            self.tokens[start..next.statement_end].iter().any(|t|t.no_side==crate::annotations::CALL) {return;}
         // Keep a direct SuperCall at a statement boundary. Field lowering
         // inserts initializers immediately after it, before the next effect.
         if self.text(start)=="super" && self.text(start+1)=="(" ||
@@ -2361,6 +2392,7 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>, options
         }
     }
     for i in 0..flow.tokens.len() {
+        if flow.tokens[i].no_side==crate::annotations::TAG && !flow.tokens[i].hidden {flow.discard_tag(i);}
         if flow.tokens[i].pure && !flow.tokens[i].hidden { flow.pure_call(i); }
         let body = flow.tokens[i].if_body;
         if body > i+3 {

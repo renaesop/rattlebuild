@@ -260,11 +260,17 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         word(a)=="async" && word(a+1)=="function");
     for &(a,b) in &ranges {
         let class=word(a)=="class" && b==a+4 && word(a+2)=="{";
-        if hoisted || b<a+3 || !valid(word(a+1)) || !class &&
-            (!matches!(word(a),"const"|"let") || word(a+2)!="=" ||
-            !crate::scope_link::single(src,&t[a+3..b])) {continue;}
-        let key=word(a+1);
-        let Ok(mut pos)=used.binary_search(&(key,a+1)) else {continue;};
+        // A single shorthand property introduces exactly one binding.
+        // Defaults, computed properties and nested patterns need their
+        // own initialization order and stay lexical.
+        let object=b>a+5 && word(a+1)=="{" && word(a+3)=="}";
+        let binding=if object {a+2}else{a+1};
+        let init=if object {a+4}else{a+2};
+        if hoisted || b<=init || !valid(word(binding)) || !class &&
+            (!matches!(word(a),"const"|"let") || word(init)!="=" ||
+            !crate::scope_link::single(src,&t[init+1..b])) {continue;}
+        let key=word(binding);
+        let Ok(mut pos)=used.binary_search(&(key,binding)) else {continue;};
         if pos>0 && used[pos-1].0==key {continue;}
         pos+=1;
         let mut safe=true;

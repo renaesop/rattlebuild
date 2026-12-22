@@ -65,7 +65,7 @@ fn ascii_text(raw: &str, out: &mut String) {
 // With no output buffer, only check whether this gap needs comment layout.
 // The lexer has already excluded slash sequences inside strings, regular
 // expressions, JSX text and template fragments from these gaps.
-fn comments(gap: &str, indent: usize, compact: bool, all:bool, mut output:Option<&mut String>) -> bool {
+pub(crate) fn comments(gap: &str, indent: usize, compact: bool, all:bool, mut output:Option<&mut String>) -> bool {
     let b = gap.as_bytes();
     let mut i = 0;
     let mut padding = 0;
@@ -100,7 +100,7 @@ fn comments(gap: &str, indent: usize, compact: bool, all:bool, mut output:Option
         let comment = &gap[start..i];
         // A pure annotation is emitted separately at its call target.
         let legal=comment.as_bytes().get(2)==Some(&33) || comment.contains("@license") || comment.contains("@preserve");
-        if legal || all && !crate::lexer::pure_comment(comment) {
+        if legal || all && !crate::lexer::pure_comment(comment) && !crate::lexer::no_side_comment(comment) {
             let Some(ref mut out)=output else {return true;};
             if !compact && !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
             if compact && out.ends_with('/') { out.push(' '); }
@@ -192,6 +192,20 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
         (open.expr_stmt || i>0 && spelling(src,&tokens[i-1],pool)=="=") {return true;}
     if tokens[i..end].iter().any(|t|t.pure) {return false;}
     let first = spelling(src,&tokens[i+1],pool);
+    // ClassExpression is already a MemberExpression. Drop a group
+    // immediately under new only when the class closes at its boundary.
+    if first=="class" && i>0 && open.group_end==end && spelling(src,&tokens[i-1],pool)=="new" &&
+        tokens[i+1].class_body>i+1 && tokens[i+1].class_body<end-2 &&
+        spelling(src,&tokens[end],pool)=="(" && !tokens[i..end].iter().any(|t|t.hidden) {
+        let mut depth=0;
+        for j in tokens[i+1].class_body..end-1 {
+            match spelling(src,&tokens[j],pool) {
+                "{"=>depth+=1,
+                "}"=>{depth-=1;if depth==0 {return j==end-2;}}
+                _=>{}
+            }
+        }
+    }
     // A whole object literal can occupy either arm of a conditional.
     // Unlike an arrow body or expression statement it cannot be a block.
     if matches!(first,"{"|"(") && open.group_end==end {
@@ -755,7 +769,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             }
         }
         let plus=pretty && raw=="+" && number_plus(src,tokens,pool,index);
-        let trailing=pretty && raw=="," && !t.jsx && index+1<tokens.len() &&
+        let trailing=(pretty || compact && index+1<tokens.len() && spelling(src,&tokens[index+1],pool)=="]") && raw=="," && !t.jsx && index+1<tokens.len() &&
             (spelling(src,&tokens[index+1],pool)=="}" ||
              t.multiline && tokens[index+1].multiline && spelling(src,&tokens[index+1],pool)==")" ||
              spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
@@ -873,7 +887,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
                 for _ in 0..indent { out.push_str("  "); }
             } else if !previous.is_empty() && !t.tight &&
-                !(index>0 && previous=="}" && tokens[index-1].function_close && text=="(" && t.right>index) &&
+                !(index>0 && previous=="}" && text=="(" && t.right>index &&
+                    (tokens[index-1].function_close || t.left<index && (tokens[t.left].class_body!=0 ||
+                        tokens[t.left+1].class_body!=0))) &&
                 // A literal receiver can also precede a computed member.
                 // Require a parsed suffix to distinguish an array literal.
                 !(text=="[" && t.left<index && t.right>index &&
@@ -890,6 +906,12 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             }
             if !casts.is_empty() {for _ in 0..casts[index] {out.push('(');}}
             if ctor[index]&OPEN_POWER!=0 {out.push('(');}
+            if pretty && t.no_side==crate::annotations::DECLARATION {
+                out.push_str("// @__NO_SIDE_EFFECTS__\n");
+                for _ in 0..indent {out.push_str("  ");}
+            } else if pretty && t.no_side==crate::annotations::EXPRESSION {
+                out.push_str("/* @__NO_SIDE_EFFECTS__ */ ");
+            }
             if pretty && t.pure { out.push_str("/* @__PURE__ */ "); }
             let first = text.as_bytes()[0];
             if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35) || text==")" && call_ends[index]) {
@@ -962,7 +984,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         if t.default_end { out.push_str("}).default"); }
         // A class-valued field needs separation from a following key,
         // but the enclosing brace terminates the final field on its own.
-        if (t.semi && (!preserve || flags & 20 != 0)) || (pretty && t.finish && (!t.block || t.field_tail) && text != ";") {
+        let final_function=compact && text=="}" && index+1<tokens.len() && !tokens[index+1].hidden &&
+            spelling(src,&tokens[index+1],pool)=="}";
+        if (t.semi && !final_function && (!preserve || flags & 20 != 0)) || (pretty && t.finish && (!t.block || t.field_tail) && text != ";") {
             out.push(';');
             previous = "";
         }

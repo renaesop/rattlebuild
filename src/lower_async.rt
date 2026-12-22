@@ -174,6 +174,10 @@ struct Lower<'a> {
     task: String,
     generator: bool,
     iterator: bool,
+    compact_iterator: bool,
+    compact_names: bool,
+    globals: Vec<&'a str>,
+    alias: (&'a str,String),
     super_read: bool,
     super_write: bool,
     super_bind: bool,
@@ -205,12 +209,36 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         names.sort_unstable();
     }
     let task=crate::lower_class::fresh(src,tokens,"__async");
+    let compact_names = features & 256 != 0 && !src.contains("\\") &&
+        !tokens.iter().any(|t| matches!(&src[t.start..t.end],"iter"|"more"|"temp"|"error"|"eval"|"__forAwait"));
+    // Reserve unbound references before turning loop bindings into
+    // ordinary declarations. Keep property names out of this set.
+    let mut globals=Vec::new();
+    if compact_names && tokens.iter().enumerate().any(|(i,t)|i+4<tokens.len() &&
+        t.left==i+5 && &src[t.start..t.end]=="for" && &src[tokens[i+1].start..tokens[i+1].end]=="await" &&
+        matches!(&src[tokens[i+3].start..tokens[i+3].end],"let"|"const")) {
+        let mut copy=Vec::new();
+        for token in tokens {copy.push(*token);}
+        let graph=crate::parser::rename_scope(src,&mut copy,false)?;
+        let mut next=0;
+        let mut shadow=vec![0usize;graph.names.len()];
+        for (i,t) in tokens.iter().enumerate() {
+            graph.advance(&mut next,i,&mut shadow);
+            if !t.atom || t.key || t.label_slot!=0 {continue;}
+            let name=&src[t.start..t.end];
+            if let Ok(slot)=graph.names.binary_search(&String::from(name)) {
+                if i>=shadow[slot] {globals.push(name);}
+            }
+        }
+        globals.sort_unstable();
+    }
     let mut pass = Lower {src,tokens,features,targets,module,names,prefix,task,run:false,generator:false,iterator:false,
+        compact_names,globals,alias:("",String::new()),compact_iterator:false,
         super_read:false,super_write:false,super_bind:false,reflect:false,captures:0,out:String::new()};
     let end = tokens.len()-1;
     pass.out.push_str(&src[..tokens[0].start]);
     pass.range(0,end,plain())?;
-    if !pass.run && !pass.generator && !pass.iterator { return Ok(None); }
+    if !pass.run && !pass.generator && !pass.iterator && !pass.compact_iterator { return Ok(None); }
     for i in 0..end {
         let t = tokens[i];
         if t.with_stmt { return Err("Cannot lower async functions in a dynamic with scope"); }
@@ -333,6 +361,42 @@ impl<'a> Lower<'a> {
         !(last..end).any(|n| matches!(self.text(n),"arguments"|"super"|"this"|"eval"|"new"|"var"|"function"|"class"|"with"))
     }
 
+    // A function whose sole statement returns an async arrow can save
+    // its arguments once. Restrict this to ordinary functions with simple
+    // parameters: a method could run before super(), and initializers
+    // can create closures that replace the arguments binding later.
+    fn returned_arrow(&self, begin:usize, end:usize)->bool {
+        if self.features & 128==0 || begin<5 || self.text(begin-1)!="{" || self.text(begin-2)!=")" ||
+            self.text(begin)!="return" || self.text(begin+1)!="async" || self.text(end-1)!=";" ||
+            self.tokens[begin+1].function_end!=end-1 || self.text(end-2)!="}" || self.src.contains("\\") ||
+            self.src.contains("_arguments") {return false;}
+        let mut p=begin-2;
+        while p>0 && self.text(p)!="(" {
+            if self.text(p)!=")" && self.text(p)!="," &&
+                (!crate::parser::binding_name(self.text(p)) || self.text(p)=="arguments") {return false;}
+            p-=1;
+        }
+        if p==0 || !(self.text(p-1)=="function" || p>1 && self.text(p-2)=="function") {return false;}
+        let mut body=begin+2;
+        while body<end-1 && self.text(body)!="=>" {
+            if !matches!(self.text(body),"("|")"|",") &&
+                (!crate::parser::binding_name(self.text(body)) || self.text(body)=="arguments") {return false;}
+            body+=1;
+        }
+        if self.text(body+1)!="{" {return false;}
+        let mut used=false;
+        for j in body+2..end-2 {
+            let word=self.text(j);
+            if matches!(word,"{"|"function"|"class"|"super"|"eval"|"var"|"new"|"=>"|"with"|"for") {return false;}
+            if word=="arguments" {
+                if !self.tokens[j].atom || self.tokens[j].key ||
+                    !matches!(self.text(j+1),","|"]"|";"|"."|")") {return false;}
+                used=true;
+            }
+        }
+        used
+    }
+
     fn function(&mut self, i: usize, end: usize, outer: Scope) -> Check {
         let function = self.text(i+1) == "function";
         let mut p = if function { i+2 } else { i+1 };
@@ -370,11 +434,12 @@ impl<'a> Lower<'a> {
         }
         if !block && !arrow { return Err("Unsupported async function body"); }
         let count = self.arity(first,last)?;
-        if arrow && block && !generator && !outer.moved && self.local_params(first,last,end) {
+        let returned=self.alias.0=="arguments";
+        if arrow && block && !generator && !outer.moved && (returned || self.local_params(first,last,end)) {
             self.run=true;
             self.out.push('(');
             self.range(first,last,outer)?;
-            self.code(")=>@run(null,null,function*(){");
+            self.code(if returned {")=>@run(this,null,function*(){"} else {")=>@run(null,null,function*(){"});
             self.range(body+1,end-1,Scope{kind:Kind::Task,capture:false,moved:true})?;
             self.out.push_str("})");
             return Ok(());
@@ -547,10 +612,67 @@ impl<'a> Lower<'a> {
         });
     }
 
+    // A loop occupying an entire function body can use function-scoped
+    // temporaries. Keep the block form for nested loops and for a lexical
+    // binding whose uninitialized value is observable from the RHS.
+    fn simple_loop(&mut self, label: usize, i: usize, end: usize, scope: Scope) -> Check {
+        let of = self.tokens[i].left;
+        let body = self.tokens[i].right;
+        let task = scope.kind == Kind::Task;
+        // The unlinked helper contract uses next and return. The local
+        // runtime uses close() so a return getter is read once and its
+        // call cannot be intercepted by a user-defined .call property.
+        let linked = self.targets & (1<<23) == 0;
+        self.compact_iterator = true;
+        if linked { self.iterator = true; }
+        self.out.push_str("try{");
+        if label<i {self.out.push_str(&self.src[self.tokens[label].start..self.tokens[i].start]);}
+        self.out.push_str("for(var iter=");
+        if linked { self.code("@iter("); }
+        else { self.out.push_str("__forAwait("); }
+        self.range(of+1,body-1,scope)?;
+        self.out.push_str("),more,temp,error;");
+        if !linked { self.out.push_str("more="); }
+        self.out.push_str("!(temp=");
+        if linked { self.code("@object("); }
+        self.out.push_str(if task {"yield iter.next()"} else {"await iter.next()"});
+        if linked { self.out.push(')'); }
+        self.out.push_str(if self.features & 8388608!=0 {").done;more=!1){"} else {").done;more=false){"});
+        // The linked adapter caches next but exposes the original result
+        // object. Validate it and read value before entering the region
+        // that closes the iterator on abrupt completion.
+        if linked { self.code("const @value=temp.value;more=true;"); }
+        // Only rename a flat, unshadowed binding. An object shorthand
+        // or a nested scope needs its own property and binding analysis.
+        let name=self.text(i+4);
+        let rename=matches!(self.text(i+3),"let"|"const") && self.globals.binary_search(&name).is_ok() &&
+            !name.starts_with("__") && name!="arguments" &&
+            !(body..end).any(|k|matches!(self.text(k),"{"|"=>"|"function"|"class") ||
+                self.text(k)==name && (!self.tokens[k].atom || self.tokens[k].key || self.tokens[k].label_slot!=0));
+        if rename { self.alias=(name,crate::lower_class::fresh(self.src,self.tokens,name)); }
+        self.range(i+3,of,scope)?;
+        if linked { self.code("=@value;"); }
+        else { self.out.push_str("=temp.value;"); }
+        self.range(body,end,scope)?;
+        if rename { self.alias=("",String::new()); }
+        self.out.push_str("}}catch(temp){error=[temp]}finally{try{more&&(temp=iter.");
+        if linked {
+            self.code("close())&&@object(");
+            self.out.push_str(if task {"yield temp()"} else {"await temp()"});
+            self.out.push(')');
+        } else {
+            self.out.push_str("return)&&");
+            self.out.push_str(if task {"(yield temp.call(iter))"} else {"await temp.call(iter)"});
+        }
+        // Re-throw the original completion even if return itself failed.
+        self.out.push_str("}finally{if(error)\nthrow error[0]}}");
+        Ok(())
+    }
+
     // ECMA-262 ForIn/OfBodyEvaluation and AsyncIteratorClose. The iterator
     // becomes eligible for closing only after reading a value. Advancing,
     // including continue, clears that flag before the next call to next().
-    fn for_await(&mut self, label: usize, i: usize, end: usize, scope: Scope) -> Check {
+    fn for_await(&mut self, label: usize, i: usize, end: usize, scope: Scope, whole: bool) -> Check {
         let of = self.tokens[i].left;
         let body = self.tokens[i].right;
         let first = i+3;
@@ -561,6 +683,12 @@ impl<'a> Lower<'a> {
         if matches!(binding,"using" | "await") { return Err("Unsupported resource in for-await loop"); }
         let lexical = matches!(binding,"const" | "let");
         let declaration = lexical || binding == "var";
+        if whole && self.compact_names && matches!(scope.kind,Kind::Native|Kind::Task) &&
+            (declaration && of==first+2 && crate::parser::binding_name(self.text(first+1)) ||
+             !declaration && (of==first+1 || of==first+3 && self.text(first+1)==".") && crate::parser::binding_name(binding)) &&
+            (!lexical || of+3==body && self.text(first+1)!=self.text(of+1)) {
+            return self.simple_loop(label,i,end,scope);
+        }
         self.iterator = true;
         // Each loop needs independent iterator and completion state. With
         // function-scoped var, a nested loop would otherwise overwrite it.
@@ -612,6 +740,11 @@ impl<'a> Lower<'a> {
         // precede all executable statements, including earlier calls.
         // Only a whole script or function statement list is eligible.
         let body = begin==0 || self.text(begin-1)=="{" && self.tokens[begin-1].function_end==end+1;
+        let returned=body && scope.kind==Kind::Plain && !scope.moved && self.returned_arrow(begin,end);
+        if returned {
+            self.out.push_str("var _arguments=arguments;");
+            self.alias=("arguments",String::from("_arguments"));
+        }
         let mut statement = begin;
         let mut directives = true;
         let mut insertion = self.out.len();
@@ -638,7 +771,7 @@ impl<'a> Lower<'a> {
                        matches!(scope.kind,Kind::Task | Kind::Generator)) {
                 after = self.tokens[head].statement_end;
                 if after > end { return Err("Invalid for-await boundary"); }
-                self.for_await(i,head,after,scope)?;
+                self.for_await(i,head,after,scope,body && begin==i && end==after)?;
             } else if word == "async" && t.function_end > i && next != "=>" {
                 after = t.function_end;
                 if after > end { return Err("Invalid async function boundary"); }
@@ -750,10 +883,13 @@ impl<'a> Lower<'a> {
                 else if !t.atom || matches!(next,"=" | "++" | "--" | "+=" | "-=") {
                     return Err("Unsupported arguments binding in async arrow lowering");
                 } else { self.captures |= 2; self.code("(@args())"); }
+            } else if word==self.alias.0 && !member && !t.key {
+                self.out.push_str(&self.alias.1);
             } else { self.out.push_str(word); }
             cursor = self.tokens[after-1].end;
             i = after;
         }
+        if returned {self.alias=("",String::new());}
         if !hoisted.is_empty() { self.out.insert_str(insertion,&hoisted); }
         Ok(())
     }

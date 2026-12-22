@@ -34,6 +34,11 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         targets.push((key,value));
     }
     targets.sort_unstable();
+    let mut fresh=Vec::new();
+    for &(_,target) in &targets {
+        if !matches!(target,"*"|"@") {fresh.push(target);}
+    }
+    fresh.sort_unstable();
     for &(key,_) in &targets {graph.names.push(String::from(key));}
     let mut t=lexer::scan(src)?;
     let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
@@ -47,16 +52,18 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
     for (s,index,_) in &bindings {
         let i=*index;
         let Ok(slot)=graph.names.binary_search(s) else {continue;};
-        // A literal or a call does not infer a function or class name.
-        // Keep hoisted duplicates and destructuring in separate scopes.
+        // Only whole top-level declarations can be renamed. The host
+        // disables collision renaming with keepNames. Named functions
+        // have an explicit binding, unlike anonymous initializers.
         if declarations[slot]!=t.len() || matches!(targets[slot].1,"*"|"@") || i==0 ||
-            !matches!(word(i-1),"let"|"const"|"var") || word(i+1)!="=" ||
             !ranges.iter().any(|&(a,b)| {
                 if a+1!=i {return false;}
+                if word(a)=="function" && word(i+1)=="(" {return true;}
+                if !matches!(word(a),"let"|"const"|"var") || word(i+1)!="=" {return false;}
                 let end=if word(b-1)==";" {b-1}else{b};
                 let v=word(i+2);
                 if end==a+6 && name(v) && word(a+4)=="(" && word(a+5)==")" {return true;}
-                end==a+4 && (matches!(v,"true"|"false"|"null") || v.starts_with('"') ||
+                end==a+4 && (name(v) || matches!(v,"true"|"false"|"null") || v.starts_with('"') ||
                     v.starts_with('\'') || v.as_bytes()[0].is_ascii_digit())
             }) {return Ok(String::new());}
         declarations[slot]=i;
@@ -72,6 +79,9 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         graph.advance(&mut next,i,&mut shadow);
         let raw=word(i);
         if t[i].escaped || t[i].with_stmt || raw=="eval" {return Ok(String::new());}
+        // Reject a destination even if it is hidden by a parameter,
+        // block or catch scope. The allocator can miss Unicode names.
+        if fresh.binary_search(&raw).is_ok() {return Ok(String::new());}
         if t[i].hidden || t[i].single_param || t[i].start<offset || unicode::identifier(raw,0,true)==0 {continue;}
         let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
         if i<shadow[slot] {continue;}
@@ -744,15 +754,11 @@ fn fold_linked(spans:&str,src:&str,t:&mut [lexer::Token])->Result<String,&'stati
         if ends[i]!=0 && i>0 && i+2<t.len() && word(t[i-1])=="[" && t[i-1].property_name==1 &&
             word(t[i+1])=="]" {
             let key=word(t[i]);
-            let decoded=crate::fold::string_value(key);
-            // A computed __proto__ data property must never become a
-            // prototype setter. Class names can also change the meaning
-            // of the constructor or a static prototype definition.
-            let simple=word(t[i+2])==":" && (key.as_bytes()[0].is_ascii_digit() ||
-                decoded.as_ref().is_some_and(|s|s!="__proto__" && s.is_ascii() && !s.is_empty() && unicode::name_end(s,0)==s.len()));
-            if simple {
+            let name=if matches!(word(t[i+2]),":"|"="|";") {crate::syntax::literal_key(key)}else{None};
+            if let Some(name)=name {
                 out.push_str(&src[offset..t[i-1].start]);
-                out.push_str(decoded.as_deref().unwrap_or(key));
+                if i>=2 && t[i-2].end==t[i-1].start && word(t[i-2])=="static" {out.push(' ');}
+                out.push_str(&name);
                 offset=t[i+1].end;
             } else {
                 out.push_str(&src[offset..t[i].end]);

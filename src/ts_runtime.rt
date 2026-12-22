@@ -823,6 +823,13 @@ impl<'a> Runtime<'a> {
                 continue;
             }
             runtime=true;
+            // Keep statement trivia when an export is rewritten into a
+            // namespace property assignment and re-lexed as JavaScript.
+            if !self.compact {
+                let gap=&self.src[self.tokens[i-1].end..self.tokens[i].start];
+                crate::print::comments(gap,0,false,false,Some(&mut body));
+            }
+            let annotated=self.tokens[i].no_side==crate::annotations::RAW;
             if exported && matches!(kind,"let" | "const" | "var") {
                 // An exported namespace binding becomes a property write,
                 // so check its declaration before losing its source token.
@@ -833,7 +840,7 @@ impl<'a> Runtime<'a> {
                     return Err("");
                 }
                 if variable>=variables.len() || variables[variable].0!=i {return Err("Invalid namespace declaration");}
-                for var in &variables[variable].2 {
+                for (position,var) in variables[variable].2.iter().enumerate() {
                     if ambient || var.value==var.end {continue;}
                     // Rewrite binding positions to assignment targets. Keep
                     // shorthand object keys and let JS evaluate the source,
@@ -858,9 +865,16 @@ impl<'a> Runtime<'a> {
                     let expr=self.rewrite(var.value,var.end,path,param,false)?;
                     let object=self.text(var.start)=="{";
                     if object {body.push('(');}
-                    body.push_str(&join(&[&target,"=",&expr]));
+                    let marker=if (annotated && kind=="const" && position==0 ||
+                        self.tokens[var.value].no_side==crate::annotations::RAW) &&
+                        self.work[var.value].function_end>var.value {"/* @__NO_SIDE_EFFECTS__ */"} else {""};
+                    body.push_str(&join(&[&target,"=",marker,&expr]));
                     if object {body.push(')');}
-                    body.push(';');
+                    // Only an emitted assignment can use the enclosing
+                    // brace as its terminator. A user loop may require ';'.
+                    if !self.compact || self.syntax || last!=self.pairs[d.open] || position+1!=variables[variable].2.len() {
+                        body.push(';');
+                    }
                 }
                 variable+=1;
             } else if !ambient {
@@ -882,12 +896,14 @@ impl<'a> Runtime<'a> {
                     let limit=if assertion && self.text(last-1)==";" {last-1}else{last};
                     let statement=self.rewrite(first,limit,path,param,false)?;
                     if assertion {body.push('(');}
+                    if annotated && self.text(p)=="function" {body.push_str("/* @__NO_SIDE_EFFECTS__ */");}
                     body.push_str(&statement);
                     if assertion {body.push_str(");");}
                     else if self.text(last-1)!=";" && (!declaration || self.text(last-1)!="}") {body.push(';');}
                     if exported {
                         if !declaration && kind!="import" {return Err("Unsupported namespace declaration");}
-                        body.push_str(&join(&[param,".",key,"=",key,";"]));
+                        body.push_str(&join(&[param,".",key,"=",key]));
+                        if !self.compact || self.syntax || last!=end {body.push(';');}
                         self.members.push(Member {owner:String::from(path),name:String::from(key),enumeration:false,value:Value::Unknown});
                     }
                 }
