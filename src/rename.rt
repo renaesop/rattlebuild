@@ -293,6 +293,7 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
 
 pub(crate) struct Bindings {
     pub bundle:bool,
+    pub readable:bool,
     pub private:Vec<(usize,usize,bool)>,
     pub top:Vec<usize>,
 }
@@ -394,7 +395,7 @@ fn ordinary(src:&str,t:&[Token],scope:&requests::Scope)->bool {
         !(scope.start>0 && word(src,t,scope.start-1)=="async" && t[scope.start-1].function_end==scope.end)
 }
 
-fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)])->Option<Plan> {
+fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)],readable:bool)->Option<Plan> {
     if t.len()>32768 || t.iter().any(|v|v.escaped || v.label_slot!=0 || v.jsx || v.module_alias) {return None;}
     let scopes=&graph.scopes;
     let w=|i:usize|word(src,t,i);
@@ -532,6 +533,52 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
         }
     }
     pinned.sort_unstable();
+    if readable {
+        if t.iter().any(|tok|tok.with_stmt) {return None;}
+        // Plain lexical slots shadowing an enclosing parameter have
+        // no initializer whose inferred name could be observed. Pin
+        // assigned names too, since a later assignment can infer one.
+        let mut eligible=vec![false;symbols.len()];
+        for i in 0..t.len()-1 {
+            if w(i)!="let" || t[i].statement_end<=i+2 {continue;}
+            let end=t[i].statement_end-1;
+            if w(end)!=";" || (end-i)%2!=0 || !(i+1..end).all(|k|
+                if (k-i)%2==0 {w(k)==","}else{ids[k]!=0}) {continue;}
+            for j in i+1..end {
+                if ids[j]!=0 {eligible[ids[j]-1]=true;}
+            }
+        }
+        for &(i,_) in &graph.assignments {if ids[i]!=0 {eligible[ids[i]-1]=false;}}
+        for i in 0..t.len()-1 {
+            if identifier(w(i)) {taken.push(w(i));}
+        }
+        taken.sort_unstable();
+        let mut aliases=Vec::new();
+        for (id,symbol) in symbols.iter_mut().enumerate() {
+            if !eligible[id] || symbol.fixed || symbol.scope==0 ||
+                pinned.binary_search(&symbol.name).is_ok() {continue;}
+            let mut j=scopes[symbol.scope].parent;
+            while j!=0 && lookup(j,symbol.name).is_none() {
+                budget=budget.checked_sub(1)?;
+                j=scopes[j].parent;
+            }
+            if j==0 || scopes[j].mask&16==0 {continue;}
+            let mut n=2;
+            loop {
+                budget=budget.checked_sub(1+aliases.len())?;
+                let mut next=String::from(symbol.name);
+                next.push_str(&n.to_string());
+                if taken.binary_search(&next.as_str()).is_err() && !aliases.contains(&next) {
+                    aliases.push(next);
+                    symbol.slot=aliases.len();
+                    break;
+                }
+                n+=1;
+            }
+        }
+        for id in &mut ids {if *id!=0 {*id=symbols[*id-1].slot;}}
+        return Some(Plan{ids,aliases,roles});
+    }
     let mut offsets=vec![0;scopes.len()];
     let mut counts=Vec::new();
     let mut emitted=vec![false;layout.len()];
@@ -676,7 +723,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
         lexer::normalize(src,&mut t,&mut normalized)?;
     }
     let src=if ends.is_empty() {printed} else {normalized.as_str()};
-    let mut bindings=Bindings{private:Vec::new(),top:Vec::new(),bundle:!layout.is_empty()};
+    let mut bindings=Bindings{private:Vec::new(),top:Vec::new(),bundle:!layout.is_empty(),readable:mode&1024!=0};
     let graph=parser::rename_bindings(src,&mut t,mode&8!=0,&linked,if mode&1!=0 {Some(&mut bindings)}else{None})?;
     let mut kinds=Vec::new();
     let mut out=String::new();
@@ -702,11 +749,13 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     pairs.sort_unstable();
     let mut labels=Vec::new();
+    let readable=mode&1024!=0;
     let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && (original.is_empty() || !layout.is_empty()) &&
-        (!bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
+        (readable || !bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
          src.contains("arguments") || src.contains("=>") || t.iter().any(|v|v.with_stmt)) {
-        scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0,&original,&layout)
+        scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0,&original,&layout,readable)
     } else {None};
+    if readable && scoped.is_none() {return Ok(String::from(printed));}
     if scoped.is_none() && !layout.is_empty() {return Ok(String::new());}
     let renamed=if scoped.is_none() && mode&289!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&288,&original,&styles,&linked)}else{Vec::new()};
     if !linked.is_empty() {
@@ -724,7 +773,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     let mut next=0;
     let mut visible=vec![0usize;graph.names.len()];
-    let fields=if mode&1!=0 {private_names(src,&t,&bindings.private,&original)}else{Vec::new()};
+    let fields=if mode&1!=0 && !readable {private_names(src,&t,&bindings.private,&original)}else{Vec::new()};
     let mut field=0;
     let mut final_semi=vec![false;if mode&2!=0 && !layout.is_empty() {t.len()}else{0}];
     if !final_semi.is_empty() {

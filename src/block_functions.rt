@@ -4,7 +4,7 @@
 // steps changes early reads, closures, and paths that leave the block.
 use crate::{bindings::Table,lexer::{self,Token}};
 
-pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],convert:bool,lexical:bool,dump:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
+pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],convert:bool,lexical:bool,dump:bool,prelink:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
     ->Result<Option<(String,Vec<Token>)>,&'static str> {
     if table.blocks.is_empty() {return Ok(None);}
     let word=|i:usize| &src[t[i].start..t[i].end];
@@ -23,7 +23,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         }
         if s.starts_with("__rb_set") {names.push(s);}
         if s=="eval" && t[i].atom {eval_at=i+1;}
-        if dump && t[i].block {
+        if (dump || prelink) && t[i].block {
             if s=="{" {stack.push(i+1);}
             if s=="}" {
                 if let Some(start)=stack.pop() {
@@ -49,7 +49,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         let name=word(i+1);
         let (key,parent,isolated)=table.scope(id);
         let mut first=i;
-        let eval=if dump && !arm && !label {eval_blocks.binary_search(&key).is_ok()}else{eval_at!=0};
+        let eval=if (dump || prelink) && !arm && !label {eval_blocks.binary_search(&key).is_ok()}else{eval_at!=0};
         let labeled_block=dump && label && isolated && lexical && !eval;
         if label && !labeled_block {
             while first>=2 && t[first-2].label_slot!=0 {first-=2;}
@@ -72,7 +72,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         // The parser prints hoisted function statements first in a
         // scope where direct eval must see their original declarations.
         // Collect by source position so multiple declarations stay ordered.
-        if dump && eval && !arm && !label && key>0 && key<=i && t[key-1].block &&
+        if (dump || prelink && !convert) && eval && !arm && !label && key>0 && key<=i && t[key-1].block &&
             word(key-1)=="{" && !matches!(word(key),"case"|"default") {
             hoisted.push((t[key].start,t[i].start,end));
             edits.push((t[i].start,end,String::new()));
@@ -127,6 +127,42 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
                     edits.push((t[i].start,end,String::new()));
                     continue;
                 }
+            }
+        }
+        // The printable bundle uses distinct names for the block
+        // binding and the conditional Annex B copy. Restrict this to a
+        // first declaration and plain call sites in the same block. A
+        // shadowing parameter or a later copy needs the general path.
+        if prelink && lexical && !arm && !label && !eval && key==i && i>0 && word(i-1)=="{" &&
+            owner==Some((0,true)) && t.len()<=loop_budget && name.len()<=128 {
+            loop_budget-=t.len();
+            let close=t[i-1].statement_end;
+            if close>stop && close<t.len() && !(0..t.len()-1).any(|j|t[j].escaped || t[j].with_stmt || word(j).starts_with('`')) &&
+                (i+2..close).all(|j|word(j)!=name || t[j].property_name==1 || matches!(word(j-1),"."|"?.") ||
+                    (j>=stop && t[j].atom && word(j+1)=="(" && t[j+1].left==j)) {
+                let local=crate::lower_class::fresh(src,t,name);
+                let mut decl=String::from("let ");
+                decl.push_str(&local);
+                decl.push_str("=function");
+                edits.push((t[i].start,t[i+1].end,decl));
+                let mut copy=String::from(if convert {";"}else{";var "});
+                copy.push_str(name);
+                copy.push('=');
+                copy.push_str(&local);
+                copy.push(';');
+                edits.push((end,end,copy));
+                if convert {
+                    let mut var=String::from("\nvar ");
+                    var.push_str(name);
+                    var.push(';');
+                    edits.push((src.len(),src.len(),var));
+                }
+                for j in stop..close {
+                    if word(j)==name && t[j].atom && t[j].property_name==0 && !matches!(word(j-1),"."|"?.") {
+                        edits.push((t[j].start,t[j].end,local.clone()));
+                    }
+                }
+                continue;
             }
         }
         let binding=(lexical || dump && arm && owner.is_some()) && !eval && (wrap || key==first);

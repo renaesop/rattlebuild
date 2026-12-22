@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.74'
+export const version = '0.3.0-dev.75'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -1106,6 +1106,14 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     if(renamer.filter) renameProperties(module,renamer,[result])
     const original=loader==='ts' && /\b(?:enum|namespace|module)\b/.test(source)?[source]:[]
     result=renameJS(module,renamer,result,true,true,false,original)
+  }
+  // Resolve shadowing against the emitted JavaScript scopes before
+  // expanding shorthand properties in readable, unminified output.
+  if(!parserOnly && loader==='js' && !sourcemap && !preserveFormatting && !options.keepNames &&
+      !renamer.identifiers && !renamer.filter && result.includes('let ') && result.includes('(') &&
+      encoder.encode(result).length+6<=maxInput) {
+    try {result=renameRun(module,compact?'1027':'1025',result)}
+    catch(error) {if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error}
   }
   // Type erasure can expose an unbound reference with the same spelling
   // as a parameter. Allocate readable names after the JS scopes are known.
@@ -2906,7 +2914,7 @@ function projectPackages(sys,o,result,raw,module,settings) {
     // A confined provider may know the spelling attached to the bytes
     // it already returned. This metadata is never a resolution candidate.
     let differentCase
-    if(kind!=='entry-point' && o.readFile && Object.hasOwn(o.readFile,'actualName') &&
+    if(o.readFile && Object.hasOwn(o.readFile,'actualName') &&
         typeof o.readFile.actualName==='function' && sys.path) {
       const actual=o.readFile.actualName(relative(file))
       const query=sys.path.basename(file)
@@ -3073,17 +3081,19 @@ function* projectResolve(env, args, result, optional=false, request) {
       if(!ref?.external || ref.namespace!=='file') rest=name.slice(split)
     }
   }
-  if(ref?.differentCase && !projectDependency(resolveDir) && Number.isInteger(request?.offset)) {
+  if(ref?.differentCase && (kind==='entry-point' || !projectDependency(resolveDir) && Number.isInteger(request?.offset))) {
     const id='different-path-case',level=env.policy?.overrides.get(id)??'warning'
     const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
-    if(parent && (level==='warning' || level==='error')) {
+    if((kind==='entry-point' || parent) && (level==='warning' || level==='error')) {
       const pretty=file=>JSON.stringify(o.absPaths?.includes('log')?file:sys.relative(file))
       const {actual,query}=ref.differentCase
       const diagnostic=projectMessage('Use '+pretty(actual)+' instead of '+pretty(query)+
         ' to avoid issues with case-sensitive file systems')
       diagnostic.id=id
-      parent.locations??=sourceLocations(encoder.encode(parent.source),displayPath(parent,'log'),parent.css)
-      diagnostic.location=parent.locations(request.offset,request.length)
+      if(kind!=='entry-point') {
+        parent.locations??=sourceLocations(encoder.encode(parent.source),displayPath(parent,'log'),parent.css)
+        diagnostic.location=parent.locations(request.offset,request.length)
+      }
       result[level==='error'?'errors':'warnings'].push(diagnostic)
     }
   }

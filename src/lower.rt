@@ -64,7 +64,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
             pass += 1;
             let result = match pass {
                 1 => basic(&code,&tokens,features,targets,flags&4!=0,&mut bigint)?,
-                2 if features & 65543 != 0 => {
+                2 if features & 65543 != 0 || targets & (1<<23)!=0 && features & 128!=0 && code.contains("super") => {
                     // Reserve the task name before a class initializer can
                     // emit a reference to the same unlinked helper.
                     free_task=targets & (1<<23)!=0 && features & 128!=0 &&

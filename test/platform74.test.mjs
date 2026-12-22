@@ -193,3 +193,16 @@ test('entry points use the same module identity as case-variant imports',t=>{
     assert.equal((result.stderr.match(/different-path-case/g)??[]).length,1)
   }
 })
+
+test('an entry point with mismatched case warns without an importer or source location',t=>{
+  const {write,run,insensitive}=project(t)
+  if(!insensitive)return t.skip('case-sensitive volume')
+  write('Entry.js','mark(7)')
+  const result=run()
+  assert.equal(result.status,0,result.stderr)
+  assert.equal(result.stderr,'▲ [WARNING] Use "Entry.js" instead of "entry.js" to avoid issues with case-sensitive file systems [different-path-case]\n\n')
+  const rejected=run('--log-override:different-path-case=error')
+  assert.equal(rejected.status,1)
+  assert.equal(rejected.stdout,'')
+  assert.match(rejected.stderr,/Use "Entry.js" instead of "entry.js"/)
+})

@@ -612,6 +612,53 @@ pub(crate) fn directives(code:&str)->Vec<&str> {
     parts
 }
 
+const SKIP_PREFIX:u8=1;
+const OPERAND_COMMENT:u8=2;
+
+// ECMA-262 13.16 applies GetValue to both operands of a comma. A
+// binary result and a folded primitive are already values. Never peel
+// the comma off a reference, call receiver or anonymous definition.
+fn sequence_layout(src:&str,t:&[Token],pool:&[String])->Vec<u8> {
+    let mut layout=vec![0;t.len()];
+    let text=|j:usize|spelling(src,&t[j],pool);
+    let binary=|s:&str| matches!(s,"+"|"-"|"*"|"/"|"%"|"**"|"|"|"&"|"^"|"<<"|">>"|">>>"|
+        "=="|"!="|"==="|"!=="|"<"|">"|"<="|">=");
+    for i in 1..t.len() {
+        let end=t[i].paren_end;
+        if end<i+5 || end>=t.len() || end-i>256 || t[i].group_end!=0 || t[i-1].hidden || t[end-1].hidden ||
+            text(i)!="(" || text(end-1)!=")" || text(i+2)!="," ||
+            !matches!(text(i-1),"="|","|"("|"["|"?"|":"|"=>") ||
+            t[i..i+4].iter().any(|v|v.hidden || v.jsx || v.pure || v.explicit_pure ||
+                v.module_marker || v.escaped || v.no_side!=0) {continue;}
+        let left=text(i+1);
+        if !t[i+1].atom || t[i+1].replacement!=0 || !(matches!(left,"true"|"false"|"null") ||
+            matches!(left.as_bytes().first(),Some(34|39|48..=57))) {continue;}
+        // Only inspect trivia between original adjacent tokens. Generated
+        // fragments and moved comments keep their original grouping.
+        if (i..i+3).any(|j|t[j].end>t[j+1].start) || !src[t[i].end..t[i+1].start].trim().is_empty() ||
+            !src[t[i+1].end..t[i+2].start].trim().is_empty() {continue;}
+        let a=i+3;
+        let b=end-1;
+        let folded=t[a].atom && matches!(text(a),"!0"|"!1"|"true"|"false"|"null") &&
+            t[a+1..b].iter().all(|v|v.hidden);
+        if !folded && !(a+1..b).any(|j|!t[j].hidden && t[j].left==a && t[j].right==b &&
+            binary(text(j))) {continue;}
+        layout[i+1]=SKIP_PREFIX;
+        layout[i+2]=SKIP_PREFIX;
+        if comments(&src[t[i+2].end..t[a].start],0,false,true,None) {
+            layout[i]|=OPERAND_COMMENT;
+        }
+        // Keep the pair for a binary subexpression. A unary expression
+        // also needs grouping on the left of exponentiation.
+        if text(i-1)=="=" && t[i-1].right==end && !(a..b).any(|j|text(j)=="in") ||
+            folded && binary(text(end)) && text(end)!="**" && t[end].left==i {
+            layout[i]|=SKIP_PREFIX;
+            layout[end-1]=SKIP_PREFIX;
+        }
+    }
+    layout
+}
+
 pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool, syntax: bool) -> String {
     emit_lowered(src,tokens,flags,default_name,pool,original,ascii,syntax,false)
 }
@@ -656,6 +703,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
     let mut omitted = Vec::new();
     let mut decorators = Vec::new();
     let mut ctor = vec![0u8;tokens.len()];
+    let sequences=if syntax && !preserve && src.contains(',') {sequence_layout(src,tokens,pool)}else{Vec::new()};
     if !preserve && (src.contains("/*") || src.contains("//")) {
         group_comments(src,tokens,pool,compact,&mut ctor);
     }
@@ -800,7 +848,8 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
              t.multiline && tokens[index+1].multiline && spelling(src,&tokens[index+1],pool)==")" ||
              spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
                 !matches!(spelling(src,&tokens[index-1],pool),"["|","));
-        let omit = if trailing || plus || index < export_end || ctor[index]&OMIT_NEW!=0 { true }
+        let sequence=if sequences.is_empty() {0}else{sequences[index]};
+        let omit = if sequence&SKIP_PREFIX!=0 || trailing || plus || index < export_end || ctor[index]&OMIT_NEW!=0 { true }
         else if compact && raw=="(" && index+3<tokens.len() && t.param_end==index+3 &&
             spelling(src,&tokens[index+3],pool)=="=>" && spelling(src,&tokens[index+2],pool)==")" &&
             !tokens[index..=index+3].iter().any(|x|x.hidden || x.jsx || x.replacement!=0 || x.escaped) &&
@@ -863,6 +912,25 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                         comments(gap,indent,compact || spread,argument || pretty && grouped,Some(&mut out));
                     }
                 }
+            }
+            if compact && sequence&OPERAND_COMMENT!=0 {
+                let gap=&src[tokens[index+2].end..tokens[index+3].start];
+                comments(gap,indent,true,false,Some(&mut out));
+                gap_start=gap_start.max(tokens[index+3].start);
+            } else if pretty && !restricted && sequence&OPERAND_COMMENT!=0 {
+                // The comment belongs to the surviving operand, before
+                // any parentheses required by its new parent operator.
+                let gap=&src[tokens[index+2].end..tokens[index+3].start];
+                let mut text=String::new();
+                comments(gap,0,false,true,Some(&mut text));
+                for (n,line) in text.lines().enumerate() {
+                    if n!=0 || newline {
+                        if !out.is_empty() && !out.ends_with('\n') {out.push('\n');}
+                        for _ in 0..indent {out.push_str("  ");}
+                    } else if !previous.is_empty() && !matches!(previous,"("|"[") {out.push(' ');}
+                    out.push_str(line);
+                }
+                gap_start=gap_start.max(tokens[index+3].start);
             }
             if ctor[index]&COMMENT_BEFORE!=0 && t.end>=gap_start {
                 let next=tokens[index+1].start;
@@ -928,7 +996,8 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 !(text=="[" && t.left<index && t.right>index &&
                     matches!(previous.as_bytes()[0],34|39|47)) &&
                 (if compact { compact_space(previous,text,&out) } else { t.pad ||
-                (matches!(previous,"instanceof"|"yield") && index>0 && tokens[index-1].right>index && matches!(text,"("|"[")) ||
+                (matches!(previous,"instanceof"|"yield") && index>0 && tokens[index-1].right>index &&
+                    (matches!(text,"("|"[") || previous=="yield" && matches!(text,"++"|"--"))) ||
                 pretty_space(previous, text, unary) }) {
                 out.push(' ');
             }

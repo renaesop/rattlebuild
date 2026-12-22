@@ -181,6 +181,7 @@ struct Context<'a,'b> {
     t: &'b [Token<'a>],
     use_is: bool,
     warned: Vec<usize>,
+    origins: Vec<(usize,usize,usize)>,
     shadow: usize,
     log: Log,
 }
@@ -205,6 +206,31 @@ pub fn invalid_suffix(t: &[Token], mut i: usize, end: usize) -> bool {
     while i+1 < end {
         if t[i].raw=="&" && !t[i+1].space && type_end(t,i+1,end)>i+1 {return true;}
         i=if t[i].pair>i {t[i].pair+1} else {i+1};
+    }
+    false
+}
+
+// Selectors 4 §§3.9, 4.2. Substituting a malformed parent list into
+// :is() could discard just the invalid branch and activate its siblings.
+// Keep the original rule at these parser recovery boundaries. Functions
+// and attributes have their own grammars (notably forgiving :is/:where).
+fn malformed_list(t: &[Token], start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end {
+        let s = t[i].raw;
+        if s.starts_with('#') && !css::ident_token(&s[1..]) { return true; }
+        if s == "[" && !Log::new().attribute(t,i,t[i].pair) { return true; }
+        if matches!(s,"."|":") && (i+1 == end || t[i+1].space) { return true; }
+        if i > start && !t[i].space && css::ident_token(s) {
+            let prev = t[i-1].raw;
+            if matches!(prev,"]"|")"|"*") || prev.starts_with('#') ||
+                (t[i].comment && css::ident_token(prev)) { return true; }
+        }
+        if s == "(" {
+            if t[i].comment || t[i].space || i < start+2 || t[i-2].raw != ":" { return true; }
+            if t[i].pair == i+1 && decode(t[i-1].raw).eq_ignore_ascii_case("not") { return true; }
+        }
+        i = if t[i].pair > i { t[i].pair+1 } else { i+1 };
     }
     false
 }
@@ -470,6 +496,15 @@ impl<'a,'b> Context<'a,'b> {
         Ok(())
     }
 
+    // The printer diagnoses tokens after expansion. Remember the source
+    // ranges copied verbatim so earlier edits cannot shift these messages.
+    fn copy_range(&mut self, out: &mut String, start: usize, end: usize) -> ResultOf<()> {
+        let at = out.len();
+        self.write(out,&self.src[start..end])?;
+        if at != start && start < end { self.origins.push((at,out.len(),start)); }
+        Ok(())
+    }
+
     // CSS Nesting 1 §3.3.1 and CSS Cascade 6 §3.5. The start selector
     // belongs to the enclosing style rule. The limit and body instead
     // resolve & against the new scope with zero specificity.
@@ -503,7 +538,7 @@ impl<'a,'b> Context<'a,'b> {
         Ok(())
     }
 
-    fn declarations(&self, out: &mut String, a: usize, b: usize, parent: Option<&Parents>, scoped: bool) -> ResultOf<()> {
+    fn declarations(&mut self, out: &mut String, a: usize, b: usize, parent: Option<&Parents>, scoped: bool) -> ResultOf<()> {
         if a == b { return Ok(()); }
         let mut selector = "";
         if let Some(p) = parent { selector = &p.all; }
@@ -513,7 +548,7 @@ impl<'a,'b> Context<'a,'b> {
             selector = SCOPED_ROOT;
         }
         if !selector.is_empty() { self.write(out,selector)?; out.push('{'); }
-        self.write(out,&self.src[self.t[a].offset..self.t[b].offset])?;
+        self.copy_range(out,self.t[a].offset,self.t[b].offset)?;
         if !selector.is_empty() { out.push('}'); }
         Ok(())
     }
@@ -522,7 +557,7 @@ impl<'a,'b> Context<'a,'b> {
     // Coalesce declarations across direct leaf rules only when each one
     // adds a class, ID or type to the same single parent. '&' alone,
     // :where(), selector lists and nested group rules don't qualify.
-    fn coalesce(&self, out: &mut String, mut start: usize, end: usize, p: &Parents) -> ResultOf<bool> {
+    fn coalesce(&mut self, out: &mut String, mut start: usize, end: usize, p: &Parents) -> ResultOf<bool> {
         if p.eligible.len() != 1 || p.eligible[0].text != p.all { return Ok(false); }
         let t = self.t;
         let mut pending = start;
@@ -555,7 +590,7 @@ impl<'a,'b> Context<'a,'b> {
         ranges.push((pending,end));
         self.write(out,&p.all)?;
         out.push('{');
-        for (a,b) in ranges { self.write(out,&self.src[t[a].offset..t[b].offset])?; }
+        for (a,b) in ranges { self.copy_range(out,t[a].offset,t[b].offset)?; }
         out.push('}');
         Ok(true)
     }
@@ -602,8 +637,12 @@ impl<'a,'b> Context<'a,'b> {
                 } else {
                     // Keyframes, descriptors and unknown at-rules have
                     // their own grammars and are not selector lists.
-                    self.write(out,raw(self.src,t,start,close+1))?;
+                    self.copy_range(out,t[start].offset,t[close].offset+t[close].raw.len())?;
                 }
+            } else if malformed_list(t,start,i) {
+                // Keep a nested invalid rule in its original parent. An
+                // @scope alone does not imply a parent selector here.
+                self.declarations(out,start,close+1,parent,false)?;
             } else {
                 let names = self.selectors(start,i,parent,scoped)?;
                 // Keep this style rule intact if substitution would
@@ -613,14 +652,16 @@ impl<'a,'b> Context<'a,'b> {
                 let records = self.log.records.len();
                 let count = self.log.count;
                 let warned = self.warned.len();
+                let spans = self.origins.len();
                 match self.rules(out,i+1,close,Some(&names),scoped) {
                     Err(SHADOW) if parent.is_none() => {
                         out.truncate(mark);
                         self.log.records.truncate(records);
                         self.log.count = count;
                         self.warned.truncate(warned);
+                        self.origins.truncate(spans);
                         self.log.shadow_nesting(t[self.shadow]);
-                        self.write(out,raw(self.src,t,start,close+1))?;
+                        self.copy_range(out,t[start].offset,t[close].offset+t[close].raw.len())?;
                     }
                     Err(err) => return Err(err),
                     Ok(()) => {}
@@ -633,19 +674,19 @@ impl<'a,'b> Context<'a,'b> {
     }
 }
 
-pub fn lower(src: &str, use_is: bool) -> ResultOf<String> {
+pub fn lower(src: &str, use_is: bool) -> ResultOf<(String,Vec<(usize,usize,usize)>)> {
     let mut log = Log::new();
     let t = css::scan(src,&mut log)?;
-    if log.count != 0 || (t.len() > 1 && css::synthetic(&t,t.len()-2)) { return Ok(String::from(src)); }
-    let mut ctx = Context { src,t:&t,use_is,shadow:0,warned:Vec::new(),log };
+    if log.count != 0 || (t.len() > 1 && css::synthetic(&t,t.len()-2)) { return Ok((String::from(src),Vec::new())); }
+    let mut ctx = Context { src,t:&t,use_is,shadow:0,warned:Vec::new(),origins:Vec::new(),log };
     let mut out = String::new();
     match ctx.rules(&mut out,0,t.len()-1,None,false) {
-        Err(INVALID) => return Ok(String::from(src)),
+        Err(INVALID) => return Ok((String::from(src),Vec::new())),
         Err(err) => return Err(err),
         Ok(()) => {}
     }
     if !ctx.log.records.is_empty() && !crate::write_all(2,ctx.log.records.as_bytes()) {
         return Err("Could not write CSS diagnostics");
     }
-    Ok(out)
+    Ok((out,ctx.origins))
 }

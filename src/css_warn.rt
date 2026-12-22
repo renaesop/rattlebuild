@@ -5,16 +5,28 @@ use crate::data::quote;
 // bytes in the original input. Notes can refer to a preceding declaration.
 pub struct Log {
     pub records: String,
+    // Copied runs are ordered by their byte offsets in the expanded CSS.
+    // Each entry contains [output start, output end) and the source start.
+    pub origins: Vec<(usize,usize,usize)>,
     pub count: usize,
     pub recovered_layers: usize,
     pub explained_eof: bool,
 }
 
 impl Log {
-    pub fn new() -> Self { Self { records: String::new(), count: 0, recovered_layers:0, explained_eof: false } }
+    pub fn new() -> Self { Self { records: String::new(), origins:Vec::new(), count: 0, recovered_layers:0, explained_eof: false } }
 
     fn position(&mut self, token: Token) {
-        self.records.push_str(&token.offset.to_string());
+        let mut offset = token.offset;
+        let index = match self.origins.binary_search_by_key(&offset,|v|v.0) {
+            Ok(i) => i+1,
+            Err(i) => i,
+        };
+        if index > 0 {
+            let (start,end,original) = self.origins[index-1];
+            if offset < end { offset = original+(offset-start); }
+        }
+        self.records.push_str(&offset.to_string());
         self.records.push(',');
         self.records.push_str(&token.raw.len().to_string());
         self.records.push(',');

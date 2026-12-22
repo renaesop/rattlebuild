@@ -1120,10 +1120,6 @@ impl<'a> Printer<'a> {
     }
 }
 
-pub fn lower(src: &str, use_is: bool) -> ResultOf<String> {
-    crate::css_nesting::lower(src,use_is)
-}
-
 pub fn emit_for_target(input: &str, flags: u8, features: u32) -> ResultOf<String> {
     let (header,src) = if features & 8192 != 0 {
         input.split_once('\n').ok_or("Missing CSS browser versions")?
@@ -1132,10 +1128,10 @@ pub fn emit_for_target(input: &str, flags: u8, features: u32) -> ResultOf<String
     let mut positions=String::new();
     let mapped=features & SOURCE_MAP!=0;
     let mut code = if features & 1 != 0 {
-        let lowered = lower(src,features & 2 == 0)?;
+        let (lowered,origins) = crate::css_nesting::lower(src,features & 2 == 0)?;
         if mapped && lowered!=src { return Err("Cannot preserve CSS source positions across nesting expansion"); }
-        print(&lowered,flags,features,&mut comments,&mut positions)?
-    } else { print(src,flags,features,&mut comments,&mut positions)? };
+        print(&lowered,flags,features,&mut comments,&mut positions,origins)?
+    } else { print(src,flags,features,&mut comments,&mut positions,Vec::new())? };
     // The syntax minifier can introduce a new #RGBA token, so lower
     // colors after both selector expansion and value simplification.
     if features & (4|8|128|512|1024|2048|4096) != 0 {
@@ -1163,11 +1159,13 @@ pub fn emit_for_target(input: &str, flags: u8, features: u32) -> ResultOf<String
 }
 
 pub fn emit(src: &str, flags: u8) -> ResultOf<String> {
-    print(src,flags,0,&mut String::new(),&mut String::new())
+    print(src,flags,0,&mut String::new(),&mut String::new(),Vec::new())
 }
 
-fn print(src: &str, flags: u8, features: u32, comments: &mut String,positions:&mut String) -> ResultOf<String> {
+fn print(src: &str, flags: u8, features: u32, comments: &mut String,positions:&mut String,
+         origins: Vec<(usize,usize,usize)>) -> ResultOf<String> {
     let mut log = Log::new();
+    log.origins = origins;
     let tokens = scan(src, &mut log)?;
     let mut p = Printer { source:src, notices:Vec::new(), points:Vec::new(), out: String::new(), log, compact: flags & 2 != 0, syntax: flags & 64 != 0, ascii: flags & 1 != 0, features };
     p.rules(&tokens, 0, tokens.len()-1, 0, true, false);

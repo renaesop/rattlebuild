@@ -308,7 +308,7 @@ pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool) ->
 // Analyze the original statement grammar before substituting globals
 // or shaking the outer var binding. Strictness and lexical exclusions
 // may only become known after parsing a later declaration.
-pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Origins,convert:bool,lexical:bool,dump:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
+pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Origins,convert:bool,lexical:bool,dump:bool,prelink:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
     ->Result<Option<(String,Vec<Token>)>,&'static str> {
     if !src.contains("function") || !(1..tokens.len()-1).any(|i| token_text(src,tokens,i)=="function" &&
         binding_name(token_text(src,tokens,i+1))) {return Ok(None);}
@@ -318,7 +318,7 @@ pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Orig
     let mut p=Parser::new(src,&mut copy,fold,ts,options,crate::requests::Graph::new(false));
     p.origins=origins;
     program(&mut p,false)?;
-    crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,syntax,symbols)
+    crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,prelink,syntax,symbols)
 }
 
 pub const NO_AMBIGUOUS:u32=4;
@@ -332,13 +332,15 @@ pub const EXOTIC_TYPEOF:u32=65536;
 const GROUP_PROPERTY_TARGET:u32=131072;
 const INCOMPLETE_REGEX:u32=8;
 
-// An eager scanner may hit a malformed regexp after a TS syntax
+// An eager scanner may hit a malformed regexp after a syntax
 // error. Parse the available prefix first. An earlier fatal diagnostic
 // replaces the scanner error, otherwise keep all preceding diagnostics.
-pub fn ts_regex_error(src:&str,tokens:&mut [Token],options:u32,slash:usize)->&'static str {
+pub fn prefix_regex_error(src:&str,tokens:&mut [Token],options:u32,slash:usize,ts:bool)->&'static str {
     let fold=crate::fold::Fold::new(src,tokens,false,false);
-    let mut p=Parser::new(src,tokens,fold,true,options|NO_AMBIGUOUS|INCOMPLETE_REGEX,crate::requests::Graph::new(false));
+    let options=options|INCOMPLETE_REGEX|if ts {NO_AMBIGUOUS}else{0};
+    let mut p=Parser::new(src,tokens,fold,ts,options,crate::requests::Graph::new(false));
     if let Err("")=program(&mut p,false) {return "";}
+    if !ts {return "Unterminated regular expression";}
     p.angles.add(true,crate::lexer::line_end(src.as_bytes(),slash),0,"Unterminated regular expression",None,"","");
     crate::write_all(2,p.angles.records.as_bytes());
     ""
@@ -418,6 +420,7 @@ pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str]
     let fold=crate::fold::Fold::new(src,t,false,false);
     let mut graph=crate::requests::Graph::new(false);
     graph.track_imports();
+    if let Some(info)=&names {if info.readable {graph.watch_writes();}}
     let mut p=Parser::new(src,t,fold,false,0,graph);
     program(&mut p,false)?;
     p.requests.leave(p.tokens.len());
@@ -4007,6 +4010,17 @@ impl<'a> Parser<'a> {
             self.tokens[self.pos+1].single_param = true;
             self.pos += 2;
             self.arrow_body(start,min,allow_in,before_colon)?; self.tokens[start].function_end = self.pos;
+        } else if !self.ts && first=="<" && self.ts_options & (134217728|INCOMPLETE_REGEX)!=0 &&
+            (self.text(1)==">" || identifier(self.text(1))) &&
+            (self.src[self.tokens[start].end..].contains("/>") || self.src[self.tokens[start].end..].contains("</")) {
+            // '<' is an expression prefix here, never a relational
+            // operator. A JS source must opt into JSX explicitly.
+            let (at,size)=crate::strict::location(self.tokens,start);
+            let mut log=crate::diagnostics::Log::new();
+            log.add(true,at,size,"The JSX syntax extension is not currently enabled",None,
+                "Use loader: \"jsx\" for transform, loader: { \".js\": \"jsx\" } for build, or --loader=jsx for command-line standard input.","");
+            crate::write_all(2,log.records.as_bytes());
+            return Err("");
         } else if self.ts && first == "<" {
             if self.ts_options & NO_AMBIGUOUS!=0 && !self.tsx_parameter_head() {
                 self.angles.add(true,self.origins.offset(self.tokens[start]),1,

@@ -52,6 +52,76 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.75 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 16,520 checks. Of these, 16,428 passed and 92 failed. The pass rate of 99.44% covers executed checks only. The eight new passes include seven Unix snapshots and one Go printer case. There were no added, missing or regressed checks.
+
+The Unix adapter covers 760 of 1,070 parent functions. The original archive, comparison rules and expected outputs are unchanged.
+
+Only 586 of the 760 snapshots enable bundling. The table below counts mismatches by the first difference found, checking diagnostics, file count, output paths and file contents in that order. For all 11 content mismatches, the output paths and their order agree. Each mismatch still fails the original byte comparison.
+
+| Upstream mode | Passed | Diagnostics | File count | Paths | Contents | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bundle | 578 | 0 | 1 | 1 | 6 | 586 |
+| Pass through | 136 | 0 | 0 | 0 | 5 | 141 |
+| Convert format | 33 | 0 | 0 | 0 | 0 | 33 |
+| **All** | **747** | **0** | **1** | **1** | **11** | **760** |
+
+For example, `TestTopLevelAwaitAllowedImportWithSplitting` expected six files and generated four. The remaining path mismatch in `TestSplittingHybridESMAndCJSIssue617` also has different wrapper code. A matching path alone would still leave the output comparison unresolved.
+
+One new snapshot enables bundling. Six cover pass-through output. The [property and binding tests](../property75.test.mjs) distinguish an ordinary property named `__proto__` from the special prototype setter. They also cover block functions and TypeScript assignment semantics. The [expression tests](../dce75.test.mjs) check observable reads, comma expressions and grouping.
+
+The [async tests](../async75.test.mjs) exercise object methods in loops, nested classes and super calls that suspend while evaluating arguments. Two remaining ES2021 snapshots expect super property calls outside a method. Their expected files fail the Node.js syntax check. Both remain failed comparisons.
+
+The [CSS tests](../css75.test.mjs) check that lowering cannot activate a rule with an invalid selector list. They also verify the original byte positions of warnings in copied source ranges. The 60 Go failures include 18 JS or TS cases and 42 CSS cases.
+
+A byte mismatch can reflect a change in behavior, a different helper implementation or a printing difference. These totals classify the first failed check for each snapshot.
+
+| Upstream bundle suite | Output differs | Build failed | Diagnostics differ | Total |
+| --- | ---: | ---: | ---: | ---: |
+| `bundler_lower_test.go` | 5 | 0 | 0 | 5 |
+| `bundler_default_test.go` | 2 | 0 | 0 | 2 |
+| `bundler_ts_test.go` | 2 | 0 | 0 | 2 |
+| `bundler_css_test.go` | 1 | 0 | 0 | 1 |
+| `bundler_dce_test.go` | 1 | 0 | 0 | 1 |
+| `bundler_loader_test.go` | 1 | 0 | 0 | 1 |
+| `bundler_splitting_test.go` | 1 | 0 | 0 | 1 |
+| **Total** | **13** | **0** | **0** | **13** |
+
+There are 42 CSS differences in the raw Go comparisons. The 15 number, time and shorthand cases concern invalid decimals, negative padding and older browser fallbacks. The 13 selector cases include root matching, specificity, cascade order and token boundaries. The other 14 involve channel precision or color conversion. See the [spec references](../../docs/parser-specs.md#css-token-boundaries-selector-matching-and-colors). They all count as failures. Additional browser checks cannot substitute for these comparisons.
+
+The Linux compiler build passed 2,420 project tests. It skipped two tests that require a case-insensitive volume. All 2,422 passed locally on a case-insensitive volume. A second Linux run with the same source and Wasm digest matched the full pass and failure lists. All 12,907 Go literal and 760 Unix snapshot outcomes matched by ID when rerun locally with the same Wasm module.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 76 | 0 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 110 | 0 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 4,036 | 5 |
+| Go JS, TS and JSX syntax minification | 1,804 | 8 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,910 | 1 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 566 | 2 |
+| Go TS assignment semantics | 64 | 2 |
+| Unix bundler snapshots | 747 | 13 |
+| JS API test tables | 1,268 | 5 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 9 | 4 |
+| End-to-end CLI tests | 1,460 | 10 |
+| **Executed** | **16,428** | **92** |
+
+The strict runner exited with status 1. The inventory still tracks 1,400 parent Go functions and 33 Make targets separately. These overlap and may contain assertions outside the scope of the reader. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive remains unchanged. The CI summary groups failures by area and lists the largest remaining Go test groups.
+
+The same [19 API and CLI differences](#remaining-javascript-api-and-cli-differences) remain on Linux. Case-insensitive volumes can exercise two additional CLI warnings. Results from a separate platform are excluded from these totals.
+
 ## v0.3.0-dev.74 Linux test run
 
 Linux x64 with Node.js 22.22.0 executed 16,520 checks. Of these, 16,420 passed and 100 failed. The pass rate of 99.39% covers executed checks only. The 15 new passes are Unix snapshots. There were no added, missing or regressed checks.

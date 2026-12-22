@@ -275,10 +275,15 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         !source.contains("React") && !source.contains("globalThis") && !source.contains("window");
     let source = if flags & 8 != 0 && !jsx.preserve { lowered.as_str() } else { source };
     if jsx.preserve { tokens.push(lexer::token(source.len(),source.len(),jsx.trailing_newline)); }
-    else if restricted {
+    // In a plain JS file, the slash in a closing JSX tag can look
+    // like an unterminated regexp. Diagnose the opening tag first.
+    else if restricted || flags & 9==0 && source.contains("</") {
         let end=lexer::walk(source,0,16,0,&mut tokens,&mut String::new(),&mut jsx)?;
         tokens.push(lexer::token(end,end,jsx.trailing_newline));
-        if end<source.len() {return Err(parser::ts_regex_error(source,&mut tokens,ts_options,end));}
+        if end<source.len() {
+            if !restricted && !source[..end].ends_with('<') {return Err("Unterminated regular expression");}
+            return Err(parser::prefix_regex_error(source,&mut tokens,ts_options,end,restricted));
+        }
     }
     else if flags & 8==0 {tokens=lexer::scan_with_state(source,&mut jsx)?;}
     else { tokens = lexer::scan(source)?; }
@@ -359,7 +364,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         // identical spellings. Never send that output to another parse.
         let dump=targets & (1<<23)!=0 && !bundle && !to_esm && format==0 &&
             flags & 64==0 && definitions.is_none() && original_positions;
-        parser::block_functions(source,&tokens,flags & 1 != 0,ts_options,origins,records || to_esm,!es5 && extra & 8==0,dump,syntax && !preserve_names,&mut block_symbols)?
+        let prelink=omit_helpers!=0 && flags & 64==0 && !to_esm && format==0 &&
+            original_positions && definitions.is_none() && !preserve_names;
+        parser::block_functions(source,&tokens,flags & 1 != 0,ts_options,origins,records || to_esm,!es5 && extra & 8==0,dump,prelink,syntax && !preserve_names,&mut block_symbols)?
     } else {None};
     let source=if let Some((ref text,after))=blocks {
         tokens=after;

@@ -22,7 +22,7 @@ pub struct Graph {
     observe_writes: bool,
     // (scope, name, one-based declaration token or zero for a mutable binding)
     bindings: Vec<(usize,String,usize)>,
-    assignments: Vec<(usize,usize)>,
+    pub(crate) assignments: Vec<(usize,usize)>,
     pub(crate) eval_calls: Vec<usize>,
     pub defining: bool,
     pub writes: Vec<usize>,
