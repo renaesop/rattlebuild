@@ -125,7 +125,16 @@ impl<'a> Json<'a> {
     fn space(&mut self)->Check {
         while matches!(self.byte(),9|10|13|32) {self.pos+=1;}
         if self.byte()==b'/' && matches!(at(self.src.as_bytes(),self.pos+1),b'/'|b'*') {
-            return self.fail(self.pos,2,"JSON does not support comments");
+            let tail=&self.src[self.pos+2..];
+            let len=if self.src.as_bytes()[self.pos+1]==b'/' {
+                let mut end=2;
+                for c in tail.chars() {
+                    if matches!(c,'\r'|'\n'|'\u{2028}'|'\u{2029}') {break;}
+                    end+=c.len_utf8();
+                }
+                end
+            } else {tail.find("*/").map_or(tail.len()+2,|n|n+4)};
+            return self.fail(self.pos,len,"JSON does not support comments");
         }
         if self.byte()==b'\'' {
             return self.fail(self.pos,self.token_end(self.pos)-self.pos,"JSON strings must use double quotes");

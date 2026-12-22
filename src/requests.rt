@@ -35,6 +35,28 @@ pub struct Graph {
     current: usize,
 }
 
+// Match a direct simple assignment, never a read, equality test,
+// computed property, nested object or compound assignment. The parser
+// records the actual left edge of each dot and assignment operator.
+fn export_assignment(src:&str,t:&[Token],i:usize,module:bool)->bool {
+    let mut left=i;
+    let mut end=i+1;
+    let mut depth=0;
+    loop {
+        while left>0 && t[left-1].group_end==end+1 {left-=1;end+=1;}
+        if end>=t.len() || t[end].left!=left || t[end].right<=end {return false;}
+        match raw(src,t,end) {
+            "="=>return depth!=0,
+            "."=>{
+                if depth==0 && module && raw(src,t,end+1)!="exports" || depth==1 && !module || depth==2 {return false;}
+                depth+=1;
+                end=t[end].right;
+            }
+            _=>return false,
+        }
+    }
+}
+
 impl Graph {
     pub fn new(active: bool) -> Self {
         let mut g = Self { active, observe_nan:false, observe_writes:false, bindings:Vec::new(), assignments:Vec::new(), eval_calls:Vec::new(), defining:false, colons:Vec::new(), writes:Vec::new(), live_imports:false, direct_eval:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
@@ -284,9 +306,15 @@ impl Graph {
     // bound to the value, while shorthand properties keep their own key.
     fn imports(&mut self,src:&str,t:&mut [Token],plan:&mut String,pool:&mut Vec<String>,positions:bool) {
         let mut namespaces=Vec::new();
+        let mut asserted=Vec::new();
+        let mut json=false;
         for line in plan.lines() {
             if positions && self.active {
-                if let Some(name)=line.strip_prefix("B * ") {namespaces.push(String::from(name));}
+                if line.starts_with("I ") {json=line.contains(",\"jsonAssertion\":true");}
+                if let Some(name)=line.strip_prefix("B * ") {
+                    namespaces.push(String::from(name));
+                    if json {asserted.push(String::from(name));}
+                }
             }
             if let Some(rest)=line.strip_prefix("B ") {
                 if let Some((_,name))=rest.split_once(' ') { self.names.push(String::from(name)); }
@@ -302,6 +330,7 @@ impl Graph {
         let mut next=0;
         let mut shadow=vec![0usize;self.names.len()];
         namespaces.sort_unstable();
+        asserted.sort_unstable();
         let mut read=vec![false;self.names.len()];
         for i in 0..t.len()-1 {
             self.advance(&mut next,i,&mut shadow);
@@ -328,6 +357,16 @@ impl Graph {
                         plan.push(',');
                         plan.push_str(&length.to_string());
                         plan.push_str("]\n");
+                        // Legacy assertions constrain this static read only.
+                        // A plain import can still use the same JSON object
+                        // and its named exports. Keep computed keys dynamic.
+                        if !token.enum_write && asserted.binary_search(&self.names[slot]).is_ok() && !matches_name(prop,"default") {
+                            let last=if op=="." {i+2}else{i+3};
+                            for token in &mut t[i..last] {token.hidden=true;}
+                            pool.push(String::from("(void 0)"));
+                            t[last].replacement=pool.len();
+                            continue;
+                        }
                     }
                 }
             }
@@ -357,7 +396,7 @@ impl Graph {
         }
     }
 
-    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,warn_require:bool,lower_import:bool,warnings:&mut String,host:&str) -> Check {
+    pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,esm_exports:bool,reason:(Option<(usize,usize)>,&str),warn_require:bool,lower_import:bool,warnings:&mut String,host:&str) -> Check {
         if !self.active && !self.live_imports {return Ok(());}
         self.leave(t.len());
         let mut occupied = Vec::new();
@@ -373,6 +412,10 @@ impl Graph {
         let mut shadow = [0usize; 3];
         let mut receiver=0;
         let mut common = false;
+        let mut warned=0u8;
+        let mut skipped=Vec::new();
+        let mut cursor=0;
+        let mut until=0;
         let mut loose=Vec::new();
         let mut methods=Vec::new();
         let mut custom_loader=false;
@@ -393,7 +436,7 @@ impl Graph {
                 while !handlers.is_empty() && handlers[handlers.len()-1].0<=i { handlers.pop(); }
                 if t[i].function_end>i { handlers.push((t[i].function_end,false)); }
             }
-            if self.active || warn_require {
+            if self.active || warn_require || esm_exports {
                 // An else branch starts after the live arm. Delay marking
                 // it unreachable until the traversal reaches that point.
                 while let Some(&(start,end))=deferred.last() {
@@ -455,6 +498,25 @@ impl Graph {
             }
             let name = raw(src, t, i);
             let module = name == "module" && i >= shadow[1];
+            let exports = name=="exports" && i>=shadow[2];
+            if esm_exports && (module || exports) {
+                let bit=if module {1}else{2};
+                if positions && i>=dead && warned & bit==0 && export_assignment(src,t,i,module) {
+                    // Reuse the parser's branch ranges for grouped and negated
+                    // literals. A dead write must not suppress a later warning.
+                    if skipped.is_empty() {skipped=crate::lower::unreachable_arms(src,t);}
+                    while cursor<=i {until=until.max(skipped[cursor]);cursor+=1;}
+                    if i<until {continue;}
+                    let (at,len)=crate::strict::location(t,i);
+                    let mut text=String::from("The CommonJS \"");
+                    text.push_str(name);
+                    text.push_str("\" variable is treated as a global variable in an ECMAScript module and may not work as expected");
+                    log.add_id(false,at,len,&text,reason.0,reason.1,"","commonjs-variable-in-esm");
+                    warned|=bit;
+                }
+                // The host's globals are not an implicit CommonJS wrapper.
+                continue;
+            }
             // A direct module.require call is a loader reference. It
             // does not read the private exports object of the factory.
             let method=if module && self.active && !(i>0 && raw(src,t,i-1)=="new" && t[i-1].unary) {
@@ -471,7 +533,7 @@ impl Graph {
                 at
             } else {0};
             if i>=dead && method!=0 {methods.push((i,method));}
-            if i>=dead && (module && method==0 || (name == "exports" && i >= shadow[2]) ||
+            if i>=dead && (module && method==0 || exports ||
                 self.active && !esm && name=="this" && i>=receiver) { common = true; }
             // Format conversion needs the CommonJS classification and
             // lexical references but keeps the original host calls.
@@ -575,6 +637,9 @@ impl Graph {
                 }
             }
             let assertion=after < close && matches!(raw(src,t,after+1),"assert"|"'assert'"|"\"assert\"");
+            let sites=if positions && !attrs.is_empty() {
+                attribute_sites(src,t,after+3,close,assertion)?
+            } else {String::new()};
             let kind = if dynamic {
                 "dynamic-import"
             } else if resolve {
@@ -582,7 +647,8 @@ impl Graph {
             } else {
                 "require-call"
             };
-            let optional=kind=="require-call" && !handlers.is_empty() && handlers[handlers.len()-1].1;
+            let guarded=!handlers.is_empty() && handlers[handlers.len()-1].1;
+            let optional=if dynamic { handles_rejection(src,t,i,close+1,guarded) }else{guarded};
             if choice {
                 // Keep the outer parentheses where the conditional needs
                 // precedence, e.g. await import(...), import(...).then().
@@ -596,7 +662,7 @@ impl Graph {
                 t[close].multiline=false;
                 for token in &mut t[boundary..close] {token.hidden=true;}
                 plan.push_str("Q\n");
-                if !arms.is_empty() && attrs.len()>262144/arms.len() {
+                if !arms.is_empty() && attrs.len()+sites.len()>262144/arms.len() {
                     return Err("Import attribute expansion limit exceeded");
                 }
                 for (a,b) in arms {
@@ -606,7 +672,7 @@ impl Graph {
                     let path=if t[start].replacement==0 {raw(src,t,start)} else {pool[t[start].replacement-1].as_str()};
                     if !t[start].hidden && literal(path) && t[start+1..end].iter().all(|v|v.hidden) {
                         let mut local=binding(&occupied,&mut serial);
-                        record(plan,path,kind,&attrs,"",&local,assertion,optional,start,phase,
+                        record(plan,path,kind,&attrs,&sites,"",&local,assertion,optional,false,start,phase,
                             if positions {Some(crate::strict::location(t,start))} else {None})?;
                         local.push_str("()");
                         pool.push(local);
@@ -617,7 +683,7 @@ impl Graph {
                         let parts=if resolve {None} else {glob(src,t,start,end)};
                         if let Some(parts)=parts {
                             callee=binding(&occupied,&mut serial);
-                            glob_record(plan,&parts,t,start,end,positions,kind,&attrs,&callee,assertion,phase);
+                            glob_record(plan,&parts,t,start,end,positions,kind,&attrs,&sites,&callee,assertion,phase);
                         } else if dynamic && lower_import {
                             callee=binding(&occupied,&mut serial);
                             plan.push_str("W ");
@@ -651,9 +717,9 @@ impl Graph {
                 plan.push_str(&local);
                 plan.push('\n');
             } else if let Some(parts)=pattern {
-                glob_record(plan,&parts,t,path,keep,positions,kind,&attrs,&local,assertion,phase);
+                glob_record(plan,&parts,t,path,keep,positions,kind,&attrs,&sites,&local,assertion,phase);
             } else {
-                record(plan,value,kind,&attrs,"",&local,assertion,optional,path,phase,
+                record(plan,value,kind,&attrs,&sites,"",&local,assertion,optional,false,path,phase,
                     if positions {Some(crate::strict::location(t,path))} else {None})?;
             }
             pool.push(local);
@@ -775,6 +841,23 @@ fn literal_paths(src:&str,t:&[Token],pool:&[String],colons:&[usize],mut a:usize,
     0
 }
 
+// Only direct await inside a try or a rejection handler on this
+// promise chain handles a failed dynamic import. A nested function
+// has its own try stack. Use parsed call bounds to skip all arguments.
+fn handles_rejection(src:&str,t:&[Token],start:usize,mut end:usize,guarded:bool)->bool {
+    if guarded && start>0 && raw(src,t,start-1)=="await" && t[start-1].unary && t[start-1].right==end {
+        return true;
+    }
+    while raw(src,t,end)=="." && raw(src,t,end+2)=="(" && t[end+2].left==start && t[end+2].right>end+2 {
+        let name=raw(src,t,end+1);
+        if name=="catch" {return true;}
+        if name!="then" {break;}
+        if t[end+2].multiple_args {return true;}
+        end=t[end+2].right;
+    }
+    false
+}
+
 fn raw<'a>(src: &'a str, t: &[Token], i: usize) -> &'a str {
     if i >= t.len() {
         return "";
@@ -833,7 +916,7 @@ fn glob_operand(src:&str,t:&[Token],start:usize,end:usize,parts:&mut Vec<String>
 }
 
 fn glob_record(plan:&mut String,parts:&[String],t:&[Token],path:usize,keep:usize,positions:bool,
-        kind:&str,attrs:&str,local:&str,assertion:bool,phase:&str) {
+        kind:&str,attrs:&str,sites:&str,local:&str,assertion:bool,phase:&str) {
     plan.push_str("I {\"segments\":[");
     for (j,segment) in parts.iter().enumerate() {
         if j!=0 {plan.push(',');}
@@ -850,6 +933,7 @@ fn glob_record(plan:&mut String,parts:&[String],t:&[Token],path:usize,keep:usize
     if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
     plan.push_str(",\"kind\":");
     crate::data::quote(kind,plan);
+    plan.push_str(sites);
     plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
     plan.push_str(attrs);
     plan.push_str("},\"local\":");
@@ -909,7 +993,7 @@ pub fn key(name: &str) -> Result<String, &'static str> {
     Ok(String::from(&decoded["string\n".len()..]))
 }
 
-fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, layout:&str, local: &str, assertion: bool, optional:bool, position:usize, phase:&str, point:Option<(usize,usize)>) -> Check {
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, sites:&str, layout:&str, local: &str, assertion: bool, optional:bool, bare:bool, position:usize, phase:&str, point:Option<(usize,usize)>) -> Check {
     plan.push_str("I {\"path\":");
     text(path, plan)?;
     plan.push_str(",\"position\":");
@@ -920,6 +1004,7 @@ fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, layout:&str, l
         plan.push_str(",\"length\":");
         plan.push_str(&len.to_string());
     }
+    if bare {plan.push_str(",\"bare\":true");}
     if optional {plan.push_str(",\"optional\":true");}
     if !layout.is_empty() {
         plan.push_str(",\"attributeText\":");
@@ -928,6 +1013,7 @@ fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, layout:&str, l
     if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
     plan.push_str(",\"kind\":");
     crate::data::quote(kind, plan);
+    plan.push_str(sites);
     plan.push_str(if assertion {",\"with\":{},\"assert\":{"} else {",\"with\":{"});
     plan.push_str(attrs);
     plan.push('}');
@@ -937,6 +1023,36 @@ fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, layout:&str, l
     }
     plan.push_str("}\n");
     Ok(())
+}
+
+fn matches_name(raw:&str,name:&str)->bool {
+    raw==name || literal(raw) && crate::fold::decode_string(raw).as_deref()==Some(name)
+}
+
+// The caller has validated this attribute list. Preserve the original
+// key and value spans separately from the decoded resolution identity.
+// The legacy type assertion also affects bound namespace reads.
+fn attribute_sites(src:&str,t:&[Token],open:usize,end:usize,assertion:bool)->Result<String,&'static str> {
+    let mut out=String::from(",\"attributeSites\":{");
+    let mut i=open+1;
+    let mut json=false;
+    while i+2<end && raw(src,t,i)!="}" {
+        let name=key(raw(src,t,i))?;
+        if assertion && matches_name(raw(src,t,i),"type") {json=matches_name(raw(src,t,i+2),"json");}
+        if i!=open+1 {out.push(',');}
+        out.push_str(&name);
+        out.push_str(":[");
+        let (key_at,key_len)=crate::strict::location(t,i);
+        let (value_at,value_len)=crate::strict::location(t,i+2);
+        out.push_str(&key_at.to_string());
+        for n in [key_len,value_at,value_len] {out.push(',');out.push_str(&n.to_string());}
+        out.push(']');
+        if raw(src,t,i+3)!="," {break;}
+        i+=4;
+    }
+    out.push('}');
+    if json {out.push_str(",\"jsonAssertion\":true");}
+    Ok(out)
 }
 
 // Dynamic import options can be arbitrary expressions. Only replace
@@ -1041,12 +1157,18 @@ fn attribute_text(src:&str,t:&[Token],open:usize,end:usize,pool:&[String])->Stri
 pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, positions:bool, pool:&[String],plan: &mut String) -> Check {
     let mut attrs = String::new();
     let mut layout=String::new();
+    let mut sites=String::new();
     if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
         let after=attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
+        if positions && !attrs.is_empty() {
+            sites=attribute_sites(src,t,path+2,after,raw(src,t,path+1)=="assert")?;
+        }
         if (path+1..after).any(|i|t[i-1].end<t[i].start && src[t[i-1].end..t[i].start].contains('/')) {
             layout=attribute_text(src,t,path+2,after,pool);
         }
     }
-    record(plan, raw(src, t, path), "import-statement", &attrs, &layout, "",path+1<end && raw(src,t,path+1)=="assert",false,path,phase,
+    // Empty binding lists and erased TS imports are not bare imports.
+    let bare=path>0 && raw(src,t,path-1)=="import";
+    record(plan, raw(src, t, path), "import-statement", &attrs, &sites, &layout, "",path+1<end && raw(src,t,path+1)=="assert",false,bare,path,phase,
         if positions {Some(crate::strict::location(t,path))} else {None})
 }

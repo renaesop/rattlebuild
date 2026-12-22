@@ -30,6 +30,7 @@ struct Member {
     owner: String,
     name: String,
     enumeration: bool,
+    linkable: bool,
     value: Value,
 }
 
@@ -685,12 +686,25 @@ impl<'a> Runtime<'a> {
         s
     }
 
+    // Numeric operators cannot yield a string or symbol key on normal
+    // completion. Exclude + because addition may concatenate strings.
+    fn numeric_key(&self,mut start:usize,mut end:usize)->bool {
+        while start+1<end && self.work[start].group_end==end {start+=1;end-=1;}
+        let t=self.work[start];
+        if t.unary && t.right==end && matches!(self.text(start),"+"|"-"|"~") {return true;}
+        (start+1..end).any(|i|self.work[i].left==start && self.work[i].right==end &&
+            matches!(self.text(i),"-"|"*"|"/"|"%"|"**"|"|"|"&"|"^"|">>"|">>>"|"<<"))
+    }
+
     fn enumeration(&mut self, d:Decl, owner:&str, param:&str, concise:bool, track:bool, number_names:bool) -> Result<(String,bool),&'static str> {
         let mut i=d.open+1;
         let end=self.pairs[d.open];
         let mut out=String::new();
         let mut next=Some(0.0);
         let mut pure=true;
+        let first_member=self.members.len();
+        let mut stable=first_member;
+        let mut escaped=false;
         while i<end {
             let key=name(self.text(i))?;
             i+=1;
@@ -741,8 +755,21 @@ impl<'a> Runtime<'a> {
                         if after==i {alias=key;}
                     }
                 }
+                if matches!(val,Value::Unknown|Value::RuntimeText) {
+                    // A reference to the object or a previous member can
+                    // capture or mutate the table inside the initializer.
+                    if (begin..i).any(|j|self.text(j)==owner || self.text(j)=="eval" ||
+                        self.work[j].atom && self.known(owner,self.text(j),true).is_some()) {escaped=true;}
+                    // E[E.X = expr] = "X" can replace any earlier forward
+                    // mapping. A later member writes its own name again.
+                    if !string && !self.numeric_key(begin,i) {stable=self.members.len()+1;}
+                }
                 val
-            } else if let Some(n)=next { Value::Number(n) } else { Value::Unknown };
+            } else if let Some(n)=next { Value::Number(n) } else {
+                // The fallback void 0 also writes the key "undefined".
+                stable=self.members.len()+1;
+                Value::Unknown
+            };
             if i<end {
                 if !matches!(self.text(i),"," | ";") {
                     if initialized { return comma(true,&name(self.text(i))?); }
@@ -764,8 +791,10 @@ impl<'a> Runtime<'a> {
             out.push_str(&expression);
             if !string { out.push_str("]="); out.push_str(&quoted); }
             if !concise {out.push(';');}
-            self.members.push(Member {owner:String::from(owner),name:key,enumeration:true,value});
+            self.members.push(Member {owner:String::from(owner),name:key,enumeration:true,linkable:true,value});
         }
+        if escaped {stable=self.members.len();}
+        for member in &mut self.members[first_member..stable] {member.linkable=false;}
         Ok((out,pure))
     }
 
@@ -1014,7 +1043,7 @@ impl<'a> Runtime<'a> {
         else if d.exported && !parent.is_empty() {
             if self.logical && self.syntax {out.push_str(&join(&[key,"=",parent,".",key,"||={}"]));}
             else {out.push_str(&join(&[key,"=",parent,".",key,"||(",parent,".",key,"={})"]));}
-            self.members.push(Member {owner:String::from(parent_path),name:String::from(key),enumeration:false,value:Value::Unknown});
+            self.members.push(Member {owner:String::from(parent_path),name:String::from(key),enumeration:false,linkable:false,value:Value::Unknown});
         } else if self.logical && self.syntax {out.push_str(&join(&[key,"||={}"]));}
         else {out.push_str(&join(&[key,"||(",key,"={})"]));}
         out.push_str(if join_return {"),"}else{");"});
@@ -1138,7 +1167,7 @@ impl<'a> Runtime<'a> {
                     for var in &vars {
                         for &k in &var.names {
                             self.strict.name(k,self.text(k),true);
-                            self.members.push(Member {owner:String::from(path),name:String::from(self.text(k)),enumeration:false,value:Value::Unknown});
+                            self.members.push(Member {owner:String::from(path),name:String::from(self.text(k)),enumeration:false,linkable:false,value:Value::Unknown});
                         }
                     }
                     variables.push((scan,last,vars));
@@ -1152,7 +1181,7 @@ impl<'a> Runtime<'a> {
                 id(self.text(scan+1)) && self.text(scan+1)!="enum" {
                 let key=self.text(scan+1);
                 if public && (alias || matches!(kind,"var" | "let" | "const")) {
-                    self.members.push(Member {owner:String::from(path),name:String::from(key),enumeration:false,value:Value::Unknown});
+                    self.members.push(Member {owner:String::from(path),name:String::from(key),enumeration:false,linkable:false,value:Value::Unknown});
                 } else { self.locals.push((String::from(path),key)); }
             }
             if self.pairs[scan]>scan {scan=self.pairs[scan];}
@@ -1319,7 +1348,7 @@ impl<'a> Runtime<'a> {
                             body.push_str(&join(&[";",&self.name_helper,"(",key,",",&property(key),")"]));
                         }
                         if !self.compact || self.syntax || last!=end {body.push(';');}
-                        self.members.push(Member {owner:String::from(path),name:String::from(key),enumeration:false,value:Value::Unknown});
+                        self.members.push(Member {owner:String::from(path),name:String::from(key),enumeration:false,linkable:false,value:Value::Unknown});
                     }
                 }
             }
@@ -1569,16 +1598,21 @@ impl Lowered {
 }
 
 
-// Unknown values may escape the object or overwrite a forward mapping
-// via a computed reverse key. Use the same test for local and linked reads.
-fn static_enum(e:&Enum,nonfinite:bool)->bool {
+// Reject duplicates, prototype setters, and names which can also be
+// produced by numeric reverse mappings.
+fn stable_keys(e:&Enum)->bool {
     (1..e.values.len()).all(|i|e.values[i-1].name!=e.values[i].name) &&
         e.values.iter().all(|v|v.name!="__proto__" &&
         // Number::toString spells the reverse key "NaN" exactly.
         // The host float parser also accepts unrelated keys such as NAN.
         !matches!(v.name.as_str(),"NaN"|"Infinity"|"-Infinity") &&
-        !matches!(v.name.parse::<f64>(),Ok(n) if n.is_finite()) &&
-        match v.value {Value::Number(n)=>nonfinite || n.is_finite(),Value::Text(_)|Value::RuntimeText=>true,_=>false})
+        !matches!(v.name.parse::<f64>(),Ok(n) if n.is_finite()))
+}
+
+fn static_enum(e:&Enum,nonfinite:bool)->bool {
+    stable_keys(e) && e.values.iter().all(|v|match v.value {
+        Value::Number(n)=>nonfinite || n.is_finite(),Value::Text(_)|Value::RuntimeText=>true,_=>false
+    })
 }
 
 // Only TS declarations supply constants. A user-authored IIFE, even with
@@ -1591,25 +1625,26 @@ pub(crate) fn exported_enums(src:&str,compact:bool)->Output {
     };
     let mut out=String::new();
     for e in &lowered.enums {
-        if e.scope!=tokens[0].start || e.parts.len()!=1 || !static_enum(e,false) || e.values.iter().any(|v|matches!(v.value,Value::RuntimeText)) {continue;}
+        if e.scope!=tokens[0].start || e.parts.len()!=1 || !stable_keys(e) {continue;}
         for v in &e.values {
+            out.push('[');
+            crate::data::quote(&e.name,&mut out);
+            out.push(',');
+            crate::data::quote(&v.name,&mut out);
+            // A two-field row keeps the declaration and this member live.
             let mut literal=match &v.value {
-                Value::Text(s)=>property(s),
-                Value::Number(n)=>{
+                Value::Text(s) if v.linkable=>property(s),
+                Value::Number(n) if v.linkable && n.is_finite()=>{
                     let text=number(*n);
                     if text.starts_with('-') {join(&["(",&text,")"])}else{text}
                 }
-                _=>continue,
+                _=>{out.push_str("]\n");continue;}
             };
             if !compact && safe_comment(&v.name) {
                 literal.push_str(" /* ");
                 literal.push_str(&v.name);
                 literal.push_str(" */");
             }
-            out.push('[');
-            crate::data::quote(&e.name,&mut out);
-            out.push(',');
-            crate::data::quote(&v.name,&mut out);
             out.push(',');
             crate::data::quote(&literal,&mut out);
             out.push_str("]\n");

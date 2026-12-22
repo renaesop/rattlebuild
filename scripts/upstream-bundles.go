@@ -492,9 +492,6 @@ func (row *check) arguments(src source, x ast.Expr) string {
 	if reason != "" {
 		return reason
 	}
-	if row.ExpectedScanLog != "" || row.ExpectedCompileLog != "" {
-		return "nonempty scan or compile log"
-	}
 	if row.Files == nil || len(row.EntryPaths) == 0 {
 		return "missing files or entry paths"
 	}
@@ -609,6 +606,29 @@ func suites(sources []source) map[string]suite {
 	return result
 }
 
+// ScanBundle and Compile use separate deferred logs. A fatal error
+// stops the helper before it asks for an output snapshot. Only accept
+// the compact, newline-terminated diagnostic format used by assertLog.
+var diagnosticLine = regexp.MustCompile(`^(?:.+?: )??(ERROR|WARNING|NOTE): .+$`)
+
+func logStatus(text string) (fatal, ok bool) {
+	if text == "" {
+		return false, true
+	}
+	lines, ok := strings.CutSuffix(text, "\n")
+	if !ok {
+		return false, false
+	}
+	for i, line := range strings.Split(lines, "\n") {
+		match := diagnosticLine.FindStringSubmatch(line)
+		if match == nil || i == 0 && match[1] == "NOTE" {
+			return false, false
+		}
+		fatal = fatal || match[1] == "ERROR"
+	}
+	return fatal, true
+}
+
 func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite, expected map[snapshot]string) string {
 	if !src.imports {
 		return "unverified imports"
@@ -650,6 +670,17 @@ func (row *check) extract(src source, fn *ast.FuncDecl, suites map[string]suite,
 		return reason
 	}
 	value, ok := expected[snapshot{row.Suite, row.Name}]
+	scanFatal, scanOK := logStatus(row.ExpectedScanLog)
+	compileFatal, compileOK := logStatus(row.ExpectedCompileLog)
+	if !scanOK || !compileOK || scanFatal && row.ExpectedCompileLog != "" {
+		return "invalid or unreachable diagnostic log"
+	}
+	if scanFatal || compileFatal {
+		if ok {
+			return "unexpected snapshot after error"
+		}
+		return ""
+	}
 	row.Expected = bytesValue(value)
 	if !ok {
 		return "missing suite snapshot"

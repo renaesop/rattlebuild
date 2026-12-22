@@ -50,9 +50,8 @@ fn source_module(src:&str,t:&[Token],ts:bool,origins:Origins)->(usize,usize) {
     (rank,marker)
 }
 
-fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins)->Check {
-    let (rank,marker)=source_module(src,t,ts,origins);
-    if rank==0 {return Ok(());}
+fn module_note(t:&[Token],origins:Origins,rank:usize,marker:usize)->(Option<(usize,usize)>,&'static str) {
+    if rank==0 {return (None,"");}
     let note=match rank {
         4=>"This file is considered to be an ECMAScript module because of the \"export\" keyword here:",
         3=>"This file is considered to be an ECMAScript module because of the use of \"import.meta\" here:",
@@ -61,9 +60,16 @@ fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins
     };
     let len=if rank==3 && marker+2<t.len() {t[marker+2].end.saturating_sub(t[marker].start)}
         else {t[marker].end-t[marker].start};
+    (Some((origins.offset(t[marker]),len)),note)
+}
+
+fn html_module(src:&str,t:&[Token],ts:bool,comment:(usize,usize),origins:Origins)->Check {
+    let (rank,marker)=source_module(src,t,ts,origins);
+    if rank==0 {return Ok(());}
+    let (site,note)=module_note(t,origins,rank,marker);
     let mut log=crate::diagnostics::Log::new();
     log.add(true,comment.0,comment.1,"Legacy HTML single-line comments are not allowed in ECMAScript modules",
-        Some((origins.offset(t[marker]),len)),note,"");
+        site,note,"");
     crate::write_all(2,log.records.as_bytes());
     Err("")
 }
@@ -175,6 +181,7 @@ fn function_restriction(src: &str, tokens: &[Token], i: usize, label: bool,
 struct Parser<'a> {
     original: &'a str,
     origins: Origins<'a>,
+    file_returns: Vec<usize>,
     legacy_loops: Vec<(usize,usize)>,
     cases: Vec<(usize,usize,usize)>,
     functions: Vec<(usize,&'a str,usize)>,
@@ -322,6 +329,7 @@ pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Orig
 }
 
 pub const NO_AMBIGUOUS:u32=4;
+pub const STRIP_AWAIT:u32=256;
 pub const WARN_REQUIRE:u32=1024;
 pub const NO_DEFER:u32=2048;
 pub const NO_SOURCE:u32=4096;
@@ -545,6 +553,31 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     let annotations = p.tokens.iter().any(|t|t.no_side==crate::annotations::RAW);
     let inline=syntax && (src.contains("function") || keep.contains('~'));
     let ranges = program(&mut p,shake || annotations || inline)?;
+    // ECMA-262 16.2 ModuleItem uses StatementListItem[~Yield,+Await,~Return].
+    // A later import or export can change the goal of an earlier statement.
+    // Import-only CommonJS can still supply its own module and exports.
+    let file_module=ts_options & FILE_MODULE!=0;
+    let (rank,marker)=if p.module && (!p.file_returns.is_empty() || p.requests.active || p.requests.live_imports) {
+        source_module(src,p.tokens,ts,origins)
+    } else {(0,0)};
+    let esm_exports=file_module || rank>=2;
+    let reason=module_note(p.tokens,origins,if file_module && rank<2 {0}else{rank},marker);
+    if !p.file_returns.is_empty() && (file_module || rank!=0) &&
+        (ts_options & 134217728!=0 || !origins.spans.is_empty()) {
+        // Standalone target lowering also accepts function body fragments.
+        // That pass rejects live awaits and erases the rest before printing.
+        let fragment=rank==2 && ts_options & STRIP_AWAIT!=0 && !file_module &&
+            !p.tokens.iter().enumerate().any(|(i,t)|t.in_list && !t.expr_stmt && token_text(src,p.tokens,i)=="import");
+        if !fragment {
+            let message="Top-level return cannot be used inside an ECMAScript module";
+            let mut log=crate::diagnostics::Log::new();
+            for &i in &p.file_returns {
+                log.add(true,origins.offset(p.tokens[i]),6,message,reason.0,reason.1,"");
+            }
+            crate::write_all(2,log.records.as_bytes());
+            return Err("");
+        }
+    }
     if src.contains('#') && ts_options & 524288==0 {
         let mut edits=Vec::new();
         p.classes.private_names(src,p.tokens,Some(&mut edits));
@@ -613,7 +646,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
     }
     if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
-    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
+    p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,esm_exports,reason,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
     // A lexical declaration with the same name as a Node wrapper
     // parameter must be inside a separate scope in CommonJS output.
@@ -782,7 +815,7 @@ impl<'a> Parser<'a> {
     fn new(src:&'a str,tokens:&'a mut [Token],fold:crate::fold::Fold,ts:bool,
            ts_options:u32,requests:crate::requests::Graph) -> Self {
         Self {
-            src,original:src,origins:Origins::empty(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,binding_ranges:false,
+            src,original:src,origins:Origins::empty(),file_returns:Vec::new(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,binding_ranges:false,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
             angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
@@ -1886,6 +1919,9 @@ impl<'a> Parser<'a> {
             if exported && self.bundle {
                 for i in first..self.module_bindings.len() {
                     let name = self.module_bindings[i];
+                    if self.requests.active && self.ts_options & 134217728!=0 && self.pos==binding+1 {
+                        Self::binding_site(&mut self.plan,self.tokens,binding);
+                    }
                     self.export_name(name, name);
                 }
             }
@@ -2225,6 +2261,15 @@ impl<'a> Parser<'a> {
         buf.push('\n');
     }
 
+    fn binding_site(plan:&mut String,tokens:&[Token],i:usize) {
+        let (at,len)=crate::strict::location(tokens,i);
+        plan.push_str("@binding ");
+        plan.push_str(&at.to_string());
+        plan.push(' ');
+        plan.push_str(&len.to_string());
+        plan.push('\n');
+    }
+
     fn export_name(&mut self, name: &str, alias: &str) {
         Self::record(&mut self.plan, "E", name, alias);
     }
@@ -2318,6 +2363,9 @@ impl<'a> Parser<'a> {
             if erased { self.pos += 1; }
             let name = self.text(0);
             self.export_alias(import)?;
+            // The first name in a re-export is the imported key. A
+            // shorthand specifier has just this one token to diagnose.
+            if self.tokens[self.pos-1].module_alias {self.tokens[self.pos-1].imported_alias=true;}
             if !import && !binding_name(name) && invalid_local.is_empty() { invalid_local = name; }
             if !self.tokens[self.pos].escaped && self.eat("as") {
                 let alias = self.text(0);
@@ -2873,6 +2921,19 @@ impl<'a> Parser<'a> {
                     let target=if module_string(alias) {self.module_field(b.end-1,false)?}
                         else if module_name(alias) {String::from(alias)}
                         else {return Err("Unsupported module binding");};
+                    // Preserve the source token, including quotes and escapes,
+                    // separately from the decoded import or re-export key.
+                    if self.requests.active && self.ts_options & 134217728!=0 {
+                        Self::binding_site(&mut plan,self.tokens,b.start);
+                        if m.kind!="B" && self.tokens[b.end-1].module_alias {
+                            let (at,len)=crate::strict::location(self.tokens,b.end-1);
+                            plan.push_str("@alias ");
+                            plan.push_str(&at.to_string());
+                            plan.push(' ');
+                            plan.push_str(&len.to_string());
+                            plan.push('\n');
+                        }
+                    }
                     Self::record(&mut plan, m.kind, &key, &target);
                 }
             }
@@ -3134,6 +3195,10 @@ impl<'a> Parser<'a> {
                     self.export_name(self.default_name, "default");
                 }
             } else if declaration {
+                if self.requests.active && self.ts_options & 134217728!=0 {
+                    let key=if self.text(offset)=="*" {offset+1}else{offset};
+                    Self::binding_site(&mut self.plan,self.tokens,self.pos+key);
+                }
                 self.export_name(name, name);
             } else if !matches!(self.text(0), "{" | "*" | "const" | "var" | "let" | "type" | "interface" | "declare" | "import") {
                 return Err("Unsupported export declaration");
@@ -3428,6 +3493,7 @@ impl<'a> Parser<'a> {
         } else if self.eat("return") {
             // A script can return from its implicit CommonJS function.
             // A nested block inherits its variable scope, an arrow does not.
+            if self.await_mode==2 {self.file_returns.push(start);}
             if self.bundle && self.requests.at_file_scope() {self.plan.push_str("C\n");}
             if self.classes.static_head==Some(self.fn_head) {
                 return self.error_at(start,"A return statement cannot be used here:");
@@ -3533,8 +3599,8 @@ impl<'a> Parser<'a> {
         let mut pattern=Target::Pattern;
         while !self.eat(close) {
             if self.argument_comment(self.pos) {lines=true;}
+            if close==")" { arguments+=1; }
             if import_call {
-                arguments+=1;
                 if self.text(0)=="..." {return self.error_at(self.pos,"Unexpected \"...\"");}
                 if arguments>2 {return self.error_at(self.pos,"Invalid dynamic import arguments");}
             }
@@ -3677,6 +3743,7 @@ impl<'a> Parser<'a> {
         if lines {
             for comma in commas {self.tokens[comma].multiline=true;}
         }
+        if close==")" {self.tokens[open].multiple_args=arguments>1;}
         // Keep the argument separator on the import keyword. The opening
         // parenthesis separately carries the CallExpression bounds.
         if import_call {
@@ -3813,7 +3880,7 @@ impl<'a> Parser<'a> {
                 self.requests.assignment(a);
             }
         }
-        if !self.requests.defining && !self.ts { return; }
+        if !self.requests.defining && !self.ts && !self.requests.live_imports { return; }
         while i < end {
             let t = self.tokens[i];
             let name = token_text(self.src,self.tokens,i);
@@ -3825,7 +3892,8 @@ impl<'a> Parser<'a> {
                 if t.atom || t.module_marker && name=="import" {self.requests.writes.push(i);}
                 self.tokens[i].atom = false;
             } else if t.atom {
-                // Keep write targets distinct from TS enum value reads.
+                // TS enum values and JSON namespace reads can fold to
+                // literals. A write still needs a valid AssignmentTarget.
                 self.tokens[i].enum_write=true;
             }
             i += 1;
@@ -4017,8 +4085,8 @@ impl<'a> Parser<'a> {
             // operator. A JS source must opt into JSX explicitly.
             let (at,size)=crate::strict::location(self.tokens,start);
             let mut log=crate::diagnostics::Log::new();
-            log.add(true,at,size,"The JSX syntax extension is not currently enabled",None,
-                "Use loader: \"jsx\" for transform, loader: { \".js\": \"jsx\" } for build, or --loader=jsx for command-line standard input.","");
+            log.add_id(true,at,size,"The JSX syntax extension is not currently enabled",None,
+                "Use loader: \"jsx\" for transform, loader: { \".js\": \"jsx\" } for build, or --loader=jsx for command-line standard input.","","@jsx-loader");
             crate::write_all(2,log.records.as_bytes());
             return Err("");
         } else if self.ts && first == "<" {

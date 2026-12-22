@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.76'
+export const version = '0.3.0-dev.77'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,8 +44,10 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','different-path-case','empty-glob','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
-        !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
+    const validLevel=['silent','verbose','debug','info','warning','error'].includes(value)
+    if (id==='commonjs-variable-in-esm' && validLevel) continue
+    if (!['assert-to-with','assert-type-json','assign-to-constant','different-path-case','empty-glob','empty-import-meta','ignored-bare-import','require-resolve-not-external','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','package.json','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
+        !validLevel) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
 }
@@ -79,6 +81,27 @@ function sourceLocations(bytes,file,css=false) {
   }
 }
 
+// Package metadata is resolved once per input. The native parser knows
+// whether a syntax marker takes precedence over this file-level reason.
+function moduleDiagnostics(policy,file,loader,packagePoint,buildAPI,strictNote) {
+  if(strictNote || buildAPI) policy={overrides:new Map(),...policy,buildAPI,strictNote}
+  const extension=/\.m[jt]s$/.exec(file)?.[0]
+  if(!extension && !packagePoint && !projectDependency(file)) return policy
+  return {overrides:new Map(),...policy,dependency:projectDependency(file),moduleNotes:common=>{
+    const reason='This file is considered to be an ECMAScript module because '
+    if(extension) return [{location:null,text:reason+'the file name ends in "'+extension+'".'}]
+    if(!packagePoint) return []
+    const notes=[{location:packagePoint(),text:reason+'the enclosing "package.json" file sets the type of this file to "module":'}]
+    if(common) {
+      let text='Node\'s package format requires that CommonJS files in a "type": "module" package use the ".cjs" file extension.'
+      if(loader==='ts'||loader==='tsx') text+=' If you are using TypeScript, you can use the ".cts" file extension with esbuild instead.'
+      notes.push({location:null,text})
+    }
+    return notes
+  }}
+}
+
+const linkDiagnostics=new WeakSet()
 function readDiagnostics(text, input, file, warnings, partialCode, policy) {
   const bytes = input.subarray(input.sourceOffset)
   const errors = [], diagnostics = []
@@ -89,10 +112,30 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
     if (!record) continue
     const [offset,length,message,prev,size,note,suggestion,level = 'warning',code,namespace,extraNotes,noteSuggestion] = JSON.parse(record)
     const id = code ?? (level === 'error' ? '' : suggestion ? 'unsupported-css-property' : 'css-syntax-error')
-    const severity = level === 'error' ? level : policy?.overrides.get(id) ?? level
+    const common=id==='commonjs-variable-in-esm'
+    const severity = level === 'error' ? level : policy?.overrides.get(id) ?? (common && policy?.dependency?'debug':level)
     if (severity !== 'warning' && severity !== 'error') continue
     const item = {id,pluginName:'',text:message,location:location(offset,length,suggestion,namespace),
       notes:note ? [{text:note,location:location(prev,size,noteSuggestion)}] : [],detail:undefined}
+    if (!note && policy?.moduleNotes && (common || message==='Top-level return cannot be used inside an ECMAScript module')) {
+      item.notes=policy.moduleNotes(common)
+    }
+    if(!css && code==='@jsx-loader') {
+      item.id=''
+      if(policy?.buildAPI) {
+        const option=policy.buildAPI==='go'?"'Loader: map[string]api.Loader{\".js\": api.LoaderJSX}'":"\"loader: { '.js': 'jsx' }\""
+        item.notes[0].text='The esbuild loader for this file is currently set to "js" but it must be set to "jsx" to be able to parse JSX syntax. You can use '+option+' to do that.'
+      }
+    }
+    if(!css && code==='@strict') {
+      item.id=''
+      if(policy?.strictNote) item.notes.push(policy.strictNote)
+    }
+    if(!css && code==='@link') {
+      item.id=''
+      if(policy?.frame?.environment) item.text+=' ('+policy.frame.environment+')'
+      linkDiagnostics.add(item)
+    }
     if (!css && policy?.frame?.environment && message.startsWith('Transforming ')) {
       item.text=message.replace('target environment is not supported yet','target environment ('+policy.frame.environment+') is not supported yet')
     }
@@ -539,16 +582,19 @@ function jsonConfig(text, scope, spans) {
   let value
   try { value=JSON.parse(json) }
   catch { fail(scope,'Invalid JSON in tsconfigRaw') }
-  if(spans && (value?.extends!==undefined || typeof value?.compilerOptions?.target==='string'))
-    configLocations(json,text,spans)
+  if(spans) configLocations(json,text,spans)
   return value
 }
 
+const configOptionNames=new Set(['alwaysStrict','baseUrl','experimentalDecorators','importsNotUsedAsValues',
+  'jsx','jsxFactory','jsxFragmentFactory','jsxImportSource','paths','preserveValueImports','strict','target',
+  'useDefineForClassFields','verbatimModuleSyntax'])
+
 // The validated JSONC buffer has the same UTF-16 indices as the source.
-// Index only strings at extends, extends[i] and compilerOptions.target.
+// Only retain locations that can be used by configuration diagnostics.
 // Count UTF-8 bytes against the original text, including non-ASCII comments.
 function configLocations(json,text,spans) {
-  let depth=0,rootKey,key,slot=0,previous=0,offset=0,location
+  let depth=0,rootKey,key,slot=0,previous=0,offset=0,location,items
   function point(start,end) {
     location??=sourceLocations(encoder.encode(text),spans.file)
     offset+=encoder.encode(text.slice(previous,start)).length
@@ -560,21 +606,35 @@ function configLocations(json,text,spans) {
     if(token==='{' || token==='[') {depth++;continue}
     if(token==='}' || token===']') {depth--;continue}
     if(token===',') {
-      if(depth===2 && rootKey==='extends') slot++
+      if(depth===2 && rootKey==='extends' || depth===4 && rootKey==='compilerOptions' && key==='paths') slot++
       continue
     }
-    if(depth>2) continue
+    if(depth>2 && (rootKey!=='compilerOptions' || key!=='paths' || depth>4)) continue
     const start=match.index,end=start+token.length
     let next=end
     while(next<json.length && /\s/.test(json[next])) next++
     if(json[next]===':') {
-      key=JSON.parse(token)
+      const name=JSON.parse(token)
       if(depth===1) {
-        rootKey=key
-        if(key==='extends') {spans.bases=[];slot=0}
-        if(key==='compilerOptions') spans.target=undefined
+        rootKey=name
+        if(name==='extends') {spans.bases=[];slot=0}
+        if(name==='compilerOptions') {
+          key=items=undefined
+          spans.target=spans.strict=spans.alwaysStrict=spans.paths=undefined
+        }
+        if(!spans.misplaced && configOptionNames.has(name))
+          spans.misplaced={name,location:point(start,end)}
+      } else if(depth===2 && rootKey==='compilerOptions') {
+        key=name
+        if(key==='strict' || key==='alwaysStrict') spans[key]=point(start,end)
+        if(key==='paths') spans.paths=new Map()
+      } else if(depth===3 && spans.paths) {
+        items=[]
+        spans.paths.set(name,items)
+        slot=0
       }
-    } else if(rootKey==='extends') spans.bases[slot]=point(start,end)
+    } else if(depth===4 && items) items[slot]=point(start,end)
+    else if(rootKey==='extends') spans.bases[slot]=point(start,end)
     else if(depth===2 && rootKey==='compilerOptions' && key==='target') spans.target=point(start,end)
   }
 }
@@ -648,7 +708,7 @@ function globalPrefix(module, name, format, features, compact, charset) {
 
 // Bit positions shared with the Rattle target passes.
 // The pre-link printer shares the build pipeline up to runtime linking.
-const omitLinkedHelpers=8, nativeStaticFields=16, separateForAwait=32
+const omitLinkedHelpers=8, nativeStaticFields=16, separateForAwait=32, bundleCommonJS=64
 const compatibilityFeatures=new Map([['typeof-exotic-object-is-object',1],['function-or-class-property-access',2],['export-star-as',4],['for-await',separateForAwait]])
 const extraFeatures=new Map([
   'import-assertions','import-attributes','generator','const-and-let',
@@ -991,7 +1051,7 @@ function cssTransformResult(result,options,warnings,finish,source,sourcefile,fra
 // An explicit "ts" loader always keeps the regular TS grammar.
 const tsModuleLoader=Symbol('ts-module')
 const noAmbiguousLessThan=1<<22
-function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment,omitRuntime=false) {
+function transformWith(module, source, options, parserOnly = false, scope = 'Transform', buildDefinitions, tsModule=false, nodeMode=false,cssFragment,omitRuntime=false,packagePoint,strictNote) {
   if (options.loader==='default' && typeof (options.sourcefile??'')==='string') {
     const loader=projectLoader({},options.sourcefile??'')
     if(!loader) fail(scope,'No loader is configured for this file type')
@@ -1069,7 +1129,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   // minification. The parser-only path omits helper declarations.
   if(parserOnly && !css) frame.extra |= parserOnly==='printer'?1<<29:1<<23
   if(tsModule && loader==='ts') frame.extra |= noAmbiguousLessThan
-  if(frame.extra & 1<<26 && (nodeMode || /\.m[jt]s$/.test(sourcefile))) frame.extra |= 1<<27
+  if(!css && !dataModule && (nodeMode || /\.m[jt]s$/.test(sourcefile))) frame.extra |= 1<<27
   const input = inputFor(source, loader, compact, false, treeShaking, frame.header ?? '', jsxHeader(jsxConfig(options,config),'Transform'), sourcefile, syntax, parserOnly===true, ascii, features,definitions,frame.extra,annotationHeader(options,scope),frame.compat | (omitRuntime?omitLinkedHelpers:0))
   if(dataModule && options.charset==='utf8') input[input.flagIndex]|=1
   if (!ascii && options.charset !== undefined && options.charset !== 'utf8' && !(dataModule && options.charset==='ascii')) {
@@ -1091,7 +1151,7 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
       throw error
     }
   }
-  let result = run(module, input, warnings, sourcefile, policy)
+  let result = run(module, input, warnings, sourcefile, moduleDiagnostics(policy,sourcefile,loader,packagePoint,scope==='Build'?(omitRuntime?'go':'js'):undefined,strictNote))
   if(jsonIIFE) {
     if(frame.extra&4096 && result.includes('["__proto__"]:')) result='module.exports='+jsonParsed(source,/^var JSON\b/.test(prefix))+';'
     result=jsonClosure(module,result,sourcefile,!!prefix,compact,features,frame,omitRuntime)
@@ -1689,6 +1749,9 @@ function pluginException(pluginName, detail) {
   return message
 }
 
+// Preserve context in a thrown Error while exposing the exact primary
+// diagnostic and its notes to tooling through the structured errors API.
+const projectErrorDetails=new WeakMap()
 function pluginFailure({errors,warnings},scope='Build') {
   let summary = scope+' failed with ' + errors.length + (errors.length === 1 ? ' error:' : ' errors:')
   for (const message of errors.slice(0,5)) {
@@ -1696,6 +1759,7 @@ function pluginFailure({errors,warnings},scope='Build') {
     const prefix = location ? location.file + ':' + location.line + ':' + location.column + ': ' : ''
     summary += '\n' + prefix + (location || (pluginName && pluginExceptions.has(message))
       ? 'ERROR: ' + (pluginName ? '[plugin: ' + pluginName + '] ' : '') : 'error: ') + text
+    if(projectErrorDetails.has(message)) summary+='\n'+projectErrorDetails.get(message)
   }
   if (errors.length > 5) summary += '\n...'
   // Keep potentially large or circular user details out of uncaught-error output.
@@ -1874,6 +1938,7 @@ async function setupPlugins(options,api,resolve) {
   }
   return {
     dispose,
+    hasFileHooks:hooks.onResolve.length>0 || hooks.onLoad.length>0,
     onResolve:(args,result)=>match('onResolve',args,result),
     onLoad:(args,result)=>match('onLoad',args,result),
     async start(result) {
@@ -2432,10 +2497,11 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
         continue
       }
       const targets=[]
-      for(const item of items) if(valid(item)) {
+      for(const [index,item] of items.entries()) if(valid(item)) {
         const target=template(item,root)
         if(!baseUrl && !isPath(target)) {
-          warn('Non-relative path '+JSON.stringify(target)+' is not allowed when "baseUrl" is not set (did you forget a leading "./"?)')
+          warn('Non-relative path '+JSON.stringify(target)+' is not allowed when "baseUrl" is not set (did you forget a leading "./"?)',
+            settings.pathLocations?.get(key)?.[index])
         } else targets.push(target)
       }
       if(!targets.length) continue
@@ -2460,7 +2526,11 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
       }
       if(baseUrl && !isPath(name)) yield absolute(name,baseUrl)
     }
-    return {compilerOptions:settings.options,candidates}
+    const option=settings.options.alwaysStrict==null?'strict':'alwaysStrict'
+    const location=settings[option]
+    const strictNote=settings.options[option]===true && location?
+      {text:"TypeScript's "+JSON.stringify(option)+" setting was enabled here:",location}:undefined
+    return {compilerOptions:settings.options,candidates,strictNote}
   }
   function load(file) {
     if(configs.has(file)) return configs.get(file)
@@ -2480,6 +2550,8 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
           bases=Array.isArray(data.extends)?data.extends:[data.extends]
         } catch {throw new Error('Invalid TypeScript configuration in '+relative(path))}
       }
+      if(spans.misplaced) warn('Expected the '+JSON.stringify(spans.misplaced.name)+
+        ' option to be nested inside a "compilerOptions" object',spans.misplaced.location)
       const settings={options:Object.create(null)}
       for(const [index,name] of bases.entries()) {
         if(typeof name!=='string' || !name || name.includes('\0')) continue
@@ -2516,10 +2588,12 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
         if(!projectDependency(dir)) warn('Unrecognized target environment '+JSON.stringify(options.target),spans.target)
         delete options.target
       }
+      for(const key of ['alwaysStrict','strict']) if(Object.hasOwn(options,key)) settings[key]=spans[key]
       if(typeof options.baseUrl==='string') settings.baseUrl=absolute(template(options.baseUrl,root),dir)
       if(pluginObject(options.paths)) {
         settings.paths=options.paths
         settings.pathsDir=dir
+        settings.pathLocations=spans.paths
       }
       Object.assign(settings.options,options)
       stack.delete(path)
@@ -2622,7 +2696,7 @@ function projectPnP(sys,parent,module,o) {
 
 // Each build owns a manifest cache so a rebuild sees new package fields.
 // All package candidates go through the same disk or virtual input hooks.
-function projectPackages(sys,o,result,raw,module,settings) {
+function projectPackages(sys,o,result,raw,module,settings,internal=false) {
   const {external,fileExternal}=projectExternals(sys,o,settings)
   const {cwd,absolute,relative,dirname,has,read,virtual}=sys
   const platform=o.platform??'browser'
@@ -2646,12 +2720,109 @@ function projectPackages(sys,o,result,raw,module,settings) {
       if(json.length>maxInput) throw new Error('Package metadata exceeds 256 KiB')
       let data
       try { data=JSON.parse(json.replace(/^\uFEFF/,'')) }
-      catch {throw new Error('Invalid package.json in '+relative(dir))}
+      catch {
+        // Reuse strict JSON diagnostics on the already-read bytes. A
+        // malformed manifest must never fall back to the JSONC reader.
+        const input=inputFor(json.replace(/^\uFEFF/,''),'json',false,false)
+        input[0]=127
+        run(module,input,[],show(file))
+        throw new Error('Invalid package.json in '+relative(dir))
+      }
       if(!pluginObject(data)) throw new Error('Expected package.json to contain an object')
-      info={data,dir}
+      info={data,dir,json,file}
+      if(Object.hasOwn(data,'type') && data.type!=='module' && data.type!=='commonjs') {
+        if(typeof data.type!=='string') packageWarning(info,data,'type','The value for "type" must be a string')
+        else {
+          const declaration=data.type.endsWith('.d.ts')
+          if(!declaration || !projectDependency(file)) {
+            const note=declaration?packageNote(info,data,'type','TypeScript type declarations use the "types" field, not the "type" field:',true):
+              {location:null,text:'The "type" field must be set to either "commonjs" or "module".'}
+            if(note.location) note.location.suggestion='"types"'
+            packageWarning(info,data,'type',quote(data.type)+' is not a valid value for the "type" field',[note])
+          }
+        }
+      }
     }
     packages.set(dir,info)
     return info
+  }
+  const show=file=>o.absPaths?.includes('log')?file:relative(file)
+  const quote=JSON.stringify
+  const list=values=>values.map(x=>quote(x)).join(', ')
+  // Index tokens in the already validated manifest on the first diagnostic.
+  // Keep the object and property identity so repeated strings and escaped
+  // keys point to the selected value. Offsets in the API are UTF-8 bytes.
+  function packagePoint(pkg,owner,key,property=false) {
+    if(!pkg.points) {
+      const stack=[],points=new WeakMap()
+      const location=sourceLocations(encoder.encode(pkg.json),show(pkg.file))
+      let previous=0,offset=0
+      for(const {0:token,index} of pkg.json.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]]|true|false|null|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?/g)) {
+        if(token==='}' || token===']') {stack.pop();continue}
+        const frame=stack.at(-1)
+        let value=pkg.data
+        if(frame) {
+          offset+=encoder.encode(pkg.json.slice(previous,index)).length
+          previous=index
+          const span=[offset,encoder.encode(token).length]
+          if(!frame.array && frame.key===undefined) {
+            frame.key=JSON.parse(token)
+            frame.span=span
+            continue
+          }
+          const name=frame.array?frame.slot++:frame.key
+          value=frame.value && Object.hasOwn(frame.value,name)?frame.value[name]:undefined
+          frame.entries.set(name,{property:frame.span,value:span})
+          frame.key=undefined
+        }
+        if(token==='{' || token==='[') {
+          const entries=new Map()
+          if(value && typeof value==='object') points.set(value,entries)
+          stack.push({array:token==='[',slot:0,value,entries})
+        }
+      }
+      pkg.points=(owner,key,property)=>{
+        const pair=points.get(owner)?.get(key)
+        const span=property?pair?.property:pair?.value
+        return span?location(...span):null
+      }
+    }
+    return pkg.points(owner,key,property)
+  }
+  function packageNote(pkg,owner,key,text,property=false) {
+    return {text,location:packagePoint(pkg,owner,key,property)}
+  }
+  function packageWarning(pkg,owner,key,text,notes=[]) {
+    const id='package.json',level=o.logOverride?.[id]??'warning'
+    if(level!=='warning' && level!=='error') return
+    const location=packagePoint(pkg,owner,key)
+    const label=location?.line+':'+location?.column
+    const warned=pkg.warned??=new Set()
+    if(warned.has(label)) return
+    warned.add(label)
+    result[level==='warning'?'warnings':'errors'].push({...projectMessage(text),id,location,notes})
+  }
+  // Suggestions must not read files the actual resolver never requested.
+  // Only use file names already provided as part of this build.
+  let supplied,folders
+  function knownFile(path) {
+    if(!supplied) {
+      supplied=new Set()
+      folders=new Set()
+      for(const name of Object.keys(o.files??{})) {
+        const file=absolute(name)
+        supplied.add(file)
+        for(let dir=dirname(file);dir && !folders.has(dir);dir=parent(dir)) folders.add(dir)
+      }
+    }
+    return supplied.has(path)
+  }
+  function mainFailure(pkg,failure) {
+    if(!failure || fields.some(key=>typeof pkg.data[key]==='string')) return
+    const key=['main','module'].find(key=>typeof pkg.data[key]==='string')
+    if(key) failure.failureNotes=[packageNote(pkg,pkg.data,key,'The '+quote(key)+' field here was ignored'+
+      (!fields.length && platform==='neutral'?'. Main fields must be configured explicitly when using the "neutral" platform.':
+        ' because the list of main fields to use is currently set to ['+list(fields)+'].'),true)]
   }
   function scope(dir) {
     if(nearest.has(dir)) return nearest.get(dir)
@@ -2681,8 +2852,10 @@ function projectPackages(sys,o,result,raw,module,settings) {
     }
     const css=kind==='import-rule' || kind==='composes-from'
     if(!exact) for(const ext of !css && projectDependency(file)?dependencyOrder:order) {
-      // CSS imports probe only extensions that actually load stylesheets.
-      if(css && !['css','local-css','global-css'].includes(projectLoader(o,file+ext))) continue
+      // Skip known non-stylesheets. Unknown extensions must reach the
+      // loader diagnostic instead of silently selecting a later file.
+      const loader=css && projectLoader(o,file+ext)
+      if(loader && !['css','local-css','global-css'].includes(loader)) continue
       if(has(file+ext)) return file+ext
     }
   }
@@ -2733,36 +2906,100 @@ function projectPackages(sys,o,result,raw,module,settings) {
     }
     return loadIndex()
   }
-  function packageTarget(pkg,table,key,kind,imports,depth) {
+  function packageKey(table,key,imports) {
+    if((!key.endsWith('/') || imports && key==='#/') && !key.includes('*') && Object.hasOwn(table,key))
+      return {name:key,folder:false}
+    let best=-1,match
+    for(const name of Object.keys(table)) {
+      // Prefer the longest prefix, then the longer key (a wildcard wins
+      // over a directory with the same prefix).
+      const star=name.indexOf('*')
+      const base=star<0?name.length:star
+      if(star<0 ? !name.endsWith('/') || !key.startsWith(name) :
+        star!==name.lastIndexOf('*') || star+1<name.length && key.length<name.length ||
+        !key.startsWith(name.slice(0,star)) || !key.endsWith(name.slice(star+1))) continue
+      if(base<best || base===best && name.length<=match.name.length) continue
+      best=base
+      match={name,folder:star<0,pattern:star<0?key.slice(base):key.slice(base,key.length-name.length+base+1)}
+    }
+    return match
+  }
+  // A private file can have a public alias. Inspect explicit input names
+  // only and check precedence again before suggesting a wildcard spelling.
+  function exportAlias(pkg,packageName,key,conditions,notes) {
+    const table=pkg.data.exports
+    if(!o.files || !pluginObject(table) || !key.startsWith('./') || /[?#%*\\]/.test(key)) return
+    const base=absolute(key,pkg.dir)
+    if(!insidePackage(base,pkg.dir)) return
+    const suffix=['',...order].find(ext=>knownFile(base+ext))
+    if(suffix===undefined) return
+    const file=key+suffix
+    for(const name of Object.keys(table)) {
+      if(!name.startsWith('./') && name!=='.') continue
+      let owner=table,slot=name
+      for(let depth=0;depth<32 && pluginObject(owner[slot]);depth++) {
+        owner=owner[slot]
+        slot=Object.keys(owner).find(k=>conditions.has(k))
+        if(slot===undefined) break
+      }
+      if(slot===undefined) continue
+      const value=owner[slot]
+      if(typeof value!=='string' || !value.startsWith('./')) continue
+      let alias=name
+      const star=value.indexOf('*')
+      if(star>=0 && star===value.lastIndexOf('*') && name.includes('*') &&
+          file.length>=value.length && file.startsWith(value.slice(0,star)) && file.endsWith(value.slice(star+1))) {
+        const part=file.slice(star,file.length-value.length+star+1)
+        alias=name.replace('*',()=>part)
+      } else if(name.endsWith('/') && value.endsWith('/') && file.startsWith(value)) alias+=file.slice(value.length)
+      else if(value!==file || name.includes('*')) continue
+      if(/[?#%*\\]/.test(alias) || alias.slice(2).split('/').some(x=>x==='.'||x==='..'||x.toLowerCase()==='node_modules') ||
+          packageKey(table,alias,false)?.name!==name) return
+      notes.push(packageNote(pkg,owner,slot,'The file '+quote(file)+' is exported at path '+quote(alias)+':'))
+      notes.push({atImport:true,text:'Import from '+quote(packageName+alias.slice(1))+' to get the file '+quote(show(base+suffix))+':'})
+      return
+    }
+  }
+  function packageTarget(pkg,table,key,kind,imports,depth,failure,packageName) {
+    const field=imports?'imports':'exports'
+    let owner=pkg.data,slot=field,reason,unmatched
+    const note=text=>packageNote(pkg,owner,slot,text)
+    function failed(text) {
+      if(failure) failure.failureNotes=[note(text)]
+    }
     const conditions=new Set(['default',kind.startsWith('require')?'require':'import',...o.conditions??[]])
     if(platform!=='neutral') conditions.add(platform)
-    if(!o.conditions && platform!=='neutral') conditions.add('module')
+    // The public API adds the implicit module condition. The internal
+    // bundler uses the supplied conditions without this API default.
+    if(!internal && !o.conditions && platform!=='neutral') conditions.add('module')
     let pattern,folder=false
     const subpaths=imports || pluginObject(table) && Object.keys(table).some(x=>x.startsWith('.'))
     if(subpaths) {
-      if(!pluginObject(table)) return
-      if(!imports && Object.keys(table).some(x=>!x.startsWith('.'))) throw new Error('Invalid mixed package exports')
-      if((!key.endsWith('/') || imports && key==='#/') && !key.includes('*') && Object.hasOwn(table,key)) table=table[key]
-      else {
-        let best=-1,length=0,match
-        for(const name of Object.keys(table)) {
-          // A trailing slash matches a directory prefix. A wildcard with
-          // the same base wins because its key is longer by at least '*'.
-          const star=name.indexOf('*')
-          const base=star<0?name.length:star
-          if(star<0 ? !name.endsWith('/') || !key.startsWith(name) :
-            star!==name.lastIndexOf('*') || star+1<name.length && key.length<name.length ||
-            !key.startsWith(name.slice(0,star)) || !key.endsWith(name.slice(star+1))) continue
-          if(base<best || base===best && name.length<=length) continue
-          best=base
-          length=name.length
-          match=table[name]
-          folder=star<0
-          pattern=folder?key.slice(base):key.slice(base,key.length-name.length+base+1)
+      if(!pluginObject(table)) {
+        if(table!==undefined && failure) {
+          packageWarning(pkg,owner,slot,'The value for "imports" must be an object')
+          failed('The package configuration has an invalid value here:')
         }
-        table=match
+        return
       }
-    } else if(key!=='.') return
+      if(!imports && Object.keys(table).some(x=>!x.startsWith('.'))) throw new Error('Invalid mixed package exports')
+      const match=packageKey(table,key,imports)
+      if(match) {
+        owner=table
+        slot=match.name
+        pattern=match.pattern
+        folder=match.folder
+        table=table[slot]
+      } else table=undefined
+    } else if(key!=='.') table=undefined
+    if(table===undefined) {
+      if(imports) failed('The package import '+quote(key)+' is not defined in this "imports" map:')
+      else if(failure) {
+        failed('The path '+quote(key)+' is not exported by package '+quote(packageName)+':')
+        exportAlias(pkg,packageName,key,conditions,failure.failureNotes)
+      }
+      return
+    }
     // Validate after substitution but before resolving a file or probing
     // the nested package.json. Never normalize forbidden segments away.
     function decodePath(path) {
@@ -2775,46 +3012,109 @@ function projectPackages(sys,o,result,raw,module,settings) {
     // An invalid matching directory target must block later conditions.
     // Arrays may explicitly recover with another target.
     const invalid=folder?null:undefined
-    function select(value,level) {
+    function select(value,level,container,index) {
+      owner=container
+      slot=index
+      reason=unmatched=undefined
       if(level>=32) throw new Error('Package target nesting limit exceeded')
       if(value===null) return null
       if(typeof value==='string') {
-        if(folder && pattern && !value.endsWith('/')) throw new Error('Invalid package target for directory mapping')
+        if(folder && pattern && !value.endsWith('/')) {
+          if(!failure) throw new Error('Invalid package target for directory mapping')
+          return {invalid:'The module specifier '+quote(value)+' is invalid because it doesn\'t end in "/":'}
+        }
         const target=folder?value+pattern:pattern===undefined?value:value.replaceAll('*',()=>pattern)
         if(!target.startsWith('./')) {
           if(imports && !isPath(target) && target && (!folder || decodePath(target))) return {name:target}
+          reason='The package target '+quote(target)+' is invalid because it doesn\'t start with "./":'
           return invalid
         }
         if(folder && target==='./') return {path:pkg.dir}
         const decoded=decodePath(folder && target.endsWith('/')?target.slice(2,-1):target.slice(2))
-        if(decoded===undefined) return invalid
+        if(decoded===undefined) {
+          const segment=target.slice(2).split('/').find(x=>x==='.'||x==='..'||x.toLowerCase()==='node_modules')
+          reason=segment?'The package target '+quote(target)+' is invalid because it contains invalid segment '+quote(segment)+':':
+            target.endsWith('/')?'The module '+quote(target.slice(0,-1))+' was not found on the file system:':
+            'The module specifier '+quote(target)+' is invalid:'
+          return invalid
+        }
         const path=absolute(decoded,pkg.dir)
         if(!insidePackage(path,pkg.dir)) return invalid
         return {path}
       }
       if(Array.isArray(value)) {
         let last=folder && !value.length?null:undefined
-        for(const item of value) {
-          const target=select(item,level+1)
+        for(const [i,item] of value.entries()) {
+          const target=select(item,level+1,value,i)
           if(folder && target===null) {last=null; continue}
           if(target!==undefined) return target
         }
         return last
       } else if(pluginObject(value)) {
-        for(const name of Object.keys(value)) if(conditions.has(name)) {
-          const target=select(value[name],level+1)
+        const keys=Object.keys(value)
+        let matched=false
+        for(const name of keys) if(conditions.has(name)) {
+          matched=true
+          const target=select(value[name],level+1,value,name)
           if(target!==undefined) return target
         }
-      } else return invalid
+        if(!matched && keys.length) unmatched={keys,value}
+      } else {
+        if(failure) packageWarning(pkg,owner,slot,'This value must be a string, an object, an array, or null')
+        reason='The package configuration has an invalid value here:'
+        return invalid
+      }
     }
-    const target=select(table,0)
+    const target=select(table,0,owner,slot)
     if(kind==='require-config') return !folder && target?.path && has(target.path)?target.path:undefined
-    if(target?.name) return resolve(target.name,pkg.dir,kind,depth+1)
+    if(target?.name) {
+      const ref=resolve(target.name,pkg.dir,kind,depth+1)
+      if(!ref) failed('The remapped path '+quote(target.name)+' could not be resolved:')
+      return ref
+    }
     if(target?.path) {
       // Only a folder mapping opts into CommonJS extension and index
       // lookup. Exact and wildcard package targets retain exact lookup.
-      return folder?asPath(target.path,kind,depth,pkg.dir):finish(asFile(target.path,true),kind)
+      const ref=folder?asPath(target.path,kind,depth,pkg.dir):finish(asFile(target.path,true),kind)
+      if(ref || !failure) return ref
+      const path='./'+relative(target.path,pkg.dir)
+      const directory=!folder && !knownFile(target.path) && folders.has(target.path)
+      const notes=directory?[note('Importing the directory '+quote(path)+' is forbidden by this package:'),
+        packageNote(pkg,pkg.data,field,'The presence of '+quote(field)+' here makes importing a directory forbidden:',true)]:
+        [note('The module '+quote(path)+' was not found on the file system:')]
+      if(!folder && pattern!==undefined && owner[slot].endsWith('*')) {
+        for(const ext of order) {
+          const suffix=(directory?'/index':'')+ext
+          const file=target.path+suffix
+          if(!knownFile(file)) continue
+          const specifier=(imports?key:packageName+key.slice(1))+suffix
+          notes.push({atImport:true,text:'Import from '+quote(specifier)+' to get the file '+quote(show(file))+':'})
+          break
+        }
+      }
+      failure.failureNotes=notes
+      return
     }
+    if(!failure) return
+    if(target?.invalid || reason) return failed(target?.invalid??reason)
+    if(imports) return failed('The package import '+quote(key)+' is not defined in this "imports" map:')
+    if(unmatched) {
+      const {keys,value}=unmatched
+      const notes=[packageNote(pkg,pkg.data,field,'The path '+quote(key)+' is not currently exported by package '+quote(packageName)+':'),
+        note('None of the conditions in the package definition ('+list(keys)+') match any of the currently active conditions ('+
+          list([...conditions].sort())+'):')]
+      const custom=keys.find(k=>!['import','require','types'].includes(k))
+      if(custom) {
+        const how=internal?"'Conditions: []string{"+quote(custom)+"}'":quote("conditions: ['"+custom.replaceAll("'","\\'")+"']")
+        notes.push(packageNote(pkg,value,custom,'Consider enabling the '+quote(custom)+' condition if this package expects it to be enabled. You can use '+how+' to do that:',true))
+      }
+      if(keys.includes('require') && (kind==='import-statement'||kind==='dynamic-import'))
+        notes.push({atImport:true,text:'Consider using a "require()" call to import this file, which will work because the "require" condition is supported by this package:'})
+      if(keys.includes('import') && kind==='require-call')
+        notes.push({atImport:true,text:'Consider using an "import" statement to import this file, which will work because the "import" condition is supported by this package:'})
+      failure.failureNotes=notes
+    } else failed('The path '+quote(key)+(target===null?' cannot be imported from package '+quote(packageName)+
+      ' because it was explicitly disabled by the package author here:':' is not exported by package '+quote(packageName)+':'))
   }
   // Browser maps use the nearest enclosing object-valued map. Unlike
   // package type and sideEffects, a bare alias can cross node_modules.
@@ -2923,7 +3223,8 @@ function projectPackages(sys,o,result,raw,module,settings) {
     }
     file=sys.identity(file)
     const pkg=scope(dirname(file))
-    return {path:file,differentCase,sideEffects:hasEffects(pkg,file),
+    const typePoint=pkg?.data.type==='module' && /\.[jt]s$/.test(file)?()=>packagePoint(pkg,pkg.data,'type'):undefined
+    return {path:file,differentCase,sideEffects:hasEffects(pkg,file),typePoint,
       nodeMode:/\.[cm]?[jt]s$/.test(file) && (/\.(?:mts|mjs)$/.test(file) || pkg?.data.type==='module' && !/\.(?:cts|cjs)$/.test(file))}
   }
   function packageConfig(name,dir) {
@@ -2948,7 +3249,7 @@ function projectPackages(sys,o,result,raw,module,settings) {
     }
   }
   const configFor=projectConfigs(sys,o,result,raw,parent,isPath,packageConfig)
-  function resolve(name,dir,kind,depth=0,skip) {
+  function resolve(name,dir,kind,depth=0,skip,failure) {
     if(depth>24) throw new Error('Package resolution cycle for '+JSON.stringify(name))
     if(!name || name.includes('\0')) return
     const entry=kind==='entry-point',css=['import-rule','url-token','composes-from'].includes(kind)
@@ -2968,7 +3269,9 @@ function projectPackages(sys,o,result,raw,module,settings) {
         if(file) return file
       }
     }
-    if(entry || css || isPath(name)) {
+    // A bare entry in the internal virtual resolver is a package
+    // unless the exact file exists. Explicit paths expand extensions.
+    if(css || isPath(name) || entry && (!internal || sys.has(absolute(name,dir||cwd)))) {
       // Normalization erases the final dot component or separator. Keep
       // its directory intent so "../" can't accidentally load a sibling.
       const directory=/(?:^|[\\/])\.{0,2}$/.test(name)
@@ -2989,7 +3292,9 @@ function projectPackages(sys,o,result,raw,module,settings) {
       }
     }
     if(name.startsWith('#')) {
-      if(pkg && name!=='#') return packageTarget(pkg,pkg.data.imports,name,kind,true,depth)
+      if(pkg && name!=='#') return packageTarget(pkg,pkg.data.imports,name,kind,true,depth,failure)
+      if(failure && pkg && Object.hasOwn(pkg.data,'imports'))
+        failure.failureNotes=[packageNote(pkg,pkg.data,'imports','This "imports" map was ignored because the module specifier "#" is invalid:',true)]
       return
     }
     if(o.packages==='external' && !entry) return {path:name,external:true}
@@ -3000,15 +3305,17 @@ function projectPackages(sys,o,result,raw,module,settings) {
     const packageName=parts.slice(0,count).join('/')
     const subpath=parts.length===count?'.':'./'+parts.slice(count).join('/')
     if(pkg?.data.name===packageName && Object.hasOwn(pkg.data,'exports')) {
-      return packageTarget(pkg,pkg.data.exports,subpath,kind,false,depth)
+      return packageTarget(pkg,pkg.data.exports,subpath,kind,false,depth,failure,packageName)
     }
     const location=pnp(packageName,dir)
     if(location!==undefined) {
       if(!location) return
       const installed=manifest(location)
       if(installed && Object.hasOwn(installed.data,'exports'))
-        return packageTarget(installed,installed.data.exports,subpath,kind,false,depth)
-      return asPath(absolute(subpath,location),kind,depth,undefined,skip,location,subpath==='.')
+        return packageTarget(installed,installed.data.exports,subpath,kind,false,depth,failure,packageName)
+      const file=asPath(absolute(subpath,location),kind,depth,undefined,skip,location,subpath==='.')
+      if(!file && installed && subpath==='.') mainFailure(installed,failure)
+      return file
     }
     const folders=[]
     for(let base=dir;base;base=parent(base)) {
@@ -3019,13 +3326,110 @@ function projectPackages(sys,o,result,raw,module,settings) {
       const root=absolute(packageName,folder)
       const installed=manifest(root)
       if(installed && Object.hasOwn(installed.data,'exports')) {
-        return packageTarget(installed,installed.data.exports,subpath,kind,false,depth)
+        return packageTarget(installed,installed.data.exports,subpath,kind,false,depth,failure,packageName)
       }
       const file=asPath(absolute(name,folder),kind,depth,undefined,skip,root)
       if(file) return file
+      if(installed && subpath==='.') mainFailure(installed,failure)
     }
   }
-  return {resolve,configFor,external}
+  // Only top-level lookups can surface notes. Recursive browser maps,
+  // tsconfig candidates and import redirects still see a missing file.
+  function lookup(name,dir,kind) {
+    const failure={}
+    const ref=resolve(name,dir,kind,0,undefined,failure)
+    return ref ?? (failure.failureNotes?failure:undefined)
+  }
+  // finish() populated the package scope while resolving this file.
+  // Do not search parent directories or read manifests just to warn.
+  function sideEffectNote(file) {
+    const pkg=nearest.get(dirname(file))
+    if(pkg && (pkg.data.sideEffects===false || Array.isArray(pkg.data.sideEffects)))
+      return packageNote(pkg,pkg.data,'sideEffects',pkg.data.sideEffects===false?
+        '"sideEffects" is false in the enclosing "package.json" file:':
+        'It was excluded from the "sideEffects" array in the enclosing "package.json" file:',true)
+  }
+  return {resolve:lookup,configFor,external,sideEffectNote,closedFileMap:internal}
+}
+
+// Offsets come from the native request and binding records. Never search
+// the source for a decoded specifier (quotes and escapes are significant).
+function projectRequestLocation(node,request) {
+  if(!node || !Number.isInteger(request?.offset)) return null
+  node.locations??=sourceLocations(encoder.encode(node.source),displayPath(node,'log'),!!node.css)
+  return node.locations(request.offset,request.length,'',node.namespace)
+}
+
+function projectProblem(node,site,text,detail) {
+  const message=projectMessage(text)
+  message.location=projectRequestLocation(node,site)
+  if(detail) projectErrorDetails.set(message,detail)
+  return message
+}
+
+// Warn per original import declaration, even if a separate require keeps
+// the module alive. Type-only files and empty modules have nothing to drop.
+function projectSideEffectWarnings(env) {
+  const id='ignored-bare-import',level=env.policy?.overrides.get(id)??'warning'
+  if(!env.bundle || env.options.ignoreAnnotations || level!=='warning' && level!=='error') return
+  for(const node of env.graph.values()) {
+    if(node.css || node.external || projectDependency(node.path)) continue
+    for(const edge of node.requests) {
+      const dep=edge.dep
+      if(!edge.bare || !dep || dep.namespace!=='file' || dep.external || dep.data || dep.css ||
+          dep.pluginName || dep.sideEffects!==false || !dep.code && !dep.requests.length) continue
+      const note=env.sideEffectNote(dep.path)
+      if(!note) continue
+      const warning=projectProblem(node,edge,'Ignoring this import because '+JSON.stringify(displayPath(dep,'log'))+
+        ' was marked as having no side effects')
+      warning.id=id
+      warning.notes.push(note)
+      env.result[level==='error'?'errors':'warnings'].push(warning)
+    }
+  }
+}
+
+function projectUnresolved(env,args,request,notes) {
+  const {path:name,kind,resolveDir}=args
+  const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
+  const data=args.namespace==='dataurl'
+  const path=JSON.stringify(name)
+  const diagnostic=projectProblem(parent,request,'Could not resolve '+path,
+    data?'Cannot resolve a local path from a data URL':undefined)
+  if(notes) for(const note of notes) diagnostic.notes.push(note.atImport?
+    {text:note.text,location:diagnostic.location}:note)
+  if(parent?.pluginName && !resolveDir) {
+    diagnostic.notes.push({location:null,text:'The plugin "'+parent.pluginName+'" didn\'t set a resolve directory for the file "'+
+      args.namespace+':'+args.importer+'", so esbuild did not search for '+path+' on the file system.'})
+  } else if(!data && resolveDir && !/^(?:\.{1,2}(?:[\\/]|$)|[\\/]|[a-z]:[\\/])/i.test(name)) {
+    let hint
+    // A spelling suggestion may use files already supplied to the build.
+    // Do not query an external provider or cross a filesystem boundary.
+    const {sys,options:o}=env
+    if(o.files && !o.readFile && !parent?.pluginName && !notes && !name.split('/').includes('..') && !name.includes('\\')) {
+      const local=sys.absolute('./'+name,resolveDir)
+      const candidates=[local,...(o.resolveExtensions??extensions).map(ext=>local+ext)]
+      const match=candidates.find(file=>sys.has(file))
+      if(match) {
+        hint='Use the relative path '+JSON.stringify('./'+name)+' to reference the file '+
+          JSON.stringify(sys.relative(match))+'. Without the leading "./", the path '+path+
+          ' is being interpreted as a package path instead.'
+      }
+    }
+    if(kind!=='entry-point' && !hint) {
+      if(o.platform!=='node' && nodeBuiltins.has(name.replace(/^node:/,''))) {
+        const setting=env.omitRuntime?'Platform: api.PlatformNode':"platform: 'node'"
+        hint='The package '+path+' wasn\'t found on the file system but is built into node. Are you trying to bundle for node? You can use '+
+          JSON.stringify(setting)+' to do that, which will remove this error.'
+      } else {
+        hint='You can mark the path '+path+' as external to exclude it from the bundle, which will remove this error and leave the unresolved path in the bundle.'
+        if(kind==='require-call') hint+=' You can also surround this "require" call with a try/catch block to handle this failure at run-time instead of bundle-time.'
+        if(kind==='dynamic-import') hint+=' You can also add ".catch()" here to handle this failure at run-time instead of bundle-time.'
+      }
+    }
+    if(hint) diagnostic.notes.push({location:null,text:hint})
+  }
+  return diagnostic
 }
 
 function* projectResolve(env, args, result, optional=false, request) {
@@ -3067,19 +3471,26 @@ function* projectResolve(env, args, result, optional=false, request) {
     // A data URL has no local base. Don't probe the host filesystem,
     // even for absolute paths or aliases that resolve from the cwd.
     if(!env.external(name) && !(css && /^(?:[a-z][a-z0-9+.-]*:|#)/i.test(name)))
-      throw new Error('Cannot resolve a local path from a data URL')
+      {result.errors.push(projectUnresolved(env,args,request));return}
     return projectBuiltin(env,{path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with},kind)
   }
   let ref=env.resolve(name,resolveDir,kind)
-  let rest=''
-  if (!ref) {
+  let failureNotes=ref?.failureNotes,rest=''
+  if(!ref || failureNotes) {
     const split=name.slice(1).search(/[?#]/)+1
     if(split>0) {
-      ref=env.resolve(name.slice(0,split),resolveDir,kind)
+      const clean=env.resolve(name.slice(0,split),resolveDir,kind)
+      // Literal external rules must see the original path including its
+      // suffix. A file resolved on disk can still have a URL suffix.
+      if(clean && (!clean.external || clean.namespace==='file')) ref=clean
       // A resolved file external uses its final file path. A literal
       // pre-resolution match above still carries its original suffix.
       if(!ref?.external || ref.namespace!=='file') rest=name.slice(split)
     }
+  }
+  if(ref?.failureNotes) {
+    failureNotes=ref.failureNotes
+    ref=undefined
   }
   if(ref?.differentCase && (kind==='entry-point' || !projectDependency(resolveDir) && Number.isInteger(request?.offset))) {
     const id='different-path-case',level=env.policy?.overrides.get(id)??'warning'
@@ -3097,17 +3508,21 @@ function* projectResolve(env, args, result, optional=false, request) {
       result[level==='error'?'errors':'warnings'].push(diagnostic)
     }
   }
+  if(kind==='require-resolve' && request && !ref?.external) {
+    const id='require-resolve-not-external',level=env.policy?.overrides.get(id)??'warning'
+    if(!optional && (level==='warning' || level==='error')) {
+      const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
+      const msg=projectProblem(parent,request,JSON.stringify(name)+' should be marked as external for use with "require.resolve"')
+      msg.id=id
+      result[level==='error'?'errors':'warnings'].push(msg)
+    }
+    return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
+  }
   if(ref) return projectBuiltin(env,{namespace:ref.external?'':ref.disabled?'disabled':'file',external:false,
     suffix:rest,sideEffects:true,with:args.with,...ref},kind)
-  if (kind==='require-resolve' || optional && kind==='require-call') return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
-  const diagnostic=projectMessage('Could not resolve '+JSON.stringify(name))
-  const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
-  if(parent && !parent.css && Number.isInteger(request?.offset)) {
-    parent.locations??=sourceLocations(encoder.encode(parent.source),displayPath(parent,'log'))
-    diagnostic.location=parent.locations(request.offset,request.length)
-  }
-  if (parent?.pluginName && !resolveDir) diagnostic.notes.push({location:null,text:'The plugin "'+parent.pluginName+'" didn\'t set a resolve directory for the file "'+args.namespace+':'+args.importer+'", so esbuild did not search for '+JSON.stringify(name)+' on the file system.'})
-  result.errors.push(diagnostic)
+  if (kind==='require-resolve' || optional && (kind==='require-call' || kind==='dynamic-import'))
+    return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with,unresolved:true,failureNotes}
+  result.errors.push(projectUnresolved(env,args,request,failureNotes))
 }
 
 async function projectAsync(iterator) {
@@ -3314,6 +3729,59 @@ function projectCSSNames(env,sheets) {
   }
 }
 
+// Loader validation belongs to scanning, before CSS module linking or
+// generation can stop at the first bad reference. Validate each occurrence
+// against its resolved target, including references reused by other sheets.
+function projectCheckCSSImports(env) {
+  for(const node of env.graph.values()) {
+    if(!node.css || node.loading || node.external)continue
+    for(const edge of node.requests) {
+      const {dep,kind}=edge
+      if(kind==='import-rule' && edge.eofDiagnostics) {
+        const input=inputFor(node.cssRequestSource??node.source,'css',false,false)
+        try {
+          readDiagnostics(edge.eofDiagnostics,input,displayPath(node,'log'),env.result.warnings,'',env.policy)
+        } catch(error) {
+          if(!error.errors)throw error
+          env.result.errors.push(...error.errors)
+        }
+      }
+      if(!dep || dep.loading || dep.external || !dep.loader || dep.disabled ||
+          dep.loader==='empty' || dep.loader==='copy')continue
+      const url=kind==='url-token',compose=kind==='composes-from'
+      if(url ? dep.asset || ['file','dataurl','text','base64','binary'].includes(dep.loader)
+          : dep.css || !compose && kind!=='import-rule')continue
+      const file=JSON.stringify(displayPath(dep,'log')),loader=JSON.stringify(dep.loader)
+      const message=projectMessage(url?'Cannot use '+file+' as a URL':compose?
+        'Cannot use "composes" with '+file:'Cannot import '+file+' into a CSS file')
+      message.location=projectRequestLocation(node,edge)
+      const note=url ? dep.css
+        ? 'You can\'t use a "url()" token to reference a CSS file, and '+file+' is a CSS file (it was loaded with the '+loader+' loader).'
+        : 'You can\'t use a "url()" token to reference the file '+file+' because it was loaded with the '+loader+' loader, which doesn\'t provide a URL to embed in the resulting CSS.'
+        : (compose?'You can only use "composes" with CSS files and ':'An "@import" rule can only be used to import another CSS file and ')+
+          file+' is not a CSS file (it was loaded with the '+loader+' loader).'
+      message.notes.push({location:null,text:note})
+      projectErrorDetails.set(message,url?'Expected a file or data URL loader.':compose?
+        'Expected a CSS module for "composes".':'A CSS import must resolve to a stylesheet.')
+      env.result.errors.push(message)
+    }
+  }
+}
+
+// Plain CSS has no local exports. Ask the CSS parser for its global
+// declarations only if another stylesheet actually composes from it.
+// Use an isolated symbol table so this lookup cannot rename the source.
+function projectCSSGlobal(env,dep,key) {
+  if(dep.sheet)return dep.sheet.globals.get(key)
+  if(!dep.css)return
+  if(!dep.globalDefinitions) {
+    const copy={...dep,loader:'global-css',exports:new Map()}
+    projectLocalCSS({module:env.module,warnings:[]},copy)
+    dep.globalDefinitions=copy.sheet.globals
+  }
+  return dep.globalDefinitions.get(key)
+}
+
 // Path lookup and plugin identity belong to the project graph. Keep class
 // identity separate from the generated text, including global names.
 function projectLinkCSS(env) {
@@ -3330,14 +3798,14 @@ function projectLinkCSS(env) {
       for(const [key,at,len] of refs) {
         const target=dep.sheet?.locals.get(key)
         if(!target) {
-          const global=dep.sheet?.globals.get(key)
+          const global=projectCSSGlobal(env,dep,key)
           const quoted=JSON.stringify(key)
           const error=projectMessage(!dep.sheet && !dep.css?'Expected a CSS module for "composes"':
-            global || !dep.sheet?'Cannot use global name '+quoted+' with "composes"':
+            global?'Cannot use global name '+quoted+' with "composes"':
             'The name '+quoted+' never appears in '+JSON.stringify(displayPath(dep,'log')))
           error.location=cssLocation({node,at,len})
           if(global) error.notes.push({text:'The global name '+quoted+' is defined here:',location:cssLocation(global)})
-          if(global || dep.css && !dep.sheet) error.notes.push({text:global?
+          if(global) error.notes.push({text:dep.sheet?
             'Use the ":local" selector to change '+quoted+' into a local name.':
             'Use the "local-css" loader for '+JSON.stringify(displayPath(dep,'log'))+' to enable local names.',location:null})
           env.result.errors.push(error)
@@ -3430,6 +3898,29 @@ function projectCSSRequests(module,source,local,node) {
   input[0]=local ? 123 : 122
   const [info,...requests]=run(module,input).split('\n').filter(Boolean).map(line=>JSON.parse(line))
   if(node)node.cssInfo=info
+  // CSS module renaming changes byte offsets. Match the original parsed
+  // requests by kind, path and occurrence before reusing their diagnostics.
+  // Keep start/end on the generated sheet for the linker's URL edits.
+  if(local && node?.sheet && requests.length) {
+    const bytes=node.sheet.bytes
+    const original=new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes)
+    if(original!==source) {
+      const inputs=projectCSSRequests(module,original,true)
+      if(inputs.length===requests.length && inputs.every((r,i)=>
+          r.kind===requests[i].kind && r.path===requests[i].path &&
+          Number.isInteger(r.offset) && Number.isInteger(r.length))) {
+        node.locations=sourceLocations(bytes,displayPath(node,'log'),true)
+        for(const [i,r] of inputs.entries()) {
+          requests[i].offset=r.offset
+          requests[i].length=r.length
+          if(r.eofDiagnostics) {
+            requests[i].eofDiagnostics=r.eofDiagnostics
+            node.cssRequestSource=original
+          }
+        }
+      }
+    }
+  }
   return requests
 }
 
@@ -3692,6 +4183,23 @@ function projectCSS(env,roots,output) {
     imports.push({url,original,layerText,frames,conditions,text:add(external(url,conditions))})
   }
 
+  // Only materialize registrations when an external import has to
+  // cross them. A conditional block cannot precede a later @import,
+  // so guard the request itself and put any deeper guards in the sheet.
+  function register(imports,deferred) {
+    for(const {raw,frames,grouped} of deferred) {
+      if(!frames.length && !grouped) {
+        imports.push({raw:add(raw),layerText:raw,hasRules:true,frames})
+        continue
+      }
+      const payload=wrapAll(raw,frames.slice(1))
+      const url=payload?'data:text/css;base64,'+inlineBase64(payload):'data:text/css,'
+      const conditions=frames[0]?.conditions??''
+      imports.push({url,frames,conditions,text:add(external(url,conditions))})
+    }
+    deferred.length=0
+  }
+
   let encoding=''
   const active=new Set()
   function visit(node) {
@@ -3701,7 +4209,7 @@ function projectCSS(env,roots,output) {
     const slice=(a,b)=>decoder.decode(input.subarray(a,b))
     let offset=node.source.startsWith('\uFEFF')?3:0
     let prefix='',body=''
-    const imports=[],chunks=[],spans=[]
+    const imports=[],chunks=[],spans=[],deferred=[]
     let bodyBytes=0
     function append(text,original,fixed=false) {
       if(o.sourcemap && text) {
@@ -3741,6 +4249,7 @@ function projectCSS(env,roots,output) {
         throw new Error('Unknown CSS dependency kind')
       } else if (dep.external) {
         const path=projectExternalPath(env,dep,output)
+        register(imports,deferred)
         hoist(imports,{url:path,original:path,conditions:edge.conditions,frames:edge.conditions?[edge]:[]})
       } else {
         if (dep.loader==='empty' || active.has(dep)) continue
@@ -3749,7 +4258,20 @@ function projectCSS(env,roots,output) {
         if (edge.layer==='' && child.imports.length && (child.chunks.some(c=>c.text.trim()) || child.imports.length>1)) {
           throw new Error('Cannot split an anonymous layer across external CSS imports')
         }
+        if(child.imports.length) register(imports,deferred)
         for (const item of child.imports) hoist(imports,item,edge)
+        // A hoisted import with this qualifier already establishes
+        // its layer. Otherwise reserve its position before subsequent
+        // external imports, even if the local sheet is empty.
+        if(edge.layer!=='' && child.deferred.length) {
+          for(const marker of child.deferred) {
+            if(edge.conditions)marker.frames.unshift(edge)
+            deferred.push(marker)
+          }
+        } else if(edge.layer && !child.imports.length) {
+          deferred.push(edge.media || edge.supports!==undefined
+            ?{raw:'',frames:[edge]}:{raw:'@layer '+edge.layer+';',frames:[]})
+        }
         if(edge.layer==='' && child.chunks.length>1) {
           // An anonymous layer must wrap this entire subtree exactly once.
           const parts=child.chunks.map(c=>wrapAll(c.text,c.frames)),raw=parts.join('\n')
@@ -3775,18 +4297,25 @@ function projectCSS(env,roots,output) {
       if (imports.length) {
         const kind=node.cssInfo.prefixEnd===node.requests[0].start?node.cssInfo.prefix:'other'
         imports.unshift({raw:add(prefix),frames:[],hasRules:!!kind,layerText:kind==='named'?prefix:undefined})
-      } else chunks.unshift({text:add(prefix),frames:[]})
+      } else {
+        if(node.cssInfo.prefix==='named' && node.cssInfo.prefixEnd===node.requests[0].start)
+          deferred.unshift({raw:prefix,frames:[]})
+        chunks.unshift({text:add(prefix),frames:[]})
+      }
     }
+    if(node.cssInfo.registration)deferred.push({raw:node.cssInfo.registration,grouped:node.cssInfo.grouped,frames:[]})
     chunks.push({node,text:body,frames:[],spans})
     active.delete(node)
-    return {imports,chunks}
+    return {imports,chunks,deferred}
   }
 
-  const chunks=[],imports=[]
+  const chunks=[],imports=[],deferred=[]
   for(const root of roots) {
     const sheet=visit(root)
+    if(sheet.imports.length)register(imports,deferred)
     for(const item of sheet.imports) imports.push(item)
     for(const chunk of sheet.chunks) chunks.push(chunk)
+    for(const marker of sheet.deferred)deferred.push(marker)
   }
   const importActions=order(imports)
   // Keep an external import if it still establishes a layer. Replacing
@@ -4046,14 +4575,16 @@ function projectRecords(env,node,roots='',live=true) {
   }
   const definitions=env.injected?.providers.has(node.id)?env.injected.original:env.definitions
   const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),definitions,extra,annotations,env.frame.compat | (env.omitRuntime?omitLinkedHelpers:0))
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),definitions,extra,annotations,env.frame.compat | (env.omitRuntime?omitLinkedHelpers:0) | (env.format==='cjs'?bundleCommonJS:0))
   if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) {
     if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
     input[input.flagIndex]|=64
   }
-  const result=run(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,displayPath(node,'log'),env.policy)
+  const file=displayPath(node,'log')
+  const result=run(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,file,
+    moduleDiagnostics(env.policy,file,node.loader,node.typePoint,env.omitRuntime?'go':'js',config?.strictNote))
   const split=result.indexOf('\n\n')
   if (split<0) throw new Error('Missing module header')
   const lines=result.slice(0,split).split('\n').filter(Boolean)
@@ -4086,7 +4617,7 @@ function projectRecords(env,node,roots='',live=true) {
 }
 
 function projectBindings(node,lines) {
-  let edge
+  let edge,site,aliasSite
   const explicit=new Set()
   for (const line of lines) {
     const [type,key,name]=/^[BEX] /.test(line)?moduleBinding(line):line.split(' ')
@@ -4107,7 +4638,10 @@ function projectBindings(node,lines) {
       members.set(key,{local,value,stem})
       node.exports.set(key,{local})
     } else if(type==='W') (node.indirect??=[]).push({request:{local:key}})
-    else if(type==='T') node.topLevelAwait=true
+    else if(type==='T') {
+      node.topLevelAwait=true
+      if(key!==undefined) node.awaitSite={offset:Number(key),length:5}
+    }
     else if(type==='G') node.generatedDefault=key
     else if(type==='H') node.hostRequire=true
     else if(type==='Q') node.conditional=true
@@ -4122,18 +4656,26 @@ function projectBindings(node,lines) {
     else if(type==='L') node.literal=JSON.parse(line.slice(2))
     else if(type==='N') (node.injected??=[]).push([Number(key),name])
     else if (type==='C') node.common=true
+    else if(type==='@binding') site={offset:Number(key),length:Number(name)}
+    else if(type==='@alias') aliasSite={offset:Number(key),length:Number(name)}
     else if (type==='I') {
       edge=JSON.parse(line.slice(2))
       node.requests.push(edge)
     } else if (type==='B') {
       if(node.imports.has(name)) throw new Error('Duplicate binding '+name)
       edge.bound=true
-      node.imports.set(name,{edge,key,importedAs:name})
+      node.imports.set(name,{edge,key,importedAs:name,site})
+      site=undefined
     } else if (type==='E'||type==='X') {
       if(explicit.has(name)) throw new Error('Duplicate export '+name)
       explicit.add(name)
+      if(aliasSite) {
+        ;(node.aliasSites??=new Map()).set(name,aliasSite)
+        aliasSite=undefined
+      }
       if(type==='X') edge.bound=true
-      node.exports.set(name,type==='E'?{local:key}:{edge,key})
+      node.exports.set(name,type==='E'?{local:key,site}:{edge,key,site})
+      site=undefined
     } else if (type==='A') edge.star=true
     else throw new Error('Invalid module record')
   }
@@ -4175,21 +4717,43 @@ function projectPaths(env,resolveDir,parts,deep) {
     if(name && !name.includes('\\') && projectMatchPath(prefix+name,parts,deep)) paths.push(prefix+name)
   }
   if(sys.virtual && !(o.readFile && Object.hasOwn(o.readFile,'readDir') && typeof o.readFile.readDir==='function')) {
+    // The internal resolver infers directories from an exhaustive map
+    // of file names. Public virtual inputs can have empty directories
+    // even if no file in the map has that prefix.
+    let exists=!env.closedFileMap || folder===sys.cwd
     for(const file of Object.keys(o.files??{})){
       const name=sys.relative(sys.absolute(file),folder)
-      if(name!=='..' && !name.startsWith('../')) consider(name)
+      if(name && name!=='..' && !name.startsWith('../')) {
+        exists=true
+        consider(name)
+      }
     }
+    if(!exists) return
   } else {
     const directories=['']
     for(const relative of directories) {
       projectCheck(env.state)
       const dir=sys.absolute(relative,folder)
       let entries
-      if(sys.fs) {
-        sys.watch(dir,true)
-        try { entries=sys.fs.readdirSync(dir,{withFileTypes:true}) }
-        catch(e) { if(e.code==='ENOENT'||e.code==='ENOTDIR') continue; throw e }
-      } else entries=o.readFile.readDir(sys.relative(dir))
+      try {
+        if(sys.fs) {
+          sys.watch(dir,true)
+          entries=sys.fs.readdirSync(dir,{withFileTypes:true})
+        } else {
+          const name=sys.relative(dir)
+          if(name==='..' || name.startsWith('../') || sys.path?.isAbsolute(name))
+            throw new Error('Input escapes working directory')
+          entries=o.readFile.readDir(name)
+        }
+      } catch(e) {
+        if(e?.code!=='ENOENT' && e?.code!=='ENOTDIR') throw e
+      }
+      // An absent starting directory is a resolution error. A child
+      // which disappeared during traversal simply has no candidates.
+      if(entries===undefined) {
+        if(!relative) return
+        continue
+      }
       for(const entry of entries) {
         if(++env.globVisits>65536) throw new Error('Import pattern traversal limit exceeded')
         if(!entry.name || /[\\/\0]/.test(entry.name) || entry.name==='.' || entry.name==='..') continue
@@ -4221,20 +4785,21 @@ function projectGlob(env,node,request) {
     return []
   }
   const paths=projectPaths(env,node.resolveDir,parts,parts.slice(0,-1).map(s=>s.endsWith('/')))
-  const matches=paths.map(path=>({kind:request.kind,phase:request.phase,with:request.with,assert:request.assert,local:request.local,glob:true,path}))
+  const matches=(paths??[]).map(path=>({kind:request.kind,phase:request.phase,with:request.with,assert:request.assert,
+    local:request.local,glob:true,pattern:request,offset:request.offset,length:request.length,path}))
   groups.set(key,matches)
   ;(node.indirect??=[]).push({request,matches})
   if(!matches.length) {
+    const pattern=JSON.stringify(projectGlobPattern(parts))
+    const call=request.kind==='dynamic-import'?projectImportCall(request,pattern):'require('+pattern+')'
+    if(!paths) {
+      env.result.errors.push(projectProblem(node,request,'Could not resolve '+call))
+      return matches
+    }
     const id='empty-glob', level=env.policy?.overrides.get(id)??'warning'
     if(level==='error'||level==='warning') {
-      const pattern=projectGlobPattern(parts)
-      const call=request.kind==='dynamic-import'?'import':'require'
-      const message=projectMessage('The glob pattern '+call+'('+JSON.stringify(pattern)+') did not match any files')
+      const message=projectProblem(node,request,'The glob pattern '+call+' did not match any files')
       message.id=id
-      if(request.offset!==undefined) {
-        node.locations??=sourceLocations(encoder.encode(node.source),displayPath(node,'log'))
-        message.location=node.locations(request.offset,request.length)
-      }
       env.result[level==='error'?'errors':'warnings'].push(message)
     }
   }
@@ -4361,7 +4926,56 @@ function projectInjectBindings({edges,items},node) {
   }
 }
 
-function* projectVisit(env,ref,depth=0,kind) {
+// Keys are decoded for matching, but diagnostics need the original
+// spelling, including quotes and any escapes in either token.
+function projectAttributeSite(edge,key,part) {
+  const sites=(edge?.pattern??edge)?.attributeSites
+  if(!sites || !Object.hasOwn(sites,key)) return edge
+  const [offset,length,start,size]=sites[key]
+  if(part==='value') return {offset:start,length:size}
+  return {offset,length:part==='key'?length:start+size-offset}
+}
+
+// Assertions validate a request after loading. Checking only a cache miss
+// would skip assertions following an ordinary import of the same module.
+// TypeScript's erased bindings have already been discarded by the parser.
+function projectCheckAssertions(env) {
+  const id='assert-type-json'
+  for(const node of env.graph.values()) {
+    if(!node.requests.some(edge=>edge.assert?.type==='json')) continue
+    function check(binding,name,site,warning) {
+      const edge=binding?.edge
+      if(edge?.assert?.type!=='json' || name===null || name==='default') return
+      const level=warning?env.policy?.overrides.get(id)??(projectDependency(node.path)?'debug':'warning'):'error'
+      if(level!=='error' && level!=='warning') return
+      const key=JSON.stringify(name)
+      const message=projectProblem(node,site??edge,warning?
+        'Non-default import '+key+' is undefined with a JSON import assertion':
+        'Cannot use non-default import '+key+' with a JSON import assertion')
+      if(warning) message.id=id
+      message.notes.push({text:'The JSON import assertion is here:',
+        location:projectRequestLocation(node,projectAttributeSite(edge,'type'))},
+        {location:null,text:'You can either keep the import assertion and only use the "default" import, or you can remove the import assertion and use the '+key+' import.'})
+      env.result[level==='error'?'errors':'warnings'].push(message)
+    }
+    for(const binding of new Set([...node.imports.values(),...node.exports.values()]))
+      check(binding,binding.key,binding.site,false)
+    for(const [local,name,offset,length] of node.namespaceReads??[])
+      check(node.imports.get(local),name,{offset,length},true)
+    for(const edge of node.requests) {
+      const dep=edge.dep
+      if(edge.assert?.type!=='json' || dep.external || dep.loader==='json' || dep.loader==='copy') continue
+      const message=projectProblem(node,edge,'The file '+JSON.stringify(displayPath(dep,'log'))+
+        ' was loaded with the '+JSON.stringify(dep.loader)+' loader')
+      message.notes.push({text:'This import assertion requires the loader to be "json" instead:',
+        location:projectRequestLocation(node,projectAttributeSite(edge,'type'))},
+        {location:null,text:'You need to either reconfigure esbuild to ensure that the loader for this file is "json" or you need to remove this import assertion.'})
+      env.result.errors.push(message)
+    }
+  }
+}
+
+function* projectVisit(env,ref,depth=0,kind,importer,request) {
   const {sys,hooks,result,options:o,state}=env
   projectCheck(state)
   const id=projectId(ref)
@@ -4401,8 +5015,8 @@ function* projectVisit(env,ref,depth=0,kind) {
     node.loading=false
     return node
   }
-  const custom=ref.stdin ?? (hooks ? yield hooks.onLoad(ref,result) : undefined) ??
-    (ref.inline?{contents:projectInlineData(ref.path,ref.inline),loader:ref.inline}:undefined)
+  const supplied=ref.stdin ?? (hooks ? yield hooks.onLoad(ref,result) : undefined)
+  const custom=supplied ?? (ref.inline?{contents:projectInlineData(ref.path,ref.inline),loader:ref.inline}:undefined)
   projectCheck(state)
   sys.watchPlugin(custom)
   if (result.errors.length) return
@@ -4423,17 +5037,29 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (typeof contents!=='string' && !(contents instanceof Uint8Array)) throw new Error('Expected text or bytes for '+displayPath(node,'log'))
   node.loader=custom?.loader ?? (fromFile ? projectLoader(o,ref.path) : 'js')
   if(node.loader==='default') node.loader=projectLoader(o,ref.path)
-  // Attributes apply only to the built-in file loader. Plugins interpret
-  // their own attributes and copy imports keep them for the runtime.
-  if(fromFile && node.loader!=='copy') for(const [key,value] of Object.entries(ref.with??{})) {
-    if(key!=='type') throw new Error('Importing with the '+JSON.stringify(key)+' attribute is not supported')
+  function invalidLoad(text,detail,site=request) {
+    env.graph.delete(id)
+    result.errors.push(projectProblem(importer,site,text,detail))
+  }
+  // Built-in file and data URL loaders honor import attributes.
+  // Plugin-provided contents and runtime copy imports are independent.
+  // Data URL load failures remain attached to the inline source literal.
+  if((fromFile || ref.inline && !supplied) && node.loader!=='copy') for(const [key,value] of Object.entries(ref.with??{})) {
+    if(key!=='type') return invalidLoad('Importing with the '+JSON.stringify(key)+' attribute is not supported',
+      undefined,ref.inline?request:projectAttributeSite(request,key,'key'))
     if(value==='json') {node.loader='json';node.standardJSON=true}
     else if(value==='text') node.loader='text'
     else if(value==='bytes') node.loader='binary'
-    else throw new Error('Importing with a type attribute of '+JSON.stringify(value)+' is not supported')
+    else return invalidLoad('Importing with a type attribute of '+JSON.stringify(value)+' is not supported',
+      undefined,ref.inline?request:projectAttributeSite(request,key,'value'))
   }
   if(node.loader===tsModuleLoader) {node.tsModule=true;node.loader='ts'}
-  if(!node.loader) throw new Error('Do not know how to load path: '+displayPath(node,'log'))
+  if(!node.loader) {
+    const path=displayPath(node,'log'),ext=/\.[^./\\]*$/.exec(node.path)?.[0]
+    if(!ext) return invalidLoad('Do not know how to load path: '+path)
+    return invalidLoad('No loader is configured for '+JSON.stringify(ext)+' files: '+path,
+      'Do not know how to load path: '+path)
+  }
   node.resolveDir=custom?.resolveDir ? sys.absolute(custom.resolveDir) :
     ref.namespace==='file' && !ref.stdin ? sys.dirname(ref.path) : ''
   node.pluginData=custom?.pluginData
@@ -4454,7 +5080,18 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (node.sheet && o.sourcemap) throw new Error('Cannot preserve CSS source positions across local name rewriting')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
-    const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,undefined,env.omitRuntime)
+    let transformed
+    try {
+      transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,undefined,env.omitRuntime,node.typePoint,node.config?.strictNote)
+    } catch(error) {
+      // A pass-through transform performs its own output checks. Keep
+      // these separate until all entry files have parsed successfully.
+      if(!error.errors?.length || !error.errors.every(item=>linkDiagnostics.has(item))) throw error
+      ;(env.linkErrors??=[]).push(...error.errors)
+      result.warnings.push(...error.warnings)
+      node.loading=false
+      return node
+    }
     node.code=projectLocalInject(env,node)??projectReexports(env,node)??transformed.code
     node.map=transformed.map
     const nodeCJS=o.format==='cjs' && o.platform==='node'
@@ -4497,35 +5134,89 @@ function* projectVisit(env,ref,depth=0,kind) {
     // Resolve once per importer. Legacy assertions affect the spelling of
     // external imports, but only "with" attributes affect plugin resolution.
     const resolutions=new Map()
-    // A request can be shared between guarded and mandatory call sites.
-    // Never let the first occurrence weaken a later required lookup.
-    const mandatory=new Set(node.requests.filter(e=>e.kind==='require-call' && !e.optional).map(e=>e.path))
-    for(const edge of node.requests) {
-      const key=JSON.stringify([edge.kind,edge.path,projectAttrKey(edge)[0]])
-      let resolved=resolutions.get(key)
-      if(!resolved) {
-        resolved=yield* projectResolve(env,{kind:edge.kind,path:edge.path,with:edge.with??{},namespace:ref.namespace,
-          importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result,edge.optional && !mandatory.has(edge.path),edge)
-        if(!resolved || result.errors.length) return
-        resolutions.set(key,resolved)
+    // A failed reference does not invalidate independent requests in this
+    // module. Hold their diagnostics until this scan finishes. Never link
+    // an incomplete graph or continue through a failed plugin invocation.
+    const issues=[],reported=new Set()
+    // An async context has a hooks object even with no file callbacks.
+    // Only active resolvers or loaders can observe extra requests.
+    const stopOnFailure=hooks?.hasFileHooks || !!o.readFile
+    try {
+      for(const edge of node.requests) {
+        const key=JSON.stringify([edge.kind,edge.path,projectAttrKey(edge)[0]])
+        let resolved=resolutions.get(key)
+        if(resolved===null) continue
+        if(!resolved || resolved.unresolved && !edge.optional) {
+          const args={kind:edge.kind,path:edge.path,with:edge.with??{},namespace:ref.namespace,
+            importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData}
+          // Cache the lookup independently of error handling at a call
+          // site. Report a missing dependency at its first mandatory use.
+          if(resolved) result.errors.push(projectUnresolved(env,args,edge,resolved.failureNotes))
+          else resolved=yield* projectResolve(env,args,result,edge.optional,edge)
+          if(!resolved || result.errors.length) {
+            if(stopOnFailure || !result.errors.length || issues.length+result.errors.length>4096) return
+            resolutions.set(key,null)
+            issues.push(...result.errors.splice(0))
+            continue
+          }
+          resolutions.set(key,resolved)
+        }
+        if(edge.phase) {
+          if(env.format!=='esm' || !resolved.external) {
+            if(issues.length>=4096) return
+            const site=edge.pattern??edge
+            if(!reported.has(site)) {
+              reported.add(site)
+              const name=edge.phase==='source'?'source phase imports':'deferred imports'
+              const text=env.format==='esm'?'Bundling with '+name+' is not supported unless they are external':
+                'Bundling '+name+' with the '+JSON.stringify(env.format)+' output format is not supported'
+              issues.push(projectProblem(node,site,text,'Import phase '+JSON.stringify(edge.phase)+' requires an external path and ESM output'))
+            }
+            continue
+          }
+          resolved={...resolved,phase:edge.phase}
+        }
+        if(resolved.external && edge.assert) resolved={...resolved,assert:edge.assert}
+        if(resolved.secondary) {
+          const main=resolved.secondary
+          edge.fallback=projectId({...resolved,...main,namespace:main.disabled?'disabled':'file'})
+        }
+        edge.dep=yield* projectVisit(env,resolved,depth+1,edge.kind,node,edge)
+        if(result.errors.length) {
+          if(stopOnFailure || result.errors.length+issues.length>4096) return
+          issues.push(...result.errors.splice(0))
+          continue
+        }
+        // Copy assets are loaded once, but each distinct assertion needs
+        // its own host import. Never attach it to the cached loader node.
+        if(edge.assert && edge.dep.loader==='copy') {
+          const variants=edge.dep.assertions??=new Map()
+          const key=JSON.stringify(projectAttrKey(edge)[1])
+          if(!variants.has(key)) variants.set(key,{...edge.dep,assert:edge.assert})
+          edge.dep=variants.get(key)
+        }
+        if(!node.css && edge.dep.css && !edge.dep.classes && (edge.local || edge.bound)) {
+          edge.dep.styleStub=true
+          if(edge.kind==='import-statement') {
+            // Plain CSS exports an empty default object. Named selectors
+            // only exist for stylesheets with local CSS modules.
+            edge.dep.styleNamespace=true
+            edge.dep.exports.set('default',{local:'__rb_styles'})
+            edge.dep.classCode='var __rb_styles={};'
+          }else edge.dep.classCode??=''
+        }
       }
-      if(edge.phase) {
-        if(env.format!=='esm' || !resolved.external)
-          throw new Error('Import phase "'+edge.phase+'" requires an external path and ESM output')
-        resolved={...resolved,phase:edge.phase}
-      }
-      if(resolved.external && edge.assert) resolved={...resolved,assert:edge.assert}
-      if(resolved.secondary) {
-        const main=resolved.secondary
-        edge.fallback=projectId({...resolved,...main,namespace:main.disabled?'disabled':'file'})
-      }
-      edge.dep=yield* projectVisit(env,resolved,depth+1,edge.kind)
-      if(result.errors.length) return
-      if(!node.css && edge.dep.css && !edge.dep.classes && (edge.local || edge.bound)) {
-        edge.dep.styleStub=true
-        edge.dep.classCode=''
+    } finally {
+      if(issues.length) {
+        // Static bindings and calls are recorded in separate passes.
+        // Restore their order within the importing file.
+        const first=issues[0].location
+        if(first && issues.every(m=>m.location?.file===first.file))
+          issues.sort((a,b)=>a.location.line-b.location.line || a.location.column-b.location.column)
+        result.errors.unshift(...issues)
       }
     }
+    if(result.errors.length) return
     if(node.css) node.code=node.source
     else {
       if(env.injected && !node.data) projectInjectBindings(env.injected,node)
@@ -4542,10 +5233,14 @@ function* projectVisit(env,ref,depth=0,kind) {
 // Keep CSS source locations on the decoded local names. Bound the size of
 // the typo index independently of the number of namespace property reads.
 function cssNameSuggestion(sheet,name) {
+  return sheet.locals.get(projectNameSuggestion(sheet,name,sheet.locals))
+}
+
+function projectNameSuggestion(sheet,name,entries) {
   if(name.length>128) return
   if(!sheet.typos) {
     const index=sheet.typos=new Map()
-    for(const key of [...sheet.locals.keys()].sort()) {
+    for(const key of [...entries.keys()].sort()) {
       if(key.length>128 || encoder.encode(key).length<=3) continue
       if(index.size>32768) break
       const chars=Array.from(key)
@@ -4555,31 +5250,116 @@ function cssNameSuggestion(sheet,name) {
   let match=sheet.typos.get(name)
   const chars=Array.from(name)
   for(let i=0;!match && i<chars.length;i++) match=sheet.typos.get(chars.slice(0,i).concat(chars.slice(i+1)).join(''))
-  if(match) return sheet.locals.get(match)
+  if(match) return match
+}
+
+// Error locations use source tokens, not the regenerated module body.
+// The two origins of a star conflict can belong to different files.
+function projectConflictNotes(dep,name) {
+  return (dep.conflicts?.get(name)??[]).map(({node,name:local},i)=>{
+    const binding=[...node.exports.values()].find(b=>b?.local===local)
+    return {text:i?'Another matching export is here:':'One matching export is here:',
+      location:projectRequestLocation(node,binding?.site)}
+  })
+}
+
+function projectMissingExport(node,binding) {
+  const {key,edge:{dep}}=binding
+  const path=JSON.stringify(displayPath(dep,'log'))
+  const message=projectProblem(node,binding.site??binding.edge,
+    'No matching export in '+path+' for import '+JSON.stringify(key),
+    dep.css && !dep.classes?'CSS supports side-effect imports only':'Missing export '+key+' in '+dep.path)
+  const suggestion=!dep.sheet && projectNameSuggestion(dep,key,dep.exports)
+  if(suggestion && typeof suggestion==='string' && dep.exports.get(suggestion)?.site) {
+    message.notes.push({text:'Did you mean to import '+JSON.stringify(suggestion)+' instead?',
+      location:projectRequestLocation(dep,dep.exports.get(suggestion).site)})
+    if(message.location) message.location.suggestion=suggestion
+  }
+  return message
+}
+
+function projectMissingValue(env,node,dep,name,site) {
+  const id='import-is-undefined'
+  const level=env.policy?.overrides.get(id)??(projectDependency(node.path)?'debug':'warning')
+  if(level!=='warning' && level!=='error') return
+  const ambiguous=dep.exports.get(name)===null
+  const empty=!dep.esm && !dep.exports.size && !dep.css && !dep.data
+  if(empty && name==='default' && !dep.nodeMode) return
+  const path=JSON.stringify(displayPath(dep,'log'))
+  const reason=ambiguous?'there are multiple matching exports':
+    empty && name!=='default'?'the file '+path+' has no exports':'there is no matching export in '+path
+  const message=projectProblem(node,site,'Import '+JSON.stringify(name)+' will always be undefined because '+reason)
+  message.id=id
+  if(ambiguous) message.notes.push(...projectConflictNotes(dep,name))
+  const symbol=dep.sheet && cssNameSuggestion(dep.sheet,name)
+  if(symbol) {
+    if(message.location) message.location.suggestion=symbol.key
+    message.notes.push({text:'Did you mean to import '+JSON.stringify(symbol.key)+' instead?',location:cssLocation(symbol)})
+  }
+  env.result[level==='error'?'errors':'warnings'].push(message)
 }
 
 function projectNamespaceWarnings(env,node) {
   if(!node.namespaceReads) return
-  const id='import-is-undefined'
-  const level=env.policy?.overrides.get(id)??(projectDependency(node.path)?'debug':'warning')
-  if(level!=='warning' && level!=='error') return
   const seen=new Map()
-  for(const [local,name,at,len] of node.namespaceReads) {
+  for(const [local,name,offset,length] of node.namespaceReads) {
     const binding=node.imports.get(local)
-    if(binding?.key!==null) continue
+    if(binding?.key!==null || binding.edge.assert?.type==='json') continue
     const dep=binding.edge.dep
-    if(dep.external || dep.common || dep.dynamicStar || dep.exports.has(name) ||
-        !(dep.esm || dep.nodeMode || dep.sheet)) continue
+    if(dep.external || dep.common || dep.disabled || dep.dynamicStar || dep.exports.get(name)) continue
     if(!seen.has(local)) seen.set(local,new Set())
     if(seen.get(local).has(name)) continue
     seen.get(local).add(name)
-    const message=projectMessage('Import '+JSON.stringify(name)+' will always be undefined because there is no matching export in '+JSON.stringify(displayPath(dep,'log')))
-    message.id=id
-    const symbol=dep.sheet && cssNameSuggestion(dep.sheet,name)
-    node.locations??=sourceLocations(encoder.encode(node.source),displayPath(node,'log'))
-    message.location=node.locations(at,len,symbol?.key)
-    if(symbol) message.notes.push({text:'Did you mean to import '+JSON.stringify(symbol.key)+' instead?',location:cssLocation(symbol)})
-    env.result[level==='error'?'errors':'warnings'].push(message)
+    projectMissingValue(env,node,dep,name,{offset,length})
+  }
+}
+
+// ResolveExport can leave a missing leaf or a cycle of named re-exports.
+// Cache both outcomes and report the failing edges at their own source sites.
+function projectCyclicBinding(binding,cycles) {
+  const path=new Set()
+  let cyclic=false
+  while(binding?.edge) {
+    if(cycles.has(binding)) {cyclic=cycles.get(binding);break}
+    if(path.has(binding)) {cyclic=true;break}
+    path.add(binding)
+    binding=binding.edge.dep.explicit?.get(binding.key)
+  }
+  for(const item of path) cycles.set(item,cyclic)
+  return cyclic
+}
+
+// String-valued ModuleExportNames are legal syntax. A target without
+// this feature only rejects keys that must be printed in the final ESM.
+// Follow star exports to the declaring alias, stopping at an explicit
+// re-export or a conflict. Cycles cannot create new public names.
+function projectCheckNames(env,entries) {
+  if(env.format!=='esm' || !(env.features&16384)) return
+  const seen=new Set()
+  const report=(node,site,key,kind)=>{
+    if(!site || seen.has(site)) return
+    seen.add(site)
+    const target=env.frame.environment?' ('+env.frame.environment+')':''
+    env.result.errors.push(projectProblem(node,site,'Using the string '+JSON.stringify(key)+
+      ' as an '+kind+' name is not supported in the configured target environment'+target))
+  }
+  for(const node of env.graph.values()) {
+    if(node.external || node.css || node.data) continue
+    for(const binding of new Set([...node.imports.values(),...node.exports.values()])) {
+      if(binding?.edge?.dep?.external && !binding.edge.star && binding.key!==null &&
+          !/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(binding.key))
+        report(node,binding.site,binding.key,'import')
+    }
+  }
+  for(const entry of entries) for(const [key,binding] of entry.node.exports) {
+    if(!binding || /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(key)) continue
+    let node=entry.node
+    const visited=new Set()
+    while(node.exports.get(key)?.edge?.star && !visited.has(node)) {
+      visited.add(node)
+      node=node.exports.get(key).edge.dep
+    }
+    report(node,node.aliasSites?.get(key),key,'export')
   }
 }
 
@@ -4620,6 +5400,10 @@ function projectLinkModules(env) {
         return
       }
       const result=old?null:origin
+      if(!result) {
+        const pair=old && origin?[old,origin]:binding.edge?.dep.conflicts?.get(key)
+        if(pair) (node.conflicts??=new Map()).set(key,pair)
+      }
       node.origins.set(key,result)
       node.exports.set(key,result?binding:null)
       changed=true
@@ -4668,17 +5452,31 @@ function projectLinkModules(env) {
       if(parent.loader==='ts' || parent.loader==='tsx') pending.add(parent)
     }
   }
+  const cycles=new Map()
   for(const node of nodes) {
-    for(const binding of [...node.imports.values(),...node.explicit.values()]) {
-      const dep=binding?.edge?.dep
-      if(!dep || dep.common || dep.external || dep.loader==='copy' || dep.styleStub && binding.key===null) continue
-      if(dep.dynamicStar && !dep.exports.has(binding.key)) continue
-      if(dep.esm || dep.exports.size || dep.css) requireExport(dep,binding.key)
+    const unique=new Set([...node.imports.values(),...node.explicit.values()])
+    for(const binding of unique) {
+      const dep=binding?.edge?.dep,key=binding?.key
+      if(!dep || key===null || dep.common || dep.external || dep.loader==='copy') continue
+      if(dep.dynamicStar && !dep.exports.has(key)) continue
+      const site=binding.site??binding.edge
+      if(!dep.esm && !dep.exports.size && !dep.css && !dep.data) {
+        if(!dep.disabled) projectMissingValue(env,node,dep,key,site)
+      } else if(!dep.exports.has(key)) {
+        env.result.errors.push(projectMissingExport(node,binding))
+      } else if(dep.exports.get(key)===null) {
+        const message=projectProblem(node,site,'Ambiguous import '+JSON.stringify(key)+' has multiple matching exports',
+          'Ambiguous export '+key+' in '+dep.path)
+        message.notes.push(...projectConflictNotes(dep,key))
+        env.result.errors.push(message)
+      } else if(dep.origins && !dep.origins.has(key) && projectCyclicBinding(binding,cycles)) {
+        env.result.errors.push(projectProblem(node,site,'Detected cycle while resolving import '+JSON.stringify(key),
+          'Circular re-export of '+key+' in '+node.path))
+      }
     }
-    for(const key of node.explicit.keys()) if(!node.origins.has(key)) throw new Error('Circular re-export of '+key+' in '+node.path)
     projectNamespaceWarnings(env,node)
-    delete node.explicit
   }
+  for(const node of nodes) delete node.explicit
   nodes.length=0
 }
 
@@ -4943,8 +5741,9 @@ function projectNamespaceRuntime(env,helper,register='') {
 function projectReexports(env,node) {
   const {options:o}=env
   const named=env.format==='iife' && !!o.globalName
+  const preview=env.omitRuntime && o.format==='cjs' && !o.keepNames && !o.treeShaking
   if((!named && o.format!=='cjs') || node.css || dataLoaders.includes(node.loader) || o.metafile || o.sourcemap ||
-      o.preserveFormatting || o.inject || o.legalComments || !node.source.includes('export') ||
+      o.preserveFormatting || o.inject || o.legalComments || !node.source.includes('export') && !(preview && node.source.includes('import')) ||
       node.source.startsWith('#!') || env.renamer?.filter || env.renamer?.identifiers) return
   const root={...node,requests:[],exports:new Map(),imports:new Map(),origins:new Map()}
   try {
@@ -4953,11 +5752,18 @@ function projectReexports(env,node) {
     if(error instanceof SyntaxError || error instanceof RangeError) return
     throw error
   }
-  if(!root.esm || root.topLevelAwait || root.importValues || root.common || root.wrapperConflict) return
+  if(!root.esm || root.topLevelAwait || root.importValues || root.wrapperConflict) return
+  if(root.common) {
+    // An import-only CommonJS conversion still has the host's module
+    // and exports. Reuse native import references without resolving paths.
+    if(!preview || root.exports.size || root.hostRequire || root.requests.some(edge=>edge.kind!=='import-statement')) return
+    for(const edge of root.requests) edge.dep={external:true,path:edge.path,namespace:'external'}
+    return projectNativeImports(env,root,dep=>jsQuoted(dep.path),new Set(root.requests))
+  }
   const imports=root.imports.size && !o.keepNames && (!o.treeShaking || !root.code) && !root.hostRequire &&
     !/\\u|\b(?:module|exports|require|eval)\b/.test(root.code)
   if(root.imports.size && !imports) return
-  const local=!root.requests.length && !named && o.platform==='node' && root.exports.size && !root.generatedDefault
+  const local=!root.requests.length && !named && (o.platform==='node' || preview) && root.exports.size && !root.generatedDefault
   if(!local && (!imports && root.code || !root.requests.length)) return
   const deps=new Map()
   for(const edge of root.requests) {
@@ -5326,8 +6132,9 @@ function projectLinkedConstants(env,schedule,exports,captured) {
         const [name,key,literal]=JSON.parse(line)
         const entry=names.get(name)
         if(!entry) continue
-        if(entry.values.has(null) || entry.values.has(key) || literal.includes('<') || env.options.charset==='ascii' && /[^\x00-\x7f]/.test(literal))
-          entry.blocked=true
+        if(entry.values.has(null) || entry.values.has(key)) entry.blocked=true
+        if(literal===undefined) entry.runtime=true
+        else if(literal.includes('<') || env.options.charset==='ascii' && /[^\x00-\x7f]/.test(literal)) entry.blocked=true
         entry.values.set(key,literal)
       }
       for(const [name,item] of names) if(!item.values.size || item.blocked) names.delete(name)
@@ -5350,8 +6157,9 @@ function projectLinkedConstants(env,schedule,exports,captured) {
         const entry=table.get(name)
         if(start===undefined) entry.blocked=true
         else if(key===undefined) entry.declaration={part,name,start,end,value:''}
-        else if(entry.values.has(key)) entry.edits.push({part,name,start,end,value:entry.values.get(key)})
-        else entry.blocked=true
+        else if(!entry.values.has(key)) entry.blocked=true
+        else if(entry.values.get(key)!==undefined)
+          entry.edits.push({part,name,start,end,value:entry.values.get(key),runtime:entry.runtime})
       }
     }
   } catch(error) {
@@ -5360,7 +6168,10 @@ function projectLinkedConstants(env,schedule,exports,captured) {
   }
   for(const names of candidates.values()) for(const entry of names.values()) {
     if(entry.blocked || !entry.declaration || !entry.edits.length) continue
-    for(const edit of [entry.declaration,...entry.edits]) {
+    // Computed enum members may run code even if every consumer reads
+    // a constant. Keep the declaration and its import aliases intact.
+    if(!entry.runtime) entry.edits.push(entry.declaration)
+    for(const edit of entry.edits) {
       if(!sites.has(edit.part)) sites.set(edit.part,[])
       sites.get(edit.part).push(edit)
     }
@@ -5393,7 +6204,8 @@ function projectLinkedConstants(env,schedule,exports,captured) {
   }
   for(const [part,source] of linked) {
     part.source=source
-    for(const {value,name} of sites.get(part)) {
+    for(const {value,name,runtime} of sites.get(part)) {
+      if(runtime) continue
       if(value) part.references.delete(name)
       else part.keep.delete(name)
     }
@@ -5507,6 +6319,10 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   }
   for(const node of modules) {
     if(node!==root) {
+      if(node.styleNamespace && !node.requests.length && !env.renamer?.pairs) {
+        schedule.set(node,{local:allocate(node),value:'{}',keep:new Set(),references:new Map(),names:[]})
+        continue
+      }
       const jsonFactory=jsonFactories.has(node)
       if((jsonFactory || node.css && node.styleStub && !node.classes) && !compact && !(env.features&134217728) &&
           !env.renamer?.pairs && options.charset!=='ascii') {
@@ -5602,8 +6418,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         externals.set(edge,item)
         continue
       }
-      if(edge.dep.external && format==='esm' && edge.kind==='import-statement' &&
-          !edge.assert && !Object.keys(edge.with??{}).length && (!edge.star || node===root)) {
+      if(format==='esm' && edge.kind==='import-statement' && (!edge.star || node===root) &&
+          (edge.dep.loader==='copy' || edge.dep.external && !edge.assert && !Object.keys(edge.with??{}).length)) {
         if(!graph.edges.has(edge)) continue
         const items=[]
         externals.set(edge,items)
@@ -5884,8 +6700,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         }
         if(key===null) {
           const leaf=schedule.get(edge.dep)
-          if(!leaf || edge.dep.dynamicStar || !edge.dep.esm && !leaf.classes && !leaf.json) return
-          edits.push(local+(leaf.json?'=@':'=*'))
+          if(!leaf || edge.dep.dynamicStar || !edge.dep.esm && !leaf.classes && !leaf.json &&
+              !edge.dep.styleNamespace && edge.assert?.type!=='json') return
+          edits.push(local+(leaf.json || edge.assert?.type==='json'?'=@':'=*'))
           continue
         }
         const origin=resolve(edge.dep,key)
@@ -5903,10 +6720,13 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         if(plan[0]!=='Q' || split<0) throw new Error('Invalid module rewrite plan')
         copy.code=plan.slice(split+1)
         const reads=[]
+        let argumentsOnly
         for(const item of plan.slice(0,split).split(' ').slice(1)) {
           const [path,index]=item.split('='),[local,key]=path.split('.')
-          const dep=node.imports.get(local).edge.dep
+          const {edge}=node.imports.get(local),dep=edge.dep
+          const asserted=edge.assert?.type==='json'
           if(key==='*') {
+            if(asserted) return
             const ns=capture(dep)
             if(!ns) return
             part.references.set(local,ns)
@@ -5915,6 +6735,18 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           const origin=resolve(dep,key)
           const temp='__rb_ns_'+index
           if(node.imports.has(temp)) return
+          // A closed ES namespace has no fallback prototype or dynamic
+          // exports. Keep its side effects, but don't keep all its named
+          // exports alive just to read a missing property.
+          if(asserted && key!=='default' || !origin && (dep.esm || dep.css) && !dep.common && !dep.dynamicStar &&
+              !dep.external && !dep.data && !dep.exports.has(key)) {
+            // prepare() reserved this prefix and already checked scope,
+            // receivers and writes. Only an isolated argument or element
+            // can omit parentheses around the unary expression.
+            argumentsOnly??=new Set(Array.from(copy.code.matchAll(/[(,\[]\s*(__rb_ns_\d+)\s*(?=[,)\]])/g),m=>m[1]))
+            reads.push('read '+temp+(argumentsOnly.has(temp)?' void 0':' (void 0)'))
+            continue
+          }
           // An internal relay can forward a CommonJS property. Keep the
           // read at its use site so getters run only when actually read.
           const host=facade && hostImports.get(origin?.node)
@@ -6208,7 +7040,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
           if(schedule.has(edge.dep)) visit(edge.dep)
           continue
         }
-        const path=spec(edge.dep)
+        const path=spec(edge.dep,false,edge)
         if(common || facade) {
           const item=externals.get(edge)
           const factory=factories.get(edge.dep)
@@ -6346,9 +7178,13 @@ function projectRequire(env,name) {
 // through a local named require, or capture a user-visible helper name.
 function projectHostCalls(env,root,spec,groups,flat) {
   const esm=env.format==='esm',compact=env.compact,legacy=!!(env.features&134217728)
-  if(root.exports.size || root.topLevelAwait && !esm || root.common && root.esm ||
+  // The pre-link CommonJS entry already has the host wrapper. Imported
+  // names still use the native reference pass for late reads and calls.
+  const hostEntry=env.omitRuntime && !esm && root.common && root.esm && !root.wrapperConflict &&
+    groups.every(([edge])=>edge.kind==='import-statement')
+  if(root.exports.size || root.topLevelAwait && !esm || root.common && root.esm && !hostEntry ||
       root.source.includes('\\u') || env.renamer?.pairs) return
-  const script=!esm && root.esm && !root.scriptSafe
+  const script=!esm && root.esm && !root.scriptSafe && !hostEntry
   if(script && groups.some(([edge])=>edge.local)) return
   const used=new Set([...root.source.matchAll(/[A-Za-z_$][\w$]*/g),...flat.code.matchAll(/[A-Za-z_$][\w$]*/g)].map(m=>m[0]))
   function unique(base) {
@@ -6427,7 +7263,7 @@ function projectHostCalls(env,root,spec,groups,flat) {
     const plan=env.omitRuntime && !groups.some(([e])=>e.kind==='dynamic-import')
     const before=plan?'':(loader && esm?projectRequire(env,load):'')+
       (bridge?projectModuleBridge(env,helper,root.nodeMode):'')
-    return before+(compact?'':projectComment(root))+code
+    return before+(compact || !env.bundle?'':projectComment(root))+code
   } catch(error) {
     if(error instanceof SyntaxError || error instanceof RangeError) return
     throw error
@@ -6981,7 +7817,10 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
               blocks.push(hint+'var '+name+';\nvar '+init+" = "+initialize+"({\n  '"+key+"'() {\n"+
                 '    '+name+' = '+dispatch+'({\n'+rows.map(row=>'    '+row).join(',\n')+'\n    }'+mode+');\n  }\n});\n')
               before.push(init+'();')
-            } else blocks.push(hint+'var '+name+' = '+dispatch+'({\n'+rows.join(',\n')+'\n}'+mode+');\n')
+            } else {
+              const table=rows.length?'{\n'+rows.join(',\n')+'\n}':'{}'
+              blocks.push(hint+'var '+name+' = '+dispatch+'('+table+mode+');\n')
+            }
           }
           edits.push('alias '+request.local+' '+name)
         }
@@ -7264,6 +8103,48 @@ function projectAsyncChunk(env,part,owner) {
     (!env.compact && flat.code?projectComment(node):''),after:tail.length?nl+'export{'+tail.join(',')+'};':''}],nl)
 }
 
+// Resolve the shortest path to a live top-level await across static
+// imports, including cycles. Dynamic imports are a separate evaluation.
+// Choose the first source edge when two paths have the same length.
+function projectRequireAwait(env) {
+  const depth=new Map(),parents=new Map(),queue=[]
+  for(const node of env.graph.values()) if(node.awaitSite) {
+    depth.set(node,0)
+    queue.push(node)
+  }
+  if(!queue.length) return
+  for(const node of env.graph.values()) for(const edge of node.requests??[]) {
+    if(edge.kind!=='import-statement' || !edge.dep || edge.dep.external) continue
+    if(!parents.has(edge.dep)) parents.set(edge.dep,[])
+    parents.get(edge.dep).push(node)
+  }
+  for(const node of queue) for(const parent of parents.get(node)??[]) if(!depth.has(parent)) {
+    depth.set(parent,depth.get(node)+1)
+    queue.push(parent)
+  }
+  const next=new Map()
+  for(const node of queue) if(depth.get(node)) {
+    next.set(node,node.requests.find(e=>e.kind==='import-statement' && depth.get(e.dep)===depth.get(node)-1))
+  }
+  const label=node=>JSON.stringify(displayPath(node,'log'))
+  for(const node of env.graph.values()) for(const edge of node.requests??[]) {
+    if(edge.kind!=='require-call' || !depth.has(edge.dep)) continue
+    let current=edge.dep
+    const notes=[]
+    while(next.has(current)) {
+      const link=next.get(current)
+      notes.push({location:projectRequestLocation(current,link),
+        text:'The file '+label(current)+' imports the file '+label(link.dep)+' here:'})
+      current=link.dep
+    }
+    notes.push({location:projectRequestLocation(current,current.awaitSite),text:'The top-level await in '+label(current)+' is here:'})
+    const kind=current===edge.dep?'imported file':'transitive dependency'
+    const error=projectProblem(node,edge,'This require call is not allowed because the '+kind+' '+label(current)+' contains a top-level await')
+    error.notes=notes
+    env.result.errors.push(error)
+  }
+}
+
 function projectAsyncPlan(env,modules,edges,prefix) {
   const ids=new Map(modules.map((node,i)=>[node,i]))
   const rows=modules.map(node=>{
@@ -7533,6 +8414,14 @@ function projectJS(env,root,out,graph) {
   const hostScope=asynchronous || (root?.conditional || standaloneHost || hostCalls) && format==='esm' && o.platform!=='node' &&
     !['Error','Proxy','require'].some(key=>root.hostBindings?.has(key) || root.imports.has(key))
   const flatHost=hostScope && host?host+'\n':''
+  // A split entry with only empty dispatch tables has no dependency
+  // chunks to reference. Reuse the single-file linker for its calls.
+  if(split && !host && !o.sourcemap && !o.preserveFormatting && modules.length===1 &&
+      modules[0]===root && !root.common && !graph.symbols.size && !graph.imports.size && !root.requests.length &&
+      root.indirect?.every(({matches})=>matches?.length===0)) {
+    const flat=projectCommonJS(env,root,modules,graph,out,spec)
+    if(flat!==undefined) return flat
+  }
   if((!host || hostScope) && !split && !o.sourcemap && !o.preserveFormatting) {
     const native=format==='esm'?projectNativeImports(env,root,spec,edges)??projectFlat(env,root,modules):
       format==='cjs'?projectNativeImports(env,root,spec,edges):undefined
@@ -7675,8 +8564,8 @@ function projectJS(env,root,out,graph) {
       return callback('Promise.resolve().then('+callback(common(dep)?namespace(dep,node.nodeMode):load(dep))+')')
     }
     if(dep.loader==='copy' || dep.external && (format!=='esm' || optional)) return callback('require('+spec(dep)+')')
-    if(dep.styleStub) return callback(load(dep))
-    if(dep.data || dep.classes) return callback(load(dep)+'.default')
+    if(dep.styleStub && !dep.styleNamespace) return callback(load(dep))
+    if(dep.data || dep.classes || dep.styleNamespace) return callback(load(dep)+'.default')
     if(!dep.external && !common(dep)) {
       requireViews.add(dep)
       copyNeeded=true
@@ -7869,7 +8758,7 @@ function projectJS(env,root,out,graph) {
   return projectJoin(env,split?graph:root,out,chunks,nl)+nl
 }
 
-function projectEnv(module,options,hooks,externalSettings) {
+function projectEnv(module,options,hooks,externalSettings,internal=false) {
   const sys=projectSystem(options)
   let features
   const frame={}
@@ -7879,7 +8768,7 @@ function projectEnv(module,options,hooks,externalSettings) {
   const write=options.write ?? (!sys.virtual && !!(options.outfile || options.outdir))
   const files=[],result={errors:[],warnings:[],outputFiles:write?undefined:files}
   if(options.metafile) result.metafile={inputs:{},outputs:{}}
-  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),...projectPackages(sys,options,result,config,module,externalSettings),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
+  return {module,options,hooks,sys,renamer:renameSettings(options,'Build'),annotations:annotationHeader(options,'Build'),definitions:defineHeader(options,'Build'),...projectPackages(sys,options,result,config,module,externalSettings,internal),bundle,format,write,result,files,state:{},graph:new Map(),loading:new Map(),labels:new Map(),globVisits:0,
     frame,get features(){return features??=compilerFeatures(options,'Build',config,frame)},jsx:jsxHeader(jsxConfig(options,config),'Build'),
     policy:logPolicy(options,'Build',frame),...minification(options)}
 }
@@ -7911,7 +8800,7 @@ function projectEntries(env) {
     }
     parts.push(raw.slice(start))
     const paths=projectPaths(env,sys.cwd,parts,deep)
-    if(!paths.length) throw new Error('The entry point pattern '+JSON.stringify(entry.in)+' did not match any files')
+    if(!paths?.length) throw new Error('The entry point pattern '+JSON.stringify(entry.in)+' did not match any files')
     if(paths.length>1 && entry.out!==undefined) throw new Error('Multiple input files cannot share an output path')
     for(const path of paths) entries.push({...entry,in:path})
   }
@@ -8648,6 +9537,134 @@ function projectSortChunks(plans,roots) {
   })
 }
 
+// Scope analysis owns reference checks, TDZ barriers and the division
+// between declarations and executable statements. Both split linkers
+// must retain lexical declarations if that analysis declines to lift.
+function projectSplitScope(env,code,exposed=[],shared=false) {
+  const input=encoder.encode((shared?'w:shared ':'w')+exposed.map(name=>'!'+name).join(' ')+'\n'+code)
+  if(input.length>maxInput) return
+  const [decls,,flags,...lines]=run(env.module,input).split('\n')
+  if(!decls.startsWith('D ') || !flags?.startsWith('F') || /S|T/.test(flags)) return
+  const names=new Set(decls.split(' ').slice(1))
+  return {names,pure:flags.includes('D'),code:lines.join('\n')}
+}
+
+function projectSplitInitializer(env,{code}) {
+  const input=encoder.encode('w#initialize\n'+code)
+  if(input.length>maxInput) return
+  const plan=run(env.module,input)
+  if(!plan) return
+  const [,vars,hoisted,...rest]=plan.split('\n')
+  const slots=vars?vars.split(' '):[]
+  return {slots,hoisted:JSON.parse(hoisted),body:rest.join('\n')}
+}
+
+// A single independent ESM entry can be required by any number of other
+// entries. The shared chunk owns the native declarations and the one-shot
+// initializer. Importing it from a reader must not run the module body.
+function projectHybridChunks(env,parts,roots,entryRoots) {
+  const {options:o}=env
+  if(env.hostRequire || o.sourcemap || o.preserveFormatting || o.keepNames || o.treeShaking===false ||
+      env.renamer.identifiers || env.renamer.filter || env.syntax || env.compact ||
+      env.features&134217728 || env.frame.extra&4096 || o.charset==='ascii' || roots.size!==entryRoots.size) return
+  const shared=parts.filter(part=>!part.root)
+  if(shared.length!==1 || shared[0].queue.length!==1 || parts.length<3) return
+  const leaf=shared[0].queue[0],facade=roots.get(leaf)
+  if(!facade || facade.queue.length || !projectDirectESM(leaf,facade.needed)) return
+  const plans=new Map(),reserved=new Set()
+  for(const part of parts) {
+    const node=part.queue[0]
+    const plan={...part,node,imports:new Map(),symbols:new Set(),expose:[],targets:[],records:[]}
+    plans.set(part,plan)
+    if(part===facade) continue
+    if(part.queue.length!==1 || node!==leaf && part.root!==node || !node.esm || node.common || node.css ||
+        node.data || node.imports.size || node.injected || node.indirect || node.importValues || node.hostRequire ||
+        node.wrapperConflict || node.source?.startsWith('#!') || node.code.includes('\0') || node.label.includes('\0')) return
+    if(node!==leaf && (!node.requests.length || node.requests.some(edge=>!part.edges.has(edge) ||
+        edge.dep!==leaf || edge.kind!=='require-call' || !edge.local || edge.glob || edge.phase || edge.assert ||
+        Object.keys(edge.with??{}).length))) return
+    const locals=new Set()
+    for(const key of [...part.needed.get(node)].sort()) {
+      const local=node.exports.get(key)?.local
+      if(!local) return
+      locals.add(local)
+      plan.expose.push(projectAlias(local,exportName(key)))
+    }
+    const copy={...node}
+    const lines=projectRecords(env,copy,'#entry '+[...locals].join(' ')+'\n\n',false)
+    const record=lines.find(line=>line.startsWith('K '))
+    if(!record) return
+    const ranges=record.split(' ').slice(1).map(Number)
+    // A wrapped source includes its namespace, body and initializer.
+    plan.records.push({node,ranges:node===leaf?[0,ranges.at(-1)+1]:ranges})
+    // A callback inside a producer initializer can re-enter require.
+    // Keep the TDZ of every visible binding across such a call.
+    const scope=projectSplitScope(env,copy.code,env.omitRuntime && node!==leaf?[]:[...locals],node===leaf)
+    if(!scope || [...locals].some(name=>!scope.names.has(name))) return
+    plan.scope=scope
+    plan.locals=locals
+    for(const m of copy.code.matchAll(/[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu)) reserved.add(m[0])
+  }
+  function fresh(base) {
+    let name=base,i=1
+    while(reserved.has(name)) name=base+(++i)
+    reserved.add(name)
+    return name
+  }
+  const chunk=plans.get(shared[0]),entry=plans.get(facade)
+  const lifted=projectSplitInitializer(env,chunk.scope)
+  if(!lifted) return
+  const base=projectDefaultName(env,leaf).slice(0,-8)
+  const init=fresh('init_'+base),table=fresh(base+'_exports')
+  const initialize=fresh('__esm'),register=fresh('__export'),convert=fresh('__toCommonJS')
+  // Part indices of the pinned unminified runtime. The property
+  // utilities, ESM initializer, export table and CommonJS conversion
+  // participate in the hash even before runtime helper linking.
+  chunk.records.unshift({node:{namespace:'',path:'<runtime>'},ranges:[3,4,5,6,7,8,10,11,25,26,29,31,33,34]})
+  const getters=[]
+  for(const key of [...facade.needed.get(leaf)].sort()) {
+    if(key==='__esModule') return
+    getters.push('  '+(key==='__proto__'?'["__proto__"]':exportName(key))+': () => '+leaf.exports.get(key).local)
+  }
+  let code='var '+table+' = {};\n'+register+'('+table+', {\n'+getters.join(',\n')+'\n});\n'+lifted.hoisted
+  if(lifted.slots.length) code+='var '+lifted.slots.join(', ')+';\n'
+  code+='var '+init+' = '+initialize+'({\n  '+jsQuoted(displayPath(leaf,'code'))+'() {\n'
+  const statements=lifted.body.trim()
+  if(statements) code+=statements.split('\n').map(line=>line?'    '+line:line).join('\n')+'\n'
+  code+='  }\n});'
+  const locals=[...chunk.scope.names].filter(name=>chunk.locals.has(name))
+  entry.imports.set(chunk,new Set([...locals,init]))
+  entry.tail=init+'();'
+  entry.expose=chunk.expose
+  let request='('+init+'(), '+convert+'('+table+'))'
+  let imports=[convert,table,init]
+  chunk.expose=[convert,...locals,table,init]
+  if(!env.omitRuntime) {
+    chunk.preamble=projectExternalEdit(env,'esm '+initialize+' ')+'\n'+projectNamespaceRuntime(env,'',register)+
+      '\n'+projectFactory(env,'isolated '+convert+' ')
+    // Cache the converted view here, not in each importing chunk.
+    // A throw from initialization must precede every cache lookup.
+    const cache=fresh(base+'_view'),require=fresh('require_'+base)
+    code+='\nvar '+cache+';\nfunction '+require+'() {\n  '+init+'();\n  return '+cache+' || ('+
+      cache+' = '+convert+'('+table+'));\n}'
+    request=require+'()'
+    imports=[require]
+    chunk.expose=[...locals,init,require]
+  }
+  chunk.body=code
+  chunk.symbols=new Set(chunk.expose)
+  for(const plan of plans.values()) if(plan!==chunk && plan!==entry) {
+    plan.imports.set(chunk,new Set(imports))
+    const edits=plan.node.requests.map(edge=>'call '+edge.local+' '+request)
+    const input=edits.join('\n')+'\n\n'+plan.scope.code
+    if(encoder.encode(input).length>maxInput) return
+    const linked=projectExternalEdit(env,input)
+    if(!linked) return
+    plan.body=linked.slice(1).trimEnd()
+  }
+  return projectFinishChunks(env,plans,roots,o.outExtension?.['.js']??'.js')
+}
+
 // A require of another entry can place its ESM body in a shared
 // loader. Import its declarations into the entry facade instead of
 // copying the getter values once. Only lift an isolated leaf whose
@@ -8658,13 +9675,10 @@ function projectSharedESM(env,entry,owner) {
       !entry.imports.has(owner) || !projectDirectESM(node,entry.needed) ||
       node.injected || node.importValues || node.hostRequire || node.wrapperConflict ||
       env.options.preserveFormatting) return
-  const scope=(header,code)=>{
-    const input=encoder.encode('w'+header+'\n'+code)
-    return input.length>maxInput?'':run(env.module,input)
-  }
-  const [decls,,flags,...lines]=scope('',node.code).split('\n')
-  if(!decls.startsWith('D ') || !flags?.startsWith('F') || /S|T/.test(flags)) return
-  const names=new Set(decls.split(' ').slice(1))
+  const exposed=[...entry.needed.get(node)].map(key=>node.exports.get(key).local)
+  const scope=projectSplitScope(env,node.code,exposed,true)
+  if(!scope) return
+  const {names}=scope
   // The loader and namespace helpers use these intrinsic bindings.
   if([...names].some(name=>name.startsWith(entry.prefix) || ['Object','Proxy','Symbol','Reflect'].includes(name))) return
   const bindings=new Map()
@@ -8677,22 +9691,13 @@ function projectSharedESM(env,entry,owner) {
   // D means only function declarations and primitive or empty initializers.
   // Otherwise leave all effects inside the existing once-only loader,
   // including errors cached for later require and import calls.
-  if(!flags.includes('D')) {
+  if(!scope.pure) {
     if(env.options.sourcemap) return
-    let code=lines.join('\n'),empty=''
-    // An initial bare var emitted by the scope pass has no assignment
-    // to schedule. Keep its exact declaration outside the loader.
-    for(const name of names) {
-      const declaration='var '+name+';'
-      if(!code.startsWith(declaration)) break
-      empty+=declaration
-      code=code.slice(declaration.length).trimStart()
-    }
-    const plan=scope('#initialize',code)
+    const plan=projectSplitInitializer(env,scope)
     if(!plan) return
-    const [,slots,hoisted,...rest]=plan.split('\n')
-    const header=empty+JSON.parse(hoisted)+(slots?'var '+slots.split(' ').join(',')+';':'')
-    lifted={header,body:rest.join('\n')}
+    const {slots,hoisted,body}=plan
+    const header=hoisted+(slots.length?'var '+slots.join(',')+';':'')
+    lifted={header,body}
   }
   owner.lifted=lifted
   entry.bindings=bindings
@@ -8808,7 +9813,8 @@ function projectSplit(env,entries,base) {
     for(const dep of copies) part.queue.push(dep)
   }
   if(!asyncChunks) try {
-    const linked=projectCommonJSChunks(env,parts,owner,roots,entryRoots)??projectBindingChunks(env,parts,owner,roots)
+    const linked=projectCommonJSChunks(env,parts,owner,roots,entryRoots)??projectHybridChunks(env,parts,roots,entryRoots)??
+      projectBindingChunks(env,parts,owner,roots)
     if(linked) return linked
   } catch(error) {
     if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
@@ -8991,7 +9997,22 @@ function* projectBuild(env) {
     entries.push({entry,node})
   }
   if(env.bundle) {
+    projectCheckAssertions(env)
+    projectRequireAwait(env)
+    projectSideEffectWarnings(env)
+    projectCheckCSSImports(env)
+    if(result.errors.length) return
+  }
+  // Only a successful scan enters the linker. Retain the warning
+  // boundary for callers of the internal pre-link printer.
+  env.scanWarningCount=result.warnings.length
+  if(env.linkErrors) {
+    for(const error of env.linkErrors) result.errors.push(error)
+    return
+  }
+  if(env.bundle) {
     projectLinkModules(env)
+    projectCheckNames(env,entries)
     projectLinkCSS(env)
     projectHostRequire(env)
   }
@@ -9119,6 +10140,18 @@ function* projectBuild(env) {
       }
     }
     projectCheck(state)
+  }
+  // The internal printer models the Go bundler before the public
+  // API implicitly allows overwrites for in-memory results. Disk
+  // writes still perform their own real-path checks during commit.
+  if(env.omitRuntime && !o.allowOverwrite) {
+    const inputs=new Set()
+    for(const node of env.graph.values())
+      if(node.namespace==='file' && !node.external && !node.stdin) inputs.add(node.path)
+    for(const path of paths.keys()) if(inputs.has(path)) result.errors.push(projectMessage(
+      'Refusing to overwrite input file '+JSON.stringify(o.absPaths?.includes('log')?path:sys.relative(path))+
+      ' (use "AllowOverwrite: true" to allow this)'))
+    if(result.errors.length) return
   }
   if(result.metafile) {
     // Record each input after its dependencies, independent of chunk
@@ -9315,20 +10348,23 @@ function syncBuild(options,omitRuntime,externalSettings) {
   if(options.plugins?.length) fail('Build','Cannot use plugins in synchronous API calls')
   if(!projectRequired(options)) return buildWith(compileSync(),options)
   if(options.plugins!==undefined && !Array.isArray(options.plugins)) fail('Build','"plugins" must be an array')
-  const env=projectEnv(compileSync(),projectOptions(projectSnapshot(options)),null,externalSettings)
+  const env=projectEnv(compileSync(),projectOptions(projectSnapshot(options)),null,externalSettings,omitRuntime)
   env.omitRuntime=omitRuntime
   try {
     if(!projectBuild(env).next().done) throw new Error('Unexpected asynchronous operation in buildSync')
   } catch(error){projectError(env.result,error)}
   projectFinish(env)
-  if(env.result.errors.length) throw pluginFailure(env.result)
-  return env.result
+  const output=env.result.errors.length?pluginFailure(env.result):env.result
+  if(omitRuntime) Object.defineProperty(output,'scanWarningCount',{value:env.scanWarningCount??null})
+  if(env.result.errors.length) throw output
+  return output
 }
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'direct-eval':12,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'different-path-case':46,'empty-glob':47,'import-is-undefined':50,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
-  'undefined-composes-from':40,'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
+const diagnosticNumbers={'assert-to-with':1,'assert-type-json':2,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'direct-eval':12,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'empty-import-meta':16,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'different-path-case':46,'empty-glob':47,'ignored-bare-import':48,'import-is-undefined':50,'require-resolve-not-external':51,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
+  'commonjs-variable-in-esm':9,
+  'undefined-composes-from':40,'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'package.json':55,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {
   if (!loc) return ''

@@ -231,9 +231,13 @@ fn request_path(t: &[Token], i: usize, end: usize, allow_string: bool) -> Option
     if i >= end || t[i].bad_url { return None; }
     let raw = t[i].raw;
     if allow_string && string(raw) { return Some((decode(&raw[1..raw.len()-1]), i+1)); }
-    if url(raw) && closed(raw,b')') { return Some((url_value(raw), i+1)); }
+    // CSS Syntax §§4.3.6, 5.4. An EOF-terminated URL token or
+    // single-string url() still supplies a path to an @import rule.
+    // Never extend this recovery to declarations, modifiers or bad URLs.
+    let eof = allow_string && end+1 == t.len() && i > 0 && decode(t[i-1].raw).eq_ignore_ascii_case("@import");
+    if url(raw) && (closed(raw,b')') || eof && i+1==end) { return Some((url_value(raw), i+1)); }
     if i+3 < end && t[i+1].raw == "(" && !t[i+1].space && !t[i+1].comment &&
-        t[i+1].pair == i+3 && !synthetic(t,i+3) && url_name(raw) && string(t[i+2].raw) {
+        t[i+1].pair == i+3 && (!synthetic(t,i+3) || eof && i+4==end) && url_name(raw) && string(t[i+2].raw) {
         let text = t[i+2].raw;
         return Some((decode(&text[1..text.len()-1]), i+4));
     }
@@ -245,7 +249,7 @@ fn token_end(t: &[Token], next: usize) -> usize {
     if synthetic(t,next-1) { last.offset } else { last.offset+last.raw.len() }
 }
 
-fn request_record(out: &mut String, kind: &str, path: &str, start: usize, end: usize) {
+fn request_record(out: &mut String, kind: &str, path: &str, start: usize, end: usize, at: usize, stop: usize) {
     out.push_str("{\"path\":");
     crate::data::quote(path,out);
     out.push_str(",\"kind\":");
@@ -254,6 +258,11 @@ fn request_record(out: &mut String, kind: &str, path: &str, start: usize, end: u
     out.push_str(&start.to_string());
     out.push_str(",\"end\":");
     out.push_str(&end.to_string());
+    // Replacement spans cover the whole rule. Diagnostics point to its URL.
+    out.push_str(",\"offset\":");
+    out.push_str(&at.to_string());
+    out.push_str(",\"length\":");
+    out.push_str(&(stop-at).to_string());
 }
 
 // CSS Cascade §2.1. Preserve raw CSS for re-emission, including escapes
@@ -284,7 +293,7 @@ fn import_conditions(src: &str, t: &[Token], mut i: usize, end: usize, out: &mut
 fn value_requests(t: &[Token], mut i: usize, end: usize, out: &mut String) {
     while i < end {
         if let Some((path,next)) = request_path(t,i,end,false) {
-            request_record(out,"url-token",&path,t[i].offset,token_end(t,next));
+            request_record(out,"url-token",&path,t[i].offset,token_end(t,next),t[i].offset,token_end(t,next));
             out.push_str("}\n");
             i = next;
         } else { i += 1; }
@@ -346,6 +355,26 @@ pub fn module_scope(t: &[Token], mut i: usize, end: usize, parent: ModuleScope, 
     ModuleScope::Other
 }
 
+// The bundler consumes the import, so the output printer will not
+// encounter these missing delimiters. Retain their original byte ranges.
+fn import_eof(t:&[Token],arg:usize,end:usize,out:&mut String) {
+    let mut log=Log::new();
+    if synthetic(t,end-1) {
+        log.unbalanced(t[end],t[t[end-1].pair]);
+    } else {
+        let raw=t[arg].raw;
+        if url(raw) && !closed(raw,b')') {
+            let mut open=t[arg];
+            open.offset+=raw.find('(').unwrap();
+            open.raw="(";
+            log.note(t[end],"Expected \")\" to end URL token",Some(open),"The unbalanced \"(\" is here:");
+        }
+        log.semicolon(t[end]);
+    }
+    out.push_str(",\"eofDiagnostics\":");
+    crate::data::quote(&log.records,out);
+}
+
 // Walk rules and declarations separately. URLs in selectors, at-rule
 // preludes and import conditions do not initiate asset loads.
 fn rule_requests(src: &str, t: &[Token], mut begin: usize, end: usize, root: bool, scope: ModuleScope, out: &mut String) {
@@ -365,8 +394,9 @@ fn rule_requests(src: &str, t: &[Token], mut begin: usize, end: usize, root: boo
             seen_import = true;
             if imports_allowed && !block {
                 if let Some((path,after)) = request_path(t,begin+1,i,true) {
-                    request_record(out,"import-rule",&path,t[begin].offset,token_end(t,next));
+                    request_record(out,"import-rule",&path,t[begin].offset,token_end(t,next),t[begin+1].offset,token_end(t,after));
                     import_conditions(src,t,after,i,out);
+                    if i==end && end+1==t.len() {import_eof(t,begin+1,end,out);}
                     out.push_str("}\n");
                 }
             }
@@ -380,8 +410,9 @@ fn rule_requests(src: &str, t: &[Token], mut begin: usize, end: usize, root: boo
                 }
             } else if declaration {
                 if scope == ModuleScope::Class && decode(first).eq_ignore_ascii_case("composes") {
-                    if let Some((path,_)) = composition(t,begin+2,i) {
-                        request_record(out,"composes-from",&path,t[begin].offset,token_end(t,next));
+                    if let Some((path,from)) = composition(t,begin+2,i) {
+                        let stop = if i>=2 && t[i-2].raw=="!" { i-2 } else { i };
+                        request_record(out,"composes-from",&path,t[begin].offset,token_end(t,next),t[from+1].offset,token_end(t,stop));
                         out.push_str("}\n");
                     } else { value_requests(t,begin+2,i,out); }
                 } else { value_requests(t,begin+2,i,out); }
@@ -397,7 +428,7 @@ pub fn requests(source: &str, local: bool) -> Result<String,&'static str> {
     let mut t = scan(&source[bom..],&mut log)?;
     if bom != 0 { for token in &mut t { token.offset += bom; } }
     let mut out = String::new();
-    crate::css_link::describe(&t,local,&mut out);
+    crate::css_link::describe(source,&t,local,&mut out);
     let scope = if local { ModuleScope::Rules } else { ModuleScope::Plain };
     rule_requests(source,&t,0,t.len()-1,true,scope,&mut out);
     Ok(out)

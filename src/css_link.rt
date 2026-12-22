@@ -79,9 +79,46 @@ fn named_prefix(t:&[Token],stop:usize)->bool {
     i!=0
 }
 
+// CSS Cascade 5 §6.4.3. If an external import moves ahead of local
+// rules, replay just the local named layer registrations before it.
+// Keep conditions and nesting intact. Anonymous layers have no name
+// with which a later block could re-open them.
+fn registrations(src:&str,t:&[Token],mut i:usize,limit:usize,depth:usize,out:&mut String)->bool {
+    if depth>48 {return false;}
+    let mut grouped=false;
+    while i<limit {
+        if t[i].raw.starts_with("/*") || t[i].raw==";" {i+=1;continue;}
+        let j=end(t,i,limit);
+        if j>=limit || t[j].pair>=limit || synthetic(t,t[j].pair) {break;}
+        let next=t[j].pair+1;
+        let name=decode(t[i].raw).to_ascii_lowercase();
+        let layer=name=="@layer";
+        let block=t[j].raw=="{";
+        if layer || block && matches!(name.as_str(),"@supports"|"@media") {
+            if layer {
+                let mut log=crate::css_warn::Log::new();
+                log.layer(t,i,j);
+                if i+1==j || log.count!=0 {i=next;continue;}
+            }
+            let mark=out.len();
+            out.push_str(&src[t[i].offset..t[j-1].offset+t[j-1].raw.len()]);
+            if block {
+                let header=out.len();
+                out.push('{');
+                registrations(src,t,j+1,next-1,depth+1,out);
+                if out.len()>header+1 {out.push('}');grouped=true;}
+                else if layer {out.truncate(header);out.push(';');}
+                else {out.truncate(mark);}
+            } else {out.push(';');}
+        }
+        i=next;
+    }
+    grouped
+}
+
 // First line of the internal CSS dependency stream. Offsets are original
 // UTF-8 byte offsets, just like the following URL and import records.
-pub fn describe(t:&[Token],local:bool,out:&mut String) {
+pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
     let limit=t.len()-1;
     let mut i=0;
     while i<limit && t[i].raw.starts_with("/*") {i+=1;}
@@ -107,6 +144,13 @@ pub fn describe(t:&[Token],local:bool,out:&mut String) {
         crate::data::quote(name,out);
     }
     out.push(']');
+    let mut order=String::new();
+    let grouped=registrations(source,t,first.unwrap_or(i),limit,0,&mut order);
+    if !order.is_empty() {
+        out.push_str(",\"registration\":");
+        crate::data::quote(&order,out);
+        if grouped {out.push_str(",\"grouped\":true");}
+    }
     let mut prefix_start=0;
     if i+2<limit && decode(t[i].raw).eq_ignore_ascii_case("@charset") &&
         t[i+1].space && crate::css::string(t[i+1].raw) && t[i+2].raw==";" && !synthetic(t,i+2) {

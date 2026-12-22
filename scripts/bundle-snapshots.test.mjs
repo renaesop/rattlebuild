@@ -132,3 +132,54 @@ test('the Unix comparison passes external rules without inferring package subpat
   assert.equal(compareBundle(row,printBundle),undefined)
   assert.equal(compareBundle({...row,Files:{'/src/demo.js':'import "lib/nested"'}},printBundle),'Build failed')
 })
+
+test('fatal diagnostics must match the exact phase, notes, file and ordered text',()=>{
+  const input={...fixture,Expected:null,ExpectedScanLog:'app.js: WARNING: first\n',
+    ExpectedCompileLog:'ERROR: global\nentry.js: ERROR: missing\nlib.js: NOTE: declared here\nentry.js: WARNING: undefined\n'}
+  const loc=(file,column=0)=>({file,line:1,column})
+  const message=(text,file,column)=>({text,location:file?loc(file,column):null,notes:[]})
+  const warnings=[message('first','app.js'),message('undefined','entry.js',1)]
+  const errors=[{...message('missing','entry.js'),notes:[message('declared here','lib.js')]},message('global')]
+  const run=(extra={},row=input)=>compareBundle(row,()=>{throw Object.assign(new Error('failure'),{
+    errors,warnings,scanWarningCount:1,...extra,
+  })})
+  assert.equal(run(),undefined)
+  assert.ok(run({scanWarningCount:null}))
+  assert.ok(run({scanWarningCount:0}))
+  assert.ok(run({errors:[{...errors[0],notes:[]},errors[1]]}))
+  assert.ok(run({warnings:[warnings[0],message('undefined','other.js')]}))
+  assert.ok(run({errors:[]}))
+  assert.ok(run({scanWarningCount:undefined}))
+  assert.ok(compareBundle(input,()=>{throw new Error(input.ExpectedCompileLog)}))
+  assert.throws(()=>snapshotOptions({...input,Expected:'ignored'}))
+  assert.throws(()=>snapshotOptions({...input,ExpectedScanLog:'ERROR: a\n'}))
+  const scan={...fixture,Expected:null,ExpectedScanLog:'ERROR: global\n'}
+  assert.equal(run({errors:[errors[1]],warnings:[],scanWarningCount:null},scan),undefined)
+  assert.ok(run({errors:[errors[1]],warnings:[],scanWarningCount:0},scan))
+})
+
+test('a warning never bypasses output comparison and the phase boundary is mandatory',()=>{
+  const input={...fixture,ExpectedScanLog:'app.js: WARNING: scanned\n',ExpectedCompileLog:'WARNING: linked\n'}
+  const outputFiles=[{path:'/out.js',contents:Buffer.from('// src/demo.js\nconsole.log(42);\n')}]
+  const warnings=[{text:'scanned',location:{file:'app.js',line:1,column:0},notes:[]},{text:'linked',location:null,notes:[]}]
+  const run=(extra={})=>compareBundle(input,()=>({errors:[],warnings,scanWarningCount:1,outputFiles,...extra}))
+  assert.equal(run(),undefined)
+  assert.equal(run({outputFiles:[]}),'Output differs')
+  assert.ok(run({scanWarningCount:0}))
+  assert.ok(run({scanWarningCount:2}))
+  assert.ok(run({scanWarningCount:null}))
+  assert.ok(run({warnings:[...warnings,{text:'extra',location:null,notes:[]}]}))
+  assert.ok(run({errors:[{text:'fatal',location:null,notes:[]}]}))
+  assert.throws(()=>snapshotOptions({...input,Expected:null}))
+})
+
+test('internal bundle diagnostics use the compiler phase, independent of the expected failure',()=>{
+  const missing={...fixture,Files:{'/src/demo.js':'import "./missing.js"'},Expected:null,
+    ExpectedScanLog:'src/demo.js: ERROR: Could not resolve "./missing.js"\n'}
+  assert.equal(compareBundle(missing,printBundle),undefined)
+  assert.ok(compareBundle({...missing,ExpectedScanLog:'',ExpectedCompileLog:missing.ExpectedScanLog},printBundle))
+  const linked={...fixture,Files:{'/src/demo.js':'import {bad} from "./dep.js";use(bad)','/src/dep.js':'export const ok=1'},
+    Expected:null,ExpectedCompileLog:'src/demo.js: ERROR: No matching export in "src/dep.js" for import "bad"\n'}
+  assert.equal(compareBundle(linked,printBundle),undefined)
+  assert.ok(compareBundle({...linked,ExpectedScanLog:linked.ExpectedCompileLog,ExpectedCompileLog:''},printBundle))
+})

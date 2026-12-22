@@ -1,6 +1,6 @@
-// The Unix half of internal/bundler_tests/bundler_test.go. Only inputs
-// expressible with the virtual build API and empty expected logs enter
-// this adapter. Unsupported fixtures remain covered by the parent inventory.
+// The Unix half of internal/bundler_tests/bundler_test.go. Preserve the
+// phase boundary, ordered messages and output snapshot of each fixture.
+// Unsupported fixtures remain covered by the parent inventory.
 import assert from 'node:assert/strict'
 import {posix} from 'node:path'
 
@@ -63,11 +63,25 @@ function validateExternals(value) {
   }
 }
 
+function fatalLog(text) {
+  assert.equal(typeof text,'string')
+  if(!text) return false
+  assert.ok(text.endsWith('\n'))
+  let fatal=false
+  for(const [i,line] of text.slice(0,-1).split('\n').entries()) {
+    const m=/^(?:.+?: )??(ERROR|WARNING|NOTE): .+$/.exec(line)
+    assert.ok(m && (i || m[1]!=='NOTE'),'Unknown bundler diagnostic')
+    if(m[1]==='ERROR') fatal=true
+  }
+  return fatal
+}
+
 export function snapshotOptions(row) {
   assert.ok(row.Helper==='expectBundled' || row.Helper==='expectBundledUnix')
-  assert.equal(row.ExpectedScanLog,'')
-  assert.equal(row.ExpectedCompileLog,'')
-  bytes(row.Expected)
+  const scan=fatalLog(row.ExpectedScanLog),compile=fatalLog(row.ExpectedCompileLog)
+  assert.ok(!scan || !row.ExpectedCompileLog)
+  if(scan || compile) assert.equal(row.Expected,null)
+  else bytes(row.Expected)
   assert.equal(typeof row.AbsWorkingDir,'string')
   assert.ok(dictionary(row.Files))
   const files=Object.fromEntries(Object.entries(row.Files).map(([path,data])=>[path,bytes(data)]))
@@ -117,10 +131,12 @@ export function snapshotOptions(row) {
   if(o.PublicPath) options.publicPath=o.PublicPath
   if(o.ExtensionToLoader) {
     // The internal option replaces the default map. Public loader options
-    // augment defaults, so every supplied file must have an explicit match.
+    // augment defaults, so an unmatched file is only equivalent when
+    // its extension has no implicit loader in the public API either.
     const keys=Object.keys(o.ExtensionToLoader)
     for(const file of Object.keys(files)) {
-      assert.ok(keys.some(ext=>ext?file.endsWith(ext):!posix.extname(file)),'Incomplete custom loader map')
+      const implicit=/\.(?:[cm]?[jt]s|[jt]sx|css|json|txt)$/.test(file) || !posix.extname(file)
+      assert.ok(!implicit || keys.some(ext=>ext?file.endsWith(ext):!posix.extname(file)),'Incomplete custom loader map')
     }
     options.loader=Object.fromEntries(
       Object.entries(o.ExtensionToLoader).map(([ext,v])=>[ext,lookup(loaders,v)]))
@@ -128,12 +144,57 @@ export function snapshotOptions(row) {
   return options
 }
 
+// Match logger.NewDeferLog and Msg.String with IncludeSource=false.
+// Go compares UTF-8 bytes, with a missing location before any file.
+// Keep a message's notes together, even if a note points to another file.
+function logText(errors,warnings,cwd) {
+  const items=[]
+  function line(message,kind) {
+    return (message.location?message.location.file+': ':'')+kind+': '+message.text+'\n'
+  }
+  const valid=m=>m && typeof m.text==='string' && (m.location===null ||
+    m.location && typeof m.location.file==='string' && Number.isInteger(m.location.line) &&
+    Number.isInteger(m.location.column))
+  for(const [kind,list] of [['ERROR',errors],['WARNING',warnings]]) for(const m of list) {
+    if(!valid(m) || !Array.isArray(m.notes) || !m.notes.every(valid)) return
+    items.push({kind,loc:m.location,path:m.location && Buffer.from(posix.resolve(cwd,m.location.file)),
+      value:Buffer.from(m.text),text:line(m,kind)+m.notes.map(n=>line(n,'NOTE')).join('')})
+  }
+  items.sort((a,b)=>{
+    if(!a.loc || !b.loc) return +!!a.loc - +!!b.loc
+    return Buffer.compare(a.path,b.path) || Buffer.compare(Buffer.from(a.loc.file),Buffer.from(b.loc.file)) ||
+      a.loc.line-b.loc.line || a.loc.column-b.loc.column ||
+      (a.kind===b.kind?0:a.kind==='ERROR'?-1:1) || Buffer.compare(a.value,b.value)
+  })
+  return items.map(x=>x.text).join('')
+}
+
 export function compareBundle(row,buildSync) {
-  // Reject changes to the reader contract before invoking the compiler.
   const options=snapshotOptions(row)
-  let result
-  try { result=buildSync(options,row.Options.ExternalSettings) } catch {return 'Build failed'}
-  if(result.errors?.length!==0 || result.warnings?.length!==0) return 'Diagnostic log differs'
+  let result,threw=false
+  try { result=buildSync(options,row.Options.ExternalSettings) } catch(error) {
+    if(!error?.errors?.length) return 'Build failed'
+    result=error
+    threw=true
+  }
+  if(!Array.isArray(result?.errors) || !Array.isArray(result?.warnings)) return 'Diagnostic log differs'
+  const {errors,warnings,scanWarningCount:count}=result
+  if(row.ExpectedScanLog || row.ExpectedCompileLog) {
+    // A null boundary means scanning stopped early. Never infer a phase
+    // from what the fixture expects, or accept an unrelated exception.
+    const failedScan=count===null
+    if(failedScan?!threw:!Number.isInteger(count) || count<0 || count>warnings.length)
+      return 'Missing diagnostic phase'
+    const split=failedScan?warnings.length:count
+    const scan=logText(failedScan?errors:[],warnings.slice(0,split),options.absWorkingDir)
+    if(scan!==row.ExpectedScanLog) return 'Scan log differs'
+    if(!failedScan && logText(errors,warnings.slice(split),options.absWorkingDir)!==row.ExpectedCompileLog)
+      return 'Compile log differs'
+    if(row.Expected===null)
+      return threw && errors.length && !result.outputFiles?.length ? undefined : 'Expected build failure'
+    if(threw || errors.length) return 'Build failed'
+  } else if(threw) return 'Build failed'
+  else if(errors.length || warnings.length) return 'Diagnostic log differs'
   if(!Array.isArray(result.outputFiles)) return 'Missing output files'
   const chunks=[]
   for(const {path,contents} of result.outputFiles) {

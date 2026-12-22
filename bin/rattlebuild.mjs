@@ -290,8 +290,7 @@ async function main(args, opts) {
   readFile.isDirectory=name=>directories.has(name)
   function readDir(dir) {
     if(outside(relative(root,dir))) throw new Error('Input escapes working directory')
-    const stat=lstatSync(dir,{throwIfNoEntry:false})
-    if(!stat) return []
+    const stat=lstatSync(dir)
     if(!stat.isDirectory() || outside(relative(root,realpathSync(dir)))) throw new Error('Invalid input path')
     const list=readdirSync(dir,{withFileTypes:true})
     const actual=realpathSync(dir)

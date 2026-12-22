@@ -217,3 +217,23 @@ test('target helpers and feature masks require exact static declarations and ver
   write(features.replace('github.com/evanw/esbuild','example.invalid')+source,snaps)
   assert.equal(read().Checks.length,0)
 })
+
+test('read the scan and link assertions without inventing snapshots for fatal errors', t=>{
+  const {write,read}=suite(t)
+  const scan=String.raw`src/a.js: WARNING: scan\nNOTE: reason\n`
+  const fatal=String.raw`src/a.js: ERROR: failure\n`
+  const warn=String.raw`src/a.js: WARNING: link\n`
+  const row=(name,a,b)=>fn(name,call(fixture+',expectedScanLog:"'+a+'",expectedCompileLog:"'+b+'"'))
+  write(declaration+row('Scan',fatal,'')+row('Link',scan,fatal)+row('Both',scan,warn)+
+    row('Missing',scan,'')+row('Unreachable',fatal,warn)+row('Stale',fatal,'')+
+    row('Unknown','NOTE: stray\\n','')+row('Truncated','WARNING: truncated',''),
+    'TestBoth\noutput\n'+separator+'TestStale\nstale\n')
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(c=>[c.Name,c.ExpectedScanLog,c.ExpectedCompileLog,c.Expected]),[
+    ['TestScan','src/a.js: ERROR: failure\n','',null],
+    ['TestLink','src/a.js: WARNING: scan\nNOTE: reason\n','src/a.js: ERROR: failure\n',null],
+    ['TestBoth','src/a.js: WARNING: scan\nNOTE: reason\n','src/a.js: WARNING: link\n','output\n'],
+  ])
+  assert.deepEqual(Pending.map(x=>x.ID.split('/').pop()),
+    ['TestMissing','TestUnreachable','TestStale','TestUnknown','TestTruncated'])
+})

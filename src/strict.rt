@@ -193,6 +193,8 @@ impl<'a> Rules<'a> {
                         quote(&msg,r);
                         r.push_str("]]]\n");
                     }
+                } else if force && !module && point.is_none() && msg!="Invalid assignment target" {
+                    log.add_id(true,at,len,&msg,None,"","","@strict");
                 } else { log.add(true,at,len,&msg,point,note,""); }
                 if automatic.is_some() && point.is_some() {
                     let r=&mut log.records;

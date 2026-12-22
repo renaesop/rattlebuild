@@ -2,6 +2,14 @@
 
 Rattlebuild uses the [ECMA-262 draft](https://tc39.es/ecma262/) for JavaScript grammar, static semantics and evaluation order. CSS rules are split across W3C modules. TypeScript and JSX add separate syntax. The [pinned esbuild corpus](../test/upstream/) checks observable compatibility, including formatting, error recovery and diagnostic text. The links below identify the rules used in the implementation. They do not certify full conformance.
 
+## Module diagnostics and CSS imports
+
+- [ECMA-262 ResolveExport](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-resolveexport) resolves a name to its defining binding. [Linker tests](../test/diagnostics77.test.mjs) distinguish a missing leaf from a cycle and locate errors on the original UTF-8 source. [String name tests](../test/alias78.test.mjs) check [ModuleExportName](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#prod-ModuleExportName) at the ESM output boundary. An internal alias can disappear during linking.
+- [Module evaluation](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-moduleevaluation) and the [pinned bundler](https://github.com/evanw/esbuild/blob/v0.28.2/internal/bundler/bundler.go) guide [top-level await diagnostics](../test/await77.test.mjs). A static dependency can make evaluation asynchronous. Dynamic imports stay outside the path reported for a synchronous `require`.
+- TypeScript documents how [inherited settings](https://www.typescriptlang.org/tsconfig/extends.html) carry their original path base. [Configuration tests](../test/config78.test.mjs) use the pinned esbuild behavior for `strict` and `alwaysStrict`, including overrides. Diagnostics point to the setting that supplied the effective value.
+- [CSS Cascade 5 import order](https://www.w3.org/TR/css-cascade-5/#at-import) and [layer naming](https://www.w3.org/TR/css-cascade-5/#layer-naming) guide the [layer tests](../test/layer77.test.mjs). A conditional block ahead of an import can invalidate it. Each anonymous layer declaration creates a distinct layer. Early registration covers named layers and can require a CSS data URL, which a site's content security policy may restrict.
+- The [diagnostic adapter](../scripts/bundle-snapshots.mjs) follows the [pinned test helper](https://github.com/evanw/esbuild/blob/v0.28.2/internal/bundler_tests/bundler_test.go). It checks separate scan and compile logs. Source columns help order messages. The original compact log omits the columns, so the regression tests also check literal source ranges.
+
 ## ECMAScript
 
 | Rule | What to check | Implementation |

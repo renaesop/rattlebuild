@@ -140,7 +140,9 @@ fn condition(src:&str,t:&[lexer::Token],mut a:usize,mut b:usize)->Option<(bool,b
         // sequence in place, including calls and any live await in it.
         if t[a].paren_end==b && a+3<b && raw(src,t[b-3])=="," {a=b-2;b-=1;continue;}
         if a+2<b && t[b-2].sequence {a=b-1;continue;}
-        if t[a].unary && t[a].right==b {
+        // Folding clears unary for printing but preserves the original
+        // operator and operand range for diagnostics at source offsets.
+        if t[a].right==b && (t[a].unary || t[a].replacement!=0 && t[a].fold_end==b) {
             if word=="!" {boolean=true;invert=!invert;a+=1;continue;}
             if word=="void" {return Some((invert,!boolean));}
         }
@@ -153,7 +155,7 @@ fn condition(src:&str,t:&[lexer::Token],mut a:usize,mut b:usize)->Option<(bool,b
 // ECMA-262 14.6, 13.13 and 13.14. Mark half-open intervals for the
 // unselected arms. The statement boundaries already resolve dangling
 // else and the padded colons are the parser's conditional separators.
-fn dead_await(src:&str,t:&[lexer::Token])->Result<String,&'static str> {
+pub(crate) fn unreachable_arms(src:&str,t:&[lexer::Token])->Vec<usize> {
     let mut ends=vec![0usize;t.len()];
     let mut questions=Vec::new();
     for i in 0..t.len()-1 {
@@ -185,6 +187,58 @@ fn dead_await(src:&str,t:&[lexer::Token])->Result<String,&'static str> {
             }
         }
     }
+    ends
+}
+
+// ECMA-262 ImportMeta returns the same object throughout one module.
+// The synchronous bundle has no host metadata. Reserve one fresh binding
+// and keep the existing rejection for nested scopes and direct eval.
+pub(crate) fn sync_meta(src:&str,t:&mut [lexer::Token],pool:&mut Vec<String>,cjs:bool,log:&mut crate::diagnostics::Log)->String {
+    let mut sites=Vec::new();
+    let mut until=0;
+    for (i,token) in t.iter().enumerate() {
+        until=until.max(token.function_end).max(token.param_end);
+        if token.class_body!=0 || token.with_stmt || token.directive || raw(src,*token)=="eval" {return String::new();}
+        if !token.module_marker || token.hidden || raw(src,*token)!="import" {continue;}
+        if i<until || i+2>=t.len() || raw(src,t[i+1])!="." || raw(src,t[i+2])!="meta" ||
+            t[i..i+3].iter().any(|v|v.hidden || v.escaped || v.replacement!=0) {return String::new();}
+        sites.push(i);
+    }
+    if sites.is_empty() {return String::new();}
+    let name=lower_class::fresh(src,t,"import_meta");
+    pool.push(name.clone());
+    let message=if cjs {"\"import.meta\" is not available with the \"cjs\" output format and will be empty"}
+        else {"\"import.meta\" is not available with the \"iife\" output format and will be empty"};
+    for i in sites {
+        let start=t[i].original;
+        log.add_id(false,start,t[i+2].original+4-start,message,None,
+            "You need to set the output format to \"esm\" for \"import.meta\" to work correctly.","","empty-import-meta");
+        t[i].module_marker=false;
+        t[i].atom=true;
+        t[i].replacement=pool.len();
+        t[i].finish=t[i+2].finish;
+        t[i].semi=t[i+2].semi;
+        t[i+1].hidden=true;
+        t[i+2].hidden=true;
+    }
+    name
+}
+
+// The initial parse owns source positions. Use the same branch analysis
+// for pointing at surviving module awaits as for lowering dead arms.
+pub(crate) fn live_await(src:&str,t:&[lexer::Token])->Vec<usize> {
+    let ends=unreachable_arms(src,t);
+    let mut until=0;
+    let mut sites=Vec::new();
+    for (i,token) in t.iter().enumerate() {
+        until=until.max(ends[i]);
+        if i>=until && !token.hidden && token.module_marker && raw(src,*token)=="await" {sites.push(i);}
+    }
+    sites
+}
+
+fn dead_await(src:&str,t:&[lexer::Token])->Result<String,&'static str> {
+    let ends=unreachable_arms(src,t);
     let mut out=String::new();
     let mut from=0;
     let mut until=0;

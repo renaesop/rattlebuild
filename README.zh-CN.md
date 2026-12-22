@@ -188,6 +188,7 @@ console.log(code)
 
 [解析器规范对照表](docs/parser-specs.md)列出 ECMA-262 与 W3C CSS 规范的具体条款、对应的 Rattle 源码及回归测试。
 
+- **打包诊断**　[导入和导出错误](test/diagnostics77.test.mjs)会指向具体的代码位置。[配置诊断](test/config78.test.mjs)能追溯继承的 TypeScript 选项。同步加载遇到顶层 await 时，会显示[静态导入链](test/await77.test.mjs)。部分转换仍会丢失原始位置。
 - **资源命名与分包**　[直接转导文件资源](test/hash76.test.mjs)时，公共路径会参与计算入口文件名。对于符合条件的无依赖 ESM 入口，[共享绑定](test/hybrid76.test.mjs)使入口和延迟执行的 `require` 都能读到更新后的导出。复杂依赖图和部分带源码映射的构建仍可能读到旧值。
 - **对象属性与选择器**　[计算属性名](test/property75.test.mjs)中的 `__proto__` 会保留为对象自有属性。[CSS 嵌套展开](test/css75.test.mjs)会保留已识别的无效选择器边界，防止原规则意外生效。[异步方法](test/async75.test.mjs)等待实参时会保留之前取得的父类方法。
 - **模块加载**　[通配符匹配到入口自身](test/link74.test.mjs)时可以读取初始化中的 CommonJS 导出。[压缩后的模块](test/minify74.test.mjs)会缓存成功加载的结果，初始化抛错后可以重试。[命令行](test/platform74.test.mjs)在文件系统不区分大小写时会提示导入路径的大小写差异，写入前也会检查目标是否指向输入文件。
@@ -311,10 +312,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.76 的 Wasm 为 2,492,231 字节，gzip 后为 910,728 字节。加上单独压缩的 JavaScript 接口共 1,044,437 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.77 的 Wasm 为 2,514,999 字节，gzip 后为 919,400 字节。加上单独压缩的 JavaScript 接口共 1,068,220 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev76-linux-test-run)中 16,429 项通过，91 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev77-linux-test-run)中 16,559 项通过，115 项失败，已执行用例的通过率为 99.31%。其中 Unix 打包检查通过 877/914。此次新增 154 条诊断检查，按原有 16,520 条用例统计，通过 16,430 条，没有新增回退。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。
