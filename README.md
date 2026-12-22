@@ -318,7 +318,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - Standalone `transform` accepts `format: 'cjs'` and `format: 'iife'`. External static imports become runtime `require` calls. IIFE output can assign to a `globalName` identifier or a path of literal properties. The compiler rejects executable fragments and prototype traversal in these paths. `keepNames` preserves inferred names on supported function and class transformations. Module format conversion cannot currently preserve source positions.
 - `treeShaking` defaults to true for bundles and IIFE transforms, and false for other transforms. The Rattle pass follows references to selected exports. It conservatively keeps calls, property reads and classes. Direct eval, preserved JSX and large inputs can disable pruning.
 - `transformSync` and `buildSync` use the same module. Use Node.js 22.22 or initialize with an async call first. `stop()` drops the shared compiled module. Each request has isolated Wasm memory.
-- The parser handles the deferred and source phase import proposals. The `import-defer` and `import-source` switches in `supported` control target diagnostics. Bundling phased imports is still unsupported.
+- The parser handles the deferred and source phase import proposals. The `import-defer` and `import-source` switches in `supported` control target diagnostics. Bundling requires external targets and ESM output.
 - When converting an ES module to CommonJS or an IIFE, ordinary imported bindings now read the dependency on each use. Quoted names such as `"a b"`, `""` and `"*"` also work across re-exports. Direct `eval` still sees a snapshot.
 - In a bundle, imports between regular ES modules now read live bindings without requiring code splitting. You can call a hoisted function through a cycle and observe subsequent writes. An ES module that throws during evaluation keeps that error for later imports. A failed CommonJS require can retry. Direct `eval` still uses snapshots of imports and some entry exports remain snapshots.
 - Source files are limited to 256 KiB each. Unicode identifiers use the Unicode 17.0 tables. Some escaped keywords and module names are unsupported. Complete target lowering, identifier mangling, complete TS/JSX and CSS parsing, live bindings, general circular dependencies, full plugin compatibility and many esbuild options remain open. Unsupported constructs may be rejected or change meaning. Do not use the compiler to validate untrusted code.
@@ -344,7 +344,35 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Build from source
 
-Browser transforms only need the two runtime files above. The [compiler workflow](https://github.com/renaesop/rattlebuild/actions/workflows/compiler.yml) can build a branch on Ubuntu and optionally compare it with the last Linux baseline. The strict upstream workflow remains separate. Rebuilding requires x86-64 Linux with AVX2, Git, Bash, curl, tar, zstd, sha256sum, Node.js and npm.
+Browser transforms only need the two runtime files above. The [compiler workflow](https://github.com/renaesop/rattlebuild/actions/workflows/compiler.yml) can build a branch on Ubuntu and optionally compare it with the last Linux baseline. The strict upstream workflow remains separate. Rebuilding requires x86-64 Linux with AVX2, Git, Bash, tar, Node.js and npm.
+
+### Use a locally bootstrapped Rattle compiler
+
+This route skips `npm run setup`. It uses [Anthropic's bootstrap](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) and builds the [community Wasm backend](https://github.com/mikamika06/rattle-wasm/blob/f96a367f10e12a466566d5af5021a575fe243e32/docs/BUILDING.md) from source. It downloads neither a prebuilt Rattle compiler nor a prebuilt rattle-wasm. The official bootstrap needs rustup, the GNU command-line tools, Bash 4.4 or newer and network access. Upstream estimates four to six hours on 12 cores with 32 GiB of memory.
+
+Start at the root of this checkout on x86-64 Linux with AVX2. Use fresh sibling directories. Review the pinned sources before executing them.
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+git -C ../rattle checkout --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
+git clone https://github.com/mikamika06/rattle-wasm.git ../rattle-wasm
+git -C ../rattle-wasm checkout --detach f96a367f10e12a466566d5af5021a575fe243e32
+
+(cd ../rattle/antt && rustup target add x86_64-unknown-linux-musl)
+(cd ../rattle/rattle && ./bootstrap.sh)
+npm ci --ignore-scripts
+npm run build:local -- ../rattle/rattle ../rattle-wasm
+npm test
+git diff --exit-code -- dist/rattlebuild.wasm
+```
+
+If you already have these checkouts and a finished bootstrap, start at `npm ci`. Keep `build/stage5` alongside `build/rattle`. [The local build](scripts/build-local.sh) checks the two revisions and compares the compiler with the stage 5 executable. It uses the local stage files, extracts the backend sources from the pinned Git commit, builds the backend and regenerates library and project MIR in a fresh temporary directory. A missing or mismatched input stops the build. There is no fallback to downloaded compilers. You must trust your own bootstrap and its stage files. Revision checks cannot establish their provenance.
+
+Both routes use the Binaryen npm package for optimization. The Wasm backend is a separate community project and its output is unverified.
+
+### Use pinned community binaries
+
+The development CI uses this faster path. It downloads third-party executables. It also needs curl, zstd and sha256sum.
 
 ```sh
 npm ci --ignore-scripts

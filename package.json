@@ -19,7 +19,8 @@
   "scripts": {
     "setup": "bash scripts/toolchain.sh",
     "build": "bash scripts/compile.sh && npm run optimize",
-    "optimize": "wasm-opt .tools/raw.wasm -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-multivalue --strip-debug -o dist/rattlebuild.wasm",
+    "build:local": "bash scripts/build-local.sh",
+    "optimize": "bash scripts/optimize.sh",
     "test": "node --test test/*.test.mjs",
     "size": "node scripts/size.mjs",
     "size:report": "node scripts/size.mjs --development",

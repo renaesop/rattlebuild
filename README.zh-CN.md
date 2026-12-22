@@ -252,13 +252,28 @@ node bin/rattlebuild.mjs app.ts worker.ts --bundle --platform=node --conditions=
 node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"compilerOptions":{"useDefineForClassFields":false}}'
 ```
 
-解析器可以保留延迟导入和源码阶段导入语法。`supported` 中的 `import-defer` 和 `import-source` 控制目标环境诊断，打包器暂不支持这两种导入。
+解析器可以保留延迟导入和源码阶段导入语法。`supported` 中的 `import-defer` 和 `import-source` 控制目标环境诊断，打包时这两种导入要求目标模块为外部依赖且输出为 ESM。
 
 ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读取依赖的当前值。带引号的名称（如 `"a b"`、`""` 和 `"*"`）也可以跨模块重新导出。
 
 即使不开启代码拆分，常规 ES 模块之间的导入也能读到绑定的最新值。循环依赖可以提前调用已提升的函数。模块求值抛错后，再次导入同一 ES 模块会得到原来的异常。CommonJS 加载失败后允许重试。使用直接 `eval` 的模块仍按快照读取导入值。
 
 每个源文件上限 256 KiB。标识符采用 Unicode 17.0 字符表，部分转义关键字和模块名尚不支持。部分导出是快照，通用循环依赖、实时绑定、语法降级、插件行为及 esbuild 选项尚未完全兼容。部分语法可能报错或产生语义差异，请勿将编译器用于验证不受信任的输入。
+
+## 使用本地自举的 Rattle 编译器
+
+在支持 AVX2 的 x86-64 Linux 上，按[官方说明](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source)从 AnTT 自举 Rattle。上游估计在 12 核、32 GiB 内存的机器上需要 4 到 6 小时。两个仓库的固定提交和完整命令见[源码构建说明](README.md#use-a-locally-bootstrapped-rattle-compiler)。
+
+已有对应源码和自举产物时，在 Rattlebuild 仓库根目录运行以下命令。第一个参数是包含 `build/rattle` 和 `build/stage5` 的目录，第二个是 [rattle-wasm](https://github.com/mikamika06/rattle-wasm/blob/f96a367f10e12a466566d5af5021a575fe243e32/docs/BUILDING.md) 源码仓库。
+
+```sh
+npm ci --ignore-scripts
+npm run build:local -- ../rattle/rattle ../rattle-wasm
+npm test
+git diff --exit-code -- dist/rattlebuild.wasm
+```
+
+此流程跳过 `npm run setup`，用本地编译器构建社区 Wasm 后端，并重新生成标准库和项目的中间代码。缺少输入或版本不匹配时会退出，不会自动改用预编译工具。使用者需要自行确认自举产物的来源。开发版 CI 仍通过 `npm run setup` 下载校验过的社区二进制工具。两种方式都用 npm 中的 Binaryen 优化产物。
 
 ## 体积与验证
 
