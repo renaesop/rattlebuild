@@ -4,20 +4,23 @@
 // steps changes early reads, closures, and paths that leave the block.
 use crate::{bindings::Table,lexer::{self,Token}};
 
-pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],convert:bool,lexical:bool,dump:bool,pool:&mut Vec<String>)
+pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],convert:bool,lexical:bool,dump:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
     ->Result<Option<(String,Vec<Token>)>,&'static str> {
     if table.blocks.is_empty() {return Ok(None);}
     let word=|i:usize| &src[t[i].start..t[i].end];
     let mut edits=Vec::new();
     let mut siblings=Vec::new();
     let mut names=Vec::new();
-    let mut symbols=Vec::new();
+    let mut loops=Vec::new();
     let mut hoisted:Vec<(usize,usize,usize)>=Vec::new();
     let mut eval_at=0;
     let mut stack=Vec::new();
     let mut eval_blocks=Vec::new();
     for i in 0..t.len()-1 {
         let s=word(i);
+        if syntax && matches!(s,"for"|"while") && t[i].control_body>i {
+            loops.push(t[i].control_body+1);
+        }
         if s.starts_with("__rb_set") {names.push(s);}
         if s=="eval" && t[i].atom {eval_at=i+1;}
         if dump && t[i].block {
@@ -30,6 +33,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         }
     }
     names.sort_unstable();
+    loops.sort_unstable();
     eval_blocks.sort_unstable();
     let mut serial=0;
     for &(i,id,arm,_) in &table.blocks {
@@ -73,7 +77,21 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
             edits.push((t[i].start,end,String::new()));
             continue;
         }
-        let binding=lexical && !eval && (wrap || key==first);
+        // A sole declaration with no use of its inner name can be
+        // assigned directly into its function-level var on each iteration.
+        // A self-reference would instead capture a fresh lexical per loop.
+        let stop=t[i].statement_end;
+        if syntax && !arm && !label && key==i && owner==Some((0,true)) && parent==0 &&
+            loops.binary_search(&key).is_ok() && word(stop)=="}" && stop-i<=256 &&
+            !table.dynamic && eval_at==0 && !(i+2..stop).any(|j|t[j].escaped || t[j].jsx || word(j)==name) {
+            let mut decl=String::from("var ");
+            decl.push_str(name);
+            decl.push_str("=function");
+            edits.push((t[first].start,t[i+1].end,decl));
+            edits.push((end,end,String::from(";")));
+            continue;
+        }
+        let binding=(lexical || dump && arm && owner.is_some()) && !eval && (wrap || key==first);
         let raw_copy=dump && binding;
         if !convert && !raw_copy && owner.is_some() {continue;}
         let mut update=String::new();
@@ -96,8 +114,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
                 update.push('=');
                 update.push_str(name);
                 update.push(';');
-                pool.push(String::from(name));
-                symbols.push((setter,pool.len()));
+                symbols.push((setter,String::from(name)));
             } else {
                 let mut at=scope;
                 while at<t.len()-1 && t[at].expr_stmt && t[at].statement_end>at &&
@@ -142,7 +159,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         // function expression. Otherwise keep native block hoisting,
         // including across earlier statements and switch clauses.
         if binding {
-            prefix.push_str("let ");
+            prefix.push_str(if lexical {"let "}else{"var "});
             prefix.push_str(name);
             prefix.push_str("=function");
             edits.push((t[first].start,t[i+1].end,prefix));
@@ -199,12 +216,24 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         let pos=if copy {old+(tok.start-start)}else{old};
         while k+1<t.len() && t[k+1].start<=pos {k+=1;}
         tok.original=t[k].original;
-        if !copy && !symbols.is_empty() {
-            let raw=&out[tok.start..tok.end];
-            if let Ok(slot)=symbols.binary_search_by_key(&raw,|s| s.0.as_str()) {
-                tok.replacement=symbols[slot].1;
-            }
-        }
     }
     Ok(Some((out,tokens)))
+}
+
+// The raw parser view reuses the original spelling for distinct bindings.
+// Keep the private name until every target pass has reparsed the program.
+// Only compiler-generated var declarators may take the displayed name.
+pub fn display(src:&str,t:&mut [Token],pool:&mut Vec<String>,symbols:&[(String,String)]) {
+    if symbols.is_empty() {return;}
+    for i in 1..t.len()-1 {
+        let prev=t[i-1];
+        if t[i].hidden || prev.hidden {continue;}
+        let keyword=if prev.replacement==0 {&src[prev.start..prev.end]}else{pool[prev.replacement-1].as_str()};
+        if keyword!="var" {continue;}
+        let raw=&src[t[i].start..t[i].end];
+        if let Ok(slot)=symbols.binary_search_by_key(&raw,|s|s.0.as_str()) {
+            pool.push(symbols[slot].1.clone());
+            t[i].replacement=pool.len();
+        }
+    }
 }

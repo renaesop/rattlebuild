@@ -34,6 +34,28 @@ pub(crate) fn inert_call(src:&str,t:&[Token],base:usize)->bool {
     true
 }
 
+// Static blocks run during class evaluation. Only discard an unused
+// class when every executed statement is inert. A parameterless catch
+// cannot evaluate a binding pattern. Check every arm including finally.
+pub(crate) fn inert_static(src:&str,t:&[Token],mut i:usize,end:usize)->bool {
+    if end-i>512 {return false;}
+    while i<end {
+        let raw=text(src,t[i]);
+        if matches!(raw,"try"|"finally"|"catch") && i+1<end && text(src,t[i+1])=="{" && t[i+1].block {
+            i+=2;
+            continue;
+        }
+        if raw==";" || raw=="}" && t[i].block {i+=1;continue;}
+        let stop=t[i].statement_end;
+        if !t[i].expr_stmt || stop<=i || stop>end {return false;}
+        let b=if text(src,t[stop-1])==";" {stop-1}else{stop};
+        if !(i+1==b && (number(raw) || raw.starts_with('"') || raw.starts_with('\'') ||
+            matches!(raw,"true"|"false"|"null")) || inert_call(src,&t[i..b],i)) {return false;}
+        i=stop;
+    }
+    true
+}
+
 fn number(s:&str)->bool {
     !s.is_empty() && (s.as_bytes()[0].is_ascii_digit() || s.starts_with('.') && s.len()>1 && s.as_bytes()[1].is_ascii_digit())
 }

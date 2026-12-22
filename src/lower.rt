@@ -3,7 +3,7 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
-pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, records:bool) -> Result<Option<String>, &'static str> {
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, records:bool, symbols:&[(String,String)]) -> Result<Option<String>, &'static str> {
     let features = if code.contains("accessor") { features | 65536 } else { features };
     let mut bigint = false;
     let mut pass = 0;
@@ -14,7 +14,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
     loop {
         if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
         let mut tokens = lexer::scan(&code)?;
-        let (_,pool) = parser::parse(&code,&mut tokens,false,false,"",false,"","",
+        let (_,mut pool) = parser::parse(&code,&mut tokens,false,false,"",false,"","",
             false,false,false,false,Vec::new(),0)?;
         // Module strictness applies even to unreachable awaits. Only
         // after validation can we remove those keywords, and we must do
@@ -89,6 +89,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                             }
                         }
                     }
+                    crate::block_functions::display(&code,&mut tokens,&mut pool,symbols);
                     let mut result=print::emit_lowered(&code,&tokens,flags,"",&pool,&code,ascii,syntax,bigint);
                     if imported && !result.ends_with('\n') {result.push('\n');}
                     return Ok(Some(result));

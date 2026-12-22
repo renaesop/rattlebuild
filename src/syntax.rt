@@ -638,7 +638,7 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
     if text(open-1)!=")" {return;}
     let Some(params)=(open.saturating_sub(66)..open).find(|&j|t[j].param_end==open) else {return;};
     if text(params)!="(" || t[params..end].iter().any(|x|x.hidden || x.escaped || x.jsx ||
-        x.replacement!=0 || x.module_marker || x.pure || x.resource) {return;}
+        x.replacement!=0 || x.module_marker || x.resource) {return;}
     for j in params+1..open-1 {
         if (j-params)%2==0 {
             if text(j)!="," {return;}
@@ -648,6 +648,24 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
     let alias=text(decl+1);
     if !crate::parser::binding_name(alias) || parameter(alias) {return;}
     let value=text(init);
+    if t[params..end].iter().any(|x|x.pure) {
+        // A purity annotation covers the call, not argument evaluation
+        // or the lookup of a property. Only commute two calls to simple
+        // parameters with empty argument lists and explicit annotations.
+        if !t[init].pure || !t[next].pure || !t[next].expr_stmt || t[next].statement_end!=end-1 ||
+            stop!=init+3 || b!=next+5 || !parameter(value) || !parameter(text(next)) ||
+            matches!(value,"eval"|"require"|"arguments") || matches!(text(next),"eval"|"require"|"arguments") ||
+            text(init+1)!="(" || t[init+1].right!=stop || text(next+1)!="(" || t[next+1].right!=next+3 ||
+            text(next+3)!="+" || text(next+4)!=alias || !t[next+4].atom {return;}
+        let mut call=String::from(value);
+        call.push_str("()");
+        fold.pool.push(call);
+        t[next+4].replacement=fold.pool.len();
+        t[next+4].pure=true;
+        t[next+4].atom=false;
+        clean(&mut t[decl..next]);
+        return;
+    }
     if matches!(text(next),"let"|"const") || (init+1..stop).any(|j|text(j)==",") {
         let adjacent_bindings=matches!(text(next),"let"|"const");
         let param=parameter(value);
@@ -740,6 +758,12 @@ fn inline_local(src:&str,t:&mut [Token],fold:&mut Fold,open:usize,unsupported:u3
         ok=true;
     } else if ret && !call && !literal && param && op.starts_with('`') && t[a+1].tight &&
         read==a+2 && b==a+4 && text(a+3).starts_with('}') {
+        ok=true;
+    } else if ret && first=="[" && op=="import" && read==a+6 && b==a+8 &&
+        text(a+2)=="(" && text(a+4)==")" && text(a+5)=="," && text(b-1)=="]" &&
+        t[a+3].atom && parameter(text(a+3)) && !call && parameter(value) {
+        // Only simple parameters, no closures or intervening assignments.
+        // ImportCall returns a promise before the next element is read.
         ok=true;
     } else if ret && first=="[" && (read==a+1 || (read==a+2 && op=="...")) {
         // [x] = rhs and [...x] = rhs write through the local. Only

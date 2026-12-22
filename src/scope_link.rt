@@ -194,7 +194,8 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     if header=="#initialize" || header=="#evaluate" {return initializer(src,header=="#initialize");}
     if matches!(header,"#enums"|"#enums!") {return crate::ts_runtime::exported_enums(src,header=="#enums!");}
     if let Some(keys)=header.strip_prefix("#enum-sites ") {return enum_sites(keys,src);}
-    if header=="#enum-syntax" {return enum_syntax(src);}
+    if header=="#constants" {return constants(src);}
+    if let Some(spans)=header.strip_prefix("#linked-syntax ") {return linked_syntax(spans,src);}
     if header=="#directives" {
         let mut out=String::from("[");
         for (i,item) in crate::print::directives(src).iter().enumerate() {
@@ -215,6 +216,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut aliases=Vec::new();
     let mut exposed=Vec::new();
     let mut reentrant=false;
+    let mut join_decls=false;
     let mut module=true;
     let mut dynamic=Vec::new();
     let mut synthetic="";
@@ -232,6 +234,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             allocated=target;
             continue;
         }
+        if pair=="&" {join_decls=true;continue;}
         if pair=="^" {reentrant=true;continue;}
         if pair=="%" {module=false;continue;}
         if let Some(s)=pair.strip_prefix('!') {
@@ -423,6 +426,20 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         if safe {widen.push(a);}
     }
+    // Consecutive declarations that the linker has independently
+    // converted to var can share a declaration without reordering reads.
+    let mut joined=Vec::new();
+    if join_decls {
+        for pair in ranges.windows(2) {
+            let (a,end)=pair[0];
+            let next=pair[1].0;
+            if end==next && src[t[end-1].end..t[next].start].trim().is_empty() &&
+                (classes.binary_search(&a).is_ok() && classes.binary_search(&next).is_ok() ||
+                 word(end-1)==";" && widen.binary_search(&a).is_ok() && widen.binary_search(&next).is_ok()) {
+                joined.push(next);
+            }
+        }
+    }
     out.push('F');
     if !directives.is_empty() {out.push('S');}
     if script {out.push('P');}
@@ -479,7 +496,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         if classes.binary_search(&i).is_ok() {
             out.push_str(&src[offset..t[i].start]);
-            out.push_str("var ");
+            if joined.binary_search(&i).is_err() {out.push_str("var ");}
             out.push_str(word(i+1));
             out.push_str(" = class");
             offset=t[i+1].end;
@@ -487,8 +504,16 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         if class_ends.binary_search(&i).is_ok() {
             out.push_str(&src[offset..t[i].end]);
-            out.push(';');
-            offset=t[i].end;
+            if joined.binary_search(&(i+1)).is_ok() {
+                out.push_str(", ");
+                offset=t[i+1].start;
+            } else {out.push(';');offset=t[i].end;}
+            continue;
+        }
+        if joined.binary_search(&(i+1)).is_ok() && word(i)==";" {
+            out.push_str(&src[offset..t[i].start]);
+            out.push_str(", ");
+            offset=t[i+2].start;
             continue;
         }
         if widen.binary_search(&i).is_ok() {
@@ -537,19 +562,45 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     Ok(out)
 }
 
+// A single declarator with a short literal can be substituted at use
+// sites without duplicating effects. Inspect the lowered ES module so a
+// TypeScript type or comment can never be mistaken for an initializer.
+fn constants(src:&str)->Result<String,&'static str> {
+    let mut t=lexer::scan(src)?;
+    let (_,_,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut out=String::new();
+    for (a,b) in ranges {
+        if b!=a+5 || word(a)!="const" || !name(word(a+1)) || word(a+2)!="=" || word(a+4)!=";" {continue;}
+        let value=word(a+3);
+        let quote=value.starts_with('"') || value.starts_with('\'');
+        if !(quote && value.is_ascii() && value.len()<=5 && !value.contains('<') && !value.contains('\\') ||
+            value.len()<=9 && value.as_bytes()[0].is_ascii_digit() && !value.ends_with('n') &&
+            crate::number::value(value).is_some()) {continue;}
+        out.push('[');
+        crate::data::quote(word(a+1),&mut out);out.push(',');
+        crate::data::quote(value,&mut out);out.push_str("]\n");
+    }
+    Ok(out)
+}
+
 // Report uses of selected import aliases and the declaration of each
 // defining local. A bare row disqualifies a candidate across the graph.
 // Keep byte offsets in the exact linked source, including comments.
 fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
     let mut graph=requests::Graph::new(true);
     let mut defs=Vec::new();
+    let mut literals=Vec::new();
     for raw in header.split_ascii_whitespace() {
-        let key=if let Some(key)=raw.strip_prefix('+') {defs.push(key);key}else{raw};
+        let key=if let Some(key)=raw.strip_prefix('+') {defs.push(key);key}
+            else if let Some(key)=raw.strip_prefix('*') {literals.push(key);key}
+            else {raw};
         if !name(key) {return Ok(String::new());}
         graph.names.push(String::from(key));
     }
     graph.names.sort_unstable();
     defs.sort_unstable();
+    literals.sort_unstable();
     let mut t=lexer::scan(src)?;
     let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
     let word=|i:usize| &src[t[i].start..t[i].end];
@@ -558,7 +609,7 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
         let Ok(slot)=graph.names.binary_search(s) else {continue;};
         if defs.binary_search(&s.as_str()).is_err() || declarations[slot].1!=0 {return Ok(String::new());}
         let Some(&(a,b))=ranges.iter().find(|&&(a,_)|a+1==*i) else {return Ok(String::new());};
-        if word(a)!="var" || word(*i+1)!="=" || word(b-1)!=";" || !single(src,&t[a..b]) ||
+        if !matches!(word(a),"var"|"const") || word(*i+1)!="=" || word(b-1)!=";" || !single(src,&t[a..b]) ||
             matches!(word(b).as_bytes().first(),Some(34)|Some(39)) {return Ok(String::new());}
         declarations[slot]=(a,b);
     }
@@ -592,7 +643,14 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
         let end=op.right;
         // Keep receivers, writes, directives, optional chains and dynamic
         // keys intact. A namespace or object which escapes can be mutated.
-        if b==0 && !write && !t[i].key && !t[i].expr_stmt && op.left==i && end>i+2 && end<t.len() &&
+        if literals.binary_search(&raw).is_ok() {
+            if !write && !t[i].key && !t[i].expr_stmt && t[i].property_name==0 &&
+                !(i>0 && matches!(word(i-1),"new"|"@"|"delete"|"++"|"--")) &&
+                !matches!(word(i+1),"("|"?."|"."|"["|"++"|"--") && !word(i+1).starts_with('`') {
+                out.push(',');out.push_str(&t[i].start.to_string());
+                out.push(',');out.push_str(&t[i].end.to_string());out.push_str(",null");
+            }
+        } else if b==0 && !write && !t[i].key && !t[i].expr_stmt && op.left==i && end>i+2 && end<t.len() &&
             !(i>0 && matches!(word(i-1),"new"|"@"|"delete"|"++"|"--")) &&
             !matches!(word(end),"("|"?."|"."|"["|"++"|"--") && !word(end).starts_with('`') {
             let key=if word(i+1)=="." && end==i+3 {Some(String::from(word(i+2)))}
@@ -611,10 +669,135 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
     Ok(out)
 }
 
+// Collect the parser's expression ranges in post-order. A numeric or
+// string replacement may unlock a parent operation during linking. Do
+// not run unrelated source through a second general minification pass.
+fn fold_linked(spans:&str,src:&str,t:&mut [lexer::Token])->Result<String,&'static str> {
+    let _=parser::link_scope(src,t,requests::Graph::new(true))?;
+    let mut ends=vec![0usize;t.len()];
+    let mut index=0;
+    for span in spans.split_ascii_whitespace() {
+        let Some((start,end))=span.split_once('-') else {return Ok(String::new());};
+        let a=start.parse::<usize>().map_err(|_|"Bad linked constant")?;
+        let b=end.parse::<usize>().map_err(|_|"Bad linked constant")?;
+        while index<t.len() && t[index].start<a {index+=1;}
+        if index+1>=t.len() || t[index].start!=a || b<t[index].end || b>src.len() {return Ok(String::new());}
+        // A negative enum member may arrive as a parenthesized expression.
+        // In that case don't consume more than the parsed range.
+        if b<=t[index+1].start {ends[index]=b;}
+        index+=1;
+    }
+    let mut order=Vec::new();
+    let word=|k:lexer::Token| &src[k.start..k.end];
+    for (i,item) in t.iter().enumerate() {
+        let a=if item.unary {i}else{item.left};
+        let b=item.right;
+        if a>i || b<=i+1 || b>=t.len() || b-a>128 || item.expr_stmt && item.unary {continue;}
+        if !matches!(word(*item),"+"|"-"|"~"|"*"|"&"|"|"|"^"|"<<"|">>"|">>>"|
+            "=="|"==="|"!="|"!=="|"<"|"<="|">"|">="|"&&"|"||"|"??"|"?") {continue;}
+        if !ends[a..b].iter().any(|v|*v!=0) || t[a].expr_stmt {continue;}
+        order.push((b-a,i,a,b));
+    }
+    order.sort_unstable();
+    let mut fold=crate::fold::Fold::new(src,t,true,true);
+    let mut tail=vec![0usize;t.len()];
+    for (_,i,a,b) in order {
+        let op=word(t[i]);
+        let old=t[a].replacement;
+        if op=="?" {
+            let k=if a+2==i && word(t[a])=="!" {a+1}else{a};
+            if k+1!=i || b!=i+4 || word(t[i+2])!=":" || !t[i+2].pad {continue;}
+            let Some(truth)=crate::fold::literal_truth(word(t[k])) else {continue;};
+            let at=if truth==(k==a) {i+1}else{i+3};
+            if !linked_literal(word(t[at])) {continue;}
+            fold.pool.push(String::from(word(t[at])));
+            t[a].replacement=fold.pool.len();
+            t[a].fold_end=b;
+            tail[a]=at+1;
+        } else if t[i].unary {
+            if !matches!(op,"+"|"-"|"~") || !known(src,t,a+1,b) {continue;}
+            fold.unary(src,t,a,b);
+        } else {
+            if a==i || !known(src,t,a,i) || !known(src,t,i+1,b) {continue;}
+            if op=="??" && i==a+1 && linked_literal(word(t[a])) {
+                // The general coalescing optimization only hides tokens.
+                // Here the linker needs a concrete replacement span.
+                fold.pool.push(String::from(word(t[a])));
+                t[a].replacement=fold.pool.len();
+                t[a].fold_end=b;
+            } else if op=="+" {
+                fold.add(src,t,a,i,b,a);
+            } else {
+                fold.binary(src,t,a,i,b);
+            }
+            if t[a].replacement!=old && matches!(op,"&&"|"||"|"??") && i==a+1 && b==i+2 {
+                if let Some(truth)=crate::fold::literal_truth(word(t[a])) {
+                    tail[a]=if op=="&&" && truth || op=="||" && !truth {i+2}else{a+1};
+                }
+            } else if t[a].replacement!=old {tail[a]=0;}
+        }
+    }
+    let mut out=String::new();
+    let mut offset=0;
+    for i in 0..t.len()-1 {
+        if t[i].start<offset {continue;}
+        if ends[i]!=0 && i>0 && i+2<t.len() && word(t[i-1])=="[" && t[i-1].property_name==1 &&
+            word(t[i+1])=="]" {
+            let key=word(t[i]);
+            let decoded=crate::fold::string_value(key);
+            // A computed __proto__ data property must never become a
+            // prototype setter. Class names can also change the meaning
+            // of the constructor or a static prototype definition.
+            let simple=word(t[i+2])==":" && (key.as_bytes()[0].is_ascii_digit() ||
+                decoded.as_ref().is_some_and(|s|s!="__proto__" && s.is_ascii() && !s.is_empty() && unicode::name_end(s,0)==s.len()));
+            if simple {
+                out.push_str(&src[offset..t[i-1].start]);
+                out.push_str(decoded.as_deref().unwrap_or(key));
+                offset=t[i+1].end;
+            } else {
+                out.push_str(&src[offset..t[i].end]);
+                offset=ends[i];
+            }
+            continue;
+        }
+        let b=t[i].fold_end;
+        if t[i].replacement==0 || b<=i+1 || b>=t.len() || t[i].hidden {continue;}
+        let value=&fold.pool[t[i].replacement-1];
+        if !value.is_ascii() || value.contains('<') || matches!(value.as_str(),"NaN"|"Infinity"|"-Infinity") ||
+            matches!(word(t[b]),"."|"?."|"**"|"(") {continue;}
+        let printed=match value.as_str() {"true"=>"!0","false"=>"!1",other=>other};
+        out.push_str(&src[offset..t[i].start]);
+        if printed.starts_with('-') && out.ends_with('-') {out.push(' ');}
+        out.push_str(printed);
+        if tail[i]>0 {
+            let at=tail[i]-1;
+            if ends[at]!=0 {out.push_str(&src[t[at].end..ends[at]]);}
+        }
+        offset=ends[b-1].max(t[b-1].end);
+        if offset==t[b].start && unicode::identifier(src,offset,true)!=0 {out.push(' ');}
+    }
+    out.push_str(&src[offset..]);
+    Ok(out)
+}
+
+fn linked_literal(raw:&str)->bool {
+    matches!(raw.as_bytes().first(),Some(34|39|48..=57)) && !raw.ends_with('n')
+}
+
+fn known(src:&str,t:&[lexer::Token],mut a:usize,mut b:usize)->bool {
+    while a+2<b && t[a].group_end==b {a+=1;b-=1;}
+    a<b && (t[a].replacement!=0 && t[a].fold_end==b ||
+        a+1==b && linked_literal(&src[t[a].start..t[a].end]))
+}
+
 // Linked constants arrive after the file's ordinary syntax pass. Revisit
 // only postfix string keys and untagged, literal-only substitutions. In
 // particular, a computed property definition is not a property access.
-fn enum_syntax(src:&str)->Result<String,&'static str> {
+fn linked_syntax(spans:&str,input:&str)->Result<String,&'static str> {
+    let mut tokens=lexer::scan(input)?;
+    let folded=fold_linked(spans,input,&mut tokens)?;
+    let src=folded.as_str();
+    if !src.contains('[') && !src.contains('\x60') {return Ok(folded);}
     let mut t=lexer::scan(src)?;
     let _=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
     let mut fold=crate::fold::Fold::new(src,&t,true,true);

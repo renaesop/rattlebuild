@@ -304,7 +304,7 @@ pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool) ->
 // Analyze the original statement grammar before substituting globals
 // or shaking the outer var binding. Strictness and lexical exclusions
 // may only become known after parsing a later declaration.
-pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Origins,convert:bool,lexical:bool,dump:bool,pool:&mut Vec<String>)
+pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Origins,convert:bool,lexical:bool,dump:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
     ->Result<Option<(String,Vec<Token>)>,&'static str> {
     if !src.contains("function") || !(1..tokens.len()-1).any(|i| token_text(src,tokens,i)=="function" &&
         binding_name(token_text(src,tokens,i+1))) {return Ok(None);}
@@ -314,7 +314,7 @@ pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Orig
     let mut p=Parser::new(src,&mut copy,fold,ts,options,crate::requests::Graph::new(false));
     p.origins=origins;
     program(&mut p,false)?;
-    crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,pool)
+    crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,syntax,symbols)
 }
 
 pub const NO_AMBIGUOUS:u32=4;
@@ -1147,7 +1147,6 @@ impl<'a> Parser<'a> {
             if !legacy && erased && !annotations.is_empty() {return Err("Decorators are not valid here");}
             if self.text(0) == "static" && self.text(1) == "{" {
                 direct=false;
-                if self.text(2)!="}" {inert=false;}
                 static_init=true;
                 self.pos += 1;
                 if !annotations.is_empty() {return self.module_need(";");}
@@ -1160,6 +1159,7 @@ impl<'a> Parser<'a> {
                 self.isolated_block()?;
                 self.requests.leave(self.pos);
                 self.classes.static_head=head;
+                if inert && !crate::shake::inert_static(self.src,self.tokens,start+2,self.pos-1) {inert=false;}
                 if self.fold.syntax {self.classes.static_blocks.push((start,self.pos));}
                 self.restore_body(saved);
                 self.context = outer;

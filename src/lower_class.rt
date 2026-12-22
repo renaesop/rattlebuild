@@ -63,6 +63,14 @@ fn lookup<'a>(slots: &[Slot<'a>], key: &str) -> Option<Slot<'a>> {
     None
 }
 
+struct Private<'a> {
+    name: &'a str,
+    brand: String,
+    method: String,
+    get: String,
+    set: String,
+}
+
 struct Lower<'a> {
     src: &'a str,
     t: &'a [Token],
@@ -426,64 +434,146 @@ impl<'a> Lower<'a> {
         name
     }
 
-    // Direct private field reads and logical assignments can share the
-    // same brand-checked operations as auto-accessors. The expression
-    // ranges for writes must consume the whole statement. Only extract
-    // private methods used by direct calls without arguments.
-    fn field_method(&self,e:&Element,fields:&[(&str,String,String,bool)],init:&str)->Option<String> {
+    // PrivateGet and PrivateSet need the original receiver even when
+    // evaluating the RHS mutates it. A call receiver is therefore saved
+    // before reading, while 'this' is already stable within the method.
+    fn field_method(&self,e:&Element,fields:&[Private<'a>],init:&str,owner:&str,alias:&str)->Option<String> {
         let mut out=String::from(&self.src[self.t[e.start].start..self.t[e.body].end]);
         out.push_str(init);
         let mut copied=self.t[e.body].end;
-        let mut temp=String::new();
+        let mut temps=String::new();
+        let mut serial=0;
         let mut body=String::new();
         let mut next=0;
         let mut stop=0;
         for i in e.body+1..e.end-1 {
             let key=self.raw(i);
             if !key.starts_with('#') {continue;}
-            let field=fields.iter().find(|item|item.0==key)?;
-            if i<e.body+3 || self.raw(i-1)!="." || self.raw(i-2)!="this" ||
-                self.t[i-2].start<copied {return None;}
-            let slot=&field.1;
-            body.push_str(&self.src[copied..self.t[i-2].start]);
-            if !field.2.is_empty() {
-                if field.3 || self.raw(i-3)=="new" || self.raw(i+1)!="(" || self.raw(i+2)!=")" ||
-                    self.t[i+1].left!=i-2 || self.t[i+1].right!=i+3 {return None;}
-                body.push_str(&join(&["__privateMethod(this,",slot,",",&field.2,").call(this)"]));
+            let field=fields.iter().find(|item|item.name==key)?;
+            if i<e.body+3 || !matches!(self.raw(i-1),"."|"?.") {return None;}
+            let left=self.t[i-1].left;
+            if left<e.body+1 || left+2>i || self.t[left].start<copied || self.raw(left-1)=="new" {return None;}
+            let named=left+2==i && self.raw(left)==owner;
+            let direct=left+2==i && (self.raw(left)=="this" || named);
+            let call=left+4==i && self.raw(left+1)=="(" && self.raw(left+2)==")" &&
+                crate::parser::binding_name(self.raw(left));
+            let optional_base=left+4==i && self.raw(left)=="this" && self.raw(left+1)=="?." &&
+                crate::unicode::name_end(self.raw(left+2),0)==self.raw(left+2).len();
+            if !direct && !call && !optional_base {return None;}
+            let receiver=if named {alias}else{&self.src[self.t[left].start..self.t[i-2].end]};
+            let slot=&field.brand;
+            body.push_str(&self.src[copied..self.t[left].start]);
+            let op=self.raw(i+1);
+            if !field.method.is_empty() {
+                if !direct || self.raw(i-1)!="." || op!="(" || self.raw(i+2)!=")" ||
+                    self.t[i+1].left!=left || self.t[i+1].right!=i+3 {return None;}
+                if named {
+                    let temp=self.temp(&mut serial,&mut temps);
+                    body.push_str(&join(&["__privateMethod(",&temp,"=",receiver,",",slot,",",&field.method,").call(",&temp,")"]));
+                } else {
+                    body.push_str(&join(&["__privateMethod(this,",slot,",",&field.method,").call(this)"]));
+                }
                 copied=self.t[i+2].end;
                 continue;
             }
-            let get=join(&["__privateGet(this,",slot,")"]);
-            if self.raw(i-3)=="return" && self.raw(i+1)==";" {
+            let getter=if field.get.is_empty(){String::new()}else{join(&[",",&field.get])};
+            let setter=if field.set.is_empty(){String::new()}else{join(&[",",&field.set])};
+            if !setter.is_empty() && getter.is_empty() && op!="=" || !getter.is_empty() && setter.is_empty() && op!=";" {return None;}
+            let returned=self.raw(left-1)=="return";
+            let statement=self.t[left].expr_stmt;
+            let get=join(&["__privateGet(",receiver,",",slot,&getter,")"]);
+            if optional_base || self.raw(i-1)=="?." || op=="?." {
+                // A missing receiver skips the remaining chain, but not
+                // a failed brand check on a present receiver's property.
+                if named || !returned && !statement || !direct && !optional_base {return None;}
+                let property=matches!(op,"."|"?.") && i+3<e.end && self.raw(i+3)==";" &&
+                    crate::unicode::name_end(self.raw(i+2),0)==self.raw(i+2).len() && !self.raw(i+2).is_empty();
+                if !property && op!=";" {return None;}
+                if optional_base || self.raw(i-1)=="?." {
+                    if op=="?." || optional_base && self.raw(i-1)!="." {return None;}
+                    if self.targets & BEFORE_LINK!=0 {body.push_str("this==null?void 0:");}
+                    else {body.push_str("this===null||this===void 0?void 0:");}
+                    if optional_base {
+                        body.push_str(&join(&["__privateGet(this.",self.raw(left+2),",",slot,&getter,")"]));
+                    } else {body.push_str(&get);}
+                } else if self.features & 64!=0 {
+                    let temp=self.temp(&mut serial,&mut temps);
+                    body.push_str(&join(&["(",&temp,"=",&get,")"]));
+                    if self.targets & BEFORE_LINK!=0 {body.push_str("==null");}
+                    else {body.push_str(&join(&["===null||",&temp,"===void 0"]));}
+                    body.push_str(&join(&["?void 0:",&temp,".",self.raw(i+2)]));
+                    copied=self.t[i+2].end;
+                    continue;
+                } else {body.push_str(&get);}
+                copied=self.t[i].end;
+                continue;
+            }
+            // Use an actual update expression on a live accessor so the
+            // engine performs ToNumeric, preserves BigInt and returns the
+            // right prefix or postfix value.
+            let prefix=matches!(self.raw(left-1),"++"|"--") && self.t[left-1].right==i+1;
+            if prefix || matches!(op,"++"|"--") {
+                if setter.is_empty()!=getter.is_empty() {return None;}
+                body.push_str(&join(&["__privateWrapper(",receiver,",",slot,&setter,&getter,")._"]));
+                copied=self.t[i].end;
+                continue;
+            }
+            if (returned || statement) && op==";" {
                 body.push_str(&get);
                 copied=self.t[i].end;
                 continue;
             }
-            let op=self.raw(i+1);
             let end=self.t[i+1].right;
             // MinifySyntax joins adjacent statements using a comma. Only
             // follow a comma at the exact end of the previous assignment,
             // never one inside its RHS, an argument list or a nested group.
-            if self.t[i-2].expr_stmt {stop=self.t[i-2].statement_end;}
-            else if i-2!=next {return None;}
-            if !matches!(op,"&&="|"||="|"??=") || self.t[i+1].left!=i-2 ||
-                end<=i+2 || end>=e.end || end>=stop {return None;}
+            if statement {stop=self.t[left].statement_end;}
+            else if left!=next {return None;}
+            let logical=matches!(op,"&&="|"||="|"??=");
+            if !logical && !matches!(op,"="|"+="|"-="|"*="|"/="|"%="|"**="|"<<="|">>="|">>>="|"&="|"|="|"^=") ||
+                self.t[i+1].left!=left || end<=i+2 || end>=e.end || end>=stop {return None;}
             if self.raw(end)=="," {next=end+1;}
             else if self.raw(end)!=";" || stop!=end+1 {return None;}
             let rhs=&self.src[self.t[i+2].start..self.t[end-1].end];
-            if op=="??=" && self.features & 16!=0 {
-                if temp.is_empty() {
-                    let mut n=0;
-                    temp=temporary_name(&mut n,&self.taken);
-                    out.push_str(&join(&["var ",&temp,";"]));
+            let saved=if !direct && op!="=" {self.temp(&mut serial,&mut temps)}else{String::new()};
+            let mut read=get;
+            let mut recv=String::from(receiver);
+            if !saved.is_empty() {
+                let capture=join(&[&saved,"=",receiver]);
+                if logical {
+                    read=join(&["__privateGet(",&capture,",",slot,&getter,")"]);
+                    recv=saved;
+                } else {
+                    read=join(&["__privateGet(",&saved,",",slot,&getter,")"]);
+                    recv=capture;
                 }
-                body.push_str(&join(&["(",&temp,"=", &get,")"]));
-                if self.targets & BEFORE_LINK!=0 {body.push_str("!=null");}
-                else {body.push_str(&join(&["!==null&&",&temp,"!==void 0"]));}
-                body.push_str(&join(&["?",&temp,":"]));
-            } else {body.push_str(&get);body.push_str(&op[..2]);}
-            body.push_str(&join(&["__privateSet(this,",slot,",",rhs,")"]));
+            }
+            let value=if logical {
+                if op=="??=" && self.features & 16!=0 {
+                    let temp=self.temp(&mut serial,&mut temps);
+                    body.push_str(&join(&["(",&temp,"=", &read,")"]));
+                    if self.targets & BEFORE_LINK!=0 {body.push_str("!=null");}
+                    else {body.push_str(&join(&["!==null&&",&temp,"!==void 0"]));}
+                    body.push_str(&join(&["?",&temp,":"]));
+                } else {body.push_str(&read);body.push_str(&op[..2]);}
+                String::from(rhs)
+            } else if op=="=" {String::from(rhs)}
+            else if op=="**=" && self.features & 8!=0 && self.targets & BEFORE_LINK!=0 {
+                join(&["__pow(",&read,",",rhs,")"])
+            } else {
+                // Preserve the grouping of an AssignmentExpression used
+                // as a binary operand, including same-precedence operators.
+                let operand=if end==i+3 {String::from(rhs)}else{join(&["(",rhs,")"])};
+                join(&[&read,&op[..op.len()-1],&operand])
+            };
+            body.push_str(&join(&["__privateSet(",&recv,",",slot,",",&value,&setter,")"]));
             copied=self.t[end-1].end;
+        }
+        if !temps.is_empty() {
+            // A function-scoped temporary cannot be shared by nested
+            // call frames or made visible to parameter evaluation.
+            if self.t[e.body+1..e.end-1].iter().any(|t|t.function_end!=0) {return None;}
+            out.push_str(&join(&["var ",&temps[1..],";"]));
         }
         out.push_str(&body);
         out.push_str(&self.src[copied..self.t[e.end-1].end]);
@@ -557,6 +647,27 @@ impl<'a> Lower<'a> {
         matches!(v,"true"|"false"|"null") || v.starts_with('"') || v.starts_with('\'') || numeric_key(v)
     }
 
+    // Accessors with a single direct receiver operation need neither
+    // a home object nor any of the enclosing class's lexical bindings.
+    fn forwarding_accessor(&self,e:&Element)->bool {
+        if e.accessor==1 {
+            return e.body==e.after+2 && e.end==e.body+7 && self.raw(e.body+1)=="return" &&
+                self.raw(e.body+2)=="this" && self.raw(e.body+3)=="." && self.raw(e.body+5)==";" &&
+                crate::unicode::name_end(self.raw(e.body+4),0)==self.raw(e.body+4).len();
+        }
+        e.accessor==2 && e.body==e.after+3 && e.end==e.body+8 && self.raw(e.body+1)=="this" &&
+            self.raw(e.body+2)=="." && self.raw(e.body+4)=="=" && self.raw(e.body+6)==";" &&
+            crate::unicode::name_end(self.raw(e.body+3),0)==self.raw(e.body+3).len() &&
+            self.raw(e.after+1)==self.raw(e.body+5) && crate::parser::binding_name(self.raw(e.after+1))
+    }
+
+    // An empty method can be extracted without changing its body. Keep
+    // the distinction between ordinary, async and generator functions.
+    fn empty_method(&self,e:&Element)->bool {
+        e.end==e.body+2 && (e.body==e.after+2 && e.accessor<=1 ||
+            e.body==e.after+3 && e.accessor==2 && crate::parser::binding_name(self.raw(e.after+1)))
+    }
+
     // Fields and methods use distinct private elements. Install methods
     // before running field initializers, then add each individual field
     // in declaration order. A read before the corresponding add throws.
@@ -570,8 +681,7 @@ impl<'a> Lower<'a> {
         let mut maps=String::new();
         let mut init=String::new();
         let mut statics=String::new();
-        let mut methods=String::new();
-        let mut fields=Vec::new();
+        let mut fields:Vec<Private>=Vec::new();
         let mut retained=Vec::new();
         let mut ctor=0;
         let mut instances=String::new();
@@ -584,17 +694,31 @@ impl<'a> Lower<'a> {
             if e.block || key=="[" {return None;}
             if e.body!=0 {
                 if key.starts_with('#') {
-                    if !self.constant_method(e) || key.len()>128 {return None;}
+                    if !self.constant_method(e) && !self.forwarding_accessor(e) && !self.empty_method(e) || key.len()>128 {return None;}
                     let brand=if e.static_ {&mut shared}else{&mut instances};
                     if brand.is_empty() {
                         let base=join(&["_",name,if e.static_ {"_static"}else{"_instances"}]);
                         *brand=self.reserve(&base,&mut temps)?;
                         maps.push_str(&join(&[brand,"=new WeakSet();"]));
                     }
-                    let suffix=if e.accessor==1 {"_get"}else{"_fn"};
+                    let suffix=match e.accessor {1=>"_get",2=>"_set",_=>"_fn"};
                     let alias=self.reserve(&join(&[&key[1..],suffix]),&mut temps)?;
-                    methods.push_str(&join(&[&alias,"=function()",&self.src[self.t[e.body].start..self.t[e.end-1].end],";"]));
-                    fields.push((key,brand.clone(),alias,e.accessor==1));
+                    let head=&self.src[self.t[e.after].start..self.t[e.body].end];
+                    let body=&self.src[self.t[e.body].end..self.t[e.end-1].end];
+                    let strict=if e.accessor!=0 && self.targets & BEFORE_LINK==0 {"\"use strict\";"}else{""};
+                    let first=e.start+if e.static_ {1}else{0};
+                    let async_=if first<e.key && self.raw(first)=="async" {"async "}else{""};
+                    let star=if first<e.key && self.raw(e.key-1)=="*" {"*"}else{""};
+                    maps.push_str(&join(&[&alias,"=",async_,"function",star,head,strict,body,";"]));
+                    let index=if let Some(i)=fields.iter().position(|item|item.name==key) {i} else {
+                        fields.push(Private{name:key,brand:brand.clone(),method:String::new(),
+                            get:String::new(),set:String::new()});
+                        fields.len()-1
+                    };
+                    let item=&mut fields[index];
+                    if e.accessor==1 {item.get=alias;}
+                    else if e.accessor==2 {item.set=alias;}
+                    else {item.method=alias;}
                     continue;
                 }
                 if key.starts_with('"') || key.starts_with('\'') ||
@@ -633,9 +757,17 @@ impl<'a> Lower<'a> {
             let slot=self.reserve(&join(&["_",field]),&mut temps)?;
             if e.accessor==4 && &slot[1..]!=field {return None;}
             maps.push_str(&join(&[&slot,"=new WeakMap();"]));
-            fields.push((key,slot,String::new(),false));
+            fields.push(Private{name:key,brand:slot,method:String::new(),get:String::new(),set:String::new()});
         }
         if fields.is_empty() {return None;}
+        // Only capture an immutable class name if every use is the
+        // receiver of a private reference. A parameter or local of the
+        // same name would otherwise use the wrong brand.
+        if (open+1..close).any(|i|self.raw(i)==name && self.raw(i+1)=="." && self.raw(i+2).starts_with('#')) {
+            if (open+1..close).any(|i|self.raw(i)==name &&
+                (self.raw(i+1)!="." || !self.raw(i+2).starts_with('#'))) {return None;}
+            capture=true;
+        }
         let alias=join(&["_",name]);
         if capture && (assign || name.len()>128 || self.taken.binary_search(&alias.as_str()).is_ok() ||
             self.temps.split(',').any(|s|s==alias) || temps.split(',').any(|s|s==alias) ||
@@ -653,24 +785,24 @@ impl<'a> Lower<'a> {
             if gap.contains('/') {code.push_str(gap);}
             if key.starts_with('#') || e.accessor==4 {
                 if retained.contains(&key) {continue;}
-                let field=fields.iter().find(|item|item.0==key)?;
-                code.push_str(&join(&["__privateAdd(",receiver,",",&field.1,&self.literal_argument(e)?,");"]));
+                let field=fields.iter().find(|item|item.name==key)?;
+                code.push_str(&join(&["__privateAdd(",receiver,",",&field.brand,&self.literal_argument(e)?,");"]));
             } else {
                 let arg=if let Some(value)=self.literal_argument(e) {value} else {
                     let i=e.after+1;
                     let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
                     if self.raw(e.after)!="=" || i+3>end || self.raw(i+1)!="." ||
                         !(self.raw(i)=="this" || e.static_ && self.raw(i)==name) {return None;}
-                    let field=fields.iter().find(|item|item.0==self.raw(i+2) && item.0.starts_with('#'))?;
-                    if field.2.is_empty() && i+3==end {
-                        join(&[",__privateGet(",receiver,",",&field.1,")"])
-                    } else if field.3 && i+3==end {
-                        join(&[",__privateGet(",receiver,",",&field.1,",",&field.2,")"])
-                    } else if !field.2.is_empty() && !field.3 && i+5==end &&
+                    let field=fields.iter().find(|item|item.name==self.raw(i+2) && item.name.starts_with('#'))?;
+                    if field.method.is_empty() && field.get.is_empty() && field.set.is_empty() && i+3==end {
+                        join(&[",__privateGet(",receiver,",",&field.brand,")"])
+                    } else if !field.get.is_empty() && i+3==end {
+                        join(&[",__privateGet(",receiver,",",&field.brand,",",&field.get,")"])
+                    } else if !field.method.is_empty() && i+5==end &&
                         self.raw(i+3)=="(" && self.raw(i+4)==")" {
                         let saved=if e.static_ {temp_receiver.as_str()}else{receiver};
                         let target=if e.static_ {join(&[saved,"=",receiver])}else{String::from(receiver)};
-                        join(&[",__privateMethod(",&target,",",&field.1,",",&field.2,").call(",saved,")"])
+                        join(&[",__privateMethod(",&target,",",&field.brand,",",&field.method,").call(",saved,")"])
                     } else {return None;}
                 };
                 if assign {
@@ -692,7 +824,7 @@ impl<'a> Lower<'a> {
         for e in elements {
             if e.body!=0 {
                 if self.raw(e.key).starts_with('#') {continue;}
-                out.push_str(&self.field_method(e,&fields,if ctor==e.start {&init} else {""})?);
+                out.push_str(&self.field_method(e,&fields,if ctor==e.start {&init} else {""},name,owner)?);
             } else if e.accessor==4 {
                 let key=self.raw(e.key);
                 if !e.static_ && self.targets & NATIVE_INSTANCE!=0 {
@@ -709,7 +841,6 @@ impl<'a> Lower<'a> {
         out.push_str(&self.src[self.t[close-1].end..self.t[close].end]);
         if capture {out.push(';');}
         out.push_str(&maps);
-        out.push_str(&methods);
         out.push_str(&statics);
         if capture {out.push_str(&join(&["let ",name,"=",owner,";"]));}
         self.temps.push_str(&temps);
@@ -717,7 +848,7 @@ impl<'a> Lower<'a> {
         if capture {self.aliases.push(alias);}
         self.link_private=true;
         if public {self.link_field=true;}
-        if !methods.is_empty() {self.link_methods=true;}
+        if !shared.is_empty() || !instances.is_empty() {self.link_methods=true;}
         Some(out)
     }
 
@@ -1900,8 +2031,8 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     let mut can_link_private=features & 2!=0 && targets & 8==0;
     for (i,t) in tokens.iter().enumerate() {
         let raw = &src[t.start..t.end];
-        if raw.starts_with('_') || raw.contains("_fn") || raw.contains("_get") || i>0 && tokens[i-1].class_body!=0 {taken.push(raw);}
-        if t.with_stmt || matches!(raw,"eval"|"TypeError"|"WeakMap"|"WeakSet"|"__privateMethod"|"__privateAdd"|"__privateGet"|"__privateSet") {
+        if raw.starts_with('_') || raw.contains("_fn") || raw.contains("_get") || raw.contains("_set") || i>0 && tokens[i-1].class_body!=0 {taken.push(raw);}
+        if t.escaped || t.with_stmt || matches!(raw,"eval"|"TypeError"|"WeakMap"|"WeakSet"|"__privateWrapper"|"__pow"|"__privateMethod"|"__privateAdd"|"__privateGet"|"__privateSet") {
             can_link_private=false;
         }
         if features & 2!=0 {
@@ -1961,7 +2092,15 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
             "function __privateAdd(obj,state,value){if(state.has(obj))throw new TypeError(\"Cannot add the same private member more than once\");state.set(obj,value);}
             function __privateGet(obj,state){if(!state.has(obj))throw new TypeError(\"Cannot read private member\");return state.get(obj);}"
         };
-        output.insert_str(at,&join(&[helper,"function __privateSet(obj,state,value){if(!state.has(obj))throw new TypeError(\"Cannot write private member\");state.set(obj,value);return value;}"]));
+        let setter=if pass.link_methods {
+            "function __privateSet(obj,state,value,setter){if(!state.has(obj))throw new TypeError(\"Cannot write private member\");if(setter)setter.call(obj,value);else state.set(obj,value);return value;}"
+        } else {
+            "function __privateSet(obj,state,value){if(!state.has(obj))throw new TypeError(\"Cannot write private member\");state.set(obj,value);return value;}"
+        };
+        let wrapper=if result.contains("__privateWrapper(") {
+            "function __privateWrapper(obj,state,setter,getter){return {get _(){return __privateGet(obj,state,getter);},set _(value){__privateSet(obj,state,value,setter);}};}"
+        } else {""};
+        output.insert_str(at,&join(&[helper,setter,wrapper]));
     }
     if pass.link_field && targets & BEFORE_LINK==0 {
         // DefineField creates an own data property even for __proto__ or

@@ -322,12 +322,13 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let origins=parser::Origins {spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
+    let mut block_symbols=Vec::new();
     let blocks=if flags & 128==0 && !jsx.preserve {
         // Only the standalone parser dump shows distinct symbols with
         // identical spellings. Never send that output to another parse.
         let dump=targets & (1<<23)!=0 && !bundle && !to_esm && format==0 &&
-            flags & 64==0 && definitions.is_none() && original_positions && features==0;
-        parser::block_functions(source,&tokens,flags & 1 != 0,ts_options,origins,records || to_esm,!es5 && extra & 8==0,dump,&mut jsx.pool)?
+            flags & 64==0 && definitions.is_none() && original_positions;
+        parser::block_functions(source,&tokens,flags & 1 != 0,ts_options,origins,records || to_esm,!es5 && extra & 8==0,dump,syntax,&mut block_symbols)?
     } else {None};
     let source=if let Some((ref text,after))=blocks {
         tokens=after;
@@ -452,10 +453,13 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         // Parser-only mangling can run independently of printer shortening.
-        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,records)?
+        lower::apply(js,features | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,records,&block_symbols)?
     };
     let code = if let Some(result) = lowered { result }
-        else { print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax) };
+        else {
+            block_functions::display(source,&mut tokens,&mut pool,&block_symbols);
+            print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax)
+        };
     let code = if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) { es5::ascii(code)? } else { code };
     if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
     if format != 0 || to_esm && plan=="C\n" {
@@ -464,7 +468,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         if !es5 {return Ok(converted);}
         // Format conversion can introduce getter and wrapper arrows.
         let result=if converted.contains("=>") {
-            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets,false)?.unwrap_or(converted)
+            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets,false,&[])?.unwrap_or(converted)
         } else {converted};
         return if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) {es5::ascii(result)} else {Ok(result)};
     }

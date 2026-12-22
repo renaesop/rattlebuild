@@ -749,14 +749,25 @@ impl<'a> Flow<'a> {
     // function boundary, Annex B block function or a class static block.
     fn dead_vars(&self,dead:Arm)->Option<Vec<usize>> {
         if dead.end-dead.start>512 {return None;}
+        let mut stop=dead.start;
         for i in dead.start..dead.end {
             let t=self.tokens[i];
-            if t.hidden || t.module_marker || t.jsx || t.function_end!=0 || t.resource ||
+            if t.module_marker || t.jsx {return None;}
+            if i<stop {continue;}
+            // VarDeclaredNames excludes the body of a function expression.
+            // Never skip a function declaration or its legacy outer copy.
+            if i>dead.start && self.text(i-1)=="=" && self.text(i)=="function" &&
+                t.function_end>i && t.function_end<=dead.end && !t.hidden {
+                stop=t.function_end;
+                continue;
+            }
+            if t.hidden || t.function_end!=0 || t.resource ||
                 matches!(self.text(i),"class"|"function"|"=>"|"await"|"import") {return None;}
         }
         let mut names=Vec::new();
         let mut i=dead.start;
         while i<dead.end {
+            if self.text(i)=="function" {i=self.tokens[i].function_end;continue;}
             if self.text(i)!="var" {i+=1;continue;}
             let after=self.tokens[i].statement_end;
             if after<=i+1 || after>dead.end {return None;}
@@ -1206,12 +1217,17 @@ impl<'a> Flow<'a> {
         if !matches!(outer.kind,Kind::Expr | Kind::Return) { return; }
         let a = outer.value;
         let b = outer.stop;
-        if b < a+8 || b-a > 256 || self.tokens[a].group_end != b-2 ||
-            self.tokens[a+1].function_end != b-3 || self.text(a+1) != "(" ||
-            self.text(a+2) != ")" || self.text(a+3) != "=>" || self.text(b-2) != "(" ||
-            self.tokens[b-2].right != b || self.tokens[a..b].iter().any(|t| t.hidden || t.module_marker || t.pure || t.jsx) { return; }
+        // The spread pass can already have erased empty argument
+        // lists. Require every argument slot to be gone. Do not infer
+        // anything about an iterator from the spelling of its operand.
+        let call=self.tokens[a].group_end;
+        if b < a+8 || b-a > 256 || call<a+6 || call>b-2 ||
+            self.tokens[a+1].function_end != call-1 || self.text(a+1) != "(" ||
+            self.text(a+2) != ")" || self.text(a+3) != "=>" || self.text(call) != "(" ||
+            self.tokens[call].right != b || self.next(call+1,b-1)!=b-1 || self.tokens[b-1].hidden ||
+            self.tokens[a..=call].iter().any(|t| t.hidden || t.module_marker || t.pure || t.jsx) { return; }
         let mut x = a+4;
-        let mut y = b-3;
+        let mut y = call-1;
         let mut discard = false;
         if self.tokens[x].block && self.text(x) == "{" {
             let body = self.arm(x,y);

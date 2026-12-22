@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.64'
+export const version = '0.3.0-dev.65'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -4780,16 +4780,17 @@ function projectLazyScope(env,root,modules,graph) {
   }
 }
 
-// Resolve enum identities after re-exports and namespace projections, before
+// Resolve constants after re-exports and namespace projections, before
 // reserving shared names. No module is edited until all consumers have been
 // checked: an escaped object can be changed by an entirely different module.
-function projectEnums(env,schedule,exports,captured) {
+function projectLinkedConstants(env,schedule,exports,captured) {
   if(env.renamer?.pairs || env.options.define || env.options.splitting) return
   const candidates=new Map()
   for(const [node,part] of schedule) {
     if(node.requests.some(edge=>edge.dep===node)) return
     for(const origin of part.references.values()) {
-      if(!origin.node || origin.node.loader!=='ts' || !origin.node.source?.includes('enum')) continue
+      if(!origin.node || !(origin.node.loader==='ts' && origin.node.source?.includes('enum') ||
+          env.syntax && schedule.get(origin.node)?.source?.includes('const '))) continue
       let names=candidates.get(origin.node)
       if(!names) candidates.set(origin.node,names=new Map())
       if(!names.has(origin.name)) names.set(origin.name,{values:new Map(),edits:[]})
@@ -4808,12 +4809,21 @@ function projectEnums(env,schedule,exports,captured) {
   try {
     for(const [node,names] of candidates) {
       if(!names.size) continue
-      const result=analyze(env.compact?'enums!':'enums',node.source)
+      const source=schedule.get(node)?.source
+      if(!source) return
+      if(env.syntax && source.includes('const ')){
+        for(const line of analyze('constants',source).split('\n')) if(line){
+          const [name,value]=JSON.parse(line)
+          names.get(name)?.values.set(null,value)
+        }
+      }
+      const result=node.loader==='ts' && node.source.includes('enum')?
+        analyze(env.compact?'enums!':'enums',node.source):''
       for(const line of result.split('\n')) if(line) {
         const [name,key,literal]=JSON.parse(line)
         const entry=names.get(name)
         if(!entry) continue
-        if(entry.values.has(key) || literal.includes('<') || env.options.charset==='ascii' && /[^\x00-\x7f]/.test(literal))
+        if(entry.values.has(null) || entry.values.has(key) || literal.includes('<') || env.options.charset==='ascii' && /[^\x00-\x7f]/.test(literal))
           entry.blocked=true
         entry.values.set(key,literal)
       }
@@ -4825,7 +4835,7 @@ function projectEnums(env,schedule,exports,captured) {
         const entry=candidates.get(origin.node)?.get(origin.name)
         if(!entry) continue
         if(table.has(name)) return
-        keys.push(name)
+        keys.push(entry.values.has(null)?'*'+name:name)
         table.set(name,entry)
       }
       if(!keys.length) continue
@@ -4856,17 +4866,24 @@ function projectEnums(env,schedule,exports,captured) {
   const linked=new Map()
   for(const [part,edits] of sites) {
     const bytes=encoder.encode(part.source)
-    let source='',cursor=0
+    const spans=[]
+    let source='',cursor=0,position=0
     for(const {start,end,value} of edits.sort((a,b)=>a.start-b.start)) {
       if(start<cursor || end>bytes.length || source.length+value.length>maxInput) return
       source+=decoder.decode(bytes.subarray(cursor,start))+value
+      position+=start-cursor
+      if(value) {
+        const next=position+encoder.encode(value).length
+        spans.push(position+'-'+next)
+        position=next
+      }
       cursor=end
     }
     source+=decoder.decode(bytes.subarray(cursor))
     if(encoder.encode(source).length>maxInput) return
-    if(env.syntax && edits.some(e=>e.value) && (source.includes('[') || source.includes('`')) &&
+    if(env.syntax && spans.length &&
         !/\/\*!|\/\/!|@license|@preserve/.test(source)) {
-      try {source=analyze('enum-syntax',source)||source}
+      try {source=analyze('linked-syntax '+spans.join(' '),source)||source}
       catch(error) {if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error}
     }
     linked.set(part,source)
@@ -5299,7 +5316,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       throw error
     }
   }
-  if(shake && env.bundle) projectEnums(env,schedule,exports,captured)
+  if(shake && env.bundle) projectLinkedConstants(env,schedule,exports,captured)
   // Only declarations surviving tree shaking can reserve a name.
   // Allocate them in dependency order before resolving any aliases.
   if(modules.length>1 && !options.keepNames && !env.renamer?.pairs) {
@@ -5327,6 +5344,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     let result
     try {
       const aliases=[]
+      if(env.syntax) aliases.push("&")
       // A lone script in an IIFE keeps its original strictness. Parsing
       // it as a module would reject valid sloppy-mode operations.
       if(!node.esm && modules.length===1 && format==='iife') aliases.push('%')
@@ -6316,12 +6334,26 @@ function projectHostRequire(env) {
   for(const node of pending) projectRecords(env,node)
 }
 
+// JSON imports with a type attribute have a default export alone.
+// Unattributed JSON also has named bindings. Capture them before any
+// importer can mutate the default object, including in async graphs.
+function projectJSONBindings(node,live,declare) {
+  const full=live.has('default')
+  let code=full?node.code.replace(/^const /,declare):''
+  for(const [key,{local,value}] of node.jsonMembers) if(live.has(key)) {
+    const property=jsQuoted(key)
+    code+=declare+local+'='+(full?'__rb_data['+property+']':value)+';'
+  }
+  return code
+}
+
 // A split async graph can let the host evaluate its actual module records.
 // Keep a file per module so cycles, live imports, dynamic self imports and
 // parallel async branches retain their original evaluation boundaries.
 function projectAsyncChunk(env,part,owner) {
   const node=part.queue[0],flat={...node}
-  projectRecords(env,flat,'',false)
+  if(node.jsonMembers) flat.code=projectJSONBindings(node,node.exports,'const ')
+  else projectRecords(env,flat,'',false)
   const nl=env.compact?'':'\n'
   const head=[],tail=[],calls=[],groups=new Map()
   for(const [local,{edge,key}] of node.imports) {
@@ -6342,10 +6374,12 @@ function projectAsyncChunk(env,part,owner) {
   for(const edge of node.requests) {
     if(!part.edges.has(edge)) continue
     const dep=edge.dep
+    if(dep.css) continue
     const path=jsQuoted(dep.external?projectExternalPath(env,dep,part.path):
       projectChunkURL(env,part.path,owner.get(dep).path))
     const dynamic=edge.kind==='dynamic-import'
-    const attrs=dep.assert??dep.with
+    // Internal JSON has already been compiled into a JS chunk.
+    const attrs=dep.external?(dep.assert??dep.with):undefined
     const key=dep.assert?'assert':'with'
     const spec=path+(attrs && Object.keys(attrs).length?
       (dynamic?', { '+key+': '+projectAttributeText(attrs,true)+' }':' '+key+' '+projectAttributeText(attrs,false)):'')
@@ -6366,6 +6400,10 @@ function projectAsyncChunk(env,part,owner) {
     if(!edit) throw new Error('Cannot link dynamic import in asynchronous chunk')
     flat.code=edit.slice(1)
   }
+  // Extracting a stylesheet can leave a lazy JS chunk without a
+  // module marker. Keep it ESM so a host cannot infer a CommonJS
+  // default export for an otherwise empty module.
+  if(node.esm && !node.topLevelAwait && !head.length && !tail.length) head.push('export{};')
   if(!part.root)part.symbols=new Set(node.exports.keys())
   part.bodyBytes=encoder.encode(flat.code).length
   return projectJoin(env,part,part.path,[{node:flat,before:head.join(nl)+(head.length?nl:'')+
@@ -6440,7 +6478,7 @@ function projectAsyncBundle(env,root,modules,graph,out,spec,host) {
   }
   let entry
   for(const node of modules){
-    if(node.common || node.importValues || node.indirect || node.dynamicStar || node.css || node.data)
+    if(node.common || node.importValues || node.indirect || node.dynamicStar || node.css || node.data && node.loader!=='json')
       throw new Error('Unsupported asynchronous module graph with top-level await')
     const id=ids.get(node),main=node===root
     const deps=[],params=[],args=[],fields=[],tail=[],initial=[]
@@ -6502,9 +6540,10 @@ function projectAsyncBundle(env,root,modules,graph,out,spec,host) {
     const enter=asyncBody?'const '+gate+'='+link+'();if('+gate+')await '+gate+';':'yield;'
     const writes=forwards.get(node)
     let source=node,accessors=''
+    if(node.jsonMembers) source={...node,code:projectJSONBindings(node,needed.get(node),'const ')}
     if(writes){
       const entries=[...writes].map(([name,target])=>name+'='+target+'ref')
-      source={...node,code:projectExternalEdit(env,'forward '+entries.join(' ')+'\n'+node.code)}
+      source={...source,code:projectExternalEdit(env,'forward '+entries.join(' ')+'\n'+source.code)}
       for(const [name,target] of writes){
         accessors+='const '+target+'ref={get value(){return '+name+'},set value('+p+'v){'+name+'='+p+'v;'+target+'='+name+'}};'
       }
@@ -6869,15 +6908,7 @@ function projectJS(env,root,out,graph) {
       [esm?'void 0':mod+'.exports',...args].join(',')+');'+nl+
       'return '+mod+'.exports}catch(error){'+onError+';throw error}}'
     if(node.jsonMembers) {
-      const live=needed.get(node)
-      // Capture the member once before importers can replace a property.
-      // A named-only import needs no default object or unused properties.
-      const full=live.has('default')
-      let code=full?node.code.replace(/^const /,declare):''
-      for(const [key,{local,value}] of node.jsonMembers) if(live.has(key)) {
-        const property=jsQuoted(key)
-        code+=declare+local+'='+(full?'__rb_data['+property+']':value)+';'
-      }
+      const code=projectJSONBindings(node,needed.get(node),declare)
       chunks.push({node:{...node,code},before,after})
     } else if(node.loader==='file') {
       const code=declare+'__rb_data='+JSON.stringify(projectAssetURL(env,node,out))+';'
@@ -7295,7 +7326,21 @@ function projectSplit(env,entries,base) {
   const roots=new Map(),owner=new Map(),shared=new Map()
   const graph=projectReachable(entries.map(item=>item.node),o.treeShaking!==false,o.ignoreAnnotations)
   const entryNodes=new Set(entries.map(item=>item.node))
-  const nodes=graph.queue.filter(n=>!n.external && (n.loader!=='copy' || entryNodes.has(n)))
+  const asyncChunks=graph.queue.some(node=>node.topLevelAwait)
+  // JS chunks referencing stylesheets own separate CSS outputs. Keep
+  // these sheets and their url() dependencies in the style traversal
+  // only, including for lazy roots with no JS statements of their own.
+  let queue=graph.queue
+  if(asyncChunks) {
+    const executable=new Set(entryNodes)
+    for(const node of executable) for(const edge of node.requests) {
+      if(!graph.edges.has(edge) || edge.dep.external) continue
+      if(edge.dep.css && !edge.dep.classes && !edge.dep.styleStub && !edge.bound && !edge.local) continue
+      executable.add(edge.dep)
+    }
+    queue=queue.filter(node=>executable.has(node))
+  }
+  const nodes=queue.filter(n=>!n.external && (n.loader!=='copy' || entryNodes.has(n)))
   const index=new Map(nodes.map((n,i)=>[n,i]))
   const chunk=(root,name,pattern)=>({root,name,pattern,owner,roots,queue:[],edges:graph.edges,
     needed:graph.needed,views:graph.views,imports:new Map(),symbols:new Set(),links:new Set(),dynamic:new Set()})
@@ -7307,7 +7352,7 @@ function projectSplit(env,entries,base) {
   for(const node of nodes) {
     const deps=[]
     for(const edge of node.requests) {
-      if(!graph.edges.has(edge)||edge.dep.external||edge.dep.loader==='copy') continue
+      if(!graph.edges.has(edge)||!index.has(edge.dep)||edge.dep.loader==='copy') continue
       if(edge.kind==='dynamic-import') {
         if(!roots.has(edge.dep)) {
           const path=edge.dep.namespace==='file'?env.sys.relative(edge.dep.path,base):edge.dep.path
@@ -7323,10 +7368,9 @@ function projectSplit(env,entries,base) {
   const input=encoder.encode(' '+nodes.length+'\n'+[...roots.keys()].map(n=>index.get(n)).join(' ')+'\n'+rows.join('\n')+'\n')
   input[0]=126 // Static dependency partition in chunks.rt
   const groups=run(env.module,input).trimEnd().split('\n')
-  const asyncChunks=nodes.some(node=>node.topLevelAwait)
   if(asyncChunks) {
     projectAsyncPlan(env,nodes,graph.edges,'__rb0_')
-    if(nodes.some(node=>node.common || node.data || node.css || node.injected || node.indirect ||
+    if(nodes.some(node=>node.common || node.data && node.loader!=='json' || node.css || node.injected || node.indirect ||
         node.requests.some(e=>graph.edges.has(e) && (e.dep.loader==='copy' ||
           !['dynamic-import','import-statement'].includes(e.kind))))) {
       throw new Error('Unsupported asynchronous module graph with top-level await and non-ESM chunks')
