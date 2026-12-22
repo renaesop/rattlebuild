@@ -36,6 +36,14 @@ The strict command returns a nonzero status while any check fails or coverage is
 - Of 1,070 bundler test functions excluding `TestMain`, the other 310 use additional options, computed fixtures, platform-specific checks, nonempty diagnostic expectations or other unsupported constructs. All parent Go functions remain in the inventory. A Unix snapshot result alone does not cover its Windows counterpart.
 - The literal reader maps every helper call site in its inventory. Its scope excludes some internal assertions. Parent Go functions and remaining Make targets are recorded separately. They overlap. Never add these counts together as a total, count pending items as passes, or use the number of executed cases as the size of the complete upstream suite. Platform-specific guards and generated tests can change the executed set.
 
+When diagnosing a macOS result, check whether the temporary directory has a symlink in its path. The harness passes that path to tests after changing directories. The process can report a different spelling for the same working directory. In local JS API and plugin runs of both dev.62 and dev.63, the symlink path produced 101 failures and the physical path produced eight. The affected checks included 63 build, 27 plugin and three synchronous API tests. The dev.63 Wasm CLI tests also had five additional failures with the symlink path. Reproduce the JS physical-path check with a command-scoped setting.
+
+```sh
+TMPDIR="$(cd "$TMPDIR" && pwd -P)" node scripts/upstream.mjs --js
+```
+
+These local observations are separate from the Linux totals. The path difference is still unresolved.
+
 ## Checking for regressions
 
 After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the executed IDs with [the Linux baseline](linux-baseline.json). This comparison flags every missing ID and every formerly passing case that now fails. A new pass cannot cancel either change. CI runs the comparison even if the strict command fails. The [summary](../../scripts/compat-summary.mjs) groups failures by area and identifies the largest failing Go test groups without printing diagnostic data. The baseline only records observed results. All assertions and expected values still come from the pinned archive, and every failure still fails the strict job.
@@ -43,6 +51,78 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 ## Remaining work
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
+
+## v0.3.0-dev.63 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 16,520 checks. Of these, 16,173 passed and 347 failed. The pass rate of 97.90% covers executed checks only. Five JavaScript parser and printer comparisons and thirteen Unix snapshots moved from failing to passing. There were no added, missing or regressed checks.
+
+The Unix adapter covers 760 of 1,070 parent functions. The new passes include CSS module bindings, mixed stylesheet and script entries, CommonJS entry identity, built-in module resolution, self-import and TypeScript enum and namespace output. The last remaining CSS snapshot concerns the order of conditional layers and imports.
+
+Only 586 of the 760 snapshots enable bundling. The table below counts mismatches by the first difference found, checking diagnostics, file count, output paths and file contents in that order. The paths of all 199 content mismatches match in order. Each mismatch still fails the original byte comparison.
+
+| Upstream mode | Passed | Diagnostics | File count | Paths | Contents | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bundle | 462 | 0 | 3 | 7 | 114 | 586 |
+| Pass through | 61 | 0 | 0 | 0 | 80 | 141 |
+| Convert format | 28 | 0 | 0 | 0 | 5 | 33 |
+| **All** | **551** | **0** | **3** | **7** | **199** | **760** |
+
+For example, `TestTopLevelAwaitAllowedImportWithSplitting` expected six files and generated four. Both `TestGlobBasicSplitting` and its TypeScript counterpart expected six files and generated five. In `TestPureCallsWithSpread` the compiler joins two array expressions with a comma instead of emitting two statements. A file count or a byte comparison alone cannot establish runtime equivalence.
+
+The upstream archive, expected outputs and comparison rules are unchanged. Six of the thirteen improved snapshots have bundling enabled. The other seven use pass-through mode. There are 124 differing bundles, 80 differing pass-through results and five differing format conversions.
+
+The [CommonJS tests](../commonjs63.test.mjs) launch Node processes both directly and through a caller, exercise cyclic loads and check accessor writes. The [CSS tests](../css63.test.mjs) inspect chunk order, metadata, output names and class references.
+
+Separate [TypeScript](../enum63.test.mjs), [array](../arrays63.test.mjs) and [string](../string63.test.mjs) tests check evaluation order, target features, comments and template substitutions. See the [implementation notes](../../docs/parser-specs.md#node-entry-identity-and-css-entries).
+
+The four largest suites account for 184 of the 209 failing bundle snapshots. A byte mismatch can reflect a change in behavior, a different helper implementation or a printing difference. These totals classify the first failed check for each snapshot.
+
+| Upstream bundle suite | Output differs | Build failed | Diagnostics differ | Total |
+| --- | ---: | ---: | ---: | ---: |
+| `bundler_lower_test.go` | 65 | 0 | 0 | 65 |
+| `bundler_default_test.go` | 58 | 0 | 0 | 58 |
+| `bundler_dce_test.go` | 35 | 0 | 0 | 35 |
+| `bundler_ts_test.go` | 26 | 0 | 0 | 26 |
+| `bundler_splitting_test.go` | 9 | 0 | 0 | 9 |
+| `bundler_tsconfig_test.go` | 5 | 0 | 0 | 5 |
+| `bundler_importstar_test.go` | 3 | 0 | 0 | 3 |
+| `bundler_loader_test.go` | 3 | 0 | 0 | 3 |
+| `bundler_glob_test.go` | 2 | 0 | 0 | 2 |
+| `bundler_packagejson_test.go` | 2 | 0 | 0 | 2 |
+| `bundler_css_test.go` | 1 | 0 | 0 | 1 |
+| **Total** | **209** | **0** | **0** | **209** |
+
+There are 42 CSS differences in the raw Go comparisons. The 15 number, time and shorthand cases concern invalid decimals, negative padding and older browser fallbacks. The 13 selector cases include root matching, specificity, cascade order and token boundaries. The other 14 involve channel precision or color conversion. See the [spec references](../../docs/parser-specs.md#css-token-boundaries-selector-matching-and-colors). They all count as failures. Additional browser checks cannot substitute for these comparisons.
+
+The Linux compiler build passed all 1,940 project tests. All 12,907 Go literal and 760 Unix snapshot outcomes matched by ID when rerun locally with the same Wasm module.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 76 | 0 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 110 | 0 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 4,019 | 22 |
+| Go JS, TS and JSX syntax minification | 1,789 | 23 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,910 | 1 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 562 | 6 |
+| Go TS assignment semantics | 64 | 2 |
+| Unix bundler snapshots | 551 | 209 |
+| JS API test tables | 1,266 | 7 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 7 | 6 |
+| End-to-end CLI tests | 1,441 | 29 |
+| **Executed** | **16,173** | **347** |
+
+The strict runner exited with status 1. The inventory still tracks 1,400 parent Go functions and 33 Make targets separately. These overlap and may contain assertions outside the scope of the reader. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive remains unchanged. The CI summary groups failures by area and lists the largest remaining Go test groups.
 
 ## v0.3.0-dev.62 Linux test run
 

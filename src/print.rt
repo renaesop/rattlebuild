@@ -707,9 +707,10 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 !n.is_empty() && n.as_bytes()[0].is_ascii_digit() && !n.ends_with('n')
             };
         let trailing=pretty && raw=="," && !t.jsx && index+1<tokens.len() &&
-            (spelling(src,&tokens[index+1],pool)=="}" || t.multiline && tokens[index+1].multiline &&
-                (spelling(src,&tokens[index+1],pool)==")" || spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
-                    !matches!(spelling(src,&tokens[index-1],pool),"["|",")));
+            (spelling(src,&tokens[index+1],pool)=="}" ||
+             t.multiline && tokens[index+1].multiline && spelling(src,&tokens[index+1],pool)==")" ||
+             spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
+                !matches!(spelling(src,&tokens[index-1],pool),"["|","));
         let omit = if trailing || plus || index < export_end || ctor[index]&OMIT_NEW!=0 { true }
         else if !preserve && !keep_angle && ctor[index]&COMMENT_OPEN==0 && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index,flags & 1!=0) {
             omitted.push(t.paren_end-1);
@@ -804,6 +805,10 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 for _ in 0..indent { out.push_str("  "); }
             } else if !previous.is_empty() && !t.tight &&
                 !(index>0 && previous=="}" && tokens[index-1].function_close && text=="(" && t.right>index) &&
+                // A literal receiver can also precede a computed member.
+                // Require a parsed suffix to distinguish an array literal.
+                !(text=="[" && t.left<index && t.right>index &&
+                    matches!(previous.as_bytes()[0],34|39|47)) &&
                 (if compact { space(previous, text) } else { t.pad ||
                 (matches!(previous,"instanceof"|"yield") && index>0 && tokens[index-1].right>index && matches!(text,"("|"[")) ||
                 pretty_space(previous, text, unary) }) {
@@ -841,7 +846,14 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 let tagged = if first == 96 { t.tight } else { templates.pop().unwrap_or(true) };
                 if text.ends_with("\x24{") { templates.push(tagged); }
                 if tagged { out.push_str(text); }
-                else { js_string::literal(text,false,syntax,ascii,&mut out); }
+                else {
+                    // A complete untagged template can use ordinary quotes
+                    // in a value context. Keep backticks at statement start
+                    // so a new directive cannot enter the prologue.
+                    let choose = syntax && first == 96 && text.ends_with("\x60") &&
+                        !t.expr_stmt && !matches!(previous,"" | ";" | "{" | "}");
+                    js_string::literal(text,choose,syntax,ascii,&mut out);
+                }
             } else if !preserve && !t.jsx && matches!(first,34 | 39) {
                 // Imports, export names, directives and noncomputed object
                 // keys permit StringLiteral, but not TemplateLiteral.

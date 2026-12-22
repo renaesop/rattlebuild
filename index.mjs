@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.62'
+export const version = '0.3.0-dev.63'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -254,11 +254,46 @@ function renameProperties(module,settings,codes) {
   settings.pairs=pairs.join(' ')
 }
 
-function renameJS(module,settings,code,locals,properties,closed=false) {
+function renameJS(module,settings,code,locals,properties,closed=false,original=[],css=[]) {
   const pairs=properties && settings.pairs || ''
   const ids=locals && settings.identifiers
   if(!code || !pairs && !ids) return code
   const mask=(ids?1:0)|(settings.compact?2:0)|(settings.quoted?4:0)|(closed?8:0)|(settings.implicit?16:0)
+  // Length-frame each input separately. Original TS is used only for
+  // the character histogram, never for binding resolution or edits.
+  if(ids && original.length && original.every(s=>typeof s==='string')) {
+    // Each CSS stub has the source bytes plus its emitted default and
+    // named bindings. They affect ranking but are never parsed as JS.
+    let size=0
+    const chunks=[],sizes=[]
+    for(const text of original) {
+      const bytes=encoder.encode(text)
+      size+=bytes.length
+      if(size>maxInput) break
+      chunks.push(bytes)
+      sizes.push(bytes.length)
+    }
+    for(const {bytes,names} of css) {
+      size+=bytes.length
+      if(size>maxInput) break
+      chunks.push(bytes)
+      sizes.push(bytes.length+':'+names.join(':'))
+    }
+    if(size<=maxInput) {
+      const prefix=encoder.encode(' '+(mask|64)+' '+sizes.join(',')+' '+pairs+'\n')
+      const body=encoder.encode(code)
+      size+=prefix.length+body.length
+      if(size<=maxInput) {
+        const input=new Uint8Array(size)
+        input.set(prefix)
+        input[0]=248
+        let at=prefix.length
+        for(const chunk of chunks) {input.set(chunk,at);at+=chunk.length}
+        input.set(body,at)
+        return run(module,input)
+      }
+    }
+  }
   return renameRun(module,mask+' '+pairs,code)
 }
 
@@ -1050,7 +1085,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   if(!parserOnly && !css && !dataModule && (renamer.filter || renamer.identifiers)) {
     if(sourcemap || preserveFormatting || options.jsx==='preserve') fail(scope,'Cannot rename while preserving source positions or JSX')
     if(renamer.filter) renameProperties(module,renamer,[result])
-    result=renameJS(module,renamer,result,true,true)
+    const original=loader==='ts' && /\b(?:enum|namespace|module)\b/.test(source)?[source]:[]
+    result=renameJS(module,renamer,result,true,true,false,original)
   }
   let legalComments
   if(!parserOnly && !dataModule) {
@@ -5049,7 +5085,11 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       }else if(part.classes){
         // Named imports are separate values. Mutating the default object
         // must never mutate an imported binding (or another module).
-        for(const [key,name] of part.classes){
+        // Class export declaration order comes from the sheet. Importers
+        // can request the same names in different orders.
+        for(const key of node.sheet.locals.keys()){
+          const name=part.classes.get(key)
+          if(!name) continue
           if(owners.has(name))return
           owners.set(name,node)
           source+='var '+name+'='+jsQuoted(node.classes[key])+';'
@@ -5375,6 +5415,21 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   }
   if(format==='cjs' && ['module','exports','require','__filename','__dirname'].some(k=>owners.has(k))) return
   let text=parts.join(compact?'':'\n\n')
+  // Keep source character estimates per output. Only a flattened sheet
+  // contributes a JS export stub, and each such stub is counted once.
+  if(styleBindings.size && env.renamer?.identifiers) {
+    const direct=new Map()
+    for(const [node,part] of schedule) for(const [local,origin] of part.references) {
+      if(origin.node?.sheet && node.imports.has(local)) direct.set(origin.name,local)
+    }
+    const binding=name=>name+'='+(direct.get(name)??'')
+    for(const [node,part] of schedule) if(part.classes && part.code) {
+      const names=[part.keep.has(part.local) || !shake?binding(part.local):'']
+      for(const name of part.classes.values()) names.push(binding(name))
+      graph.styleSlots??=[]
+      graph.styleSlots.push({bytes:node.sheet.bytes,names})
+    }
+  }
   const entryPart=schedule.get(root)
   const prologue=entryPart.directives.filter(item=>format!=='esm' || !strictDirective(item)).join('')
   if(format==='esm'){
@@ -5817,13 +5872,20 @@ function projectFactory(env,text) {
   return run(env.module,bytes)
 }
 
+// Save the host before entering any nested eval scopes. A plain object
+// without exports can still receive a synthetic module's final result.
+const nodeEntryModule='typeof module==="object"&&module&&"exports" in module&&module'
+
 // A closed CommonJS subgraph can use one lazy factory per module. Keep
 // generated calls in the caller's scope. Static imports still initialize
 // before the entry body, including an unused import retained for effects.
 function projectCommonJS(env,root,modules,graph,out,spec) {
   const {format,options:o}=env
   const lazy=root?.indirect || root?.requests.some(edge=>edge.kind==='dynamic-import')
-  if(!root || root.exports.size || root.data || root.css || root.common && root.esm ||
+  const nodeHost=format==='cjs' && o.platform==='node'
+  const selfImport=root?.common && root.esm && format==='cjs' && root.imports.size &&
+    root.requests.every(edge=>edge.kind==='import-statement' && edge.dep===root)
+  if(!root || root.exports.size || root.data || root.css || root.common && root.esm && !selfImport ||
       env.compact || env.renamer?.pairs || o.globalName || o.keepNames || o.minifyIdentifiers ||
       env.features&134217728 || env.frame.extra&4096 || o.charset==='ascii' ||
       !lazy && !modules.some(n=>n.common || n.requests.some(e=>e.kind==='require-call'))) return
@@ -5840,6 +5902,8 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
         node.source?.startsWith('#!') || !node.data && node.code.includes('\\u')) return
     for(const edge of node.requests) {
       if(!graph.edges.has(edge)) continue
+      if(edge.dep.external && nodeHost && edge.local && !edge.glob && edge.kind==='require-call' &&
+          !edge.phase && !edge.assert && !Object.keys(edge.with??{}).length) continue
       if(edge.dep.external && node===root && root.conditional && edge.local && !edge.glob &&
           (edge.kind==='dynamic-import' && !(env.frame.extra&1<<26) ||
           (edge.kind==='require-call' || edge.kind==='require-resolve') && env.hostRequire)) continue
@@ -5863,7 +5927,10 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
       names.add(m[0])
     }
   }
-  if(required.has(root) && root.esm) return
+  if(required.has(root) && root.esm && !selfImport) return
+  // A Node entry already has an enclosing CommonJS function. Its
+  // module must be the same object as require.cache[__filename].
+  const direct=nodeHost && root.common && !root.esm && !wrapped.has(root) && !root.wrapperConflict
   // Keep generated intrinsic reads outside scopes which can shadow them.
   if(lazy && (names.has('Promise') || names.has('Error')) ||
       names.has('Uint8Array') && modules.some(node=>node.loader==='binary')) return
@@ -5916,12 +5983,14 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
         continue
       }
     }
-    if(node!==root && wrapped.has(node) || node===root && (node.common || required.has(node))) {
+    if(node!==root && wrapped.has(node) || node===root && !direct && (node.common || required.has(node))) {
       const stem=projectDefaultName(env,node).slice(0,-8)
       loaders.set(node,fresh('require_'+stem))
     }
   }
   if(!loaders.size && !json.size && !root.indirect) return
+  const params=direct?'scoped '+fresh('exports')+' '+fresh('module')+' ':''
+  const hostModule=nodeHost && root.common && !direct && !env.omitRuntime?fresh('__hostModule'):''
   let usesBridge=false
   function namespace(node,load) {
     usesBridge=true
@@ -5989,8 +6058,10 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
         for(const edge of node.requests) {
           if(!graph.edges.has(edge) || edge.glob) continue
           if(edge.dep.external) {
+            // A nested binding could otherwise capture the host loader.
+            if(nodeHost && (node.imports.has('require') || /\brequire\b/.test(flat.code))) return
             const value=edge.kind==='dynamic-import'?projectImportCall(edge.dep,spec(edge.dep,true)):
-              env.hostRequire+(edge.kind==='require-resolve'?'.resolve':'')+'('+spec(edge.dep)+')'
+              (nodeHost?'require':env.hostRequire)+(edge.kind==='require-resolve'?'.resolve':'')+'('+spec(edge.dep)+')'
             edits.push('call '+edge.local+' '+value)
             continue
           }
@@ -6059,7 +6130,9 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
         }
         if(before.length) code=before.join('\n')+'\n'+code
       }
-      const header=symbol?helper+' '+symbol+' '+jsQuoted(displayPath(node,'code')):'entry'
+      const prefix=hostModule && node===root?'attach '+hostModule+' ':params
+      const header=symbol?prefix+helper+' '+symbol+' '+jsQuoted(displayPath(node,'code')):
+        direct && node===root?'host':'entry'
       const result=native(header+'\n'+code)
       if(!result) return
       let body=result.slice(1)
@@ -6082,9 +6155,14 @@ function projectCommonJS(env,root,modules,graph,out,spec) {
     if(main) {
       if(format==='esm') code+='export default '+main+'();\n'
       else if(format==='cjs' && root.common) {
-        const result=fresh('__entry')
-        code+='var '+result+' = '+main+'();\nif(typeof module!=="undefined")module.exports='+result+
-          ';else if(typeof exports!=="undefined")({}).constructor.assign(exports,'+result+');\n'
+        if(env.omitRuntime) code+='module.exports = '+main+'();\n'
+        else {
+          const result=fresh('__entry')
+          if(hostModule) code='var '+hostModule+' = '+nodeEntryModule+';\n'+code
+          const publish='if(typeof module!=="undefined")module.exports='+result+
+            ';else if(typeof exports!=="undefined")({}).constructor.assign(exports,'+result+');'
+          code+='var '+result+' = '+main+'();\n'+(hostModule?'if(!'+hostModule+'){'+publish+'}':publish)+'\n'
+        }
       } else code+=main+'();\n'
     }
     if(!env.omitRuntime) {
@@ -6487,6 +6565,8 @@ function projectJS(env,root,out,graph) {
   const p=graph.prefix??('__rb'+serial+'_')
   const ids=graph.ids??new Map(queue.map((node,i)=>[node,p+i]))
   const chunks=[],external=new Map()
+  const hostModule=format==='cjs' && root?.common && o.platform==='node'?p+'entryModule':''
+  if(hostModule) chunks.push(declare+hostModule+'='+nodeEntryModule+';')
   const load=dep=>{
     if (!externalModule(dep)) return ids.get(dep)+'()'
     external.set(dep,ids.get(dep))
@@ -6674,8 +6754,9 @@ function projectJS(env,root,out,graph) {
     // value is undefined. CommonJS drops its partial exports on error.
     const failed=esm?'if('+cache+'.failed)throw '+cache+'.error;':''
     const onError=esm?cache+'={failed:true,error:error}':cache+'=void 0'
+    const entryModule=node===root && hostModule?hostModule+'||':''
     const before='var '+cache+';function '+id+'(){if('+cache+'){'+failed+'return '+cache+'.exports}'+nl+
-      declare+mod+'='+cache+'={exports:{}'+(esm?',failed:false':'')+'};try{'+nl+(inside?'':run+nl)+
+      declare+mod+'='+cache+'='+entryModule+'{exports:{}'+(esm?',failed:false':'')+'};try{'+nl+(inside?'':run+nl)+
       (evalScope?'var module='+mod+',exports=module.exports;'+nl:'')+
       '(function('+params.join(',')+'){'+(esm?'"use strict";':'')+initialize+nl
     const after=nl+'}).call('+
@@ -6706,7 +6787,8 @@ function projectJS(env,root,out,graph) {
       const value=hostView?copy+'(Object.create(null),'+main+',false,true)':main
       chunks.push(declare+p+'result='+value+';')
       if(!root.common && !root.exports.has('__esModule')) chunks.push('Object.defineProperty('+p+'result,"__esModule",{value:true});')
-      chunks.push('if(typeof module!=="undefined")module.exports='+p+'result;else if(typeof exports!=="undefined")Object.assign(exports,'+p+'result);')
+      const publish='if(typeof module!=="undefined")module.exports='+p+'result;else if(typeof exports!=="undefined")Object.assign(exports,'+p+'result);'
+      chunks.push(hostModule?'if(!'+hostModule+'){'+publish+'}':publish)
     }
   } else if (format==='esm') {
     if (root?.common) chunks.push('export default '+main+';')
@@ -7111,7 +7193,6 @@ function projectSplit(env,entries,base) {
   const chunk=(root,name,pattern)=>({root,name,pattern,owner,roots,queue:[],edges:graph.edges,
     needed:graph.needed,views:graph.views,imports:new Map(),symbols:new Set(),links:new Set(),dynamic:new Set()})
   for(const {entry,node} of entries) {
-    if(roots.has(node)) throw new Error('Duplicate splitting entry point')
     roots.set(node,chunk(node,projectEntryName(env,entry,node,base),o.entryNames??'[dir]/[name]'))
   }
   const entryRoots=new Set(roots.keys())
@@ -7386,10 +7467,25 @@ function* projectBuild(env) {
   if(o.mangleCache!==undefined) result.mangleCache=Object.fromEntries(renamer.cache)
   const base=projectBase(env,entries)
   env.outputBase=base
-  const parts=o.splitting?projectSplit(env,entries,base):entries.map(({entry,node})=>{
+  // A stylesheet entry owns its full cascade, including shared imports
+  // and URL assets. Only script entries participate in JS chunk partitioning.
+  // A CSS module imported by a script still has its JS bindings in that graph.
+  function standalone({entry,node}) {
     const graph=projectReachable(node,o.treeShaking!==false,o.ignoreAnnotations)
     return {...graph,path:projectDestination(env,entry,node,base,graph),root:node}
-  })
+  }
+  let parts
+  if(o.splitting) {
+    const seen=new Set(),scripts=[],styles=[]
+    for(const item of entries) {
+      if(seen.has(item.node)) throw new Error('Duplicate splitting entry point')
+      seen.add(item.node)
+      if(item.node.css) styles.push(item)
+      else scripts.push(item)
+    }
+    parts=scripts.length?projectSplit(env,scripts,base):[]
+    for(const item of styles) parts.push(standalone(item))
+  } else parts=entries.map(standalone)
   for(const graph of parts) {
     const {root:node,path}=graph
     if(node?.loader==='copy'){
@@ -7422,7 +7518,11 @@ function* projectBuild(env) {
     let code=graph.linked!==undefined?graph.linked:node?.css?(sheet?.code??node.code):env.bundle?projectJS(env,node,path,graph):
       node.expression?'module.exports = '+node.expression+';\n':node.code
     const type=node?.css?'css':'js'
-    if(type==='js' && renamer.identifiers) code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting)
+    if(type==='js' && renamer.identifiers) {
+      const original=graph.styleSlots?graph.queue.filter(n=>!n.css && !n.external && !n.data).map(n=>n.source):
+        !env.bundle && node?.loader==='ts' && /\b(?:enum|namespace|module)\b/.test(node.source)?[node.source]:[]
+      code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting,original,graph.styleSlots)
+    }
     if(type==='js' && node?.esm && !node.common && env.bundle && env.format==='cjs' && o.platform==='node') {
       const hint=projectNodeAnnotation(env,node,path,graph)
       if(hint) code+=(!env.compact && code && !code.endsWith('\n')?'\n':'')+hint

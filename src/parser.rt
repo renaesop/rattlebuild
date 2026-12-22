@@ -3198,7 +3198,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    // Inspect only the gap immediately before a parsed argument or
+    // Inspect only the gap immediately before a parsed list item or
     // closing delimiter. A slash inside a regexp or string is not trivia.
     fn argument_comment(&mut self,at:usize)->bool {
         let start=self.tokens[at-1].end;
@@ -3228,13 +3228,13 @@ impl<'a> Parser<'a> {
         let mut separator=0;
         let mut pattern=Target::Pattern;
         while !self.eat(close) {
-            if close==")" && self.argument_comment(self.pos) {lines=true;}
+            if !object && self.argument_comment(self.pos) {lines=true;}
             if import_call {
                 arguments+=1;
                 if self.text(0)=="..." {return self.error_at(self.pos,"Unexpected \"...\"");}
                 if arguments>2 {return self.error_at(self.pos,"Invalid dynamic import arguments");}
             }
-            if close == "]" && self.eat(",") { continue; }
+            if close == "]" && self.eat(",") { commas.push(self.pos-1); continue; }
             let mut element=None;
             let rest=self.eat("...");
             if rest {
@@ -3350,10 +3350,10 @@ impl<'a> Parser<'a> {
             if self.ts && close==")" && self.text(0)==":" { return self.error_at(self.pos,"Unexpected \":\""); }
             if !self.eat(",") { self.need(close)?; break; }
             if import_call && arguments==1 && self.text(0)!=")" {separator=self.pos-1;}
-            if close==")" {commas.push(self.pos-1);}
+            if !object {commas.push(self.pos-1);}
             else {self.tokens[self.pos-1].multiline = lines;}
         }
-        if close==")" && self.argument_comment(self.pos-1) {lines=true;}
+        if !object && self.argument_comment(self.pos-1) {lines=true;}
         if lines {
             for comma in commas {self.tokens[comma].multiline=true;}
         }

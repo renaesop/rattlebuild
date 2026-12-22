@@ -674,12 +674,57 @@ impl Fold {
         }
     }
 
+    // An earlier + fold can put either end of a template on a
+    // replacement token and leave the replaced operands hidden. Read
+    // only complete untagged templates and single primitive values.
+    // If any substitution is observable, let the usual partial pass
+    // keep its evaluation and ToString in their original order.
+    fn constant_template(&self,src:&str,t:&[Token],a:usize,b:usize,depth:usize)->Option<String> {
+        if depth>16 || t[a].tight {return None;}
+        let mut text=String::new();
+        let mut i=a;
+        while i<b {
+            let raw=self.spelling(src,t[i]);
+            if !raw.starts_with(if i==a {'\x60'} else {'}'}) {return None;}
+            let part=template_value(raw)?;
+            if text.len()+part.len()>8192 {return None;}
+            text.push_str(&part);
+            i+=1;
+            while i<b && t[i].hidden {i+=1;}
+            if raw.ends_with("\x60") {return if i==b {Some(text)} else {None};}
+            if !raw.ends_with("\x24{") || i==b {return None;}
+            let nested=t[i].template_end;
+            let value=if nested>i && nested<b {
+                let value=self.constant_template(src,t,i,nested,depth+1)?;
+                i=nested;
+                value
+            } else {
+                if !t[i].atom && !(t[i].fold_end>i && t[i].replacement!=0) {return None;}
+                let value=self.atom(src,t,i,i+1)?.as_text(true)?;
+                i+=1;
+                value
+            };
+            if text.len()+value.len()>8192 {return None;}
+            text.push_str(&value);
+            while i<b && t[i].hidden {i+=1;}
+        }
+        None
+    }
+
     // Untagged substitution evaluation applies ToString to each value.
     // Join cooked text and quote the whole result so a boundary such as
     // a dollar followed by a brace cannot create a new interpolation.
     pub fn template_literals(&mut self, src: &str, tokens: &mut [Token], a: usize) {
         let b = tokens[a].template_end;
-        if b-a > 256 || tokens[a].tight || tokens[a..b].iter().any(|t| t.hidden || t.module_marker) { return; }
+        if b-a > 256 || tokens[a].tight || tokens[a..b].iter().any(|t| t.module_marker || t.jsx) { return; }
+        if tokens[a+1..b].iter().any(|t| t.hidden || t.template_end != 0) {
+            if let Some(text)=self.constant_template(src,tokens,a,b,0) {
+                self.replace(tokens,a,b,template_quote(&text,true,true));
+                tokens[a].template_end=b;
+                return;
+            }
+            if tokens[a..b].iter().any(|t| t.hidden) {return;}
+        }
         let mut part = a;
         let mut i = a+1;
         while i+1 < b {

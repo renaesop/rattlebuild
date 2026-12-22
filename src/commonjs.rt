@@ -40,8 +40,8 @@ fn runtime(name:&str)->Result<String,&'static str> {
     // Publish the module before entering the body. During a cycle the
     // current value of module.exports is visible, even if it was replaced.
     // A throw invalidates only this factory's partially initialized module.
-    out.push_str(" = function(definition) {\n  var init = definition[({}).constructor.getOwnPropertyNames(definition)[0]], cache;\n");
-    out.push_str("  return function() {\n    if (cache) return cache.exports;\n    var mod = cache = { exports: {} };\n");
+    out.push_str(" = function(definition, host) {\n  var init = definition[({}).constructor.getOwnPropertyNames(definition)[0]], cache;\n");
+    out.push_str("  return function() {\n    if (cache) return cache.exports;\n    var mod = cache = host || { exports: {} };\n");
     out.push_str("    try {\n      init.call(mod.exports, mod.exports, mod);\n      return mod.exports;\n");
     out.push_str("    } catch (error) {\n      cache = void 0;\n      throw error;\n    }\n  };\n};\n");
     Ok(out)
@@ -131,7 +131,24 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     let bad="Invalid CommonJS module header";
     let (header,src)=input.split_once('\n').ok_or(bad)?;
     let inspect=header.starts_with("names ");
-    let factory=header!="entry" && !inspect;
+    let host=header=="host";
+    let factory=header!="entry" && !host && !inspect;
+    let mut args=("exports","module");
+    let mut attach="";
+    let mut header=header;
+    if let Some(record)=header.strip_prefix("attach ") {
+        let (host_name,rest)=record.split_once(' ').ok_or(bad)?;
+        if !valid(host_name) {return Err(bad);}
+        attach=host_name;
+        header=rest;
+    }
+    if let Some(record)=header.strip_prefix("scoped ") {
+        let (first,rest)=record.split_once(' ').ok_or(bad)?;
+        let (second,rest)=rest.split_once(' ').ok_or(bad)?;
+        if !valid(first) || !valid(second) || first==second {return Err(bad);}
+        args=(first,second);
+        header=rest;
+    }
     let mut out=String::from("=");
     if factory {
         let (helper,rest)=header.split_once(' ').ok_or(bad)?;
@@ -212,10 +229,16 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             if *var {continue;}
             if name=="exports" && parameters>0 || name=="module" && parameters>1 {return Ok(String::new());}
         }
-        out.push_str(match parameters {2=>"(exports, module)",1=>"(exports)",_=>"()"});
+        out.push('(');
+        if parameters!=0 {out.push_str(args.0);}
+        if parameters==2 {out.push_str(", ");out.push_str(args.1);}
+        out.push(')');
         out.push_str(" {\n");
     } else {
-        if parameters!=0 {return Ok(String::new());}
+        if parameters!=0 && !host {return Ok(String::new());}
+        if host && bindings.iter().any(|(key,_,_)|matches!(key.as_str(),"module"|"exports"|"require"|"__dirname"|"__filename")) {
+            return Ok(String::new());
+        }
         // Entry declarations would share a scope with all factories.
         // Return their names so the linker can isolate a conflicting entry.
         for (name,_,_) in &bindings {
@@ -267,12 +290,26 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     }
     body.push_str(&src[offset..]);
     if factory {
+        // Only rewrite free wrapper references. The linked body may use
+        // property shorthands, parameters or nested local bindings.
+        if parameters!=0 && (args.0!="exports" || args.1!="module") {
+            let mut input=String::from("alias exports ");
+            input.push_str(args.0);
+            if parameters==2 {input.push_str("\nalias module ");input.push_str(args.1);}
+            input.push_str("\n\n");
+            input.push_str(&body);
+            let linked=crate::external_link::emit(&input)?;
+            if linked.is_empty() {return Ok(String::new());}
+            body=String::from(&linked[1..]);
+        }
         for line in body.lines() {
             if !line.is_empty() {out.push_str("    ");}
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str("  }\n});\n");
+        out.push_str("  }\n}");
+        if !attach.is_empty() {out.push_str(", ");out.push_str(attach);}
+        out.push_str(");\n");
     } else {out.push_str(&body);}
     Ok(out)
 }

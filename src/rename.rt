@@ -50,10 +50,37 @@ pub fn name(mut id:usize,first:&[u8],more:&[u8])->String {
     result
 }
 
+// Use the source histogram before lowering introduces helper names,
+// repeated property accesses and wrapper syntax. Scan files separately
+// so a trailing line comment cannot hide the next file.
+fn histogram(original:&[&str])->Option<[i32;128]> {
+    if original.is_empty() {return None;}
+    let mut freq=[0i32;128];
+    for &src in original {
+        let t=lexer::scan(src).ok()?;
+        let mut depth=0usize;
+        for i in 0..t.len()-1 {
+            let raw=word(src,&t,i);
+            if raw=="{" {depth+=1;}
+            if raw=="}" && depth>0 {depth-=1;}
+            // A public TS object is also read in its own initializer.
+            // That implicit reference has no use in the original file.
+            if depth==0 && i>0 && matches!(word(src,&t,i-1),"namespace"|"module"|"enum") && identifier(raw) &&
+                matches!(word(src,&t,i+1),"{"|".") {continue;}
+            if raw.starts_with('"') || raw.starts_with('\'') {
+                if i>0 && matches!(word(src,&t,i-1),"from"|"import") ||
+                    i>1 && word(src,&t,i-1)=="(" && matches!(word(src,&t,i-2),"import"|"require") {continue;}
+            }
+            for &c in raw.as_bytes() {if c<128 {freq[c as usize]+=1;}}
+        }
+    }
+    Some(freq)
+}
+
 // Keep a spelling if any use could resolve outside the scopes that
 // bind it. This also protects top-level exports and references in
 // default parameters that precede the function's var environment.
-fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,wrappers:bool)->Vec<String> {
+fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,wrappers:bool,original:&[&str],styles:&[(&str,&str)])->Vec<String> {
     let mut replacements=vec![String::new();graph.names.len()];
     let observed=compact_only && src.contains(".name");
     if src.contains("eval") || t.iter().any(|v|v.with_stmt || v.escaped) {
@@ -68,7 +95,8 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
     let mut taken=Vec::new();
     let mut next=0;
     let mut max_label=0;
-    let mut freq=[0usize;128];
+    let source=histogram(original);
+    let mut freq=source.unwrap_or([0i32;128]);
     for i in 0..t.len()-1 {
         graph.advance(&mut next,i,&mut visible);
         let raw=word(src,t,i);
@@ -76,7 +104,9 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
             max_label=max_label.max(t[i].label_slot);
             continue;
         }
-        for &c in raw.as_bytes() {if c<128 {freq[c as usize]+=1;}}
+        if source.is_none() {
+            for &c in raw.as_bytes() {if c<128 {freq[c as usize]+=1;}}
+        }
         if !identifier(raw) || kinds[i]==1 {continue;}
         taken.push(raw);
         if let Ok(slot)=graph.names.binary_search(&String::from(raw)) {
@@ -118,19 +148,52 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
         return replacements;
     }
     let mut order=Vec::new();
+    let mut bindings=Vec::new();
+    if source.is_some() && !styles.is_empty() {
+        bindings.resize(graph.names.len(),None);
+        for &(css,names) in styles {
+            // The lazy export stub uses the original CSS source for
+            // the JS character histogram, prior to CSS name allocation.
+            for b in css.bytes() {if b<128 {freq[b as usize]+=1;}}
+            let mut earliest=t.len();
+            let mut count=1;
+            let default=!names.starts_with(':');
+            for (j,binding) in names.split(':').enumerate() {
+                let (name,alias)=match binding.split_once('=') {Some(b)=>b,None=>continue};
+                if let Ok(slot)=graph.names.binary_search(&String::from(name)) {
+                    earliest=earliest.min(start[slot]);
+                    bindings[slot]=Some((alias,default && j!=0));
+                    count+=1;
+                }
+            }
+            // The module slot is allocated before any of its live
+            // exports, even though its name disappears during linking.
+            order.push((-count,earliest,0));
+        }
+    }
     for (i,s) in graph.names.iter().enumerate() {
         if !allowed[i] || uses[i]==0 || free[i] && functions[i] {continue;}
-        for &c in s.as_bytes() {
-            if c<128 {
-                let n=freq[c as usize];
-                freq[c as usize]=n-n.min(uses[i]-1);
-            }
+        let mut count=uses[i] as i32;
+        let mut reads=count-1;
+        let mut spelling=s.as_str();
+        if let Some(&Some((alias,in_default)))=bindings.get(i) {
+            // An imported name has a declaration and an import use in
+            // addition to reads. The default object's field reference
+            // is generated later and is absent from the source.
+            if in_default {reads-=1;} else {count+=1;}
+            spelling=alias;
+            // References through a different alias or namespace can
+            // inflate this estimate beyond the original input size.
+            if !alias.is_empty() {reads=reads.min((262144/alias.len()) as i32);}
         }
-        order.push((t.len()-uses[i],start[i],i));
+        for &c in spelling.as_bytes() {
+            if c<128 {freq[c as usize]-=reads;}
+        }
+        order.push((-count,start[i],i+1));
     }
     order.sort_unstable();
     let mut chars=Vec::new();
-    for (k,&c) in DIGITS.as_bytes().iter().enumerate() {chars.push((src.len()-freq[c as usize],k));}
+    for (k,&c) in DIGITS.as_bytes().iter().enumerate() {chars.push((-freq[c as usize],k));}
     chars.sort_unstable();
     let mut first=Vec::new();
     let mut more=Vec::new();
@@ -151,7 +214,7 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
             let alias=name(id,&first,&more);
             id+=1;
             if taken.binary_search(&alias.as_str()).is_ok() || !parser::binding_name(&alias) {continue;}
-            if alias.len()<=graph.names[slot].len() {replacements[slot]=alias;}
+            if slot!=0 && alias.len()<=graph.names[slot-1].len() {replacements[slot-1]=alias;}
             break;
         }
     }
@@ -162,6 +225,21 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
 // mask for lexical, compact and quoted modes followed by key=value pairs.
 pub fn run(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing rename header")?;
+    let mut fields=header.split_ascii_whitespace();
+    let mode=if header=="?" {0} else {fields.next().ok_or("Missing rename mode")?.parse::<usize>().map_err(|_|"Invalid rename mode")?};
+    let mut src=src;
+    let mut original=Vec::new();
+    let mut styles=Vec::new();
+    if mode&64!=0 {
+        let error="Invalid rename source length";
+        for field in fields.next().ok_or(error)?.split(',') {
+            let (size,names)=field.split_once(':').unwrap_or((field,""));
+            let width=size.parse::<usize>().map_err(|_|error)?;
+            let body=src.get(..width).ok_or(error)?;
+            if names.is_empty() {original.push(body);} else {styles.push((body,names));}
+            src=&src[width..];
+        }
+    }
     let mut t=lexer::scan(src)?;
     // Resolve escaped names with the same spelling as the parser, but
     // copy unmodified output from the original (possibly ASCII) text.
@@ -173,8 +251,6 @@ pub fn run(input:&str)->Result<String,&'static str> {
         lexer::normalize(src,&mut t,&mut normalized)?;
     }
     let src=if ends.is_empty() {printed} else {normalized.as_str()};
-    let mut fields=header.split_ascii_whitespace();
-    let mode=if header=="?" {0} else {fields.next().ok_or("Missing rename mode")?.parse::<usize>().map_err(|_|"Invalid rename mode")?};
     let graph=parser::rename_scope(src,&mut t,mode&8!=0)?;
     let mut kinds=Vec::new();
     let mut out=String::new();
@@ -200,7 +276,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     pairs.sort_unstable();
     let mut labels=Vec::new();
-    let renamed=if mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0)}else{Vec::new()};
+    let renamed=if mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0,&original,&styles)}else{Vec::new()};
     let mut next=0;
     let mut visible=vec![0usize;graph.names.len()];
     let mut offset=0;

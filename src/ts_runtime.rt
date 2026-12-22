@@ -33,6 +33,8 @@ struct Runtime<'a> {
     members: Vec<Member>,
     syntax: bool,
     legacy: bool,
+    compact: bool,
+    logical: bool,
     enums: Vec<Enum>,
     comments: Vec<(usize,String)>,
     locals: Vec<(String,&'a str)>,
@@ -114,7 +116,7 @@ fn number(n: f64) -> String {
     n.to_string()
 }
 
-pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>) -> Result<Option<Lowered>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>) -> Result<Option<Lowered>, &'static str> {
     if tokens.len()<4 {return Ok(None);}
     if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
         !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
@@ -138,7 +140,7 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,unsupported_le
     if !stack.is_empty() { return Ok(None); }
     let mut work=Vec::new();
     work.extend_from_slice(tokens);
-    let mut rt = Runtime { src, tokens, work, pairs, syntax,legacy,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None };
+    let mut rt = Runtime { src, tokens, work, pairs, syntax,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0,tokens[0].start)?);
@@ -263,7 +265,15 @@ impl<'a> Runtime<'a> {
                     }
                     let first=self.members.len();
                     let comment=self.comments.len();
-                    let object=self.object(d,"","",&mut bound,depth)?;
+                    let mut after=self.pairs[d.open]+1;
+                    if self.text(after)==";" {after+=1;}
+                    // In expression position a function-expression call
+                    // does not need a leading pair of parentheses. Do
+                    // not join a bare return or cross a line terminator.
+                    let join_return=d.enumeration && depth>0 && self.direct_function(d) &&
+                        after+1<end && self.text(after)=="return" && !self.tokens[after+1].newline &&
+                        !matches!(self.text(after+1),";"|"}");
+                    let object=self.object(d,"","",&mut bound,depth,join_return)?;
                     if d.enumeration {
                         let begin=offset+out.len();
                         for item in &mut self.comments[comment..] { item.0+=begin; }
@@ -289,8 +299,7 @@ impl<'a> Runtime<'a> {
                         declarations.bind(name,d.name,false);
                     }
                     out.push_str(&object);
-                    i=self.pairs[d.open]+1;
-                    if self.text(i)==";" { i+=1; }
+                    i=after+if join_return {1}else{0};
                     cursor=self.tokens[i-1].end;
                     continue;
                 }
@@ -607,22 +616,35 @@ impl<'a> Runtime<'a> {
         Ok(out)
     }
 
-    fn object(&mut self,d:Decl,parent:&str,parent_path:&str,bound:&mut Vec<(&'a str,bool)>,depth:usize) -> Output {
+    // Avoid introducing an ordinary function scope when an original
+    // lexical reference needs the general arrow lowering pass.
+    fn direct_function(&self,d:Decl)->bool {
+        self.compact && self.syntax && self.legacy &&
+            !(d.open+1..self.pairs[d.open]).any(|i|matches!(self.text(i),"arguments"|"eval"|"this"|"super") ||
+                self.text(i)=="new" && self.text(i+1)==".")
+    }
+
+    fn object(&mut self,d:Decl,parent:&str,parent_path:&str,bound:&mut Vec<(&'a str,bool)>,depth:usize,join_return:bool) -> Output {
         if depth>64 { return Err("TypeScript declaration nesting limit exceeded"); }
         let key=self.text(d.name);
         let path=if parent_path.is_empty(){String::from(key)}else{join(&[parent_path,".",key])};
         let param=self.param(key,d.open+1,self.pairs[d.open],d.enumeration);
-        let concise=d.enumeration && depth==0 && self.syntax && !self.legacy;
+        let short=self.syntax && self.compact;
+        let function=self.direct_function(d);
+        let concise=d.enumeration && self.syntax && !self.legacy &&
+            (depth==0 && !function || short && d.open+1<self.pairs[d.open]);
+        let mut single=false;
         let first=self.members.len();
         let mark=self.comments.len();
-        let (body,pure)=if d.enumeration { self.enumeration(d,&path,&param,concise,parent.is_empty())? }
+        let (mut body,pure)=if d.enumeration { self.enumeration(d,&path,&param,concise,parent.is_empty())? }
         else if d.name+1<d.open {
             let child=Decl {name:d.name+2,open:d.open,exported:true,ambient:false,enumeration:false};
-            let body=self.object(child,&param,&path,&mut Vec::new(),depth+1)?;
+            let body=self.object(child,&param,&path,&mut Vec::new(),depth+1,false)?;
             if body.is_empty() {return Ok(String::new());}
             (body,false)
         } else {
-            let Some(body)=self.namespace(d,&path,&param,depth)? else {return Ok(String::new());};
+            let Some((body,expression))=self.namespace(d,&path,&param,depth)? else {return Ok(String::new());};
+            single=short && expression;
             (body,false)
         };
         let mut out=String::new();
@@ -655,32 +677,48 @@ impl<'a> Runtime<'a> {
         }
         // A static table has no lexical this or arguments to capture.
         // Leave dynamic bodies to the general arrow lowering pass.
-        let function=global && self.legacy && self.members[first..].iter().all(|m|!matches!(m.value,Value::Unknown));
-        if function {out.push_str(&join(&["function(",&param,"){"]));}
-        else {out.push_str(&join(&["((",&param,if concise {")=>("}else{")=>{"}]));}
+        let function=function || global && self.legacy && self.members[first..].iter().all(|m|!matches!(m.value,Value::Unknown));
+        if join_return {out.push_str("return ");}
+        if function {
+            if !global && !join_return {out.push('(');}
+            out.push_str(&join(&["function(",&param,"){"]));
+        } else {
+            out.push('(');
+            if short {out.push_str(&param);}
+            else {out.push_str(&join(&["(",&param,")"]));}
+            out.push_str(if concise {"=>("}else if single {"=>"}else{"=>{"});
+        }
+        if (single || function && !global && d.enumeration) && body.ends_with(';') {body.pop();}
         if d.enumeration {
             for item in &mut self.comments[mark..] { item.0+=out.len(); }
         }
         out.push_str(&body);
         if concise {
-            if !body.is_empty() {out.push(',');}
-            out.push_str(&param);
+            if global {
+                if !body.is_empty() {out.push(',');}
+                out.push_str(&param);
+            }
             out.push_str("))(");
+        } else if single && !function {
+            out.push_str(")(");
         } else {
             if global {out.push_str(&join(&["return ",&param,";"]));}
-            out.push_str(if function {"}("}else{"})("});
+            out.push_str(if function && (global || join_return) {"}("}else{"})("});
         }
         if global {out.push_str(&join(&[key,"||{}"]));}
         else if d.exported && !parent.is_empty() {
-            out.push_str(&join(&[key,"=",parent,".",key,"||(",parent,".",key,"={})"]));
+            if self.logical && self.syntax {out.push_str(&join(&[key,"=",parent,".",key,"||={}"]));}
+            else {out.push_str(&join(&[key,"=",parent,".",key,"||(",parent,".",key,"={})"]));}
             self.members.push(Member {owner:String::from(parent_path),name:String::from(key),enumeration:false,value:Value::Unknown});
-        } else {out.push_str(&join(&[key,"||(",key,"={})"]));}
-        out.push_str(");");
+        } else if self.logical && self.syntax {out.push_str(&join(&[key,"||={}"]));}
+        else {out.push_str(&join(&[key,"||(",key,"={})"]));}
+        out.push_str(if join_return {"),"}else{");"});
         Ok(out)
     }
 
-    fn namespace(&mut self,d:Decl,path:&str,param:&str,depth:usize) -> Result<Option<String>,&'static str> {
+    fn namespace(&mut self,d:Decl,path:&str,param:&str,depth:usize) -> Result<Option<(String,bool)>,&'static str> {
         let end=self.pairs[d.open];
+        let mut single=false;
         let mut i=d.open+1;
         let mut body=String::new();
         let mut bound=Vec::new();
@@ -728,11 +766,14 @@ impl<'a> Runtime<'a> {
             if let Some(child)=self.declaration(i,end) {
                 if !child.ambient {
                     self.parents.push((String::from(path),String::from(param)));
-                    let object=self.object(child,param,path,&mut bound,depth+1)?;
+                    let object=self.object(child,param,path,&mut bound,depth+1,false)?;
                     self.parents.pop();
                     runtime=runtime || !object.is_empty();
                     if !object.is_empty() {self.locals.push((String::from(path),self.text(child.name)));}
                     body.push_str(&object);
+                    if self.syntax && self.compact && !object.is_empty() && self.pairs[child.open]+1==end && body.ends_with(';') {
+                        body.pop();
+                    }
                 } else if child.exported && child.enumeration {runtime=true;}
                 i=self.pairs[child.open]+1;
                 if self.text(i)==";" {i+=1;}
@@ -828,10 +869,22 @@ impl<'a> Runtime<'a> {
                 let declaration=matches!(self.text(p),"class" | "function");
                 let key=if self.text(p+1)=="*" {self.text(p+2)}else{self.text(p+1)};
                 if declaration {bound.push((key,exported));}
-                if !self.work[first].hidden || kind=="abstract" {
-                    let statement=self.rewrite(first,last,path,param,false)?;
+                // A type assertion can hide the first token of a live
+                // expression. Its operand must still be evaluated.
+                let assertion=self.work[first].hidden && self.work[first].expr_stmt;
+                if !self.work[first].hidden || kind=="abstract" || assertion {
+                    // A concise arrow takes an AssignmentExpression.
+                    // Keep a block for directives and comma sequences.
+                    single=i==d.open+1 && last==end && !exported && self.work[first].expr_stmt && !self.work[first].hidden &&
+                        !quoted(kind) && !self.work[first..last].iter().any(|t|t.sequence);
+                    // Erasing the type may expose an object literal. Group
+                    // the expression so it cannot turn into a block.
+                    let limit=if assertion && self.text(last-1)==";" {last-1}else{last};
+                    let statement=self.rewrite(first,limit,path,param,false)?;
+                    if assertion {body.push('(');}
                     body.push_str(&statement);
-                    if self.text(last-1)!=";" && (!declaration || self.text(last-1)!="}") {body.push(';');}
+                    if assertion {body.push_str(");");}
+                    else if self.text(last-1)!=";" && (!declaration || self.text(last-1)!="}") {body.push(';');}
                     if exported {
                         if !declaration && kind!="import" {return Err("Unsupported namespace declaration");}
                         body.push_str(&join(&[param,".",key,"=",key,";"]));
@@ -875,7 +928,7 @@ impl<'a> Runtime<'a> {
             body=result;
         }
         self.locals.truncate(mark);
-        if runtime {Ok(Some(body))}else{Ok(None)}
+        if runtime {Ok(Some((body,single)))}else{Ok(None)}
     }
 }
 

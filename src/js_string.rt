@@ -192,7 +192,9 @@ pub fn protect(raw: &str, out: &mut String) {
 
 pub fn literal(raw: &str, allow_template: bool, syntax: bool, ascii: bool, out: &mut String) {
     let b = raw.as_bytes();
-    let template = matches!(b[0],96 | 125);
+    // The printer permits a fresh quote choice for complete,
+    // untagged templates only. Fragments keep their delimiters.
+    let template = !allow_template && matches!(b[0],96 | 125);
     let end = if template && raw.ends_with("\x24{") { b.len()-2 } else { b.len()-1 };
     if end < 1 { out.push_str(raw); return; }
     let Some(values) = decode(&raw[1..end]) else { out.push_str(raw); return; };

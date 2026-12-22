@@ -288,7 +288,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let runtime = if flags & 1 != 0 && !jsx.preserve &&
         (source.contains("enum") || source.contains("namespace") || source.contains("module") ||
             source.contains("export") && source.contains('=')) {
-        ts_runtime::lower(source,&tokens,syntax,es5,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
+        ts_runtime::lower(source,&tokens,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
     } else { None };
     let source = if let Some(ref result) = runtime {
         let js=&result.js;
