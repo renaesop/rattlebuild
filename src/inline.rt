@@ -494,6 +494,19 @@ pub fn arrows(src:&str,t:&mut [Token],ranges:&[(usize,usize)],after:bool) {
 // right of an assignment, never a destructuring assignment target.
 fn value_read(src:&str,t:&[Token],i:usize)->bool {
     if argument(src,t,i,i+1) {return true;}
+    // JSX props lower to object literals inside call arguments.
+    // Require a complete object argument, excluding both assignment
+    // patterns and methods whose parameters shadow the binding.
+    if i>=3 && word(src,t,i-1)==":" && t[i-2].key && t[i-2].property_name==1 &&
+        matches!(word(src,t,i+1),","|"}") {
+        let mut open=i-2;
+        while open>0 && i-open<256 {
+            open-=1;
+            let end=t[open].object_end;
+            if end>i+1 && word(src,t,open)=="{" {return argument(src,t,open,end);}
+        }
+        return false;
+    }
     if i<3 || !matches!(word(src,t,i-1),"["|",") || !matches!(word(src,t,i+1),"]"|",") {return false;}
     let mut j=i;
     while j>1 && i-j<128 {
@@ -537,12 +550,18 @@ fn literal_prefix(src:&str,t:&[Token],mut i:usize,a:usize)->bool {
 // the analysis to straight-line statement lists, and abandon the whole
 // candidate at the first ambiguous reference, including a shadow.
 fn constant(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize,first:usize,close:usize,
-            dynamic:bool,undefined:bool)->bool {
+            dynamic:bool,undefined:bool,linked:bool)->bool {
     let end=t[a].statement_end;
-    if end!=a+4 && !(end==a+5 && word(src,t,a+4)==";") || end>=close ||
-        !crate::parser::binding_name(word(src,t,a+1)) || word(src,t,a+2)!="=" ||
-        t[a..end].iter().any(|x|x.hidden || x.replacement!=0 || x.module_marker) {return false;}
-    let lit=word(src,t,a+3);
+    if end<a+4 || end>=close || !crate::parser::binding_name(word(src,t,a+1)) ||
+        t[a+1].hidden || t[a..end].iter().any(|x|x.replacement!=0 || x.module_marker) {return false;}
+    // A TypeScript annotation can contain nested generic parameters,
+    // including a closing angle adjacent to the initializer's equals.
+    // Only skip spans already erased by the type parser.
+    let mut eq=a+2;
+    if word(src,t,eq)==":" {while eq<end && t[eq].hidden {eq+=1;}}
+    if end!=eq+2 && !(end==eq+3 && word(src,t,eq+2)==";") ||
+        word(src,t,eq)!="=" || t[eq..end].iter().any(|x|x.hidden) {return false;}
+    let lit=word(src,t,eq+1);
     if lit.len()>32 || !literal(lit) && !(lit=="undefined" && undefined && !dynamic) ||
         (lit.starts_with('"') || lit.starts_with('\'')) && lit.len()>5 {return false;}
     let name=word(src,t,a+1);
@@ -553,7 +572,7 @@ fn constant(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize,first:usize,cl
         let w=word(src,t,j);
         if j>=end && matches!(w,"class"|"switch"|"export") {return false;}
         if t[j].function_end>inner {inner=t[j].function_end;}
-        if w!=name || j==a+1 {continue;}
+        if w!=name || j==a+1 || t[j].key && t[j].property_name==1 && word(src,t,j+1)==":" {continue;}
         if j<end || t[j].hidden || !t[j].atom || t[j].key || t[j].single_param || t[j].replacement!=0 {return false;}
         if j<inner {
             if dynamic || first==0 || word(src,t,j-1)!="return" || t[j-1].statement_end!=j+1 &&
@@ -567,10 +586,15 @@ fn constant(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize,first:usize,cl
     }
     if reads.is_empty() {return false;}
     pool.push(String::from(lit));
-    for j in reads {t[j].replacement=pool.len();}
+    for j in reads {
+        t[j].replacement=pool.len();
+        // A linker part remains independently removable. Don't combine
+        // a propagated use with a different top-level statement.
+        if linked {t[j].no_side=crate::annotations::EFFECTS;}
+    }
     // Direct eval can still access the binding by its original name.
     // Exposing a string expression could also create a new directive.
-    if first==0 || dynamic || matches!(word(src,t,end).as_bytes().first(),Some(34|39)) {return false;}
+    if first==0 && !linked || dynamic || matches!(word(src,t,end).as_bytes().first(),Some(34|39)) {return false;}
     hide(&mut t[a..end]);
     true
 }
@@ -598,7 +622,33 @@ fn one_expression(src:&str,t:&mut [Token],open:usize,end:usize) {
     t[close-1].semi=word(src,t,close-1)!=";";
 }
 
-pub fn constants(src:&str,t:&mut [Token],pool:&mut Vec<String>,undefined:bool) {
+// When bundling, a read-only loop binding can be shortened to let.
+// Do not change the assignment behavior of a binding captured by a
+// closure, accessed dynamically, or used as an assignment target.
+fn read_only_loop(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize) {
+    let end=t[a].statement_end;
+    let body=t[a].control_body;
+    if end<a+8 || end-a>256 || body<=a+5 || body>=end || word(src,t,a+1)!="(" ||
+        word(src,t,a+2)!="const" || !crate::parser::binding_name(word(src,t,a+3)) ||
+        !matches!(word(src,t,a+4),"="|"in"|"of") ||
+        t[a..end].iter().any(|v|v.hidden || v.replacement!=0 || v.function_end!=0 || v.module_marker) {return;}
+    let name=word(src,t,a+3);
+    let mut read=false;
+    for i in a+5..end {
+        let w=word(src,t,i);
+        if i<body && w=="," {return;}
+        if w==name {
+            if !t[i].atom || i<body || !argument(src,t,i,i+1) {return;}
+            read=true;
+        }
+    }
+    if read {
+        pool.push(String::from("let"));
+        t[a+2].replacement=pool.len();
+    }
+}
+
+pub fn constants(src:&str,t:&mut [Token],pool:&mut Vec<String>,undefined:bool,linked:bool) {
     if t.iter().any(|x|x.with_stmt || x.escaped || x.jsx) || src.contains('`') {return;}
     let dynamic=src.contains("eval");
     let mut stack=Vec::new();
@@ -608,6 +658,7 @@ pub fn constants(src:&str,t:&mut [Token],pool:&mut Vec<String>,undefined:bool) {
         let name=word(src,t,a);
         if name=="{" {stack.push(a);continue;}
         if name=="}" {stack.pop();continue;}
+        if name=="for" && linked && !dynamic {read_only_loop(src,t,pool,a);}
         if name!="const" || !t[a].in_list || t[a].hidden || t[a].statement_end<=a {continue;}
         let (first,close)=if let Some(&open)=stack.last() {
             let end=t[open].function_end.max(t[open].statement_end);
@@ -616,13 +667,14 @@ pub fn constants(src:&str,t:&mut [Token],pool:&mut Vec<String>,undefined:bool) {
         } else {(0,t.len()-1)};
         if close-first>budget {break;}
         budget-=close-first;
-        if constant(src,t,pool,a,first,close,dynamic,undefined) && blocks.last()!=Some(&(first-1,close+1)) {
+        if constant(src,t,pool,a,first,close,dynamic,undefined,linked) && first!=0 && blocks.last()!=Some(&(first-1,close+1)) {
             blocks.push((first-1,close+1));
         }
     }
     if !src.contains("//!") && !src.contains("/*!") && !src.contains("@license") && !src.contains("@preserve") {
         for (open,end) in blocks {one_expression(src,t,open,end);}
     }
+    if linked {return;}
     // Merging adjacent const declarations preserves initializer order
     // and creates all bindings before evaluating the first initializer.
     for a in (0..t.len()).rev() {

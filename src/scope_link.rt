@@ -57,6 +57,11 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         // have an explicit binding, unlike anonymous initializers.
         if declarations[slot]!=t.len() || matches!(targets[slot].1,"*"|"@") || i==0 ||
             !ranges.iter().any(|&(a,b)| {
+                if i==a+2 && b>=a+8 && matches!(word(a),"const"|"let"|"var") &&
+                    word(a+1)=="{" && word(a+3)=="}" && word(a+4)=="=" &&
+                    name(word(a+5)) && word(a+6)=="(" && word(a+7)==")" {
+                    return b==a+8 || b==a+9 && word(b-1)==";";
+                }
                 if a+1!=i {return false;}
                 if word(a)=="function" && word(i+1)=="(" {return true;}
                 if !matches!(word(a),"let"|"const"|"var") || word(i+1)!="=" {return false;}
@@ -109,7 +114,12 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
                 word(i+2)
             } else {""};
             let after=if bracket {i+4} else {i+3};
-            if field.is_empty() || t[i].key || !matches!(word(after),","|")"|"]"|";"|".") {
+            // EvaluateNew consumes the constructor value, with no method
+            // receiver. A direct class heritage also reads just the value.
+            // A call inside new (ns.make()) is still an ordinary call.
+            let construct=i>0 && word(i-1)=="new" && !field.is_empty() && word(after)=="(";
+            let heritage=i>0 && word(i-1)=="extends" && !field.is_empty() && word(after)=="{";
+            if field.is_empty() || t[i].key || !construct && !heritage && !matches!(word(after),","|")"|"]"|";"|".") {
                 out.push(' ');
                 out.push_str(raw);
                 out.push_str(".*=0");
@@ -121,7 +131,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             if a>0 && matches!(word(a-1),"delete"|"++"|"--") {return Ok(String::new());}
             let mut end=after;
             while end<t.len()-1 && word(end)==")" {end+=1;}
-            if matches!(word(end),"("|"?."|"++"|"--") || word(end).starts_with('`') {return Ok(String::new());}
+            if !construct && (matches!(word(end),"("|"?."|"++"|"--") || word(end).starts_with('`')) {return Ok(String::new());}
             out.push(' ');
             out.push_str(raw);
             out.push('.');
@@ -133,7 +143,10 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             offset=t[after-1].end;
         } else {
             if declarations[slot]==t.len() {return Ok(String::new());}
-            if t[i].key {
+            if declarations[slot]==i && i>0 && word(i-1)=="{" {
+                body.push_str(raw);
+                body.push_str(": ");
+            } else if t[i].key {
                 if raw=="__proto__" {body.push_str("[\"__proto__\"]");}else{body.push_str(raw);}
                 body.push_str(": ");
             }
@@ -151,10 +164,23 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
 // be widened to var. For a lazy module lift just these bindings, leaving
 // their initializers in the original statement order. A lexical still
 // requiring its TDZ, a destructuring pattern or a nested var is a barrier.
-fn initializer(src:&str,lazy:bool)->Result<String,&'static str> {
+fn initializer(src:&str,lazy:bool,print_var:bool)->Result<String,&'static str> {
     let mut t=lexer::scan(src)?;
     let (graph,bindings,ranges)=parser::link_program(src,&mut t,requests::Graph::new(true),true)?;
     let word=|i:usize| &src[t[i].start..t[i].end];
+    // A single named field from a generated require call has no
+    // defaults, nested scopes or computed properties. Retain the lexical
+    // declaration in executable code, even when the read precedes it.
+    let mut patterns=Vec::new();
+    if !lazy {
+        for &(a,stop) in &ranges {
+            let end=if word(stop-1)==";" {stop-1}else{stop};
+            if !matches!(word(a),"const"|"let"|"var") || end<a+8 || word(a+1)!="{" || !name(word(a+2)) {continue;}
+            let close=if word(a+3)==":" && name(word(a+4)) {a+5} else {a+3};
+            if close+5==end && word(close)=="}" && word(close+1)=="=" && name(word(close+2)) &&
+                word(close+3)=="(" && word(close+4)==")" {patterns.push(a);}
+        }
+    }
     for i in 0..t.len()-1 {
         let raw=word(i);
         if t[i].escaped || t[i].with_stmt || raw.contains('\n') ||
@@ -162,7 +188,11 @@ fn initializer(src:&str,lazy:bool)->Result<String,&'static str> {
             !lazy && matches!(raw,"function"|"return") ||
             raw=="new" && word(i+1)=="." || !lazy && (raw.ends_with('=') && !matches!(raw,"=="|"==="|"!="|"!=="|">="|"<=") &&
                 !(raw=="=" && i>1 && word(i-2)=="var") ||
-                matches!(raw,"++"|"--"|"{"|"}")) {return Ok(String::new());}
+                matches!(raw,"++"|"--"|"{"|"}")) {
+            if !lazy && matches!(raw,"{"|"}"|"=") &&
+                (1..=6).any(|n|i>=n && patterns.binary_search(&(i-n)).is_ok()) {continue;}
+            return Ok(String::new());
+        }
     }
     if !lazy && !graph.writes.is_empty() {return Ok(String::new());}
     let mut calls=String::new();
@@ -184,6 +214,13 @@ fn initializer(src:&str,lazy:bool)->Result<String,&'static str> {
             body.push_str(&src[offset..t[a].start]);
             offset=t[stop-1].end;
             count+=1;
+        } else if patterns.binary_search(&a).is_ok() {
+            count+=1;
+            if print_var {
+                body.push_str(&src[offset..t[a].start]);
+                body.push_str("var");
+                offset=t[a].end;
+            }
         } else if word(a)=="var" {
             if end<a+4 || !name(word(a+1)) || word(a+2)!="=" || !single(src,&t[a+3..end]) {
                 return Ok(String::new());
@@ -253,7 +290,9 @@ fn class_script(src:&str,t:&[lexer::Token],ranges:&[(usize,usize)],classes:&[usi
 // isolated. Never apply a partial rewrite on a rejected graph.
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
-    if header=="#initialize" || header=="#evaluate" {return initializer(src,header=="#initialize");}
+    if matches!(header,"#initialize"|"#evaluate"|"#evaluate-var") {
+        return initializer(src,header=="#initialize",header=="#evaluate-var");
+    }
     if matches!(header,"#enums"|"#enums!") {return crate::ts_runtime::exported_enums(src,header=="#enums!");}
     if let Some(keys)=header.strip_prefix("#enum-sites ") {return enum_sites(keys,src);}
     if header=="#constants" {return constants(src);}
@@ -277,6 +316,8 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut graph=requests::Graph::new(true);
     let mut aliases=Vec::new();
     let mut exposed=Vec::new();
+    let mut bases=Vec::new();
+    let mut retained=Vec::new();
     let mut reentrant=false;
     let mut join_decls=false;
     let mut module=true;
@@ -298,6 +339,16 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             continue;
         }
         if pair==":self" {own_url=true;continue;}
+        if let Some(s)=pair.strip_prefix('+') {
+            if !name(s) {return Ok(String::new());}
+            bases.push(s);
+            continue;
+        }
+        if let Some(s)=pair.strip_prefix('-') {
+            if !name(s) {return Ok(String::new());}
+            retained.push(s);
+            continue;
+        }
         if pair=="&" {join_decls=true;continue;}
         if pair=="^" {reentrant=true;continue;}
         if pair=="%" {module=false;continue;}
@@ -313,6 +364,8 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     dynamic.sort_unstable();
     aliases.sort_unstable();
     exposed.sort_unstable();
+    bases.sort_unstable();
+    retained.sort_unstable();
     // Track both ends of every alias. The destination can be shadowed
     // by a nested parameter even when it is not itself an import.
     let mut tracked=Vec::new();
@@ -383,6 +436,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut simple_default=false;
     let mut classes=Vec::new();
     let mut class_ends=Vec::new();
+    let mut unused_classes=Vec::new();
     // A later hoisted function could run before the class initializer.
     // References after the last such declaration cannot be in its body
     // or its parameter initializers. Earlier references still block us.
@@ -401,6 +455,16 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if kind=="class" && end>=a+4 && t[a].class_body>a+1 && name(word(a+1)) {
             let key=word(a+1);
             if let Ok(pos)=used.binary_search(&(key,a+1)) {
+                // Only an already initialized, unmodified class binding
+                // guarantees a constructor with a data prototype. Never
+                // skip arbitrary heritage reads or any class elements.
+                if end==a+6 && word(a+2)=="extends" && t[a].class_body==a+4 &&
+                    bases.binary_search(&word(a+3)).is_ok() && retained.binary_search(&key).is_err() &&
+                    exposed.binary_search(&key).is_err() && (pos==0 || used[pos-1].0!=key) &&
+                    (pos+1==used.len() || used[pos+1].0!=key) {
+                    unused_classes.push((a,stop));
+                    continue;
+                }
                 // Named classes have an immutable inner binding. A read
                 // during heritage or in a deferred method needs that
                 // binding even if the outer name is later reassigned.
@@ -516,6 +580,10 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     if !directives.is_empty() {out.push('S');}
     if script {out.push('P');}
     if receiver {out.push('T');}
+    // Every binding in such a producer is a class. No other statement
+    // can reassign a binding or run during the module's evaluation.
+    if !ranges.is_empty() && ranges.iter().all(|&(a,b)| b==a+4 && word(a)=="class" &&
+        t[a].class_body==a+2 && name(word(a+1)) && word(a+3)=="}") {out.push('C');}
     // Only independent declarations can share a chunk across multiple
     // entry orders. A function body runs later. Initializers which read
     // other bindings, destructure, invoke code or evaluate a class do not
@@ -560,6 +628,13 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     for i in 0..t.len()-1 {
         graph.advance(&mut next,i,&mut shadow);
         if t[i].start<offset {continue;}
+        if !unused_classes.is_empty() {
+            if let Ok(k)=unused_classes.binary_search_by_key(&i,|p|p.0) {
+                out.push_str(&src[offset..t[i].start]);
+                offset=t[unused_classes[k].1-1].end;
+                continue;
+            }
+        }
         if i==declaration || i==generated || i==terminator {
             out.push_str(&src[offset..t[i].start]);
             if i==declaration {

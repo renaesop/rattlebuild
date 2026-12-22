@@ -2303,18 +2303,18 @@ impl<'a> Flow<'a> {
     }
 
     fn statement(&mut self, start: usize) {
-        let head = self.tokens[start];
+        let mut head = self.tokens[start];
         let end = head.statement_end;
         if head.hidden || end <= start || end >= self.tokens.len() { return; }
         self.out.clear();
         if head.if_body != 0 {
             self.conditional(start,end);
-            // Selecting a constant arm can expose an expression just
-            // before a return. Reuse the usual comma and precedence rules.
-            let chosen=self.tokens[start];
-            if !chosen.hidden && chosen.in_list && chosen.expr_stmt && chosen.if_body==0 &&
-                chosen.statement_end==end && matches!(self.text(end),"return"|"throw") {self.statement(start);}
-            return;
+            // Selecting a constant arm can expose another expression in
+            // the same list. Reuse the usual comma and precedence rules.
+            head=self.tokens[start];
+            if head.hidden || !head.in_list || !head.expr_stmt || head.if_body!=0 ||
+                head.statement_end!=end || !self.tokens[end].expr_stmt && !matches!(self.text(end),"return"|"throw") {return;}
+            self.out.clear();
         }
         if self.text(start) == "try" { self.simplify_try(start,end); return; }
         if self.text(start) == "switch" { self.selection(start,end); return; }

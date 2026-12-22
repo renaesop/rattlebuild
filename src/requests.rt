@@ -583,7 +583,7 @@ impl Graph {
                     let path=if t[start].replacement==0 {raw(src,t,start)} else {pool[t[start].replacement-1].as_str()};
                     if !t[start].hidden && literal(path) && t[start+1..end].iter().all(|v|v.hidden) {
                         let mut local=binding(&occupied,&mut serial);
-                        record(plan,path,kind,&attrs,&local,assertion,optional,start,phase,
+                        record(plan,path,kind,&attrs,"",&local,assertion,optional,start,phase,
                             if positions {Some(crate::strict::location(t,start))} else {None})?;
                         local.push_str("()");
                         pool.push(local);
@@ -630,7 +630,7 @@ impl Graph {
             } else if let Some(parts)=pattern {
                 glob_record(plan,&parts,t,path,keep,positions,kind,&attrs,&local,assertion,phase);
             } else {
-                record(plan,value,kind,&attrs,&local,assertion,optional,path,phase,
+                record(plan,value,kind,&attrs,"",&local,assertion,optional,path,phase,
                     if positions {Some(crate::strict::location(t,path))} else {None})?;
             }
             pool.push(local);
@@ -877,7 +877,7 @@ pub fn key(name: &str) -> Result<String, &'static str> {
     Ok(String::from(&decoded["string\n".len()..]))
 }
 
-fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool, position:usize, phase:&str, point:Option<(usize,usize)>) -> Check {
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, layout:&str, local: &str, assertion: bool, optional:bool, position:usize, phase:&str, point:Option<(usize,usize)>) -> Check {
     plan.push_str("I {\"path\":");
     text(path, plan)?;
     plan.push_str(",\"position\":");
@@ -889,6 +889,10 @@ fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, a
         plan.push_str(&len.to_string());
     }
     if optional {plan.push_str(",\"optional\":true");}
+    if !layout.is_empty() {
+        plan.push_str(",\"attributeText\":");
+        crate::data::quote(layout,plan);
+    }
     if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
     plan.push_str(",\"kind\":");
     crate::data::quote(kind, plan);
@@ -981,11 +985,36 @@ pub fn options(src: &str, t: &[Token], start: usize, end: usize, out: &mut Strin
     Ok(i == end)
 }
 
-pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, positions:bool, plan: &mut String) -> Check {
-    let mut attrs = String::new();
-    if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
-        attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
+// A static import is removed before linking. Keep the printed clause
+// with this request, separate from the decoded attributes used for
+// resolution. Only the parsed WithClause is reprinted, never raw trivia.
+fn attribute_text(src:&str,t:&[Token],open:usize,end:usize,pool:&[String])->String {
+    let base=t[open].start;
+    let text=&src[base..t[end-1].end];
+    let mut clause=Vec::new();
+    for item in &t[open..end] {
+        let mut token=crate::lexer::token(item.start-base,item.end-base,false);
+        token.multiline=item.multiline;
+        token.argument_comment=item.argument_comment;
+        token.replacement=item.replacement;
+        if item.comment_end>open {token.comment_end=item.comment_end-open;}
+        clause.push(token);
     }
-    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false,path,phase,
+    clause.push(crate::lexer::token(text.len(),text.len(),false));
+    let mut code=crate::print::emit(text,&clause,0,"",pool,text,true,false);
+    if code.ends_with('\n') {code.pop();}
+    code
+}
+
+pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, positions:bool, pool:&[String],plan: &mut String) -> Check {
+    let mut attrs = String::new();
+    let mut layout=String::new();
+    if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
+        let after=attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
+        if (path+1..after).any(|i|t[i-1].end<t[i].start && src[t[i-1].end..t[i].start].contains('/')) {
+            layout=attribute_text(src,t,path+2,after,pool);
+        }
+    }
+    record(plan, raw(src, t, path), "import-statement", &attrs, &layout, "",path+1<end && raw(src,t,path+1)=="assert",false,path,phase,
         if positions {Some(crate::strict::location(t,path))} else {None})
 }

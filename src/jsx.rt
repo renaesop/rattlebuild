@@ -439,11 +439,22 @@ fn expression(src: &str, i: usize, out: &mut String, depth: usize, mode: u8,
     }
     let mut value = String::new();
     if child { out.push(','); }
-    if dots { state.copy(out,prefix,"..."); }
+    // Empty expression containers have no runtime argument. For a live
+    // expression keep its leading trivia, including the line terminator
+    // of a line comment. A prop needs grouping to avoid shorthand.
+    let gap=&src[i+1..prefix];
+    let leading=mode & 2==0 && (gap.contains("/*") || gap.contains("//"));
+    if dots {
+        if leading {state.copy(out,i+1,gap);}
+        state.copy(out,prefix,"...");
+        let after=&src[prefix+3..begin];
+        if mode & 2==0 && after.contains('/') {state.copy(out,prefix+3,after);}
+    }
     let value_spans=state.spans.len();
     let end = walk(src,begin,mode,depth,tokens,&mut value,state)?;
-    let group = sequence(&value)?;
+    let group = sequence(&value)? || leading && !dots && !child;
     if group { out.push('('); }
+    if leading && !dots {out.push_str(gap);}
     for span in &mut state.spans[value_spans..] {span.0+=out.len();}
     out.push_str(&value);
     if group { out.push(')'); }
