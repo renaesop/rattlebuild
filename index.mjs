@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.51'
+export const version = '0.3.0-dev.52'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3361,7 +3361,9 @@ function* projectInject(env) {
     if(ref.external) throw new Error('The injected path '+JSON.stringify(path)+' cannot be marked as external')
     const dep=yield* projectVisit(linker,ref)
     if(result.errors.length) return
-    if(dep.css || dep.loader==='copy') throw new Error('Invalid inject loader: '+dep.loader)
+    if(dep.css) throw new Error('Invalid inject loader: '+dep.loader)
+    if(dep.loader==='copy' && !bundle) throw new Error('Cannot inject '+JSON.stringify(displayPath(dep,'log'))+
+      ' with the "copy" loader without bundling enabled')
     providers.add(dep)
   }
   // Injection needs export names before parsing the entries. If a later
@@ -4168,6 +4170,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     let result
     try {
       const aliases=[]
+      // A lone script in an IIFE keeps its original strictness. Parsing
+      // it as a module would reject valid sloppy-mode operations.
+      if(!node.esm && modules.length===1 && format==='iife') aliases.push('%')
       if(common && !env.omitRuntime && (hostImports.size || modules.length>1)) aliases.push('^')
       // Executable output can be observed through live imports during evaluation.
       // A self-import must retain the same initialization barrier as a direct read.
@@ -4196,7 +4201,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     const first=result.indexOf('\n'),second=result.indexOf('\n',first+1)
     if(first<0 || second<0 || result[0]!=='D' || result[first+1]!=='R') throw new Error('Invalid scope header')
     for(const name of result.slice(0,first).split(' ').slice(1)) {
-      if(owners.has(name)) return
+      if(owners.has(name) && owners.get(name)!==node) return
       owners.set(name,node)
     }
     part.names=result.slice(first+1,second).split(' ').slice(1)
@@ -5821,7 +5826,7 @@ function* projectBuild(env) {
       const hint=projectNodeAnnotation(env,node,path,graph)
       if(hint) code+=(!env.compact && code && !code.endsWith('\n')?'\n':'')+hint
     }
-    if(type==='js' && env.bundle && code && !code.endsWith('\n')) code+='\n'
+    if(type==='js' && (env.bundle || !o.preserveFormatting) && code && !code.endsWith('\n')) code+='\n'
     const banner=o.banner?.[type],footer=o.footer?.[type]
     let before=0
     if(env.bundle && node && Object.hasOwn(node,'hashbang') && !code.startsWith('#!')) {

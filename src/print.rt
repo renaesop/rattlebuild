@@ -555,7 +555,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 !n.is_empty() && n.as_bytes()[0].is_ascii_digit() && !n.ends_with('n')
             };
         let trailing=pretty && t.multiline && raw=="," && index+1<tokens.len() &&
-            tokens[index+1].multiline && matches!(spelling(src,&tokens[index+1],pool),")"|"}");
+            tokens[index+1].multiline && (matches!(spelling(src,&tokens[index+1],pool),")"|"}") ||
+                spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
+                    !matches!(spelling(src,&tokens[index-1],pool),"["|","));
         let omit = if trailing || plus || index < export_end || ctor[index]&OMIT_NEW!=0 { true }
         else if !preserve && !keep_angle && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index,flags & 1!=0) {
             omitted.push(t.paren_end-1);

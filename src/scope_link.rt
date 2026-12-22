@@ -139,6 +139,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut aliases=Vec::new();
     let mut exposed=Vec::new();
     let mut reentrant=false;
+    let mut module=true;
     let mut dynamic=Vec::new();
     let mut synthetic="";
     let mut allocated="";
@@ -156,6 +157,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             continue;
         }
         if pair=="^" {reentrant=true;continue;}
+        if pair=="%" {module=false;continue;}
         if let Some(s)=pair.strip_prefix('!') {
             if !name(s) {return Ok(String::new());}
             exposed.push(s);
@@ -180,7 +182,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if graph.names.last()!=Some(&key) {graph.names.push(key);}
     }
     let mut t=lexer::scan(src)?;
-    let (graph,mut bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
+    let (graph,mut bindings,ranges)=parser::link_program(src,&mut t,graph,module)?;
     bindings.sort_unstable_by_key(|item|item.1);
     let word=|i:usize| &src[t[i].start..t[i].end];
     let mut out=String::from("D");
@@ -237,6 +239,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut terminator=t.len();
     let mut simple_default=false;
     let mut classes=Vec::new();
+    let mut class_ends=Vec::new();
     let hoisted=ranges.iter().any(|&(a,_)|word(a)=="function" ||
         word(a)=="async" && word(a+1)=="function");
     for &(a,stop) in &ranges {
@@ -247,11 +250,17 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             continue;
         }
         prologue=false;
-        if kind=="class" && end==a+4 && word(a+2)=="{" && !hoisted && name(word(a+1)) {
+        if kind=="class" && end>=a+4 && t[a].class_body>a+1 && !hoisted && name(word(a+1)) {
             let key=word(a+1);
             if let Ok(pos)=used.binary_search(&(key,a+1)) {
-                if (pos==0 || used[pos-1].0!=key) && (pure_prefix || exposed.binary_search(&key).is_err()) {
+                // Named classes have an immutable inner binding. A read
+                // during heritage or in a deferred method needs that
+                // binding even if the outer name is later reassigned.
+                if (pos==0 || used[pos-1].0!=key) &&
+                    (pos+1==used.len() || used[pos+1].0!=key || used[pos+1].1>=end) &&
+                    (pure_prefix && end==a+4 || exposed.binary_search(&key).is_err()) {
                     classes.push(a);
+                    class_ends.push(end-1);
                 }
             }
             pure_prefix=false;
@@ -392,9 +401,13 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             out.push_str("var ");
             out.push_str(word(i+1));
             out.push_str(" = class");
-            out.push_str(&src[t[i+1].end..t[i+3].end]);
+            offset=t[i+1].end;
+            continue;
+        }
+        if class_ends.binary_search(&i).is_ok() {
+            out.push_str(&src[offset..t[i].end]);
             out.push(';');
-            offset=t[i+3].end;
+            offset=t[i].end;
             continue;
         }
         if widen.binary_search(&i).is_ok() {

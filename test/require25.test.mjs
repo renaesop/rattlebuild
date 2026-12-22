@@ -27,13 +27,14 @@ test('ESM conversion respects local bindings, handled errors, nested functions a
     '{require("x"); let require}',
     'try { if (ok) require("x") } catch {}',
     'if (false) require("dead")',
+    'try {} catch {require("x")}',
     'require(1);require(x);require("x","y");require.resolve("dep")',
     'new require("x");other.require("x")',
   ]) assert.deepEqual(convert(src).warnings,[],src)
   for(const src of [
     'try {function get(){return require("x")}} catch {}',
     'try {const get=()=>require("x")} catch {}',
-    'try {} catch {require("x")}',
+    'try {throw 1} catch {require("x")}',
     '{const require=f;require("a")}require("b")',
   ]) assert.equal(convert(src).warnings.filter(w=>w.id===id).length,1,src)
 })

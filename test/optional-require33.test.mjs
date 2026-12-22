@@ -33,9 +33,10 @@ test('an optional miss never turns a mandatory lookup into an external import',(
     'try{function f(a=require("opt")){}}catch{}',
     'try{function* f(a=require("opt")){}}catch{}',
     'try{class C{method(a=require("opt")){}}}catch{}',
-    'try{}catch{require("opt")}',
+    'try{throw 1}catch{require("opt")}',
     'try{}finally{require("opt")}',
   ]) assert.throws(()=>code(source),/Could not resolve "opt"/,source)
+  assert.equal(code('try{}catch{require("opt")}'),'// entry.js\ntry {\n} catch {\n}\n')
 })
 
 test('an optional dependency does not swallow plugin errors or errors in an existing module',async()=>{

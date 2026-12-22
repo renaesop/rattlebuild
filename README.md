@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**769,522 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**773,173 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -248,12 +248,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.51 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.52 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,830,300 | 13,978,850 |
-| Wasm, gzip | 681,264 | 3,726,180 |
-| Wasm + JS | 2,133,270 | 14,032,885 |
-| Wasm + JS, gzip | 769,522 | 3,741,507 |
+| Wasm | 1,842,949 | 13,978,850 |
+| Wasm, gzip | 684,776 | 3,726,180 |
+| Wasm + JS | 2,146,339 | 14,032,885 |
+| Wasm + JS, gzip | 773,173 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -267,6 +267,8 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. Type annotations are erased without type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Type-only imports and exports are erased. Implicit import elision is conservative around shadowed names and preserved JSX. Derived constructors can initialize parameter properties after a direct, conditional or returned `super()` call. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
 - Choose **Enum and namespace** in the playground for a TypeScript numeric enum with a reverse lookup and a merged namespace. The native transform supports string and computed members, some constant expressions and repeated declarations. Namespace exports can destructure objects and arrays. A top-level `export = value` assigns to `module.exports` after the module body runs. Constant members and the UTF-16 length of string values can be folded. Dynamic initializers, writes or passing an enum object to other code can prevent inlining. Source maps for these expansions remain open.
 - File builds and virtual bundles can resolve dependencies and inherited TypeScript settings using Yarn Plug’n’Play. The resolver reads `.pnp.data.json` and recognizes static registry data in common `.pnp.cjs` and `.pnp.js` files without executing them. Use unpacked packages. Zip archives, `ignorePatternData` and arbitrary initialization code are unsupported. The 256 KiB input limit also applies to manifests. See the [Plug’n’Play tests](test/pnp37.test.mjs).
+- When bundling, an [injected file with the copy loader](test/inject-copy52.test.mjs) keeps its original bytes. Entries import the emitted asset for its side effects. This requires `bundle: true`.
+- [Dependency scanning and tree shaking](docs/parser-specs.md#unreachable-requests-and-declaration-effects) skip module requests in the catch clause of an empty try block and in branches excluded by a literal condition. The compiler retains reachable finally blocks, computed keys with side effects and static field initialization. It can drop unused object or class declarations whose only work is inside methods or instance initializers.
 - [Standard decorators](docs/parser-specs.md#public-decorators-and-async-tasks) on named classes with public members can use a separate initialization queue for each field and auto-accessor. A replacement class receives static values before its class initializers run. Private decorators and some combinations of computed names, inheritance and static initialization remain unsupported.
 - [Node.js imports of CommonJS bundles](docs/parser-specs.md#commonjs-exports-and-node-imports) can access statically known named exports with `platform: "node"`. The default import exposes the CommonJS object with live getters. A named import keeps the value Node read during loading. A shared external star and default re-export can use one host load.
 - [Minified conditions](docs/parser-specs.md#conditional-exits-and-minified-output) can use optional chaining for guarded method calls and simplify early returns at a function boundary. The printer handles property access on function and class expressions for Safari before 16.3. Nonempty compact JavaScript from `transform` ends with a newline.
@@ -335,7 +337,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev51-linux-test-run) records 15,960 passing and 560 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev52-linux-test-run) records 15,987 passing and 533 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

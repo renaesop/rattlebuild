@@ -2031,3 +2031,18 @@ pub fn object_key(src: &str, tokens: &mut [Token], fold: &mut Fold, start: usize
         tokens[end-1].hidden = true;
     }
 }
+
+// Abbreviate only unmodified data properties. This runs after linking
+// references have been classified. A renamed value needs its public key.
+pub fn shorthand(src:&str,t:&mut [Token]) {
+    for i in 0..t.len().saturating_sub(3) {
+        if t[i].property_name!=1 || !t[i].key || !t[i+2].atom ||
+            t[i..i+3].iter().any(|k|k.hidden || k.replacement!=0 || k.escaped) {continue;}
+        let key=&src[t[i].start..t[i].end];
+        if key=="__proto__" || !crate::parser::binding_name(key) ||
+            &src[t[i+1].start..t[i+1].end]!=":" || &src[t[i+2].start..t[i+2].end]!=key ||
+            !matches!(&src[t[i+3].start..t[i+3].end],","|"}") {continue;}
+        t[i+1].hidden=true;
+        t[i+2].hidden=true;
+    }
+}

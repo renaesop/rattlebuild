@@ -34,47 +34,122 @@ pub(crate) fn inert_call(src:&str,t:&[Token],base:usize)->bool {
     true
 }
 
-// Only discard declarations whose evaluation cannot invoke user code. In
-// particular a class may run static blocks, and a property read may call a
-// getter. A name found even in a nested scope conservatively retains its
-// declaration, including in the presence of shadowing.
-fn candidate<'a>(src: &'a str, tokens: &[Token],base:usize) -> &'a str {
-    let mut head = [""; 6];
-    let mut n = 0;
-    let mut parens = 0;
-    let mut arrow = false;
-    let mut close = 0;
-    for &t in tokens {
-        if t.init || t.module_marker { return ""; }
-        if t.hidden { continue; }
-        let s = text(src, t);
-        if s == ";" { continue; }
-        if n < head.len() { head[n] = s; }
-        if s == "(" { parens += 1; }
-        if s == ")" {
-            parens -= 1;
-            if parens == 0 && close == 0 { close = n; }
-        }
-        if s == "," && parens == 0 { return ""; }
-        if s == "=>" && parens == 0 && (n == 4 || (head[3] == "(" && n == close + 1)) {
-            arrow = true;
-        }
-        n += 1;
+fn number(s:&str)->bool {
+    !s.is_empty() && (s.as_bytes()[0].is_ascii_digit() || s.starts_with('.') && s.len()>1 && s.as_bytes()[1].is_ascii_digit())
+}
+
+// Index bounds are exclusive. The surrounding parser records only the
+// primary expression, so an access, call, or other tail cannot disappear.
+pub fn key(src:&str,t:&[Token],a:usize,b:usize,static_:bool)->bool {
+    if a+1!=b || t[a].hidden || t[a].jsx {return false;}
+    let s=text(src,t[a]);
+    if number(s) || matches!(s,"true"|"false"|"null"|"undefined") {return true;}
+    if s.starts_with('"') || s.starts_with("'") || s.starts_with('`') && s.ends_with('`') {
+        // A computed static "prototype" can fail during DefineField.
+        if !static_ {return true;}
+        if let Some(v)=crate::fold::string_value(s) {return v!="prototype";}
     }
-    if head[0] == "function" { return head[1]; }
-    if head[0] == "async" && head[1] == "function" { return head[2]; }
-    if !matches!(head[0],"const" | "var" | "let") || head[2] != "=" || crate::unicode::identifier(head[1],0,true) == 0 {
-        return "";
+    false
+}
+
+pub fn value(src:&str,t:&[Token],mut a:usize,mut b:usize)->bool {
+    while a+2<b && t[a].group_end==b {a+=1;b-=1;}
+    if a>=b || t[a].hidden || t[a].jsx {return false;}
+    if t[a].inert_end==b || t[a].function_end==b {return true;}
+    if key(src,t,a,b,false) {return true;}
+    if a+2==b && t[a].unary && t[a].right==b {
+        let arg=text(src,t[a+1]);
+        let op=text(src,t[a]);
+        return number(arg) && (op=="-" || op=="+" && !arg.ends_with('n'));
     }
-    let value = head[3];
-    if n == 4 && !value.is_empty() {
-        let first = value.as_bytes()[0];
-        if first.is_ascii_digit() || first == 34 || first == 39 || matches!(value, "true" | "false" | "null") {
-            return head[1];
+    false
+}
+
+// A plain top-level read is inert only after its declaration. Never
+// assume a reference from another module has left its temporal dead zone.
+fn read(src:&str,t:&[Token],i:usize,ready:&[&str])->bool {
+    t[i].atom && !t[i].hidden && t[i].replacement==0 && ready.contains(&text(src,t[i]))
+}
+
+fn inert_statement(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str])->bool {
+    if a>=b || t[a].hidden || !t[a].expr_stmt {return false;}
+    let s=text(src,t[a]);
+    if a+1==b {return read(src,t,a,ready);}
+    if a+2==b && matches!(s,"!"|"void"|"typeof") && t[a].unary && t[a].right==b {
+        return read(src,t,a+1,ready);
+    }
+    a+3==b && matches!(text(src,t[a+1]),"==="|"!=="|","|"??"|"&&"|"||") &&
+        read(src,t,a,ready) && read(src,t,a+2,ready)
+}
+
+// Decide whether the read following a typeof test is protected. Evaluate
+// the test with the string "undefined", then inspect the branch which
+// would execute for an unresolved reference. A different name is never
+// protected by that test.
+fn type_test(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str],bundle:bool)->bool {
+    if a+4>b || b-a>8 {return false;}
+    let word=|i:usize|text(src,t[i]);
+    let left=word(a)=="typeof";
+    let ty=if left {a}else{a+2};
+    let op=if left {a+2}else{a+1};
+    let lit=if left {a+3}else{a};
+    if word(ty)!="typeof" || !t[ty].unary || t[ty].right!=ty+2 ||
+        !matches!(word(lit).as_bytes().first(),Some(34|39)) ||
+        t[op].left!=a || t[op].right!=a+4 {return false;}
+    let name=word(ty+1);
+    if !read(src,t,ty+1,ready) && !(bundle && t[ty+1].atom && crate::parser::binding_name(name) &&
+        !src.contains("global") && !src.contains("window") && !src.contains("definePropert") &&
+        t.iter().all(|tok|text(src,*tok)!=name || tok.atom && !tok.key && !tok.hidden)) {return false;}
+    let Some(s)=crate::fold::string_value(word(lit)) else {return false;};
+    let (l,r)=if left {("undefined",s.as_str())} else {(s.as_str(),"undefined")};
+    let truth=match word(op){
+        "=="|"==="=>l==r, "!="|"!=="=>l!=r, "<"=>l<r, "<="=>l<=r, ">"=>l>r, ">="=>l>=r,
+        _=>return false,
+    };
+    if a+4==b {return true;}
+    let mid=a+4;
+    if t[mid].left!=a || t[mid].right!=b {return false;}
+    let guard=word(mid);
+    if a+6==b && (guard=="&&" && !truth || guard=="||" && truth) {
+        return word(mid+1)==name;
+    }
+    if a+8!=b || guard!="?" || word(mid+2)!=":" {return false;}
+    let safe=if truth {mid+1}else{mid+3};
+    let guarded=if truth {mid+3}else{mid+1};
+    word(guarded)==name && word(safe)!="undefined" && key(src,t,safe,safe+1,false)
+}
+
+// Collect all names owned by one statement. Retaining any name keeps
+// the complete declaration so the remaining bindings stay in scope.
+fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,ready:&mut Vec<&'a str>,
+    names:&mut Vec<&'a str>) {
+    while a<b && t[a].hidden && !t[a].init {a+=1;}
+    if a+1>=b || t[a].init || t[a..b].iter().any(|item|item.init || !bundle && item.module_marker) {return;}
+    let word=|i:usize|text(src,t[i]);
+    if word(a)=="async" && word(a+1)=="function" {a+=1;}
+    if word(a)=="function" || word(a)=="class" && t[a].inert_end==b {
+        let index=if word(a+1)=="*" {a+2}else{a+1};
+        if index<b && crate::parser::binding_name(word(index)) {names.push(word(index));}
+        return;
+    }
+    if !matches!(word(a),"var"|"let"|"const") {return;}
+    let mut i=a+1;
+    while i<b {
+        if t[i].hidden || !crate::parser::binding_name(word(i)) {names.clear();return;}
+        let name=word(i);
+        i+=1;
+        while i<b && t[i].hidden {i+=1;}
+        if i<b && word(i)=="=" {
+            i+=1;
+            if i>=b || !(value(src,t,i,b) || inert_call(src,&t[i..b],i) ||
+                type_test(src,t,i,b,ready,bundle)) {names.clear();return;}
+            i=b;
         }
+        if i<b && word(i)!="," {names.clear();return;}
+        names.push(name);
+        i+=1;
     }
-    if arrow || tokens.len()>3 && inert_call(src,&tokens[3..],base+3) { return head[1]; }
-    ""
+    for &name in names.iter() {ready.push(name);}
 }
 
 fn mark_imports(imports: &str, plan: &mut String) {
@@ -86,14 +161,17 @@ fn mark_imports(imports: &str, plan: &mut String) {
 }
 
 pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
-             keep: &str, imports: &str, default_name:&str, plan: &mut String) {
+             keep: &str, imports: &str, default_name:&str, plan: &mut String,bundle:bool) {
     // Bail out instead of doing unbounded name lookup on large modules.
     let size = ranges.len() + imports.split_ascii_whitespace().count();
-    if size > 8_000_000 / tokens.len() || src.contains("eval") || tokens.iter().any(|t| t.jsx) {
+    if size > 8_000_000 / tokens.len() || src.contains("eval") || tokens.iter().any(|t| t.jsx || t.with_stmt) {
         mark_imports(imports, plan);
         return;
     }
 
+    let global_undefined=tokens.iter().all(|t|text(src,*t)!="undefined" || t.atom && !t.key && !t.hidden);
+    let mut ready=Vec::new();
+    let mut owned=Vec::new();
     let mut names = Vec::new();
     let mut live = Vec::new();
     let mut queue = Vec::new();
@@ -102,34 +180,41 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
         // Only a single primitive literal can be discarded here. Calls,
         // class initializers and reads with unknown effects must run.
         let stop=if end>start && text(src,tokens[end-1])==";" {end-1}else{end};
-        let name=if stop==start+3 && tokens[start+1].init && !tokens[start+2].hidden &&
+        owned.clear();
+        if stop==start+3 && tokens[start+1].init && !tokens[start+2].hidden &&
             !tokens[start+2].jsx && text(src,tokens[start])=="export" {
             let value=text(src,tokens[start+2]);
-            if matches!(value,"true"|"false"|"null") || value.starts_with('"') || value.starts_with('\'') ||
-                value.as_bytes()[0].is_ascii_digit() {default_name}else{""}
-        } else {candidate(src,&tokens[start..end],start)};
-        let removable = tokens[start].expr_stmt && inert_call(src,&tokens[start..end],start);
+            if matches!(value,"true"|"false"|"null") || value.starts_with('"') || value.starts_with("'") ||
+                value.as_bytes()[0].is_ascii_digit() {owned.push(default_name);}
+        } else if global_undefined || !tokens[start..end].iter().any(|v|text(src,*v)=="undefined") {
+            candidates(src,tokens,start,stop,bundle,&mut ready,&mut owned);
+        }
+        let removable = tokens[start].expr_stmt && (inert_call(src,&tokens[start..end],start) ||
+            inert_statement(src,tokens,start,stop,&ready));
         // A following string may become a Directive Prologue if all
         // preceding statements are removed. Keep its nearest boundary.
         let mut after=end;
         while after<tokens.len() && tokens[after].hidden {after+=1;}
         let directive=after<tokens.len() && tokens[after].expr_stmt &&
             matches!(text(src,tokens[after]).as_bytes().first(),Some(34|39));
-        let used = name.is_empty() && !removable || directive || keep.split_ascii_whitespace().any(|s| s == name);
-        if used { queue.push(names.len()); }
-        names.push(name);
+        let used = owned.is_empty() && !removable || directive || keep.split_ascii_whitespace().any(|s| owned.contains(&s));
+        if used { queue.push(live.len()); }
+        for &name in &owned {names.push((name,live.len()));}
         live.push(used);
     }
 
+    // The cost limit above counts statements. Multiple bindings per
+    // declaration can raise that independently.
+    if names.len()>8_000_000/tokens.len() {mark_imports(imports,plan);return;}
     // Start from observable statements and the exports selected by importers.
     // The queue visits any retained statement once, even with mutual recursion.
     while let Some(index) = queue.pop() {
         let (start, end) = ranges[index];
         for &t in &tokens[start..end] {
-            if t.hidden { continue; }
+            if t.hidden || t.unreachable { continue; }
             let value = text(src, t);
-            for i in 0..names.len() {
-                if !live[i] && names[i] == value {
+            for &(name,i) in &names {
+                if !live[i] && name == value {
                     live[i] = true;
                     queue.push(i);
                 }

@@ -287,7 +287,7 @@ impl Graph {
                 while !handlers.is_empty() && handlers[handlers.len()-1].0<=i { handlers.pop(); }
                 if t[i].function_end>i { handlers.push((t[i].function_end,false)); }
             }
-            if warn_require {
+            if self.active || warn_require {
                 // An else branch starts after the live arm. Delay marking
                 // it unreachable until the traversal reaches that point.
                 while let Some(&(start,end))=deferred.last() {
@@ -296,6 +296,13 @@ impl Graph {
                     deferred.pop();
                 }
                 if i>=dead {
+                    // ECMA-262 TryStatement. Only a throw completion
+                    // enters the catch, including binding initialization.
+                    // The boundary recorded by the parser excludes finally.
+                    if i>=3 && t[i].control_body>i && raw(src,t,i)=="catch" &&
+                        raw(src,t,i-3)=="try" && raw(src,t,i-2)=="{" && raw(src,t,i-1)=="}" {
+                        dead=t[i].statement_end;
+                    }
                     let arm=t[i].if_body;
                     if arm==i+4 && arm<t.len() && raw(src,t,i)=="if" {
                         if let Some(truth)=crate::fold::literal_truth(raw(src,t,i+2)) {
@@ -320,6 +327,7 @@ impl Graph {
                     }
                 }
             }
+            t[i].unreachable=i<dead;
             while next < self.scopes.len() && self.scopes[next].start <= i {
                 let scope = &self.scopes[next];
                 if self.active || warn_require {
@@ -340,7 +348,7 @@ impl Graph {
             }
             let name = raw(src, t, i);
             let module = name == "module" && i >= shadow[1];
-            if module || (name == "exports" && i >= shadow[2]) { common = true; }
+            if i>=dead && (module || (name == "exports" && i >= shadow[2])) { common = true; }
             // Format conversion needs the CommonJS classification and
             // lexical references but keeps the original host calls.
             if !self.active {
@@ -363,7 +371,7 @@ impl Graph {
                 }
                 continue;
             }
-            if name=="require" && i>=shadow[0] {loose.push(i);}
+            if i>=dead && name=="require" && i>=shadow[0] {loose.push(i);}
             let dynamic = name == "import";
             if !module && !dynamic && (name != "require" || i < shadow[0]) {
                 continue;
@@ -385,6 +393,29 @@ impl Graph {
                 continue;
             }
             let close = t[open].right - 1;
+            if i<dead && close<dead {
+                // Do this before creating a request. Discovery drives
+                // plugin callbacks, file reads, and split entry points.
+                // Keep parsing and binding intact, in particular hoisted
+                // var declarations and the syntax around the expression.
+                let end=t[i].statement_end;
+                let single=t[i].expr_stmt && t[i].in_list && (end==close+1 ||
+                    end==close+2 && raw(src,t,close+1)==";");
+                let stop=if single {end} else {close+1};
+                if !single {
+                    pool.push(String::from("null"));
+                    t[i].replacement=pool.len();
+                    t[i].semi=t[close].semi;
+                    t[i].finish=t[close].finish;
+                }
+                let first=if single {i} else {i+1};
+                for item in &mut t[first..stop] {
+                    item.hidden=true;
+                    item.semi=false;
+                    item.finish=false;
+                }
+                continue;
+            }
             let path = open + 1;
             if t[path].hidden {
                 continue;

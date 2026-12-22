@@ -425,6 +425,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             tokens[end-1].default_end = true;
         }
     }
+    if flags & 192==0 && !es5 && targets & es5::OBJECT==0 && source.contains(':') {
+        syntax::shorthand(source,&mut tokens);
+    }
     let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
     let features = features | (if ts_options & 2147483648u32 != 0 && source.contains("accessor") && tokens.iter().any(|t| t.class_body!=0) {65536} else {0});
     let inline=targets & template::NO_INLINE==0 && template::needs_inline(source,&tokens);
