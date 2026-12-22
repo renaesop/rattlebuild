@@ -259,7 +259,10 @@ fn unused_add(src: &str, tokens: &mut [Token], fold: &mut Fold, a: usize, b: usi
 
 // A static access still produces the same property Reference, including
 // its receiver. Numeric spellings must round-trip exactly through ToString.
-fn member(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize) {
+pub(crate) fn member(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize) {
+    // A quoted property can be excluded from renaming. Keep its original
+    // syntax until the linker has applied the configured property filter.
+    if fold.mangle_keys {return;}
     let b = tokens[i].right;
     let optional = raw(src,tokens[i],&fold.pool) == "?.";
     let open = if optional { i+1 } else { i };
@@ -1151,7 +1154,7 @@ fn logical_group(src: &str, tokens: &mut [Token], pool: &[String], a: usize, b: 
 // An own, non-configurable string length is measured in UTF-16 code units.
 // Restrict folding to values, avoiding update targets and delete references.
 fn string_length(src: &str, tokens: &mut [Token], fold: &mut Fold, i: usize) {
-    if i < 2 || tokens[i].left != i-1 || tokens[i].right != i+2 ||
+    if i < 2 || fold.mangle_keys && tokens[i-1].key_annotation || tokens[i].left != i-1 || tokens[i].right != i+2 ||
         raw(src,tokens[i+1],&fold.pool) != "length" || tokens[i-1].hidden ||
         tokens[i-1].expr_stmt || tokens[i-2].hidden ||
         !matches!(raw(src,tokens[i-2],&fold.pool),"=" | "return" | "throw" | "?") ||
@@ -2148,6 +2151,7 @@ pub fn computed_keys(src:&str,t:&mut [Token],pool:&mut Vec<String>) {
 }
 
 pub fn object_key(src: &str, tokens: &mut [Token], fold: &mut Fold, start: usize, end: usize) {
+    if fold.mangle_keys {return;}
     let computed = end == start+3;
     if !computed && end != start+1 { return; }
     let i = if computed { start+1 } else { start };

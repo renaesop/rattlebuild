@@ -23,6 +23,10 @@ pub struct Graph {
     // (scope, name, one-based declaration token or zero for a mutable binding)
     bindings: Vec<(usize,String,usize)>,
     pub(crate) assignments: Vec<(usize,usize)>,
+    imported: Vec<(usize,bool,bool)>,
+    members: Vec<(usize,usize)>,
+    pub wrap_using: bool,
+    dead_cases: Vec<(usize,usize)>,
     pub(crate) eval_calls: Vec<usize>,
     pub defining: bool,
     pub writes: Vec<usize>,
@@ -57,9 +61,114 @@ fn export_assignment(src:&str,t:&[Token],i:usize,module:bool)->bool {
     }
 }
 
+// CreateImportBinding installs an immutable indirect binding. Only a
+// namespace import also forbids setting the property of the object itself.
+fn import_write(log:&mut crate::diagnostics::Log,t:&[Token],i:usize,name:&str,dynamic:bool,error:bool) {
+    let mut text=String::from(if dynamic {"Cannot assign to property on import "}
+        else if error {"Cannot assign to import "}else{"This assignment will throw because "});
+    crate::data::quote(name,&mut text);
+    if !error {text.push_str(" is an import");}
+    let mut note=String::from("Imports are immutable in JavaScript. To modify the value of this import, you must export a setter function in the imported file");
+    if !dynamic && !name.is_empty() && name!="_" && crate::unicode::name_end(name,0)==name.len() {
+        note.push_str(" (e.g. \"set");
+        if name.as_bytes()[0]<128 {
+            note.push(name.as_bytes()[0].to_ascii_uppercase() as char);
+            note.push_str(&name[1..]);
+        } else {
+            note.push('_');
+            note.push_str(name);
+        }
+        note.push_str("\")");
+    }
+    note.push_str(" and then import and call that function here instead.");
+    let (offset,len)=crate::strict::location(t,i);
+    log.add_id(error,offset,len,&text,None,&note,"",if error {""}else{"assign-to-import"});
+}
+
+// A Module Namespace Exotic Object has neither [[Call]] nor [[Construct]].
+// A member extracted from the object may still have either internal method.
+const CALL:u8=1;
+const CONSTRUCT:u8=2;
+const COMPONENT:u8=4;
+
+fn namespace_use(src:&str,t:&[Token],i:usize)->u8 {
+    let mut a=i;
+    let mut b=i+1;
+    loop {
+        while b<t.len() && t[b].hidden && t[b].statement_end==0 {b+=1;}
+        if a==0 || t[a-1].group_end!=b+1 {break;}
+        a-=1;
+        b+=1;
+    }
+    let invoke=b<t.len() && t[b].left==a && t[b].right>b &&
+        (raw(src,t,b)=="(" || raw(src,t,b)=="?." && raw(src,t,b+1)=="(");
+    if a>0 && t[a-1].unary && raw(src,t,a-1)=="new" && (invoke || t[a-1].right==b) {return CONSTRUCT;}
+    if invoke {CALL}else{0}
+}
+
+fn namespace_warning(log:&mut crate::diagnostics::Log,name:&str,kind:u8,offset:usize,length:usize,
+                     note_site:(usize,usize),ts:bool) {
+    let mut text=String::from(match kind {CONSTRUCT=>"Constructing ",COMPONENT=>"Using ",_=>"Calling "});
+    crate::data::quote(name,&mut text);
+    if kind==COMPONENT {text.push_str(" in a JSX expression");}
+    text.push_str(" will crash at run-time because it's an import namespace object, not a ");
+    text.push_str(match kind {CONSTRUCT=>"constructor",COMPONENT=>"component",_=>"function"});
+    let mut note=String::from("Consider changing ");
+    crate::data::quote(name,&mut note);
+    note.push_str(" to a default import instead:");
+    let mut extra=Vec::new();
+    if ts {
+        extra.push((usize::MAX,0,"Make sure to enable TypeScript's \"esModuleInterop\" setting so that TypeScript's type checker generates an error when you try to do this. You can read more about this setting here: https://www.typescriptlang.org/tsconfig#esModuleInterop",""));
+    }
+    log.record_with_notes(false,offset,length,&text,Some(note_site),&note,"","call-import-namespace",name,&extra);
+}
+
+// Collect the small scalar constants in a straight-line declaration
+// prefix. An intervening call can observe the temporal dead zone.
+fn inline_prefix(src:&str,t:&[Token],mut i:usize,constants:&mut Vec<usize>) {
+    while i<t.len() && t[i].in_list && t[i].statement_end>i {
+        let end=t[i].statement_end;
+        let first=raw(src,t,i);
+        if matches!(first,";"|"debugger") || literal(first) && (end==i+1 || end==i+2 && raw(src,t,i+1)==";") {
+            i=end;
+            continue;
+        }
+        if first=="export" {i+=1;}
+        if raw(src,t,i)!="const" {return;}
+        let stop=if raw(src,t,end-1)==";" {end-1}else{end};
+        i+=1;
+        while i<stop {
+            let binding=i;
+            if !crate::parser::binding_name(raw(src,t,i)) {return;}
+            i+=1;
+            if raw(src,t,i)==":" {while i<stop && t[i].hidden {i+=1;}}
+            if i+1>=stop || raw(src,t,i)!="=" {return;}
+            i+=1;
+            let word=raw(src,t,i);
+            if i+1<stop && raw(src,t,i+1)!="," {return;}
+            if matches!(word,"null"|"true"|"false") {
+                constants.push(binding);
+            } else if literal(word) {
+                if let Some(value)=crate::fold::string_value(word) {
+                    let mut length=0;
+                    for c in value.chars() {length+=if c as u32>65535 {2}else{1};}
+                    if length<=3 {constants.push(binding);}
+                }
+            } else if word.starts_with('.') || word.as_bytes()[0].is_ascii_digit() {
+                let Some(value)=crate::number::value(word) else {return;};
+                if value==value as i64 as f64 || word.len()<=8 {constants.push(binding);}
+                else {return;}
+            } else {return;}
+            i+=2;
+        }
+        i=end;
+    }
+}
+
 impl Graph {
     pub fn new(active: bool) -> Self {
-        let mut g = Self { active, observe_nan:false, observe_writes:false, bindings:Vec::new(), assignments:Vec::new(), eval_calls:Vec::new(), defining:false, colons:Vec::new(), writes:Vec::new(), live_imports:false, direct_eval:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
+        let mut g = Self { active, observe_nan:false, observe_writes:false, bindings:Vec::new(), assignments:Vec::new(),
+            imported:Vec::new(), members:Vec::new(), wrap_using:false, dead_cases:Vec::new(), eval_calls:Vec::new(), defining:false, colons:Vec::new(), writes:Vec::new(), live_imports:false, direct_eval:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
         g.enter(0, true);
         g
     }
@@ -121,15 +230,107 @@ impl Graph {
         }
     }
 
+    pub fn bind_import(&mut self,name:&str,i:usize,namespace:bool,json_assertion:bool) {
+        self.immutable(name,i);
+        if self.observe_writes {self.imported.push((i,namespace,json_assertion));}
+    }
+
+    pub fn elided_namespace(&mut self,i:usize) {
+        if self.observe_writes {self.imported.push((i,true,false));}
+    }
+
+    pub fn member_assignment(&mut self,i:usize,suffix:usize) {
+        if self.observe_writes {
+            self.members.push((i,suffix));
+            self.assignment(i);
+        }
+    }
+
+    pub fn namespace_calls(&self,src:&str,t:&[Token],ts:bool,
+                           origins:crate::parser::Origins,warnings:&mut String) {
+        let mut names=Vec::new();
+        for &(i,namespace,_) in &self.imported {
+            if namespace && i>=2 && raw(src,t,i-2)=="*" {
+                let begin=origins.offset(t[i-2]);
+                let end=origins.offset(t[i])+crate::strict::location(t,i).1;
+                names.push((raw(src,t,i),begin,end.saturating_sub(begin)));
+            }
+        }
+        if names.is_empty() {return;}
+        names.sort_unstable();
+        let lookup=|name:&str|names.binary_search_by(|item|item.0.cmp(name));
+        // Resolve references after hoisting and type erasure. A shadow
+        // interval also covers the binding's temporal dead zone.
+        let mut intervals=Vec::new();
+        for (owner,name,_) in &self.bindings {
+            if *owner==0 {continue;}
+            if let Ok(slot)=lookup(name) {
+                let scope=&self.scopes[*owner];
+                intervals.push((scope.start,scope.end,slot));
+            }
+        }
+        intervals.sort_unstable();
+        let mut next=0;
+        let mut until=vec![0usize;names.len()];
+        let mut seen=vec![0u8;names.len()];
+        let mut markup=0;
+        let mut log=crate::diagnostics::Log::new();
+        for i in 0..t.len()-1 {
+            while next<intervals.len() && intervals[next].0<=i {
+                let (_,end,slot)=intervals[next];
+                if end>until[slot] {until[slot]=end;}
+                next+=1;
+            }
+            let token=t[i];
+            if token.hidden || token.single_param {continue;}
+            if token.jsx {
+                while markup<origins.tags.len() && origins.tags[markup].0<token.end {
+                    let (begin,end)=origins.tags[markup];
+                    markup+=1;
+                    if begin<token.start {continue;}
+                    let Ok(slot)=lookup(&origins.authored[begin..end]) else {continue;};
+                    if i<until[slot] || seen[slot]&COMPONENT!=0 {continue;}
+                    seen[slot]|=COMPONENT;
+                    let (name,at,size)=names[slot];
+                    namespace_warning(&mut log,name,COMPONENT,begin,end-begin,(at,size),ts);
+                }
+            } else if token.atom {
+                let Ok(slot)=lookup(raw(src,t,i)) else {continue;};
+                if i<until[slot] {continue;}
+                let offset=origins.offset(token);
+                let tag=origins.tags.binary_search_by_key(&offset,|p|p.0).is_ok();
+                let kind=if tag {COMPONENT}else{namespace_use(src,t,i)};
+                if kind==0 || seen[slot]&kind!=0 {continue;}
+                seen[slot]|=kind;
+                let (name,at,size)=names[slot];
+                let width=if origins.authored.as_bytes().get(offset)==Some(&b'<') {0}else{crate::strict::location(t,i).1};
+                namespace_warning(&mut log,name,kind,offset,width,(at,size),ts);
+            }
+        }
+        warnings.push_str(&log.records);
+    }
+
     pub fn assignment(&mut self,i:usize) {
         if self.observe_writes { self.assignments.push((i,self.current)); }
     }
 
     // Resolve after parsing. The same environments as module reads account
     // for hoisted vars, catch bindings, concise arrows and parameter defaults.
-    pub fn check_writes(&mut self,src:&str,t:&[Token],warnings:&mut String)->Check {
+    pub fn check_writes(&mut self,src:&str,t:&[Token],syntax:bool,warnings:&mut String)->Check {
         if self.assignments.is_empty() || !self.bindings.iter().any(|b|b.2!=0) {return Ok(());}
         self.bindings.sort_unstable();
+        self.imported.sort_unstable();
+        self.members.sort_unstable();
+        let mut constants=Vec::new();
+        if syntax && !self.active {
+            inline_prefix(src,t,0,&mut constants);
+            for scope in &self.scopes {
+                if scope.end!=0 && t[scope.start].block {
+                    inline_prefix(src,t,scope.start+1,&mut constants);
+                }
+            }
+            constants.sort_unstable();
+        }
         // A target with a default may be seen both as an AssignmentExpression
         // and during the subsequent assignment-pattern validation.
         self.assignments.sort_unstable();
@@ -139,19 +340,43 @@ impl Graph {
             if last==Some(i) {continue;}
             last=Some(i);
             let name=raw(src,t,i);
+            let wrapped=scope==0 && self.wrap_using;
             loop {
                 if let Ok(slot)=self.bindings.binary_search_by(|item|(item.0,item.1.as_str()).cmp(&(scope,name))) {
                     let at=self.bindings[slot].2;
-                    if at!=0 {
-                        let mut text=String::from(if self.active {"Cannot assign to "} else {"This assignment will throw because "});
+                    if at==0 {break;}
+                    let import=self.imported.binary_search_by_key(&(at-1),|entry|entry.0);
+                    if let Ok(member)=self.members.binary_search_by_key(&i,|entry|entry.0) {
+                        let Ok(binding)=import else {break;};
+                        if !self.imported[binding].1 {break;}
+                        let suffix=self.members[member].1;
+                        let field=raw(src,t,suffix+1);
+                        let key=if raw(src,t,suffix)=="." {Some(String::from(field))}
+                            else if raw(src,t,suffix)=="[" && t[suffix].right==suffix+3 && literal(field) {
+                                crate::fold::decode_string(field)
+                            }else{None};
+                        if let Some(key)=key {
+                            // Only static non-default JSON properties get the
+                            // legacy assertion warning at link time. Keep a
+                            // valid assignment target so strict writes throw.
+                            if self.imported[binding].2 && key!="default" {break;}
+                            import_write(&mut log,t,suffix+1,&key,false,true);
+                        } else {
+                            import_write(&mut log,t,i,name,true,true);
+                        }
+                    } else if import.is_ok() {
+                        import_write(&mut log,t,i,name,false,self.active);
+                    } else {
+                        let error=self.active || wrapped || constants.binary_search(&(at-1)).is_ok();
+                        let mut text=String::from(if error {"Cannot assign to "} else {"This assignment will throw because "});
                         crate::data::quote(name,&mut text);
-                        text.push_str(if self.active {" because it is a constant"}else{" is a constant"});
+                        text.push_str(if error {" because it is a constant"}else{" is a constant"});
                         let mut note=String::from("The symbol ");
                         crate::data::quote(name,&mut note);
                         note.push_str(" was declared a constant here:");
                         let (offset,len)=crate::strict::location(t,i);
-                        log.add_id(self.active,offset,len,&text,Some(crate::strict::location(t,at-1)),&note,"",
-                            if self.active {""}else{"assign-to-constant"});
+                        log.add_id(error,offset,len,&text,Some(crate::strict::location(t,at-1)),&note,"",
+                            if error {""}else{"assign-to-constant"});
                     }
                     break;
                 }
@@ -396,6 +621,38 @@ impl Graph {
         }
     }
 
+    // ECMA-262 CaseBlockEvaluation. A default is selected only after all
+    // case tests fail, even when it precedes the matching case. A later
+    // clause can still run by falling through a previous reachable body.
+    pub fn switch(&mut self,src:&str,t:&[Token],test:usize,clauses:&[(usize,usize)],close:usize) {
+        let selected=|head:usize,body:usize|if head+3==body {
+            crate::fold::case_equal(raw(src,t,test),raw(src,t,head+1))
+        }else{None};
+        let hit=clauses.iter().position(|&(head,body)|selected(head,body)==Some(true)).unwrap_or(clauses.len());
+        let mut live=false;
+        for (index,&(head,body)) in clauses.iter().enumerate() {
+            if raw(src,t,head)=="default" {
+                if hit==clauses.len() {live=true;}
+            } else if index>hit {
+                self.dead_cases.push((head+1,body-1));
+            } else if selected(head,body)!=Some(false) {live=true;}
+            let end=if index+1<clauses.len() {clauses[index+1].0}else{close};
+            let mut i=body;
+            while i<end {
+                let next=t[i].statement_end;
+                if next<=i || next>end {live=true;break;}
+                let name=raw(src,t,i);
+                // A block-scoped function is instantiated before dispatch
+                // and can be called even when its own clause isn't entered.
+                if !live && name!="function" && !(name=="async" && raw(src,t,i+1)=="function") {
+                    self.dead_cases.push((i,next));
+                }
+                if matches!(name,"break"|"continue"|"throw"|"return") {live=false;}
+                i=next;
+            }
+        }
+    }
+
     pub fn calls(&mut self, src: &str, t: &mut [Token], plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,esm_exports:bool,reason:(Option<(usize,usize)>,&str),warn_require:bool,lower_import:bool,warnings:&mut String,host:&str) -> Check {
         if !self.active && !self.live_imports {return Ok(());}
         self.leave(t.len());
@@ -419,6 +676,7 @@ impl Graph {
         let mut loose=Vec::new();
         let mut methods=Vec::new();
         let mut custom_loader=false;
+        let mut pruned=false;
         let mut log=crate::diagnostics::Log::new();
         if self.active && esm && positions {
             for &i in &self.eval_calls {
@@ -428,6 +686,8 @@ impl Graph {
             }
         }
         let mut handlers:Vec<(usize,bool)>=Vec::new();
+        self.dead_cases.sort_unstable();
+        let mut clause=0;
         let mut dead=0;
         let mut deferred:Vec<(usize,usize)>=Vec::new();
         for i in 0..t.len() - 1 {
@@ -437,6 +697,11 @@ impl Graph {
                 if t[i].function_end>i { handlers.push((t[i].function_end,false)); }
             }
             if self.active || warn_require || esm_exports {
+                while clause<self.dead_cases.len() && self.dead_cases[clause].0<=i {
+                    let end=self.dead_cases[clause].1;
+                    if end>dead {dead=end;}
+                    clause+=1;
+                }
                 // An else branch starts after the live arm. Delay marking
                 // it unreachable until the traversal reaches that point.
                 while let Some(&(start,end))=deferred.last() {
@@ -579,6 +844,7 @@ impl Graph {
             }
             let close = t[open].right - 1;
             if i<dead && close<dead {
+                pruned=true;
                 // Do this before creating a request. Discovery drives
                 // plugin callbacks, file reads, and split entry points.
                 // Keep parsing and binding intact, in particular hoisted
@@ -734,6 +1000,13 @@ impl Graph {
             }
             t[open].multiline = false;
             t[close].multiline = false;
+        }
+        // A plain CommonJS entry can put each host call back at its
+        // original site without restoring unreachable requests. Exclude
+        // module.require: substituting require there could change the
+        // receiver or capture a local binding.
+        if pruned && methods.is_empty() && !custom_loader && !self.direct_eval {
+            plan.push_str("@pruned-host\n");
         }
         // Literal and glob calls now have generated request bindings.
         // The remaining reads need a host loader outside CommonJS. Delay
@@ -1029,16 +1302,26 @@ fn matches_name(raw:&str,name:&str)->bool {
     raw==name || literal(raw) && crate::fold::decode_string(raw).as_deref()==Some(name)
 }
 
+// Inspect an already validated list of attribute pairs.
+pub fn json_assertion(src:&str,t:&[Token],open:usize,end:usize)->bool {
+    let mut i=open+1;
+    while i+2<end && raw(src,t,i)!="}" {
+        if matches_name(raw(src,t,i),"type") {return matches_name(raw(src,t,i+2),"json");}
+        if raw(src,t,i+3)!="," {break;}
+        i+=4;
+    }
+    false
+}
+
 // The caller has validated this attribute list. Preserve the original
 // key and value spans separately from the decoded resolution identity.
 // The legacy type assertion also affects bound namespace reads.
 fn attribute_sites(src:&str,t:&[Token],open:usize,end:usize,assertion:bool)->Result<String,&'static str> {
     let mut out=String::from(",\"attributeSites\":{");
     let mut i=open+1;
-    let mut json=false;
+    let json=assertion && json_assertion(src,t,open,end);
     while i+2<end && raw(src,t,i)!="}" {
         let name=key(raw(src,t,i))?;
-        if assertion && matches_name(raw(src,t,i),"type") {json=matches_name(raw(src,t,i+2),"json");}
         if i!=open+1 {out.push(',');}
         out.push_str(&name);
         out.push_str(":[");
@@ -1154,7 +1437,7 @@ fn attribute_text(src:&str,t:&[Token],open:usize,end:usize,pool:&[String])->Stri
     code
 }
 
-pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, positions:bool, pool:&[String],plan: &mut String) -> Check {
+pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, positions:bool, runtime:bool, pool:&[String],plan: &mut String) -> Check {
     let mut attrs = String::new();
     let mut layout=String::new();
     let mut sites=String::new();
@@ -1169,6 +1452,8 @@ pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, po
     }
     // Empty binding lists and erased TS imports are not bare imports.
     let bare=path>0 && raw(src,t,path-1)=="import";
-    record(plan, raw(src, t, path), "import-statement", &attrs, &sites, &layout, "",path+1<end && raw(src,t,path+1)=="assert",false,bare,path,phase,
+    if runtime {sites.push_str(",\"jsxRuntime\":true");}
+    let position=if runtime {t.len()+path}else{path};
+    record(plan, raw(src, t, path), "import-statement", &attrs, &sites, &layout, "",path+1<end && raw(src,t,path+1)=="assert",false,bare,position,phase,
         if positions {Some(crate::strict::location(t,path))} else {None})
 }

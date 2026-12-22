@@ -21,6 +21,7 @@ struct Sheet<'a> {
     log: crate::css_warn::Log,
     names: Vec<Name>,
     buckets: Vec<Vec<usize>>,
+    bucket_count: usize,
     references: usize,
     uses: Vec<(usize,usize)>,
     // Token ranges and owner indices refer to the original stylesheet.
@@ -29,6 +30,74 @@ struct Sheet<'a> {
     // Edits always refer to the input. An insertion before the original
     // spelling leaves CSS escapes and their terminator spaces intact.
     edits: Vec<(usize,usize,Option<&'static str>)>,
+}
+
+// CSS Counter Styles 3, sections 6 and 7. A built-in style can always
+// be referenced without a local declaration, including from a global rule.
+pub fn predefined_style(name: &str) -> bool {
+    matches!(name,"decimal"|"decimal-leading-zero"|"arabic-indic"|"armenian"|"upper-armenian"|
+        "lower-armenian"|"bengali"|"cambodian"|"khmer"|"cjk-decimal"|"devanagari"|"georgian"|
+        "gujarati"|"gurmukhi"|"hebrew"|"kannada"|"lao"|"malayalam"|"mongolian"|"myanmar"|
+        "oriya"|"persian"|"lower-roman"|"upper-roman"|"tamil"|"telugu"|"thai"|"tibetan"|
+        "lower-alpha"|"lower-latin"|"upper-alpha"|"upper-latin"|"lower-greek"|"hiragana"|
+        "hiragana-iroha"|"katakana"|"katakana-iroha"|"disc"|"circle"|"square"|"disclosure-open"|
+        "disclosure-closed"|"cjk-earthly-branch"|"cjk-heavenly-stem"|"japanese-formal"|
+        "japanese-informal"|"korean-hangul-formal"|"korean-hanja-formal"|"korean-hanja-informal"|
+        "simp-chinese-formal"|"simp-chinese-informal"|"trad-chinese-formal"|"trad-chinese-informal"|
+        "ethiopic-numeric")
+}
+
+fn function_token(t: &[Token], i: usize, end: usize) -> bool {
+    i+1 < end && t[i+1].raw=="(" && !t[i+1].space && !t[i+1].comment
+}
+
+// CSS Lists 3. A lone "none" can occupy the image slot if there
+// isn't already an image. Otherwise it rules out a custom style.
+fn list_style(t: &[Token], mut i: usize, end: usize) -> Option<usize> {
+    let mut image = false;
+    let mut position = false;
+    let mut name = None;
+    while i < end {
+        if css::url(t[i].raw) {
+            if image { return None; }
+            image = true;
+        } else if ident(t[i].raw) {
+            let word = decode(t[i].raw).to_ascii_lowercase();
+            if function_token(t,i,end) {
+                if image || !matches!(word.as_str(),"src"|"url"|"image"|"image-set"|"cross-fade"|
+                    "element"|"linear-gradient"|"repeating-linear-gradient"|"radial-gradient"|
+                    "repeating-radial-gradient"|"conic-gradient"|"repeating-conic-gradient") { return None; }
+                i += 1;
+                image = true;
+            } else if word=="none" {
+                if image { return None; }
+                image = true;
+            } else if !position && matches!(word.as_str(),"inside"|"outside") {
+                position = true;
+            } else {
+                if name.is_some() { return None; }
+                name = Some(i);
+            }
+        } else { return None; }
+        i = t[i].pair+1;
+    }
+    name
+}
+
+// A selector consisting entirely of a bare module switch (possibly
+// inside a functional switch) still needs a subject. Only a bare switch
+// outside a function changes the declarations' scope.
+fn scope_switch(t: &[Token], mut i: usize, mut end: usize, mode: bool) -> Option<bool> {
+    let begin = i;
+    while i+2 <= end && t[i].raw==":" && !t[i+1].space {
+        let name = decode(t[i+1].raw);
+        if !matches!(name.as_str(),"local"|"global") { break; }
+        if i+2==end { return Some(if i==begin { name=="local" } else { mode }); }
+        if !function_token(t,i+1,end) || t[i+2].pair+1!=end || css::synthetic(t,end-1) { break; }
+        i += 3;
+        end -= 1;
+    }
+    None
 }
 
 fn finish(t: Token) -> usize { t.offset+t.raw.len() }
@@ -185,6 +254,12 @@ fn shorthand_name(t: &[Token], mut i: usize, end: usize, mode: bool)
 }
 
 impl<'a> Sheet<'a> {
+    fn new(source: &'a str, linking: bool, count: usize) -> Self {
+        Self {source,linking,bucket_count:count/4+1,log:crate::css_warn::Log::new(),
+            names:Vec::new(),buckets:Vec::new(),references:0,edits:Vec::new(),uses:Vec::new(),
+            imports:Vec::new(),properties:Vec::new()}
+    }
+
     fn bucket(&self, text: &str) -> usize {
         let mut slot = 0;
         for b in text.bytes() { slot = (slot*31 + b as usize) % self.buckets.len(); }
@@ -200,6 +275,10 @@ impl<'a> Sheet<'a> {
     }
 
     fn symbol(&mut self, text: String, local: bool, at: usize, len: usize) -> usize {
+        // Most ordinary sheets need no name table.
+        if self.buckets.is_empty() {
+            for _ in 0..self.bucket_count { self.buckets.push(Vec::new()); }
+        }
         if let Some(index) = self.lookup(&text,local) { return index; }
         let slot = self.bucket(&text);
         let index = self.names.len();
@@ -226,6 +305,80 @@ impl<'a> Sheet<'a> {
         let mut result = String::from(prefix);
         if conflict { for _ in 0..count+1 { result.push('_'); } }
         result
+    }
+
+    fn bind_name(&mut self, token: Token, mode: bool, container: bool) {
+        if !ident(token.raw) { return; }
+        let text = decode(token.raw);
+        let lower = text.to_ascii_lowercase();
+        if css::animation_reserved(&lower) { return; }
+        if container {
+            if matches!(lower.as_str(),"and"|"or"|"not") { return; }
+        } else if predefined_style(&lower) { return; }
+        let n = self.symbol(text,mode,token.offset,token.raw.len());
+        if mode {
+            self.uses.push((n,token.raw.len()));
+            self.edits.push((token.offset,token.offset,None));
+        }
+    }
+
+    fn named_value(&mut self, t: &[Token], start: usize, mut end: usize, mode: bool, key: &str) {
+        if end >= start+2 && t[end-2].raw=="!" && decode(t[end-1].raw).eq_ignore_ascii_case("important") {
+            end -= 2;
+        }
+        match key {
+            "container"|"container-name" => {
+                // CSS Containment 3 §4.3. Only the part before the slash
+                // contains names. Don't partially bind an opaque var().
+                let mut j = start;
+                while j < end && ident(t[j].raw) { j += 1; }
+                if j < end && !(key=="container" && t[j].raw=="/" && j+2==end && ident(t[j+1].raw)) { return; }
+                for item in &t[start..j] { self.bind_name(*item,mode,true); }
+            }
+            "list-style" => {
+                if let Some(i) = list_style(t,start,end) { self.bind_name(t[i],mode,false); }
+            }
+            "list-style-type" => {
+                if start+1==end { self.bind_name(t[start],mode,false); }
+            }
+            "content" => {
+                // Only the optional final argument names a style. Counter
+                // identifiers and separators are a different namespace.
+                let mut i = start;
+                while i < end {
+                    if function_token(t,i,end) {
+                        let close = t[i+1].pair;
+                        let word = decode(t[i].raw).to_ascii_lowercase();
+                        if (word=="counter" && close==i+5 || word=="counters" && close==i+7 &&
+                            t[i+3].raw=="," && css::string(t[i+4].raw)) &&
+                            ident(t[i+2].raw) && t[close-2].raw=="," {
+                            self.bind_name(t[close-1],mode,false);
+                        }
+                        i += 1;
+                    }
+                    i = t[i].pair+1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn counter_descriptors(&mut self, t: &[Token], mut i: usize, end: usize, mode: bool) {
+        while i < end {
+            let mut stop = i;
+            while stop < end && t[stop].raw!=";" { stop = t[stop].pair+1; }
+            if i+3 <= stop && t[i+1].raw==":" {
+                let key = decode(t[i].raw).to_ascii_lowercase();
+                if i+4==stop && key=="system" && decode(t[i+2].raw).eq_ignore_ascii_case("extends") {
+                    self.bind_name(t[i+3],mode,false);
+                } else if i+3==stop && (key=="fallback" || key=="speak-as" &&
+                    !matches!(decode(t[i+2].raw).to_ascii_lowercase().as_str(),
+                    "auto"|"bullets"|"numbers"|"words"|"spell-out")) {
+                    self.bind_name(t[i+2],mode,false);
+                }
+            }
+            i = stop+1;
+        }
     }
 
     fn bind_animation(&mut self, t: &[Token], name: AnimationName, shorthand: bool) {
@@ -276,9 +429,13 @@ impl<'a> Sheet<'a> {
                 owners: &mut Vec<usize>) -> Result<bool,&'static str> {
         let mut mode = initial;
         let begin = i;
+        // The An+B of S grammar embeds a selector list within a single
+        // argument. A bare module switch is bounded by the closing paren.
+        let nth = i >= 2 && t[i-1].raw=="(" &&
+            matches!(decode(t[i-2].raw).to_ascii_lowercase().as_str(),"nth-child"|"nth-last-child");
         while i < end {
             let raw = t[i].raw;
-            if raw == "," { mode = initial; }
+            if raw == "," && !nth { mode = initial; }
             if raw == ":" && i+1 < end && !t[i+1].space && ident(t[i+1].raw) {
                 let name = decode(t[i+1].raw);
                 let scoped = matches!(name.as_str(),"global"|"local");
@@ -424,9 +581,17 @@ impl<'a> Sheet<'a> {
                 let name = if first.starts_with('@') { decode(first).to_ascii_lowercase() } else { String::new() };
                 let inner = css::module_scope(t,start,i,scope,&name);
                 if name.is_empty() {
-                    if i == start+2 && first == ":" && !t[start+1].space && matches!(t[start+1].raw,"local"|"global") {
+                    if let Some(child) = scope_switch(t,start,i,mode) {
+                        if scope==ModuleScope::Rules || i!=start+2 {
+                            // At the root, "&" matches :scope. Dropping the
+                            // selector would also drop that ancestor.
+                            self.edits.push((t[start].offset,finish(t[i-1]),Some("&")));
+                            self.rules(t,i+1,close,child,inner,&[],None)?;
+                            start = next;
+                            continue;
+                        }
                         self.edits.push((t[start].offset,finish(t[i]),Some("")));
-                        self.rules(t,i+1,close,t[start+1].raw=="local",scope,owners,selector)?;
+                        self.rules(t,i+1,close,child,scope,owners,selector)?;
                         if !css::synthetic(t,close) {
                             // Keep a declaration boundary when unwrapping a scope.
                             let after = if next < end && scope != ModuleScope::Rules { ";" } else { "" };
@@ -445,6 +610,9 @@ impl<'a> Sheet<'a> {
                         if symbol.end == i { self.bind_animation(t,symbol,false); }
                     }
                 } else if matches!(name.as_str(),"@media"|"@supports"|"@layer"|"@container"|"@scope"|"@starting-style") {
+                    if name=="@container" && start+2 < i && !function_token(t,start+1,i) {
+                        self.bind_name(t[start+1],mode,true);
+                    }
                     if name == "@scope" || name == "@supports" {
                         let mut j = start+1;
                         while j < i {
@@ -457,6 +625,9 @@ impl<'a> Sheet<'a> {
                         }
                     }
                     self.rules(t,i+1,close,mode,inner,&[],None)?;
+                } else if name=="@counter-style" && i==start+2 {
+                    self.bind_name(t[start+1],mode,false);
+                    self.counter_descriptors(t,i+1,close,mode);
                 } else if !self.linking && matches!(name.as_str(),"@font-face"|"@page"|"@property"|"@counter-style") {
                     self.rules(t,i+1,close,mode,ModuleScope::Other,&[],None)?;
                 }
@@ -471,6 +642,8 @@ impl<'a> Sheet<'a> {
                     }
                     if let Some(shorthand) = css::animation_property(&property) {
                         self.animations(t,start+2,i,mode,shorthand)?;
+                    } else if matches!(property.as_str(),"container"|"container-name"|"list-style"|"list-style-type"|"content") {
+                        self.named_value(t,start+2,i,mode,&property);
                     }
                 }
             }
@@ -632,7 +805,46 @@ pub fn order(source: &str) -> Result<String,&'static str> {
     Ok(out)
 }
 
-pub fn emit(input: &str, local: bool) -> Result<String,&'static str> {
+// Ordinary stylesheets share the document's counter and container names
+// with CSS modules. Reuse the property grammar without interpreting class
+// selectors or "composes" as CSS Modules extensions.
+pub fn global_names(t: &[Token], out: &mut String, mut first: bool) {
+    let end = t.len()-1;
+    let mut sheet = Sheet::new("",false,end);
+    let mut i = 0;
+    while i < end {
+        let raw = t[i].raw;
+        if matches!(raw,"("|"[") {
+            i = t[i].pair;
+        } else if raw.starts_with('@') && i+2 < end {
+            let rule = decode(raw).to_ascii_lowercase();
+            if rule=="@counter-style" && t[i+2].raw=="{" {
+                sheet.bind_name(t[i+1],false,false);
+                sheet.counter_descriptors(t,i+3,t[i+2].pair,false);
+                i = t[i+2].pair;
+            } else if rule=="@container" && !function_token(t,i+1,end) {
+                sheet.bind_name(t[i+1],false,true);
+            }
+        } else if i>0 && i+1 < end && t[i+1].raw==":" && ident(raw) &&
+            (matches!(t[i-1].raw,"{"|"}"|";") || t[i-1].raw.starts_with("/*")) {
+            let key = decode(raw).to_ascii_lowercase();
+            if matches!(key.as_str(),"container"|"container-name"|"list-style"|"list-style-type"|"content") {
+                let mut j = i+2;
+                while j < end && t[j].pair>=j && !matches!(t[j].raw,";"|"{"|"}") { j = t[j].pair+1; }
+                if j==end || t[j].raw!="{" { sheet.named_value(t,i+2,j,false,&key); }
+                i = j;
+            }
+        }
+        i += 1;
+    }
+    for name in &sheet.names {
+        if !first { out.push(','); }
+        first = false;
+        quote(&name.text,out);
+    }
+}
+
+pub fn emit(input: &str, local: bool, features: u32) -> Result<String,&'static str> {
     let (header,source) = input.split_once('\n').ok_or("Missing CSS module prefix")?;
     // A standalone transform has no linker to resolve compositions.
     let linking = !header.ends_with('!');
@@ -640,22 +852,19 @@ pub fn emit(input: &str, local: bool) -> Result<String,&'static str> {
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err("Invalid CSS module prefix");
     }
-    rewrite(source,local,prefix,linking)
+    rewrite(source,local,prefix,linking,features)
 }
 
 pub fn print_local(src: &str, flags: u8) -> Result<String,&'static str> {
-    let text = rewrite(src,true,"",false)?;
+    let text = rewrite(src,true,"",false,0)?;
     css::emit(&text,flags)
 }
 
-fn rewrite(source: &str, local: bool, prefix: &str, linking: bool) -> Result<String,&'static str> {
+fn rewrite(source: &str, local: bool, prefix: &str, linking: bool, features: u32) -> Result<String,&'static str> {
     let bom = if source.starts_with('\u{feff}') { 3 } else { 0 };
     let mut t = css::scan(&source[bom..],&mut crate::css_warn::Log::new())?;
     if bom != 0 { for token in &mut t { token.offset += bom; } }
-    let mut sheet = Sheet { source,linking,log:crate::css_warn::Log::new(),
-        names:Vec::new(),buckets:Vec::new(),references:0,edits:Vec::new(),uses:Vec::new(),
-        imports:Vec::new(),properties:Vec::new() };
-    for _ in 0..t.len()/4+1 { sheet.buckets.push(Vec::new()); }
+    let mut sheet = Sheet::new(source,linking,t.len());
     sheet.rules(&t,0,t.len()-1,local,ModuleScope::Rules,&[],None)?;
     if !crate::write_all(2,sheet.log.records.as_bytes()) { return Err("Could not write CSS module diagnostics"); }
     let prefix = if prefix.is_empty() { String::new() } else { sheet.unique_prefix(prefix) };
@@ -663,10 +872,23 @@ fn rewrite(source: &str, local: bool, prefix: &str, linking: bool) -> Result<Str
     if !prefix.is_empty() { sheet.metadata(&t,&prefix,bom,&mut out)?; }
     else if bom != 0 { out.push_str("   "); }
     let mut offset = bom;
+    // The nesting pass consumes real selectors with module syntax
+    // removed. Keep the same byte-origin records used by CSS diagnostics.
+    let body = out.len();
+    let nesting = features & 1 != 0;
+    let mut log = crate::css_warn::Log::new();
     for (start,end,replace) in sheet.edits {
         if offset > start || end > source.len() { return Err("Invalid CSS module edit range"); }
+        if nesting && start > offset {
+            let at = out.len()-body;
+            log.origins.push((at,at+start-offset,offset));
+        }
         out.push_str(&source[offset..start]);
         if let Some(text) = replace {
+            if nesting && !text.is_empty() && text.len()<=end-start {
+                let at = out.len()-body;
+                log.origins.push((at,at+text.len(),start));
+            }
             // The second, ordinary CSS parser reports byte offsets in this
             // string. Blank out discarded declarations at their original width.
             if prefix.is_empty() && text == " " {
@@ -677,6 +899,13 @@ fn rewrite(source: &str, local: bool, prefix: &str, linking: bool) -> Result<Str
         if out.len() > 2097152 { return Err("Expanded CSS module is too large"); }
         offset = end;
     }
+    let at = out.len()-body;
     out.push_str(&source[offset..]);
+    if nesting {
+        let text = &out[body..];
+        if at < text.len() { log.origins.push((at,text.len(),offset)); }
+        let tokens = css::scan(text,&mut log)?;
+        crate::css_nesting::lower_tokens(text,&tokens,features & 2 == 0,log)?;
+    }
     Ok(out)
 }

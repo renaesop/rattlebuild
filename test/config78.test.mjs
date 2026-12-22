@@ -16,7 +16,12 @@ test('strict mode notes name the declaring setting across inheritance and overri
     ['TypeScript\'s "strict" setting was enabled here:','base.json',27,8],
   ])
   files['tsconfig.json']='{"extends":"./base","compilerOptions":{"alwaysStrict":false}}'
-  assert.doesNotThrow(()=>build(files))
+  // alwaysStrict governs the input script. The ESM output itself is
+  // strict even when TypeScript does not inject a strict directive.
+  assert.doesNotThrow(()=>build(files,{format:'cjs'}))
+  const output=fail(files)
+  assert.equal(output.text,'With statements cannot be used with the "esm" output format due to strict mode')
+  assert.deepEqual(output.notes,[])
   files['tsconfig.json']='{"extends":"./base","compilerOptions":{"alwaysStrict":true}}'
   const b=fail(files)
   assert.equal(b.notes[0].text,'TypeScript\'s "alwaysStrict" setting was enabled here:')

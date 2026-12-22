@@ -11,6 +11,11 @@ pub struct State {
     pub spans: Vec<(usize,usize,usize)>,
     pub automatic_at: Option<usize>,
     pub fragment_reads: Vec<usize>,
+    pub tags: Vec<(usize,usize)>,
+    // Ordered byte ranges for the property pass only. A closing tag
+    // mirrors the opening member accesses without another runtime read.
+    pub track_props: bool,
+    pub props: Vec<(usize,usize,u8)>,
     pub last_html: Option<(usize,usize)>,
     pub trailing_newline: bool,
     pub start: usize,
@@ -35,7 +40,7 @@ fn member(value: &str) -> bool {
 
 impl State {
     pub fn new() -> Self {
-        Self { pool: Vec::new(), spans:Vec::new(), fragment_reads:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
+        Self { pool: Vec::new(), tags:Vec::new(), track_props:false, props:Vec::new(), spans:Vec::new(), fragment_reads:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
             start: 0, newline: false, preserve: false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
@@ -186,25 +191,26 @@ impl State {
 // including helpers, before identifier normalization. Only remap for
 // diagnostics after parsing, or on a separate slice of literal tokens.
 // Syntax optimization can reorder tokens, so look up each independently.
+pub fn original(spans:&[(usize,usize,usize)],imports:(usize,usize),mut pos:usize)->Option<usize> {
+    if pos>=imports.0 {
+        if pos<imports.0+imports.1 {return None;}
+        pos-=imports.1;
+    }
+    let mut lo=0;
+    let mut hi=spans.len();
+    while lo<hi {
+        let mid=(lo+hi)/2;
+        let (generated,source,length)=spans[mid];
+        if pos<generated {hi=mid;}
+        else if pos>=generated+length {lo=mid+1;}
+        else {return Some(source+(pos-generated));}
+    }
+    None
+}
+
 pub fn positions(spans:&[(usize,usize,usize)],imports:(usize,usize),tokens:&mut [Token]) {
     for t in tokens {
-        let mut pos=t.original;
-        if pos>=imports.0 {
-            if pos<imports.0+imports.1 {continue;}
-            pos-=imports.1;
-        }
-        let mut lo=0;
-        let mut hi=spans.len();
-        while lo<hi {
-            let mid=(lo+hi)/2;
-            let (generated,original,length)=spans[mid];
-            if pos<generated {hi=mid;}
-            else if pos>=generated+length {lo=mid+1;}
-            else {
-                t.original=original+(pos-generated);
-                break;
-            }
-        }
+        if let Some(pos)=original(spans,imports,t.original) {t.original=pos;}
     }
 }
 
@@ -244,23 +250,33 @@ pub fn quote_token(raw:&str,msg:&mut String) {
     } else {crate::data::quote(raw,msg);}
 }
 
+// JSXIdentifier additionally admits hyphens after the first character.
+// Share the production with validation of incoming property mappings.
+pub(crate) fn identifier_end(src:&str, begin:usize)->usize {
+    let mut i=begin;
+    loop {
+        if i>begin && at(src.as_bytes(),i)==b'-' {i+=1;continue;}
+        let width=crate::unicode::identifier(src,i,i==begin);
+        if width==0 {return i;}
+        i+=width;
+    }
+}
+
 // JSXIdentifier, JSXNamespacedName and JSXMemberExpression have different
 // separators. Dots are only valid on component names, never attributes.
-fn name(src: &str, state: &mut State, start: usize, tag: bool, out: &mut String) -> Position {
+fn name(src: &str, state: &mut State, start: usize, tag: bool, closing: bool, out: &mut String) -> Position {
     let b = src.as_bytes();
     let mut i = start;
     let mut dotted = false;
     loop {
         let begin = i;
-        loop {
-            if i > begin && at(b,i) == 45 { i += 1; continue; }
-            let width = crate::unicode::identifier(src,i,i == begin);
-            if width == 0 { break; }
-            i += width;
-        }
+        i = identifier_end(src,begin);
         if i == begin { return Err(state.expected(src,i,if tag { "identifier" } else { "\">\"" })); }
         let part = &src[begin..i];
         if dotted && part.contains("-") { return Err("Unexpected \"-\""); }
+        if state.track_props && dotted {
+            state.props.push((begin,i,if closing {2} else {1}));
+        }
         out.push_str(part);
         i = spaces(src,state,i)?;
         let sep = at(b,i);
@@ -522,7 +538,13 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     let begin = spaces(src,state,start+1)?;
     let mut tag = String::new();
     let mut i = begin;
-    if at(b,i) != 62 { i = name(src,state,i,true,&mut tag)?; }
+    if at(b,i) != 62 { i = name(src,state,i,true,false,&mut tag)?; }
+    // Keep the authored component separate from an ordinary first
+    // argument to a user-written factory call.
+    if !state.collecting && !tag.is_empty() && !b[begin].is_ascii_lowercase() &&
+        crate::unicode::name_end(&tag,0)==tag.len() {
+        state.tags.push((begin,begin+tag.len()));
+    }
     if state.collecting && !tag.is_empty() && (tag.contains(".") || !b[begin].is_ascii_lowercase()) {
         state.runtime.reserved.push_str(tag.split('.').next().unwrap_or(""));
         state.runtime.reserved.push(' ');
@@ -537,6 +559,10 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         // printer strips the annotation for compact output.
         if !state.effects { out.push_str("/* @__PURE__ */ "); }
         if !automatic {
+            // A generated call to a bare JSX factory points at the '<'.
+            if !state.collecting && !state.factory.is_empty() && !state.factory.contains('.') {
+                state.spans.push((out.len(),start,1));
+            }
             out.push_str(if state.factory.is_empty() { "React.createElement" } else { &state.factory });
             out.push('(');
         }
@@ -595,7 +621,10 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         }
         mark = i;
         let mut key = String::new();
-        i = name(src,state,i,false,&mut key)?;
+        i = name(src,state,i,false,false,&mut key)?;
+        if state.track_props && !key.contains(':') {
+            state.props.push((mark,mark+key.len(),1));
+        }
         if !state.collecting { attrs.push((key.clone(),mark,i-mark)); }
         let is_key = automatic && key == "key";
         if is_key {
@@ -717,7 +746,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
                     let mut close = String::new();
                     let mut end = spaces(src,state,slash+1)?;
                     let close_start = end;
-                    if at(b,end) != b'>' { end = name(src,state,end,true,&mut close)?; }
+                    if at(b,end) != b'>' { end = name(src,state,end,true,true,&mut close)?; }
                     if at(b,end) != b'>' { return Err(state.expected(src,end,"\">\"")); }
                     if close != tag { state.log.closing(&tag,begin,&close,close_start,false); }
                     if preserve {
@@ -767,9 +796,14 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
             if props { out.insert(props_start+2,'\n'); }
             out.insert(call,'\n');
             for span in &mut state.spans[first_span..] {
-                span.0+=if props && span.0>=props_start+2 {2} else {1};
+                if span.0>=call {span.0+=if props && span.0>=props_start+2 {2} else {1};}
             }
         }
+    }
+    if state.track_props {
+        // JSX visitation is post-order for the implicit fragment and
+        // classic factory, even though the lowered call prints them first.
+        state.props.push((i-1,i,if tag.is_empty() {4} else {3}));
     }
     Ok(i)
 }

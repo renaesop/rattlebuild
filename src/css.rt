@@ -422,12 +422,17 @@ fn rule_requests(src: &str, t: &[Token], mut begin: usize, end: usize, root: boo
     }
 }
 
-pub fn requests(source: &str, local: bool) -> Result<String,&'static str> {
+pub fn requests(source: &str, local: bool, features:u32) -> Result<String,&'static str> {
     let mut log = Log::new();
     let bom = if source.starts_with('\u{feff}') { 3 } else { 0 };
     let mut t = scan(&source[bom..],&mut log)?;
     if bom != 0 { for token in &mut t { token.offset += bom; } }
     let mut out = String::new();
+    // Diagnose nesting once per input during dependency scanning. Output
+    // wrappers and repeated imports must not move or duplicate warnings.
+    if features & 1 != 0 {
+        crate::css_nesting::lower_tokens(source,&t,features & 2 == 0,log)?;
+    }
     crate::css_link::describe(source,&t,local,&mut out);
     let scope = if local { ModuleScope::Rules } else { ModuleScope::Plain };
     rule_requests(source,&t,0,t.len()-1,true,scope,&mut out);
@@ -464,10 +469,18 @@ pub fn separator(left: &str, right: &str) -> bool {
     let digit = b[0].is_ascii_digit();
     let word = name_byte(b[0]) || b[0] == 92;
     if left == "/" && right == "*" { return true; }
-    if matches!(left,"+" | ".") && digit { return true; }
+    if matches!(left,"+" | ".") && digit || left=="+" && right=="." { return true; }
+    // Comments also delimit an exponent from a following positive
+    // number. The scanner stores the final run of digits and E together.
+    if right=="+" && matches!(a[a.len()-1],b'e'|b'E') {
+        let head = &left[..left.len()-1];
+        let digits = head.strip_prefix('-').unwrap_or(head);
+        if !digits.is_empty() && digits.bytes().all(|b|b.is_ascii_digit()) { return true; }
+    }
     if left == "@" && (ident_token(right) || right == "-") { return true; }
     if left == "#" && word { return true; }
-    if a[0].is_ascii_digit() && right == "%" { return true; }
+    // The scanner keeps the leading minus and digits in one token.
+    if right == "%" && (a[0].is_ascii_digit() || a[0]==b'-' && at(a,1).is_ascii_digit()) { return true; }
     (name_byte(a[a.len()-1]) || left.contains('\\')) && (word || right == "(" || right == ".")
 }
 

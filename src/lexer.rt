@@ -38,6 +38,7 @@ pub struct Token {
     pub pad: bool,
     pub template_end: usize,
     pub group_end: usize,
+    pub expression_name: bool,
     pub function_end: usize,
     pub param_end: usize,
     pub async_params: bool,
@@ -117,6 +118,7 @@ pub fn token(start: usize, end: usize, newline: bool) -> Token {
             pad: false,
             template_end: 0,
             group_end: 0,
+            expression_name: false,
             function_end: 0,
             param_end: 0,
             async_params: false,
@@ -588,7 +590,11 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
         // A function type starts with type parameters, never a JSX
         // fragment. Leave even an empty parameter list to the type parser.
         let type_head=tsx && type_line && matches!(prev,"="|":");
-        let element=jsx && c == b'<' && !type_head && (before_value(prev) || (tsx && newline && type_line));
+        // A newline after a static module specifier can begin a JSX
+        // statement. An ordinary string can continue into a comparison.
+        let module_end=newline && matches!(earlier,"from"|"import") &&
+            (prev.starts_with('"') || prev.starts_with('\''));
+        let element=jsx && c == b'<' && !type_head && (before_value(prev) || module_end || tsx && newline && type_line);
         if element && tsx && generic_arrow(source,i+1,state)? {
             generic=Some(i);
         } else if element {

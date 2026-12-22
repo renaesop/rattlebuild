@@ -61,6 +61,16 @@ struct Pass<'a> {
     captures:Vec<(String,String)>,
 }
 
+// A literal string already is a property key. Sharing it with the
+// descriptor cannot call user code, unlike a computed object or symbol.
+fn literal_key(src:&str,t:&[Token],m:&Member)->Option<usize> {
+    let i=if &src[t[m.key].start..t[m.key].end]=="[" {
+        if m.after!=m.key+3 {return None;}
+        m.key+1
+    }else{m.key};
+    if matches!(src.as_bytes()[t[i].start],34|39) {Some(i)}else{None}
+}
+
 impl<'a> Pass<'a> {
     fn raw(&self,i:usize)->&'a str {
         &self.src[self.t[i].start..self.t[i].end]
@@ -113,6 +123,11 @@ impl<'a> Pass<'a> {
 
     fn key(&mut self,m:&Member,head:&mut String)->String {
         let raw=self.raw(m.key);
+        if let Some(i)=literal_key(self.src,self.t,m) {
+            let tag=if self.t[i].key_annotation {crate::print::KEY_COMMENT}
+                else if !self.plan.key_prefix.is_empty() {crate::print::QUOTED_KEY}else{""};
+            return join(&[tag,self.raw(i)]);
+        }
         if raw=="[" {
             // ToPropertyKey runs once at the original computed-name site,
             // before static initializers and decorator factories.
@@ -135,11 +150,12 @@ impl<'a> Pass<'a> {
                 &self.src[begin..end],"))"])));
             return temp;
         }
-        if raw.starts_with('"') || raw.starts_with('\'') {return String::from(raw);}
         if raw.as_bytes()[0].is_ascii_digit() || raw.starts_with('.') {
             return join(&["(''+",raw,")"]);
         }
-        let mut out=String::new();
+        // Legacy decorators receive the exact key used for the member
+        // descriptor. Only an IdentifierName becomes a new key literal.
+        let mut out=String::from(if self.plan.key_prefix.is_empty() {""}else{crate::print::GENERATED_KEY});
         crate::data::quote(raw,&mut out);
         out
     }
@@ -314,7 +330,7 @@ impl<'a> Pass<'a> {
                     key.push_str(&self.src[self.t[m.key].end..self.t[m.after-1].start]);
                 } else if raw.starts_with('"') || raw.starts_with('\'') ||
                     raw.as_bytes()[0].is_ascii_digit() || raw.starts_with('.') {key.push_str(raw);}
-                else {crate::data::quote(raw,&mut key);}
+                else {key.push_str(self.plan.key_prefix);crate::data::quote(raw,&mut key);}
                 let list=self.list(&m.decorators,&[],true);
                 let is_static=if m.static_ {"true"} else {"false"};
                 self.edits.push((self.t[m.key].start,self.t[m.after-1].end,join(&["[",&self.prefix,"member(",
@@ -517,7 +533,7 @@ fn retained(src:&str,t:&[Token],classes:&[Class])->Option<String> {
     Some(out)
 }
 
-pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_names:bool,bundle:bool,keys:&mut Vec<String>)->Result<Option<String>,&'static str>{
+pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_names:bool,bundle:bool,mangle_keys:bool,keys:&mut Vec<String>)->Result<Option<String>,&'static str>{
     let native=options & (536870912 | 2147483648u32)==0;
     if native && (!bundle || keep_names) || !tokens.iter().any(|t| &src[t.start..t.end]=="@") {return Ok(None);}
     let mut t=Vec::new();
@@ -545,7 +561,7 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_
     let param=if legacy {crate::lower_class::fresh(src,&t,"__decorateParam")} else {String::new()};
     let default_name=if legacy {crate::lower_class::fresh(src,&t,"stdin_default")} else {String::new()};
     let name_helper=if legacy && keep_names && !t.iter().any(|tok|tok.escaped || tok.with_stmt) {crate::lower_class::fresh(src,&t,"__name")}else{String::new()};
-    let plan=crate::decorator_plan::new(src,&t,&prefix,ts && options & 16777216!=0,bundle && !keep_names);
+    let plan=crate::decorator_plan::new(src,&t,&prefix,ts && options & 16777216!=0,bundle && !keep_names,mangle_keys);
     // A top-level class runs once. Reserve storage for its decorated
     // fields before the class pass, which may reuse those exact bindings.
     // Nested classes need fresh lexical storage on every evaluation.
@@ -562,7 +578,7 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_
         for c in &classes {
             if !c.top || c.expression {continue;}
             for m in c.members.iter().rev() {
-                if m.method || m.static_ || &src[t[m.key].start..t[m.key].end]!="[" {continue;}
+                if m.method || m.static_ || &src[t[m.key].start..t[m.key].end]!="[" || literal_key(src,&t,m).is_some() {continue;}
                 let name=crate::lower_class::temporary_name(&mut serial,&reserved);
                 if keys.is_empty() {prelude.push_str(if before_link {"var "}else{"let "});}
                 else {prelude.push(',');}

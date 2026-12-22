@@ -72,6 +72,29 @@ impl<'a> Rules<'a> {
         Ok(())
     }
 
+    // ESM output is strict even when its source file was a Script.
+    // Use the parser's reference classification (ECMA-262 13.5.1):
+    // parentheses preserve a reference, while a conditional does not.
+    pub fn check_output(&self,tokens:&[Token],origins:crate::parser::Origins)->Result<(),&'static str> {
+        let mut issues=Vec::new();
+        for &(i,issue) in &self.issues {
+            if matches!(issue,Issue::Delete) {issues.push(i);}
+        }
+        for (i,t) in tokens.iter().enumerate() {
+            if t.with_stmt {issues.push(i);}
+        }
+        if issues.is_empty() {return Ok(());}
+        issues.sort_unstable();
+        let mut log=crate::diagnostics::Log::new();
+        for i in issues {
+            let msg=if tokens[i].with_stmt {"With statements cannot be used with the \"esm\" output format due to strict mode"}
+                else {"Delete of a bare identifier cannot be used with the \"esm\" output format due to strict mode"};
+            log.add(true,origins.offset(tokens[i]),location(tokens,i).1,msg,None,"","");
+        }
+        crate::write_all(2,log.records.as_bytes());
+        Err("")
+    }
+
     pub fn validate(&mut self,src:&str,tokens:&[Token],module:bool,directive:Option<usize>,force:bool) -> Result<(),&'static str> {
         let word=|i:usize| &src[tokens[i].start..tokens[i].end];
         let automatic=self.origins.automatic;

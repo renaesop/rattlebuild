@@ -54,6 +54,7 @@ struct Runtime<'a> {
     erased_namespaces:Vec<String>,
     closed:Vec<String>,
     jsx:Vec<usize>,
+    generated_self:Vec<usize>,
     calls:Vec<usize>,
     legacy: bool,
     compact: bool,
@@ -148,7 +149,7 @@ fn numeric_literal(n:f64,names:bool,compact:bool)->String {
     join(&[numerator,if compact {"/0"}else{" / 0"}])
 }
 
-pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>) -> Result<Option<Lowered>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>,jsx_dev:&str,imports:(usize,usize)) -> Result<Option<Lowered>, &'static str> {
     if tokens.len()<4 {return Ok(None);}
     if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
         !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
@@ -191,7 +192,21 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,l
         let raw=&src[t.start..t.end];
         t.escaped || raw=="eval" || matches!(raw,"NaN"|"Infinity") && !globals.unbound(raw)
     });
-    let mut rt = Runtime { erased_namespaces:Vec::new(),name_helper,named:false,blocks,closed:Vec::new(),jsx,calls:Vec::new(),src, tokens, work, pairs, syntax,globals,number_names,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None,assignments:Vec::new() };
+    // Generated jsxDEV calls in a namespace or enum have no enclosing
+    // receiver. Recognize only synthetic final arguments, before the TS
+    // rewrite loses the distinction between source and inserted tokens.
+    let mut generated_self=Vec::new();
+    if !jsx_dev.is_empty() {
+        let word=|i:usize| &src[tokens[i].start..tokens[i].end];
+        for i in 1..tokens.len()-1 {
+            let open=pairs[i+1];
+            if word(i)=="this" && word(i-1)=="," && word(i+1)==")" && open>0 &&
+                word(open-1)==jsx_dev && crate::jsx::original(angles,imports,tokens[i].original).is_none() {
+                generated_self.push(i);
+            }
+        }
+    }
+    let mut rt = Runtime { generated_self,erased_namespaces:Vec::new(),name_helper,named:false,blocks,closed:Vec::new(),jsx,calls:Vec::new(),src, tokens, work, pairs, syntax,globals,number_names,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None,assignments:Vec::new() };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0,tokens[0].start)?);
@@ -861,7 +876,14 @@ impl<'a> Runtime<'a> {
             if word=="return" && t.statement_end>i && i>=function {
                 return Err("A return statement cannot be used here:");
             }
-            if word=="this" && t.atom && i>=ordinary && !(i<class_end && initializer) { return Err("Cannot use \"this\" here:"); }
+            if word=="this" && t.atom && i>=ordinary && !(i<class_end && initializer) {
+                if self.generated_self.binary_search(&i).is_ok() && self.tokens[i-1].start>=cursor {
+                    out.push_str(&self.src[cursor..self.tokens[i-1].start]);
+                    cursor=self.tokens[i].end;
+                    continue;
+                }
+                return Err("Cannot use \"this\" here:");
+            }
             if word=="await" && (t.unary || self.work[i+1].resource) && i>=function { return Err("\"await\" can only be used inside an \"async\" function"); }
             // Restrict propagation to eager value arguments. Methods,
             // optional chains, assignment targets and closures need the
@@ -1620,7 +1642,7 @@ fn static_enum(e:&Enum,nonfinite:bool)->bool {
 pub(crate) fn exported_enums(src:&str,compact:bool)->Output {
     let tokens=crate::lexer::scan(src)?;
     if tokens.iter().any(|t|t.escaped) {return Ok(String::new());}
-    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,true,0,&mut Vec::new(),None)? else {
+    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,true,0,&mut Vec::new(),None,"",(0,0))? else {
         return Ok(String::new());
     };
     let mut out=String::new();

@@ -659,6 +659,19 @@ fn sequence_layout(src:&str,t:&[Token],pool:&[String])->Vec<u8> {
     layout
 }
 
+pub const KEEP_KEYS:u8=32;
+pub const KEY_COMMENT:&str="/* @__KEY__ */ ";
+// Until property allocation, generated descriptor keys carry the same
+// quoted/unquoted policy as the member. User annotations stay distinct.
+pub const GENERATED_KEY:&str="/* @__KEY__ __rb_identifier */ ";
+pub const QUOTED_KEY:&str="/* @__KEY__ __rb_quoted */ ";
+
+pub fn key_comment(src:&str,start:usize)->&'static str {
+    if src[..start].ends_with(GENERATED_KEY) {GENERATED_KEY}
+    else if src[..start].ends_with(QUOTED_KEY) {QUOTED_KEY}
+    else {KEY_COMMENT}
+}
+
 pub fn emit(src: &str, tokens: &[Token], flags: u8, default_name: &str, pool: &[String], original: &str, ascii: bool, syntax: bool) -> String {
     emit_lowered(src,tokens,flags,default_name,pool,original,ascii,syntax,false)
 }
@@ -760,7 +773,13 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
     }
     let mut deferred=Vec::new();
     let mut joined=0;
+    let mut parameter_heads:Vec<(usize,usize,usize)>=Vec::new();
     for (index,t) in tokens.iter().enumerate() {
+        if !t.hidden && t.properties!=0 && t.property_name!=0 {
+            if let Some(head)=parameter_heads.last_mut() {
+                if head.0==t.properties {head.2=out.len();}
+            }
+        }
         while bodies.last() == Some(&index) {
             bodies.pop();
             if indent > 0 { indent -= 1; }
@@ -1014,8 +1033,8 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             } else if pretty && t.no_side==crate::annotations::EXPRESSION {
                 out.push_str("/* @__NO_SIDE_EFFECTS__ */ ");
             }
-            if pretty && t.key_annotation && (t.atom || t.template_end==index+1) &&
-                matches!(text.as_bytes()[0],34|39|96) {out.push_str("/* @__KEY__ */ ");}
+            if (pretty || compact && flags&KEEP_KEYS!=0) && t.key_annotation && (t.atom || t.template_end==index+1) &&
+                matches!(text.as_bytes()[0],34|39|96) {out.push_str(key_comment(src,t.start));}
             if pretty && t.pure { out.push_str("/* @__PURE__ */ "); }
             let first = text.as_bytes()[0];
             if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35) || text==")" && call_ends[index]) {
@@ -1151,8 +1170,24 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             out.push(';');
             previous="";
         }
-        if !t.hidden && t.properties > 0 {
-            let fields = text == "}";
+        if !t.hidden && t.properties!=0 && t.property_name==0 && text=="}" {
+            // Constructors have no computed key or evaluation effect.
+            // Keep user spans in order when preserving positions.
+            if let Some(&(id,first,ctor))=parameter_heads.last() {
+                if id==t.properties {
+                    parameter_heads.pop();
+                    if ctor>first && ctor<out.len() {
+                        let prefix=String::from(&out[first..ctor]);
+                        let method=String::from(&out[ctor..]);
+                        out.truncate(first);
+                        out.push_str(&method);
+                        out.push_str(&prefix);
+                    }
+                }
+            }
+        } else if !t.hidden && t.properties!=0 && t.property_name==0 {
+            let fields = text=="{" && t.function_end==0;
+            if fields && !mapped && !preserve {parameter_heads.push((t.properties,out.len(),0));}
             if text == ")" && !out.ends_with(';') { out.push(';'); }
             for name in pool[t.properties-1].split_ascii_whitespace() {
                 if pretty {

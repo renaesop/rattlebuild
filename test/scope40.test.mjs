@@ -68,7 +68,11 @@ test('pruned declarations do not reserve a name against earlier or later live sy
 test('namespace writes, deletion and a shadowed target do not become writes or reads of a local',async()=>{
   const deps={'a.js':'export let n=7'}
   for(const action of ['ns.n = 9','delete ns.n','++ns.n']){
-    const api=await load(bundle('import * as ns from "./a"; export function act(){'+action+'} export function read(n){return ns.n}',deps))
+    const direct='import * as ns from "./a"; export function act(){'+action+'} export function read(n){return ns.n}'
+    assert.throws(()=>bundle(direct,deps),/Cannot assign to import "n"/)
+    assert.deepEqual(transformSync(direct).warnings,[])
+    // An alias still refers to the same namespace at run time.
+    const api=await load(bundle('import * as view from "./a"; const ns=view; export function act(){'+action+'} export function read(n){return ns.n}',deps))
     assert.throws(()=>api.act(),TypeError)
     assert.equal(api.read(9),7)
   }

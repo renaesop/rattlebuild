@@ -121,11 +121,16 @@ test('nested rest assignment targets never turn into function calls', () => {
   assert.deepEqual(Function(later)(),{b:42})
 })
 
-test('old targets report unsupported module syntax without changing member names', () => {
-  for(const src of ['import.meta.url','const f=1;export {f as "f!"}']) {
-    assert.throws(()=>transformSync(src,{target:'es6'}),/target/i)
-    assert.match(transformSync(src,{target:'es2022'}).code,/import\.meta|f!/)
-  }
+test('old targets replace unsupported import.meta without changing member names', () => {
+  const legacy=transformSync('import.meta.url',{target:'es6'})
+  assert.equal(legacy.code,'const import_meta = {};\nimport_meta.url;\n')
+  assert.deepEqual(legacy.warnings.map(w=>w.text),[
+    '"import.meta" is not available in the configured target environment ("es2015") and will be empty'
+  ])
+  assert.equal(transformSync('import.meta.url',{target:'es2022'}).code,'import.meta.url;\n')
+  const src='const f=1;export {f as "f!"}'
+  assert.throws(()=>transformSync(src,{target:'es6'}),/target/i)
+  assert.match(transformSync(src,{target:'es2022'}).code,/f!/)
   assert.equal(transformSync('obj.import.meta',{target:'es6'}).code,'obj.import.meta;\n')
   assert.throws(()=>transformSync('x?.y',{target:'es6',sourcemap:true}),/source maps/i)
 })

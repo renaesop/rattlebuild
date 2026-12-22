@@ -59,10 +59,14 @@ test('constant arguments retain direct eval bindings and respect shadowing and T
 test('constant inlining respects mutable references, assignment targets and shorthand properties',()=>{
   const entries=[]
   for(const input of [
-    'const x=2; record({x})',
     'const x=2; try{[x]=[3]}catch(e){record(e.name)}',
     'const x=2; try{x++}catch(e){record(e.name)}',
-  ]) Function('record',code(input))(x=>entries.push(x))
+  ]) assert.throws(()=>code(input),/Cannot assign to "x" because it is a constant/)
+  for(const input of [
+    'const x=2; record({x})',
+    'const x=read(); try{[x]=[3]}catch(e){record(e.name)}',
+    'const x=read(); try{x++}catch(e){record(e.name)}',
+  ]) Function('record','read',code(input))(x=>entries.push(x),()=>2)
   assert.deepEqual(entries,[{x:2},'TypeError','TypeError'])
 })
 

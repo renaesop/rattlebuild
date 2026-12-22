@@ -57,7 +57,7 @@ impl Log {
             for (i,&(start,len,message,fix)) in extra.iter().enumerate() {
                 if i>0 { r.push(','); }
                 r.push('[');
-                r.push_str(&start.to_string());
+                if start==usize::MAX {r.push_str("-1");}else{r.push_str(&start.to_string());}
                 r.push(',');
                 r.push_str(&len.to_string());
                 r.push(',');

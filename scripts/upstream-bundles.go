@@ -340,6 +340,16 @@ var jsFlags = map[string]string{
 	"ObjectExtensions": "object-extensions", "OptionalChain": "optional-chain", "TemplateLiteral": "template-literal", "Using": "using",
 }
 
+// The pinned compat.CSSFeature constants use a separate bit set. Accept
+// only the direct equivalents in the public CSS supported map.
+var cssFlags = map[string]string{
+	"ColorFunctions": "color-functions", "GradientDoublePosition": "gradient-double-position",
+	"GradientInterpolation": "gradient-interpolation", "GradientMidpoints": "gradient-midpoints",
+	"HWB": "hwb", "HexRGBA": "hex-rgba", "InlineStyle": "inline-style", "InsetProperty": "inset-property",
+	"IsPseudoClass": "is-pseudo-class", "MediaRange": "media-range", "Modern_RGB_HSL": "modern-rgb-hsl",
+	"Nesting": "nesting", "RebeccaPurple": "rebecca-purple",
+}
+
 func (src source) jsFeatures(x ast.Expr) (any, bool) {
 	if c, ok := x.(*ast.CallExpr); ok {
 		id, ok := c.Fun.(*ast.Ident)
@@ -355,6 +365,10 @@ func (src source) jsFeatures(x ast.Expr) (any, bool) {
 		}
 		return nil, false
 	}
+	return src.featureMask(x, jsFlags)
+}
+
+func (src source) featureMask(x ast.Expr, names map[string]string) (any, bool) {
 	if !src.compat {
 		return nil, false
 	}
@@ -374,7 +388,7 @@ func (src source) jsFeatures(x ast.Expr) (any, bool) {
 			work = append(work, e.Y, e.X)
 		case *ast.SelectorExpr:
 			pkg, ok := e.X.(*ast.Ident)
-			name := jsFlags[e.Sel.Name]
+			name := names[e.Sel.Name]
 			if !ok || pkg.Obj != nil || pkg.Name != "compat" || name == "" {
 				return nil, false
 			}
@@ -386,10 +400,105 @@ func (src source) jsFeatures(x ast.Expr) (any, bool) {
 	return flags, len(flags) > 0
 }
 
+var outputExtension = regexp.MustCompile("^\\.[a-zA-Z0-9_.-]+$")
+
+// A JSX factory may also be a constant or other internal expression.
+// Only a non-empty dotted member path has an equivalent public option.
+func jsxOptions(x ast.Expr) (any, bool) {
+	c, ok := x.(*ast.CompositeLit)
+	if !ok || qualified(c.Type, "config") != "JSXOptions" {
+		return nil, false
+	}
+	result := map[string]any{}
+	reason := fields(c, func(k string, v ast.Expr) bool {
+		switch k {
+		case "Factory", "Fragment":
+			expr, ok := v.(*ast.CompositeLit)
+			if !ok || qualified(expr.Type, "config") != "DefineExpr" || len(expr.Elts) != 1 {
+				return false
+			}
+			part, ok := expr.Elts[0].(*ast.KeyValueExpr)
+			if !ok || ident(part.Key) != "Parts" {
+				return false
+			}
+			names, ok := list(part.Value)
+			if !ok || len(names) == 0 || len(strings.Join(names, ".")) > 256 {
+				return false
+			}
+			for _, name := range names {
+				if !globalPart.MatchString(name) {
+					return false
+				}
+			}
+			result[k] = names
+		case "Preserve", "AutomaticRuntime", "Development", "SideEffects":
+			value := ident(v)
+			if value != "true" && value != "false" {
+				return false
+			}
+			result[k] = value == "true"
+		default:
+			return false
+		}
+		return true
+	})
+	return result, reason == "" && !(result["Preserve"] == true && result["AutomaticRuntime"] == true)
+}
+
+func singleField(x ast.Expr, name, key string) ast.Expr {
+	c, ok := x.(*ast.CompositeLit)
+	if !ok || qualified(c.Type, "config") != name || len(c.Elts) != 1 {
+		return nil
+	}
+	kv, ok := c.Elts[0].(*ast.KeyValueExpr)
+	if !ok || ident(kv.Key) != key {
+		return nil
+	}
+	return kv.Value
+}
+
+// Preserve the literal Go spelling for the comparison adapter. Never run
+// fixture code or compile a regular expression supplied by the fixture.
+func (src source) propertyFilter(x ast.Expr) (any, bool) {
+	call, ok := x.(*ast.CallExpr)
+	if !src.stdRegexp || !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() {
+		return nil, false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "MustCompile" {
+		return nil, false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Obj != nil || pkg.Name != "regexp" {
+		return nil, false
+	}
+	pattern, ok := literal(call.Args[0])
+	if ok {
+		switch pattern {
+		case "_", "x", "^_", "_$", ".", "^_.*_$":
+			return pattern, true
+		}
+	}
+	return nil, false
+}
+
 func (src source) option(k string, x ast.Expr) (any, bool) {
 	switch k {
+	case "MangleProps", "ReserveProps":
+		return src.propertyFilter(x)
+	case "MangleQuoted":
+		id, ok := x.(*ast.Ident)
+		if !ok || id.Obj != nil {
+			return nil, false
+		}
+		return id.Name == "true", id.Name == "true" || id.Name == "false"
 	case "UnsupportedJSFeatures":
 		return src.jsFeatures(x)
+	case "UnsupportedCSSFeatures":
+		return src.featureMask(x, cssFlags)
+	case "OriginalTargetEnv":
+		text, ok := literal(x)
+		return text, ok && !strings.ContainsAny(text, "\x00\n\r")
 	case "ExternalSettings":
 		return externalSettings(x)
 	case "GlobalName":
@@ -400,7 +509,19 @@ func (src source) option(k string, x ast.Expr) (any, bool) {
 			}
 		}
 		return names, ok && len(names) > 0
-	case "InjectPaths":
+	case "JSX":
+		return jsxOptions(x)
+	case "TS":
+		config := singleField(x, "TSOptions", "Config")
+		choice := singleField(config, "TSConfig", "UseDefineForClassFields")
+		value, ok := enum(choice, "True False")
+		return map[string]bool{"UseDefineForClassFields": value == "config.True"}, ok
+	case "OutputExtensionJS":
+		s, ok := literal(x)
+		return s, ok && outputExtension.MatchString(s)
+	case "JSBanner":
+		return literal(x)
+	case "InjectPaths", "AbsNodePaths":
 		paths, ok := list(x)
 		for _, name := range paths {
 			if !path.IsAbs(name) || strings.IndexByte(name, 0) >= 0 {
@@ -420,7 +541,7 @@ func (src source) option(k string, x ast.Expr) (any, bool) {
 	case "AbsOutputFile", "AbsOutputDir", "AbsOutputBase", "PublicPath":
 		s, ok := literal(x)
 		return s, ok && (k == "PublicPath" || s == "" || path.IsAbs(s))
-	case "MinifySyntax", "MinifyWhitespace", "MinifyIdentifiers", "TreeShaking", "ExternalPackages", "KeepNames", "CodeSplitting":
+	case "MinifySyntax", "MinifyWhitespace", "MinifyIdentifiers", "TreeShaking", "ExternalPackages", "KeepNames", "CodeSplitting", "IgnoreDCEAnnotations":
 		s := ident(x)
 		return s == "true", s == "true" || s == "false"
 	case "ExtensionOrder", "MainFields", "Conditions":
@@ -492,6 +613,23 @@ func (row *check) arguments(src source, x ast.Expr) string {
 	if reason != "" {
 		return reason
 	}
+	// A public raw tsconfig would displace a config file in the fixture.
+	if row.Options["TS"] != nil {
+		if row.Options["TSConfigPath"] != nil {
+			return "overlapping TypeScript settings"
+		}
+		for file := range row.Files {
+			if path.Base(file) == "tsconfig.json" || path.Base(file) == "jsconfig.json" {
+				return "overlapping TypeScript settings"
+			}
+		}
+	}
+	// This diagnostic-only label is implemented for bundled CSS masks.
+	// Never infer a browser target from it or apply it to JS transforms.
+	if row.Options["OriginalTargetEnv"] != nil && (row.Options["UnsupportedCSSFeatures"] == nil ||
+		row.Options["UnsupportedJSFeatures"] != nil || row.Options["Mode"] != "config.ModeBundle") {
+		return "unsupported target environment without a bundled CSS mask"
+	}
 	if row.Files == nil || len(row.EntryPaths) == 0 {
 		return "missing files or entry paths"
 	}
@@ -507,10 +645,30 @@ type source struct {
 	file                string
 	tree                *ast.File
 	imports, compat, es bool
+	stdRegexp           bool
 }
 type suite struct {
 	name        string
 	declaration *ast.Ident
+}
+
+// Go imports are file-local. Check the exact standard package, including
+// duplicate or ambiguous unaliased paths, before accepting its selector.
+func hasRegexp(tree *ast.File) bool {
+	found := false
+	for _, imp := range tree.Imports {
+		p, ok := literal(imp.Path)
+		if !ok || imp.Name != nil {
+			return false
+		}
+		if path.Base(p) == "regexp" {
+			if p != "regexp" || found {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 func hasCompat(tree *ast.File) bool {
@@ -700,6 +858,7 @@ func main() {
 	dir := filepath.Join(root, directory)
 	var sources []source
 	shadowed := false
+	regexpShadowed := false
 	hasES := false
 	esBindings := 0
 	for _, entry := range dirEntries(dir) {
@@ -717,6 +876,9 @@ func main() {
 			if f.Scope.Lookup(id) != nil {
 				shadowed = true
 			}
+		}
+		if f.Scope.Lookup("regexp") != nil {
+			regexpShadowed = true
 		}
 		src := source{file: directory + "/" + name, tree: f, imports: imports(f), compat: hasCompat(f)}
 		for _, d := range f.Decls {
@@ -750,6 +912,7 @@ func main() {
 	names := map[string]bool{}
 	for _, src := range sources {
 		src.es = hasES && esBindings == 1
+		src.stdRegexp = !regexpShadowed && hasRegexp(src.tree)
 		for _, decl := range src.tree.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") || fn.Name.Name == "TestMain" {

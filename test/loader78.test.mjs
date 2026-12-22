@@ -128,3 +128,20 @@ test('JSON file diagnostics highlight the entire comment and the trailing comma'
     assert.deepEqual(point(error),['data.json',2,column,length])
   }
 })
+
+test('the legacy JSON assertion exception only covers static non-default properties',async()=>{
+  const legacy='import * as ns from "./data.json" assert {"type":"json"};'
+  const result=compile(legacy+'export function set(){ns["color"]=2}')
+  assert.deepEqual(result.warnings.map(w=>[w.id,w.text]),[
+    ['assert-type-json','Non-default import "color" is undefined with a JSON import assertion']
+  ])
+  const m=await import('data:text/javascript,'+encodeURIComponent(result.outputFiles[0].text))
+  assert.throws(m.set,TypeError)
+  for(const [source,message] of [
+    [legacy+'ns=2','Cannot assign to import "ns"'],
+    [legacy+'ns.default=2','Cannot assign to import "default"'],
+    [legacy+'ns[k]=2','Cannot assign to property on import "ns"'],
+    ['import * as ns from "./data.json" with {type:"json"};ns.color=2','Cannot assign to import "color"'],
+    [legacy+'import * as data from "./data.json";data.color=2','Cannot assign to import "color"']
+  ]) assert.deepEqual(failure(source).errors.map(e=>e.text),[message])
+})

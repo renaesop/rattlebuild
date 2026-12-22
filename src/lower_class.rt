@@ -82,6 +82,7 @@ struct Lower<'a> {
     dots: Vec<usize>,
     prefix: String,
     features: u32,
+    mangle_keys: bool,
     shadow_global: bool,
     taken: Vec<&'a str>,
     top: Vec<bool>,
@@ -159,7 +160,13 @@ pub fn constructor_calls(src:&str,t:&[Token],body:usize,end:usize) -> (Vec<usize
         if next==at {next=t[at].statement_end;}
         at+=1;
     }
-    if calls.len()!=1 {insert=0;}
+    // A call in an unselected branch cannot bind this. Retain syntax
+    // validation for all calls, but count only reachable ones when
+    // deciding whether a shared initializer wrapper is necessary.
+    if insert!=0 && calls.len()>1 {
+        let live=crate::lower::live_sites(src,t,body+1,end-1,&calls);
+        if live.len()!=1 || t[live[0]].statement_end!=insert {insert=0;}
+    }
     (calls,insert)
 }
 
@@ -194,12 +201,34 @@ pub fn super_helper(src:&str,t:&[Token],init:&str) -> (String,String) {
 }
 
 impl<'a> Lower<'a> {
+    // DefineField turns an identifier into a string argument. Preserve
+    // its role through reparsing, without treating a computed or quoted
+    // key, a private name, or an arbitrary helper call as an identifier.
+    fn field_name(&self,key:&str)->String {
+        let name=quoted(key);
+        if self.mangle_keys && key!="__proto__" && !key.starts_with('#') {
+            join(&[crate::print::KEY_COMMENT,&name])
+        } else {name}
+    }
+
+    // A quoted class key becomes an ordinary string argument when
+    // lowered. Keep its original rename policy across that change.
+    fn literal_field(&self,i:usize)->String {
+        let raw=self.raw(i);
+        if self.mangle_keys && matches!(raw.as_bytes()[0],34|39) {
+            let marker=if self.t[i].key_annotation {crate::print::KEY_COMMENT}else{crate::print::QUOTED_KEY};
+            return join(&[marker,raw]);
+        }
+        String::from(raw)
+    }
+
     // Only the TS parser's intermediate, non-legal annotation immediately
     // after the constructor's opening brace carries parameter properties.
     // An ordinary assignment such as this.x=x must stay in the user body.
     fn parameters(&self, e:&Element) -> ResultOf<String> {
         let mut out=String::new();
-        if self.features & ASSIGN_FIELDS == 0 || e.body==0 || e.static_ || self.raw(e.key)!="constructor" {
+        if self.features & (ASSIGN_FIELDS|1)==0 || e.body==0 || e.static_ ||
+            crate::class_rules::special_name(self.raw(e.key))!="constructor" {
             return Ok(out);
         }
         let gap=&self.src[self.t[e.body].end..self.t[e.body+1].start];
@@ -209,7 +238,14 @@ impl<'a> Lower<'a> {
             if crate::unicode::name_end(name,0)!=name.len() || name.is_empty() {
                 return Err("Invalid class parameter property");
             }
-            out.push_str(&join(&["this.",name,"=",name,";"]));
+            if self.features & ASSIGN_FIELDS!=0 {
+                out.push_str(&join(&["this.",name,"=",name,";"]));
+            } else if self.public_field.is_empty() {
+                out.push_str(&join(&["({}).constructor.defineProperty(this,",&self.field_name(name),
+                    ",{value:",name,",writable:true,configurable:true,enumerable:true});"]));
+            } else {
+                out.push_str(&join(&[&self.public_field,"(this,",&self.field_name(name),",",name,");"]));
+            }
         }
         Ok(out)
     }
@@ -380,7 +416,7 @@ impl<'a> Lower<'a> {
                 } else {
                     if self.public_field.is_empty() {return None;}
                     public=true;
-                    code.push_str(&join(&[&self.public_field,"(",recv,",",&quoted(raw),&arg,");"]));
+                    code.push_str(&join(&[&self.public_field,"(",recv,",",&self.field_name(raw),&arg,");"]));
                 }
                 continue;
             }
@@ -439,12 +475,12 @@ impl<'a> Lower<'a> {
         }
         for e in elements {
             if e.body==0 || ctor!=e.start {continue;}
-            if !assign && !derived && !init.is_empty() && (e.after+1..e.body-1).any(|k|matches!(self.raw(k),"="|"["|"{")) {
+            let mut set=self.parameters(e)?;
+            if !assign && !derived && set.is_empty() && !init.is_empty() && (e.after+1..e.body-1).any(|k|matches!(self.raw(k),"="|"["|"{")) {
                 // Base fields precede a constructor's parameter defaults.
                 return Ok(None);
             }
             out.push_str(&self.src[self.t[e.start].start..self.t[e.body].end]);
-            let mut set=self.parameters(e)?;
             if private && !set.is_empty() {return Ok(None);}
             set.push_str(init);
             let first=self.t[e.body+1].start;
@@ -456,10 +492,30 @@ impl<'a> Lower<'a> {
             }
             let (calls,insert)=constructor_calls(self.src,self.t,e.body,e.end);
             if insert!=0 {
-                out.push_str(&self.src[first..self.t[insert-1].end]);
-                if self.raw(insert-1)!=";" {out.push(';');}
-                out.push_str(&set);
-                out.push_str(&self.src[self.t[insert].start..last]);
+                // The unlinked parser retains the generated name for
+                // unused calls. Executable output keeps native super()
+                // syntax and never emits an unbound helper reference.
+                let alias=if self.targets & BEFORE_LINK!=0 && calls.len()>1 {
+                    fresh(self.src,&self.t[e.start..e.end],"__super")
+                } else {String::new()};
+                for part in 0..2 {
+                    let mut copied=if part==0 {first}else{self.t[insert].start};
+                    let stop=if part==0 {self.t[insert-1].end}else{last};
+                    if !alias.is_empty() {
+                        for &call in &calls {
+                            let tok=self.t[call];
+                            if tok.statement_end==insert || tok.start<copied || tok.end>stop {continue;}
+                            out.push_str(&self.src[copied..tok.start]);
+                            out.push_str(&alias);
+                            copied=tok.end;
+                        }
+                    }
+                    out.push_str(&self.src[copied..stop]);
+                    if part==0 {
+                        if self.raw(insert-1)!=";" {out.push(';');}
+                        out.push_str(&set);
+                    }
+                }
             } else {
                 let mut copied=first;
                 if !calls.is_empty() {
@@ -543,9 +599,18 @@ impl<'a> Lower<'a> {
         let mut ctor=0;
         let mut private=Vec::new();
         let mut public=false;
+        let keep_blocks=self.features & 4==0 &&
+            !elements.iter().any(|e|e.static_ && !e.block && e.body==0);
         for e in elements {
             let raw=self.raw(e.key);
-            if e.block || e.accessor==4 || self.t[e.start..e.after].iter().any(|t|t.class_body!=0) {return Ok(None);}
+            if e.block {
+                // A native block can stay in place only if no static
+                // initializer will be moved across it.
+                if !keep_blocks || self.t[e.start..e.end].iter().any(|t|t.class_body!=0) {return Ok(None);}
+                methods.push_str(&self.src[self.t[e.start].start..self.t[e.end-1].end]);
+                continue;
+            }
+            if e.accessor==4 || self.t[e.start..e.after].iter().any(|t|t.class_body!=0) {return Ok(None);}
             // A leading private literal in a derived class can retain its
             // native brand. Avoid moving it across observable initializers.
             let native=raw.starts_with('#');
@@ -591,10 +656,10 @@ impl<'a> Lower<'a> {
                     if e.after!=e.key+3 {return Ok(None);}
                     let k=self.raw(e.key+1);
                     if !numeric_key(k) && !k.starts_with('"') && !k.starts_with('\'') {return Ok(None);}
-                    String::from(k)
+                    self.literal_field(e.key+1)
                 } else if numeric_key(raw) || raw.starts_with('"') || raw.starts_with('\'') {
-                    String::from(raw)
-                } else {quoted(raw)};
+                    self.literal_field(e.key)
+                } else {self.field_name(raw)};
                 let code=if e.static_ {&mut statics} else {&mut init};
                 if e.static_ {self.join_static(code);}
                 code.push_str(&join(&[&self.public_field,"(",owner,",",&key]));
@@ -638,7 +703,8 @@ impl<'a> Lower<'a> {
                 if e.after!=e.key+3 || !(self.raw(e.key+1).starts_with('"') || self.raw(e.key+1).starts_with('\'')) {
                     return Ok(None);
                 }
-                init.push_str(&join(&["this[",self.raw(e.key+1),"]"]));
+                init.push_str("this");
+                init.push_str(&self.src[self.t[e.key].start..self.t[e.after-1].end]);
             } else if native || crate::unicode::identifier(raw,0,true)!=0 {
                 init.push_str(&join(&["this.",raw]));
             } else {init.push_str(&join(&["this[",raw,"]"]));}
@@ -1309,7 +1375,7 @@ impl<'a> Lower<'a> {
                     code.push_str(&join(&[receiver,".",key,"=",&arg[1..],";"]));
                 } else {
                     public=true;
-                    code.push_str(&join(&[&self.public_field,"(",receiver,",",&quoted(key),&arg,");"]));
+                    code.push_str(&join(&[&self.public_field,"(",receiver,",",&self.field_name(key),&arg,");"]));
                 }
             }
         }
@@ -1403,7 +1469,7 @@ impl<'a> Lower<'a> {
         for e in elements {
             let key=self.raw(e.key);
             if !e.static_ || e.block || key=="prototype" || crate::unicode::name_end(key,0)!=key.len() {return None;}
-            out.push_str(&join(&[&self.public_field,"(",&temp,",",&quoted(key),self.literal_argument(e)?.as_str(),"),"]));
+            out.push_str(&join(&[&self.public_field,"(",&temp,",",&self.field_name(key),self.literal_argument(e)?.as_str(),"),"]));
         }
         out.push_str(&join(&[&temp,"))()"]));
         self.link_field=true;
@@ -1535,7 +1601,7 @@ impl<'a> Lower<'a> {
                 key
             } else if numeric_key(raw) || raw.starts_with('"') || raw.starts_with('\'') {
                 String::from(raw)
-            } else {quoted(raw)};
+            } else {self.field_name(raw)};
             fields.push(key);
         }
         // The inner class's computed keys use the outer static receiver.
@@ -1757,7 +1823,7 @@ impl<'a> Lower<'a> {
             // The legacy decorator pass already assigned this key once
             // at its original evaluation site. Never reuse a user binding.
             if e.body==0 && !self.native_static(e) && self.raw(e.key)!="[" {
-                names[i]=quoted(self.raw(e.key));
+                names[i]=self.field_name(self.raw(e.key));
             } else if e.body==0 && e.after>=e.key+5 && self.raw(e.key+2)=="=" &&
                 self.field_keys.iter().any(|name|name==self.raw(e.key+1)) {
                 shared[i]=true;
@@ -1772,7 +1838,11 @@ impl<'a> Lower<'a> {
         let mut converted=false;
         for (i,e) in elements.iter().enumerate() {
             if self.raw(e.key)!="[" {continue;}
-            let expr=&self.src[self.t[e.key].end..self.t[e.after-1].start];
+            let literal;
+            let expr=if self.mangle_keys && e.after==e.key+3 && matches!(self.raw(e.key+1).as_bytes()[0],34|39) {
+                literal=self.literal_field(e.key+1);
+                literal.as_str()
+            } else {&self.src[self.t[e.key].end..self.t[e.after-1].start]};
             if shared[i] {
                 pending.push_str(expr);
                 pending.push(',');
@@ -2274,10 +2344,10 @@ impl<'a> Lower<'a> {
             if !self.super_read(expr,end) {return None;}
             if e.static_ {
                 let value=self.super_arrow(first,end,&slot,&slot)?;
-                fields.push_str(&join(&[",",&self.public_field,"(",&slot,",",&quoted(key),",",&value,")"]));
+                fields.push_str(&join(&[",",&self.public_field,"(",&slot,",",&self.field_name(key),",",&value,")"]));
             } else {
                 let value=&self.src[self.t[first].start..self.t[end-1].end];
-                init.push_str(&join(&[&self.public_field,"(this,",&quoted(key),",",value,");"]));
+                init.push_str(&join(&[&self.public_field,"(this,",&self.field_name(key),",",value,");"]));
             }
         }
         let lower=self.features & 128!=0;
@@ -2349,7 +2419,7 @@ impl<'a> Lower<'a> {
                     self.super_block(first,end,home,recv)?
                 } else {self.super_arrow(e.after+1,end,home,recv)?};
                 let statements=if e.static_ {&mut statics}else{&mut init};
-                statements.push_str(&join(&[&self.public_field,"(",recv,",",&quoted(key),",",&value,");"]));
+                statements.push_str(&join(&[&self.public_field,"(",recv,",",&self.field_name(key),",",&value,");"]));
             } else {
                 let head=e.start+if e.static_ {1}else{0};
                 let task=self.raw(head)=="async";
@@ -2652,7 +2722,7 @@ impl<'a> Lower<'a> {
             String::from(k)
         } else if raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw) {
             String::from(raw)
-        } else {quoted(raw)};
+        } else {self.field_name(raw)};
         Ok(ElementPlan::Name(head,end,key))
     }
 
@@ -2812,14 +2882,30 @@ impl<'a> Lower<'a> {
                     (open==i+1 || open==i+2 && crate::parser::binding_name(self.raw(i+1))) &&
                     !elements.is_empty() && elements.iter().all(|e|e.static_ && !e.block && e.body==0 &&
                         e.accessor==0 && self.raw(e.after)=="=" && self.raw(e.key)!="prototype" &&
-                        crate::unicode::name_end(self.raw(e.key),0)==self.raw(e.key).len()) {
+                        (crate::unicode::name_end(self.raw(e.key),0)==self.raw(e.key).len() ||
+                         self.raw(e.key)=="[" && e.after==e.key+3 && matches!(self.raw(e.key+1).as_bytes()[0],34|39))) {
+                    // The unlinked printer shows simple top-level static
+                    // writes after the declaration. Executable output keeps
+                    // them in class scope for strict writes and the outer TDZ.
+                    let owner=self.raw(i+1);
+                    let separate=self.targets & BEFORE_LINK!=0 && depth==0 && self.top[i] &&
+                        open==i+2 && self.t[i].in_list && self.t[i].statement_end!=0 &&
+                        elements.iter().all(|e|self.raw(e.key)!="[" && (self.literal_argument(e).is_some() || self.static_call(e,owner)));
                     out.push_str(&self.src[copied..self.t[open].end]);
+                    if separate {out.push('}');}
                     for e in &elements {
                         let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
                         let value=self.emit(e.after+1,end,slots,"",depth+1)?;
-                        out.push_str(&join(&["static{this.",self.raw(e.key),"=", &value,";}"]));
+                        if separate {
+                            out.push_str(&join(&[owner,".",self.raw(e.key),"=",&value,";"]));
+                        } else {
+                            out.push_str("static{this");
+                            if self.raw(e.key)!="[" {out.push('.');}
+                            out.push_str(&self.src[self.t[e.key].start..self.t[e.after-1].end]);
+                            out.push_str(&join(&["=", &value,";}"]));
+                        }
                     }
-                    out.push('}');
+                    if !separate {out.push('}');}
                     i=self.pairs[open]+1;
                     copied=self.t[i-1].end;
                     continue;
@@ -3029,13 +3115,15 @@ impl<'a> Lower<'a> {
                 let constructor = !e.static_ && matches!(raw,"constructor" | "\"constructor\"" | "'constructor'");
                 if constructor && ctor { return Err("Duplicate constructor"); }
                 if constructor { ctor = true; }
-                if constructor && assign {
-                    // Legacy TS assignments run after defaults and parameter
+                let params_set=if constructor {self.parameters(e)?}else{String::new()};
+                if constructor && (assign || !params_set.is_empty()) {
+                    if !assign && !self.public_field.is_empty() {self.link_field=true;}
+                    // Lowered TS fields run after defaults and parameter
                     // properties, not before parameter initialization. In a
                     // derived class capture the parameters outside branches
                     // that may shadow them and call only after super succeeds.
                     let mut set=brands.clone();
-                    set.push_str(&self.parameters(e)?);
+                    set.push_str(&params_set);
                     if has_instance {set.push_str(&invoke);set.push(';');}
                     let params=self.emit(e.after,e.body,&slots,"",depth)?;
                     body.push_str(&join(&["constructor",&params,"{"]));
@@ -3094,7 +3182,9 @@ impl<'a> Lower<'a> {
                 // A TS assignment caches just the expression's value here
                 // and converts it each time it actually writes a property.
                 let key = self.id(e.key);
-                let mut expr = self.emit(e.key+1,e.after-1,&slots,parent_init,depth)?;
+                let mut expr = if e.after==e.key+3 && matches!(self.raw(e.key+1).as_bytes()[0],34|39) {
+                    self.literal_field(e.key+1)
+                } else {self.emit(e.key+1,e.after-1,&slots,parent_init,depth)?};
                 // Keep suspension points in the surrounding function. A
                 // sole computed key with no heritage expression has no
                 // earlier class evaluation effects to reorder.
@@ -3111,8 +3201,8 @@ impl<'a> Lower<'a> {
                 }
                 key
             } else if raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw) {
-                String::from(raw)
-            } else { quoted(raw) };
+                self.literal_field(e.key)
+            } else { self.field_name(raw) };
             let end = if self.raw(e.end-1) == ";" { e.end-1 } else { e.end };
             if assign && e.after==end && e.accessor!=4 && !raw.starts_with('#') {continue;}
             let mut value = String::from("void 0");
@@ -3272,12 +3362,12 @@ fn private_helpers(prefix: &str, fixed: &str, targets: u32) -> String {
     }".replace("@call",call).replace("const ",fixed).replace("$",prefix)
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_keys:&[String], ts:bool,
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_keys:&[String], flags:u8,
     plan:Option<&mut String>) -> ResultOf<Option<String>> {
-    lower_names(src,tokens,features,targets,field_keys,ts,plan,true)
+    lower_names(src,tokens,features,targets,field_keys,flags,plan,true)
 }
 
-fn lower_names(src:&str,tokens:&[Token],features:u32,targets:u32,field_keys:&[String],ts:bool,
+fn lower_names(src:&str,tokens:&[Token],features:u32,targets:u32,field_keys:&[String],flags:u8,
     plan:Option<&mut String>,rename:bool)->ResultOf<Option<String>> {
     let homes=targets & BEFORE_LINK!=0 && features & 128!=0 && src.contains("super") && src.contains("async");
     if !homes && (features & 65543==0 || !tokens.iter().any(|t| t.class_body!=0)) {return Ok(None);}
@@ -3351,13 +3441,13 @@ fn lower_names(src:&str,tokens:&[Token],features:u32,targets:u32,field_keys:&[St
     let default_export=if targets & BEFORE_LINK!=0 {
         String::from(plan.as_ref().and_then(|p|p.lines().find_map(|s|s.strip_prefix("G "))).unwrap_or(""))
     } else {String::new()};
-    let mut pass = Lower { src,t:tokens,field_keys,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false,default_export,
+    let mut pass = Lower { src,t:tokens,field_keys,pairs,dots,prefix,features,mangle_keys:flags & crate::print::KEEP_KEYS!=0,shadow_global,targets,public_field,link_field:false,default_export,
         can_link_private,private_exports:if can_link_private {private_exports}else{0},export_aliases:Vec::new(),link_private:false,link_methods:false,aliases:Vec::new(),taken,top,serial:0,temps:String::new(),key_helper,link_key:false };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
     // Class lowering may decline a complex declaration. If a constructor
     // would still be shadowed, discard all speculative names and helpers.
-    if pass.private_exports!=0 {return lower_names(src,tokens,features,targets,field_keys,ts,plan,false);}
+    if pass.private_exports!=0 {return lower_names(src,tokens,features,targets,field_keys,flags,plan,false);}
     if let Some(records)=plan {
         if !pass.export_aliases.is_empty() {
             let mut updated=String::new();
@@ -3417,7 +3507,7 @@ fn lower_names(src:&str,tokens:&[Token],features:u32,targets:u32,field_keys:&[St
         // can receive a proxy from super(), so keep DefineProperty alone
         // on that path. Never introduce links to a local Object or to a
         // helper name already present in user code.
-        let normal=ts && features & crate::es5::TARGET==0 && targets & crate::es5::OBJECT==0 &&
+        let normal=flags & 1!=0 && features & crate::es5::TARGET==0 && targets & crate::es5::OBJECT==0 &&
             !tokens.iter().any(|t|t.escaped || t.with_stmt || matches!(&src[t.start..t.end],
                 "Object"|"__publicField"|"__defProp"|"__defNormalProp"|"eval"|"extends"|
                 "Proxy"|"Reflect"|"prototype"|"setPrototypeOf"));

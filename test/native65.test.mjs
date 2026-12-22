@@ -10,7 +10,7 @@ test('conditional function declarations retain both bindings in the parser view 
   assert.equal(await dump(src,{target:'es5'}),'if (ok) {\n  var read = function() {\n    return 4;\n  };\n  var read = read;\n}\n')
   const mixed='var __rb_set0=7; if(flag) function get(){return 2**3} else function get(){return 4}'
   const print=await dump(mixed,{target:'es2015'})
-  assert.match(print,/Math\.pow\(/)
+  assert.match(print,/__pow\(2, 3\)/)
   assert.doesNotMatch(print,/\*\*/)
   assert.equal(print.match(/var get = get;/g)?.length,2)
   assert.doesNotMatch(print,/__rb_set[1-9]/)

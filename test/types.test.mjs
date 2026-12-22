@@ -82,7 +82,7 @@ test('function overloads and a typed this parameter leave only the implementatio
   assert.equal((await transform(src,{...ts,minify:true})).code,'export function fn(x){return x}\n')
   const r=await build({entryPoints:['a.ts'],files:{'a.ts':src}})
   assert.equal((await load(r.outputFiles[0].text)).fn('ok'),'ok')
-  assert.equal((await transform('const k: unique\nsymbol = Symbol();',ts)).code,'const k = Symbol();\n')
+  assert.equal((await transform('const k: unique\nsymbol = Symbol();',ts)).code,'const k = /* @__PURE__ */ Symbol();\n')
 })
 
 test('ambient signatures use type grammar while runtime functions reject a trailing rest comma',async()=>{

@@ -75,6 +75,7 @@ mod commonjs;
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
     let bundle = flags & 4 != 0;
+    if flags == 253 { return data::manifest(source); }
     if flags == 252 { return commonjs::emit(source); }
     if flags == 251 { return pnp::extract(source); }
     if flags == 250 { return external_link::emit(source); }
@@ -91,8 +92,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if flags == 126 { return chunks::partition(source); }
     if flags == 127 { return data::expression(source); }
     if flags == 121 { return global_name::emit(source,features); }
-    if flags == 124 || flags == 125 { return css_modules::emit(source,flags == 124); }
-    if flags == 122 || flags == 123 { return css::requests(source,flags == 123); }
+    if flags == 124 || flags == 125 { return css_modules::emit(source,flags == 124,features); }
+    if flags == 122 || flags == 123 { return css::requests(source,flags == 123,features); }
     let mut compat=0u32;
     let targets=if flags & 32 == 0 && features & 65536 != 0 {
         let tag=crate::lexer::at(source.as_bytes(),0);
@@ -103,7 +104,6 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            if compat>127 {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -227,6 +227,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         imports = args;
         source = tail;
     }
+    let authored=source;
     let mut lowered = String::new();
     let mut tokens = Vec::new();
     let mut jsx_imports=(0,0);
@@ -318,7 +319,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         let names=if preserve_names {
             Some(ts_runtime::Names{before_link:compat&8!=0 || targets & (1<<23)!=0,blocks:features&4==0})
         }else{None};
-        ts_runtime::lower(source,&tokens,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans,names)?
+        ts_runtime::lower(source,&tokens,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans,names,jsx.runtime.development_import(),jsx_imports)?
     } else { None };
     let source = if let Some(ref result) = runtime {
         let js=&result.js;
@@ -347,7 +348,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     } else {ts_options};
     let mut field_keys=Vec::new();
     let decorated = if !jsx.preserve && source.contains('@') {
-        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0,preserve_names,bundle && omit_helpers!=0,&mut field_keys)?
+        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0,preserve_names,bundle && omit_helpers!=0,compat&128!=0,&mut field_keys)?
     } else { None };
     let source = if let Some(ref js) = decorated {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering decorators"); }
@@ -355,7 +356,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         js.as_str()
     } else { source };
     let erased_namespaces:&[String]=if let Some(ref result)=runtime {&result.erased_namespaces}else{&[]};
-    let mut origins=parser::Origins {erased_namespaces,jsx_dev:"",spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
+    let mut origins=parser::Origins {mapped_keys:runtime.is_none() && decorated.is_none() && !jsx.spans.is_empty(),
+        erased_namespaces,tags:&jsx.tags,authored,jsx_module:records || to_esm,jsx_dev:"",spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
     let mut block_symbols=Vec::new();
@@ -396,14 +398,18 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options=if to_esm && !bundle && original_positions {ts_options | parser::WARN_REQUIRE} else {ts_options};
     if ignored {for t in &mut tokens {t.pure=false;t.explicit_pure=false;t.no_side=0;}}
     let reference_policy=if targets & (1<<23)!=0 {syntax::UNLINKED_REFERENCES} else {0};
-    let symbols=shake && flags & 128==0 && !es5 && targets & es5::OBJECT==0 &&
+    let symbols=flags & 128==0 && !es5 && targets & es5::OBJECT==0 &&
         source==original && shake::symbol_source(source,&tokens);
-    if symbols {shake::symbol_keys(source,&mut tokens,features & 32768==0);}
-    if (records || to_esm) && definitions.is_none() {
+    if shake && symbols {shake::symbol_keys(source,&mut tokens,features & 32768==0);}
+    if definitions.is_none() {
         origins.jsx_dev=jsx.runtime.development_import();
     }
     let ts_options=if !records && !to_esm && features & 8192!=0 {ts_options | parser::STRIP_AWAIT}else{ts_options};
-    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure,host,symbols);
+    let ts_options=if features & 32768!=0 {ts_options | parser::LOWER_USING}else{ts_options};
+    let ts_options=if to_esm || bundle && !sync_bundle && ts_options&67108864!=0 {
+        ts_options|parser::STRICT_OUTPUT
+    }else{ts_options};
+    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 81),&mut jsx.log.records,original,origins,&pure,host,symbols,compat&128!=0);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     // Bundlers decide which names survive linking. A plain transform
@@ -451,9 +457,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let synchronous=sync_bundle || format!=0;
     let cjs=format==1048576 || sync_bundle && compat&64!=0;
     let mut meta_name=String::new();
-    if sync_bundle && original_positions && flags&192==0 && features&131072==0 &&
-        plan.lines().any(|line|line=="M") && !source.starts_with("#!") && definitions.is_none() && no_blocks {
-        meta_name=lower::sync_meta(source,&mut tokens,&mut pool,cjs,&mut jsx.log);
+    let old_meta=features&131072!=0;
+    let jsx_meta=flags&8!=0 && !jsx.preserve && runtime.is_none() && decorated.is_none();
+    if (old_meta || sync_bundle && plan.lines().any(|line|line=="M")) &&
+        (original_positions || old_meta && jsx_meta) && flags&192==0 && !source.starts_with("#!") && definitions.is_none() && no_blocks {
+        meta_name=lower::sync_meta(source,&mut tokens,&mut pool,cjs,old_meta,
+            if jsx_meta {Some(origins)}else{None},&mut jsx.log);
         if !meta_name.is_empty() {
             let mut replaced=String::new();
             for line in plan.lines() {if line!="M" {replaced.push_str(line);replaced.push('\n');}}
@@ -488,7 +497,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             result.inline(&mut tokens,&mut pool,syntax,shake);
         }
     }
-    if syntax && print_syntax {syntax::computed_keys(source,&mut tokens,&mut pool);}
+    if syntax && print_syntax && compat&128==0 {syntax::computed_keys(source,&mut tokens,&mut pool);}
     let jsx_positions=!jsx.spans.is_empty() && runtime.is_none() && decorated.is_none() &&
         (es5 || targets & es5::CHECKS!=0 || extra & 15!=0 || features & 4096!=0);
     if jsx_positions {jsx::positions(&jsx.spans,jsx_imports,&mut tokens);}
@@ -517,7 +526,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
                     log.push(',');
                     log.push_str(&text.len().to_string());
                 }
-                log.push_str(",\"Big integer literals require BigInt at run time for this target\",-1,0,\"\",\"\",\"warning\",\"bigint\"]\n");
+                log.push_str(",\"Big integer literals are not available in the configured target environment and may crash at run-time\",-1,0,\"\",\"\",\"warning\",\"bigint\"]\n");
                 break;
             }
         }
@@ -543,11 +552,14 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         }
     }
     if flags & 192==0 && !es5 && targets & es5::OBJECT==0 && source.contains(':') {
-        syntax::shorthand(source,&mut tokens,&pool,syntax);
+        syntax::shorthand(source,&mut tokens,&pool,syntax && compat&128==0);
     }
     let split = !records && flags & 192 == 0 && module_features::split(source,&mut tokens,&mut pool);
     let features = features | (if ts_options & 2147483648u32 != 0 && source.contains("accessor") && tokens.iter().any(|t| t.class_body!=0) {65536} else {0});
     let inline=targets & template::NO_INLINE==0 && template::needs_inline(source,&tokens);
+    // Data loaders have already returned. The printer can now use
+    // their flag to keep property keys until the graph-wide rename pass.
+    let flags=if compat&128!=0 {flags | print::KEEP_KEYS}else{flags};
     let lowered = if !inline && !split && features == 0 && targets & (es5::REWRITE | lower_import::TARGET)==0 && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
@@ -574,23 +586,40 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         };
     let code = if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) { es5::ascii(code)? } else { code };
     let code=if meta_name.is_empty() {code} else {
-        let mut out=String::from("var ");
+        // A generated declaration must not end the source directive
+        // prologue. The printer has already made ASI explicit here.
+        let mut at=0;
+        if matches!(code.as_bytes().first(),Some(34|39|47)) {
+            let emitted=lexer::scan(&code)?;
+            let mut i=0;
+            while i+1<emitted.len() && matches!(code.as_bytes().get(emitted[i].start),Some(34|39)) &&
+                &code[emitted[i+1].start..emitted[i+1].end]==";" {
+                at=emitted[i+1].end;
+                if code[at..].starts_with('\n') {at+=1;}
+                i+=2;
+            }
+        }
+        let mut out=String::from(&code[..at]);
+        out.push_str(if bundle || es5 || extra&8!=0 {"var "} else {"const "});
         out.push_str(&meta_name);
         out.push_str(if flags&2!=0 {"={};"} else {" = {};\n"});
-        out.push_str(&code);
+        out.push_str(&code[at..]);
         out
     };
-    if !jsx.log.records.is_empty() { write_all(2,jsx.log.records.as_bytes()); }
     if format != 0 || to_esm && plan=="C\n" {
         if to_esm && flags & 192 != 0 {return Err("Cannot preserve source positions across module format conversion");}
-        let converted=module_format::convert(&plan,&code,output_format,node_mode,flags & 2 != 0,jsx.ascii || ascii,print_syntax,es5 || extra & 8 != 0)?;
-        if !es5 {return Ok(converted);}
+        let converted=module_format::convert(&plan,&code,output_format,node_mode,flags & (2 | print::KEEP_KEYS),jsx.ascii || ascii,print_syntax,es5 || extra & 8 != 0)?;
         // Format conversion can introduce getter and wrapper arrows.
-        let result=if converted.contains("=>") {
-            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & 2,jsx.ascii || ascii,false,false,targets,None,&[],&[])?.unwrap_or(converted)
+        let result=if es5 && converted.contains("=>") {
+            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & (2 | print::KEEP_KEYS),jsx.ascii || ascii,false,false,targets,None,&[],&[])?.unwrap_or(converted)
         } else {converted};
-        return if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) {es5::ascii(result)} else {Ok(result)};
+        let result=if es5 && targets & es5::UNICODE!=0 && (ascii || jsx.ascii) {es5::ascii(result)?} else {result};
+        // A failed conversion can return a plain error. Never prepend
+        // diagnostic JSON to that message on the shared error stream.
+        if !jsx.log.records.is_empty() {write_all(2,jsx.log.records.as_bytes());}
+        return Ok(result);
     }
+    if !jsx.log.records.is_empty() {write_all(2,jsx.log.records.as_bytes());}
     if to_esm && !bundle && flags & 192==0 && !jsx.preserve && code.contains("export") {
         if let Some(result)=esm_output::convert(&code,flags & 2!=0) {return Ok(result);}
     }

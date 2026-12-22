@@ -322,6 +322,41 @@ impl<'a> Json<'a> {
     }
 }
 
+// The resolver already validated this manifest. Visit just the keys,
+// using the same string decoder and per-object duplicate check as JSON
+// modules. Avoid generating JS for metadata, including deeply nested
+// arrays and objects that never enter the recursive expression printer.
+pub fn manifest(src:&str)->Result<String,&'static str> {
+    let mut parser=Json{src,pos:0,define:false,expression:false,module:false,pretty:false,ascii:false,
+        members:Vec::new(),log:crate::diagnostics::Log::new(),keys:Vec::new()};
+    let mut objects=Vec::new();
+    while parser.pos<src.len() {
+        let start=parser.pos;
+        match parser.byte() {
+            b'{' => objects.push(start),
+            b'}' => {objects.pop();},
+            b'"' => {
+                parser.string()?;
+                let end=parser.pos;
+                parser.space()?;
+                if parser.eat(b':') {
+                    if let Some(&owner)=objects.last() {
+                        let mut key=String::new();
+                        crate::js_string::literal(&src[start..end],true,false,false,&mut key);
+                        parser.keys.push((owner,key,start,end-start));
+                    }
+                }
+                continue;
+            },
+            _ => {}
+        }
+        parser.pos+=1;
+    }
+    let records=parser.warnings();
+    if !records.is_empty() {crate::write_all(2,records.as_bytes());}
+    Ok(String::new())
+}
+
 fn parse(src:&str,define:bool,expression:bool)->Result<String,&'static str> {
     parse_mode(src,define,expression,0,0,"",false)
 }

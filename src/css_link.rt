@@ -116,6 +116,28 @@ fn registrations(src:&str,t:&[Token],mut i:usize,limit:usize,depth:usize,out:&mu
     grouped
 }
 
+// Only separate the source labels of complete style sheets. A layer
+// declaration, another grouping rule, or an incomplete block may refer
+// to the surrounding layer or change how the following input is parsed.
+fn plain_sheet(t:&[Token],limit:usize)->bool {
+    let mut i=0;
+    let mut styles=false;
+    while i<limit {
+        let j=end(t,i,limit);
+        if j>=limit || j==i || t[j].pair>=limit || synthetic(t,t[j].pair) {return false;}
+        let next=t[j].pair+1;
+        if !styles && t[i].raw.eq_ignore_ascii_case("@import") {
+            if t[j].raw!=";" {return false;}
+        } else {
+            styles=true;
+            if t[j].raw!="{" || t[i..next].iter().any(|x|x.raw.starts_with('@') ||
+                x.raw.starts_with("/*") || x.raw.eq_ignore_ascii_case("var")) {return false;}
+        }
+        i=next;
+    }
+    true
+}
+
 // First line of the internal CSS dependency stream. Offsets are original
 // UTF-8 byte offsets, just like the following URL and import records.
 pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
@@ -176,6 +198,8 @@ pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
     if levels.keep || t.iter().any(|x|x.raw.starts_with("/*!")) {out.push_str(",\"keep\":true");}
     if t.iter().any(|x|x.raw=="!" || x.raw.eq_ignore_ascii_case("revert-layer") || x.raw.contains('\\')) {
         out.push_str(",\"sensitive\":true");
+    } else if !local && !levels.keep && plain_sheet(t,limit) {
+        out.push_str(",\"plainSheet\":true");
     }
     // Count the surviving tokens, omitting comments and imported URLs.
     let mut freq=[0usize;128];
@@ -196,6 +220,7 @@ pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
             crate::data::quote(&decode(word),out);
         }
     }
+    if !local { crate::css_modules::global_names(t,out,first); }
     out.push_str("],\"freq\":[");
     for (j,b) in ALPHABET.bytes().enumerate(){
         if j>0 {out.push(',');}
@@ -348,8 +373,10 @@ pub fn names(source:&str)->Result<String,&'static str>{
         loop {
             let alias=crate::rename::name(id,&first,&more);
             id+=1;
-            if taken.binary_search(&alias.as_str()).is_ok() || crate::css::animation_reserved(&alias) ||
-                crate::css::animation_slot(&alias)!=0 {continue;}
+            let lower=alias.to_ascii_lowercase();
+            if taken.binary_search(&alias.as_str()).is_ok() || crate::css::animation_reserved(&lower) ||
+                crate::css::animation_slot(&lower)!=0 || crate::css_modules::predefined_style(&lower) ||
+                matches!(lower.as_str(),"and"|"or"|"not"|"inside"|"outside"|"bullets"|"numbers"|"words"|"spell-out") {continue;}
             result[index]=alias;
             break;
         }

@@ -647,7 +647,12 @@ fn dimension(mut value: Scalar, percent: bool, angle: bool) -> Option<String> {
     if angle {
         if !matches!(unit.as_str(), "deg" | "grad" | "turn" | "rad") { return None; }
     } else if !length(&unit) && !(percent && unit == "%") { return None; }
-    if value.number != "0" { value.number.push_str(&value.unit); }
+    // CSS Values 4 §6. A zero still requires support for its unit.
+    // Losing that unit could enable a transform or shadow declaration
+    // on engines that should instead keep the preceding fallback.
+    if value.number != "0" || (!angle && !box_support(&value)?.is_empty()) {
+        value.number.push_str(&value.unit);
+    }
     Some(value.number)
 }
 
@@ -1096,6 +1101,9 @@ pub fn family(t: &[Token], start: usize, end: usize) -> bool {
 // Blur and spread default to zero. A var(), calc(), or unknown token
 // may change the number of lengths, so trim only a complete literal run.
 fn shadow(t: &[Token], begin: usize, start: usize, end: usize) -> Option<(usize,String)> {
+    // A suffix of an adjacent run (e.g. "0.0.1px" or "1+1px") must
+    // not be rewritten independently after the full run failed to parse.
+    if start>begin && !t[start].space && t[start-1].raw!="," { return None; }
     let first = scalar(t,start,end)?;
     let next = first.end;
     let value = dimension(first,false,false)?;

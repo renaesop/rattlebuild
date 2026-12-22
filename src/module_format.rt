@@ -27,14 +27,14 @@ fn read(dep: &str,key: &str) -> String {
     join(&[dep,"[",&property(key),"]"])
 }
 
-fn print_js(src: &str,compact: bool,ascii: bool,syntax: bool) -> Result<String,&'static str> {
+fn print_js(src: &str,flags: u8,ascii: bool,syntax: bool) -> Result<String,&'static str> {
     let mut tokens = lexer::scan(src)?;
     let (_,pool) = parser::parse(src,&mut tokens,false,false,"",false,"","",
-        false,false,false,compact,Vec::new(),0)?;
-    Ok(print::emit(src,&tokens,if compact { 2 } else { 0 },"",&pool,src,ascii,syntax))
+        false,false,false,flags&2!=0,Vec::new(),0)?;
+    Ok(print::emit(src,&tokens,flags,"",&pool,src,ascii,syntax))
 }
 
-pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,ascii: bool,syntax: bool,es5:bool) -> Result<String,&'static str> {
+pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: bool,syntax: bool,es5:bool) -> Result<String,&'static str> {
     let iife=format==2097152;
     if plan=="C\n" && !iife && format!=3145728 {return Ok(String::from(code));}
     if plan.trim().is_empty() && !iife { return Ok(String::from(code)); }
@@ -62,7 +62,7 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,asc
         result.push_str(&join(&["(function(",&module,"){var module=",&module,
             ",exports=module.exports;(function(){\n",&code[hash..],"\n}).call(exports);return ",
             &module,".exports;})({exports:{}});"]));
-        return print_js(&result,compact,ascii,syntax);
+        return print_js(&result,flags,ascii,syntax);
     }
     // A direct eval can access imports by name. Keep those variables
     // visible as values. Other reads call the getter inserted by Graph.
@@ -196,5 +196,5 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,asc
     result.push_str(body);
     if iife && exposes { result.push_str(&join(&["\n;return ",&exports,";"])); }
     if esm || iife { result.push_str(&join(&["\n})(",&args,");"])); }
-    print_js(&result,compact,ascii,syntax)
+    print_js(&result,flags,ascii,syntax)
 }

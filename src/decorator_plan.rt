@@ -17,6 +17,10 @@ pub struct Plan<'a> {
     prefix:String,
     names:Vec<String>,
     pub helper:String,
+    // The key passed to a member decorator also backs context.name,
+    // context.access and the lookup of a method descriptor. Class names
+    // and dynamically computed keys are separate from this name space.
+    pub key_prefix:&'static str,
     pub direct:bool,
     pub scoped:bool,
     fields:bool,
@@ -27,7 +31,7 @@ pub struct Plan<'a> {
     shadow_map:bool,
 }
 
-pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str,assign:bool,bundle:bool)->Plan<'a>{
+pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str,assign:bool,bundle:bool,mangle_keys:bool)->Plan<'a>{
     let mut helper=String::from("__");
     let mut shadow_map=false;
     let mut dynamic=false;
@@ -41,7 +45,8 @@ pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str,assign:bool,bundle:bool)->P
         if name=="eval" || token.with_stmt || token.escaped {dynamic=true;}
     }
     occupied.sort_unstable();
-    Plan{src,t,occupied,prefix:String::from(prefix),names:Vec::new(),helper,direct:false,scoped:false,fields:false,assign,bundle,dynamic,accessors:false,shadow_map}
+    let key_prefix=if mangle_keys {crate::print::KEY_COMMENT}else{""};
+    Plan{src,t,key_prefix,occupied,prefix:String::from(prefix),names:Vec::new(),helper,direct:false,scoped:false,fields:false,assign,bundle,dynamic,accessors:false,shadow_map}
 }
 
 // Bit 3 distinguishes static from instance elements. The low bits are
@@ -196,7 +201,7 @@ impl<'a> Plan<'a>{
                 for (i,m) in c.members.iter().enumerate(){
                     if (m.kind=="field")!=field || m.static_!=static_ {continue;}
                     let key=self.raw(m.key);
-                    tail.push_str(&join(&[&apply,&kind(m).to_string(),",\"",key,"\",",&lists[i],",",name]));
+                    tail.push_str(&join(&[&apply,&kind(m).to_string(),",",self.key_prefix,"\"",key,"\",",&lists[i],",",name]));
                     if !storage[i].is_empty(){tail.push(',');tail.push_str(&storage[i]);}
                     tail.push_str(");");
                     if m.field_end!=0 {slots[i]=next;next+=4;} else {methods=true;}
@@ -222,7 +227,7 @@ impl<'a> Plan<'a>{
                 dest.push_str(&join(&[receiver,".",self.raw(m.key),"="]));
             } else {
                 self.fields=true;
-                dest.push_str(&join(&[&p,"publicField(",receiver,",\"",self.raw(m.key),"\","]));
+                dest.push_str(&join(&[&p,"publicField(",receiver,",",self.key_prefix,"\"",self.raw(m.key),"\","]));
             }
             dest.push_str(&join(&[&run,&slots[i].to_string(),",",receiver]));
             if m.field_value!=0 {

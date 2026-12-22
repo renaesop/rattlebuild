@@ -9,15 +9,19 @@ type Check = Result<(), &'static str>;
 #[derive(Clone, Copy)]
 pub struct Origins<'a> {
     pub spans:&'a [(usize,usize,usize)],
+    pub mapped_keys:bool,
+    pub tags:&'a [(usize,usize)],
+    pub authored:&'a str,
     pub imports:(usize,usize),
     pub erased_namespaces:&'a [String],
     pub automatic:Option<usize>,
+    pub jsx_module:bool,
     pub jsx_dev:&'a str,
     pub html:Option<(usize,usize)>,
 }
 
 impl<'a> Origins<'a> {
-    pub fn empty()->Self {Self {erased_namespaces:&[],automatic:None,jsx_dev:"",spans:&[],imports:(0,0),html:None}}
+    pub fn empty()->Self {Self {mapped_keys:false,erased_namespaces:&[],automatic:None,jsx_module:false,jsx_dev:"",tags:&[],authored:"",spans:&[],imports:(0,0),html:None}}
     pub fn offset(&self,t:Token)->usize {
         let mut point=[t];
         if !self.spans.is_empty() {crate::jsx::positions(self.spans,self.imports,&mut point);}
@@ -328,8 +332,12 @@ pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Orig
     crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,prelink,syntax,symbols)
 }
 
+// Bit 0 is shared with the target's unsupported class-field flag.
+const LOWER_FIELDS:u32=1;
 pub const NO_AMBIGUOUS:u32=4;
 pub const STRIP_AWAIT:u32=256;
+pub const STRICT_OUTPUT:u32=32;
+pub const LOWER_USING:u32=512;
 pub const WARN_REQUIRE:u32=1024;
 pub const NO_DEFER:u32=2048;
 pub const NO_SOURCE:u32=4096;
@@ -391,7 +399,7 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
     }
     p.strict.validate(p.src,p.tokens,explicit_module,directive,force_strict)?;
     p.declarations.validate(p.tokens,p.module)?;
-    p.properties.validate(p.tokens,p.ts_options & 134217728 != 0)?;
+    p.properties.validate(p.tokens,p.ts_options & 134217728 != 0,p.origins)?;
     p.classes.validate(p.src,p.tokens,p.ts_options & 134217728 != 0)?;
     if !defaults.is_empty() {p.elide_type_defaults(&defaults);}
     if !p.imports.is_empty() { p.elide_imports()?; }
@@ -425,11 +433,18 @@ pub(crate) fn rename_scope(src:&str,t:&mut [Token],closed:bool)->Result<crate::r
 }
 
 pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str],names:Option<&mut crate::rename::Bindings>)->Result<crate::requests::Graph,&'static str> {
-    let fold=crate::fold::Fold::new(src,t,false,false);
+    rename_with_markup(src,t,closed,linked,names,Vec::new(),false)
+}
+
+// JSX expression containers use the same parser and scope graph as
+// ordinary JS. The markup pool holds the paired delimiters of sequences.
+pub(crate) fn rename_with_markup(src:&str,t:&mut [Token],closed:bool,linked:&[&str],names:Option<&mut crate::rename::Bindings>,pool:Vec<String>,ts:bool)->Result<crate::requests::Graph,&'static str> {
+    let mut fold=crate::fold::Fold::new(src,t,false,false);
+    fold.pool=pool;
     let mut graph=crate::requests::Graph::new(false);
     graph.track_imports();
     if let Some(info)=&names {if info.readable {graph.watch_writes();}}
-    let mut p=Parser::new(src,t,fold,false,0,graph);
+    let mut p=Parser::new(src,t,fold,ts,0,graph);
     program(&mut p,false)?;
     p.requests.leave(p.tokens.len());
     if !linked.is_empty() {
@@ -531,20 +546,24 @@ pub fn substitutions(src: &str, tokens: &mut [Token], ts: bool, ts_options: u32,
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"",false)
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"",false,false)
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str,symbols:bool) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str,symbols:bool,mangle_keys:bool) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
+    fold.mangle_keys=mangle_keys;
     let requests=crate::requests::Graph::new(bundle && ts_options & 67108864 != 0);
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,requests);
     p.original=original;
     p.origins=origins;
     if ts_options & 2 != 0 { p.requests.track_imports(); }
     if !pure.is_empty() {p.requests.track_calls(pure);}
-    if ts_options & 134217728!=0 && (src.contains("class") || src.contains("const") || ts && src.contains("import")) {
+    let namespace_calls=(p.requests.active || p.requests.live_imports) && src.contains("import") &&
+        (ts_options & 134217728!=0 || !origins.spans.is_empty());
+    if namespace_calls || ts_options & 134217728!=0 &&
+        (src.contains("class") || src.contains("const") || src.contains("using") || src.contains("import")) {
         p.requests.watch_writes();
     }
     if ts_options & 134217728!=0 && src.contains("NaN") { p.requests.watch_nan(); }
@@ -553,9 +572,13 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     let annotations = p.tokens.iter().any(|t|t.no_side==crate::annotations::RAW);
     let inline=syntax && (src.contains("function") || keep.contains('~'));
     let ranges = program(&mut p,shake || annotations || inline)?;
+    if namespace_calls {p.requests.namespace_calls(src,p.tokens,ts,origins,warnings);}
     // ECMA-262 16.2 ModuleItem uses StatementListItem[~Yield,+Await,~Return].
     // A later import or export can change the goal of an earlier statement.
     // Import-only CommonJS can still supply its own module and exports.
+    if ts_options & STRICT_OUTPUT!=0 && !p.module {
+        p.strict.check_output(p.tokens,origins)?;
+    }
     let file_module=ts_options & FILE_MODULE!=0;
     let (rank,marker)=if p.module && (!p.file_returns.is_empty() || p.requests.active || p.requests.live_imports) {
         source_module(src,p.tokens,ts,origins)
@@ -595,7 +618,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
     }
     if ts_options & 134217728!=0 {
-        p.requests.check_writes(src,p.tokens,warnings)?;
+        p.requests.check_writes(src,p.tokens,syntax,warnings)?;
         // Only adjacent list items form a suspicious return. A return in
         // an if/loop arm does not control the expression after that arm.
         let mut log=crate::diagnostics::Log::new();
@@ -648,6 +671,11 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
     p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,esm_exports,reason,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
+    // Module syntax (including import.meta) does not by itself declare
+    // exports. An explicit empty export list still requests strict linking.
+    if p.requests.active && (file_module || p.module) && rank!=4 {
+        p.plan.push_str("@no-exports\n");
+    }
     // A lexical declaration with the same name as a Node wrapper
     // parameter must be inside a separate scope in CommonJS output.
     if p.requests.active {
@@ -689,8 +717,10 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     }
     if annotations {crate::annotations::mark(src,p.tokens,&ranges,syntax || shake);}
     if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold,original); }
+    // The next build may tree-shake this output even when this one
+    // only strips types. Keep safe symbol annotations on retained calls.
+    if symbols {crate::shake::symbol_calls(src,p.tokens);}
     if shake {
-        if symbols {crate::shake::symbol_calls(src,p.tokens);}
         if syntax && src.contains("=>") {crate::inline::arrows(src,p.tokens,&ranges,false);}
         let mut roots = String::new();
         if keep == "*" {
@@ -739,7 +769,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         // Only standalone scripts with no imported or retained bindings
         // can drop file-scope constants after linking has selected roots.
         let linked=p.requests.active && shake && !p.module && keep.is_empty() && imports.is_empty();
-        if (linked || !bundle && !shake) && src.contains("const") {
+        if linked && src.contains("const") || !bundle && !shake && (src.contains("const") || src.contains("let")) {
             let undefined=p.fold.unbound("undefined");
             crate::inline::constants(src,p.tokens,&mut p.fold.pool,undefined,linked);
         }
@@ -750,6 +780,9 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         if inline {crate::inline::finish(src,p.tokens,&ranges,&mut p.fold.pool,p.requests.active);}
         if annotations {crate::annotations::join(src,p.tokens,&ranges,&mut p.fold.pool);}
     } else if optimize {
+        if ts_options & crate::syntax::UNLINKED_REFERENCES!=0 && !bundle && src.contains("class") {
+            crate::class_rules::unlinked_names(src,p.tokens,&mut p.fold.pool);
+        }
         crate::syntax::normal(src,p.tokens,&mut p.fold);
     }
     if optimize && (!syntax || p.requests.active) {
@@ -1437,6 +1470,14 @@ impl<'a> Parser<'a> {
                         let saved=self.begin_body(params,false,false);
                         self.requests.enter(open,true);
                         self.property_body(properties, derived, params)?;
+                        // Native parameter fields precede ordinary fields,
+                        // regardless of the constructor's source position.
+                        let id=self.tokens[self.pos-1].properties;
+                        if id!=0 {
+                            let body=self.tokens[class].class_body;
+                            self.tokens[body].properties=id;
+                            self.tokens[key_at].properties=id;
+                        }
                         self.requests.leave(self.pos);
                         self.requests.leave(self.pos);
                         self.restore_body(saved);
@@ -1484,7 +1525,7 @@ impl<'a> Parser<'a> {
                 }
                 self.classes.member(self.tokens,key_at,key,key_name,is_static,is_method,kind,generator);
                 self.properties.add(self.src,self.tokens,class,if is_static {2} else {1},key_at,after_key,kind,false);
-                if self.fold.syntax {
+                if self.fold.syntax && !self.fold.mangle_keys {
                     crate::class_rules::shorten(self.src,self.tokens,&mut self.fold.pool,key_at,after_key,is_static,is_method);
                 }
             }
@@ -1493,7 +1534,11 @@ impl<'a> Parser<'a> {
                 // Computed names and static field values run immediately.
                 if !annotations.is_empty() || !decorated_params.is_empty() ||
                     (key=="[" && !crate::shake::key(self.src,self.tokens,key_at+1,after_key-1,is_static)) ||
-                    (is_static && field_value!=0 && !crate::shake::value(self.src,self.tokens,field_value,field_end)) {
+                    // A TS public field assignment can call an inherited
+                    // setter or fail on a read-only property, even for a
+                    // literal initializer. Private fields use their own slots.
+                    (is_static && field_value!=0 && (assign && !auto && !key.starts_with('#') ||
+                        !crate::shake::value(self.src,self.tokens,field_value,field_end))) {
                     inert=false;
                 }
             }
@@ -1542,7 +1587,7 @@ impl<'a> Parser<'a> {
     // TypeScript parameter properties create own fields. Assigning to
     // this in a derived constructor must wait for super() to finish.
     fn property_body(&mut self, properties: String, derived: bool, params:usize) -> Check {
-        if self.ts_options & 16777216 != 0 {
+        if self.ts_options & (16777216|LOWER_FIELDS) != 0 {
             // The class pass needs the bindings before it moves initializers
             // into the constructor. Carry them on its opening delimiter. The
             // intermediate printer strips ordinary source comments, so this
@@ -2057,6 +2102,7 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         self.need("using")?;
         self.tokens[start].resource = true;
+        if self.depth==1 && !in_loop && self.ts_options & LOWER_USING!=0 {self.requests.wrap_using=true;}
         // A moved async body becomes a synchronous generator. Its
         // await-using declarations must be lowered before that move.
         let mut targets=32768;
@@ -2072,7 +2118,7 @@ impl<'a> Parser<'a> {
             if !binding_name(name) { return module_error("Expected identifier but found ",name,""); }
             self.pos += 1;
             names.push(name);
-            self.requests.bind(name,false);
+            self.requests.immutable(name,self.pos-1);
             self.declarations.bind(name,self.pos-1,false);
             if self.depth == 1 && !in_loop { self.module_bindings.push(name); }
             self.annotation()?;
@@ -2814,6 +2860,11 @@ impl<'a> Parser<'a> {
                 for b in &mut m.items {
                     let name=token_text(self.src,self.tokens,b.end-1);
                     if self.module_bindings.binary_search(&name).is_ok() {b.keep=false;}
+                    else if !b.keep && m.keep_effects && token_text(self.src,self.tokens,b.start)=="*" {
+                        // A reference in a dead arm remains a value use
+                        // for diagnostics even when TS elides its binding.
+                        self.requests.elided_namespace(b.end-1);
+                    }
                 }
             }
         }
@@ -2873,7 +2924,10 @@ impl<'a> Parser<'a> {
                             "source"=>"source","defer"=>"defer",_=>""
                         }
                     }else{""};
-                    crate::requests::statement(self.src,self.tokens,m.path,m.end,phase,self.ts_options & 134217728!=0,&self.fold.pool,&mut plan)?;
+                    let (start,len)=self.origins.imports;
+                    let at=self.tokens[m.path].original;
+                    let runtime=at>=start && at<start+len;
+                    crate::requests::statement(self.src,self.tokens,m.path,m.end,phase,self.ts_options & 134217728!=0,runtime,&self.fold.pool,&mut plan)?;
                 } else if m.path != 0 {
                     if m.path + 1 < m.end && matches!(token_text(self.src, self.tokens, m.path+1), "with" | "assert") {
                         return Err("Import attributes are unsupported in bundles");
@@ -2901,8 +2955,11 @@ impl<'a> Parser<'a> {
                 }
                 comma = if followed { b.end } else { 0 };
                 if m.named != 0 && b.start > m.named { named = true; }
-                if (self.requests.defining || !self.bundle) && m.kind=="B" {
-                    self.requests.bind(token_text(self.src,self.tokens,b.end-1),false);
+                if m.kind=="B" {
+                    let namespace=token_text(self.src,self.tokens,b.start)=="*";
+                    let json=namespace && m.path+2<m.end && token_text(self.src,self.tokens,m.path+1)=="assert" &&
+                        crate::requests::json_assertion(self.src,self.tokens,m.path+2,m.end);
+                    self.requests.bind_import(token_text(self.src,self.tokens,b.end-1),b.end-1,namespace,json);
                 }
                 if self.bundle {
                     let mut name = token_text(self.src, self.tokens, b.start);
@@ -2912,7 +2969,6 @@ impl<'a> Parser<'a> {
                     // created in the local scope must still be an identifier.
                     if m.kind=="B" {
                         if !module_name(alias) {return Err("Unsupported module binding");}
-                        self.requests.bind(alias,false);
                     }
                     if m.kind=="E" && !module_name(name) {return Err("Unsupported module binding");}
                     let key=if module_string(name) {self.module_field(b.start,m.kind=="B")?}
@@ -3408,6 +3464,9 @@ impl<'a> Parser<'a> {
             self.need("(")?;
             let open=self.pos-1;
             self.sequence(true)?;
+            let inspect=self.requests.active && self.pos==open+2 &&
+                crate::fold::literal_truth(token_text(self.src,self.tokens,open+1)).is_some();
+            let mut clauses=Vec::new();
             self.need(")")?;
             self.delimited_comments(open);
             self.requests.enter(self.pos,false);
@@ -3425,11 +3484,13 @@ impl<'a> Parser<'a> {
                     self.sequence(true)?;
                     if self.ts_options & 134217728!=0 { self.cases.push((start,clause,self.pos)); }
                     self.need(":")?;
+                    if inspect {clauses.push((clause,self.pos));}
                 } else if self.eat("default") {
                     if default_seen {return self.error_at(self.pos-1,"Multiple default clauses are not allowed");}
                     default_seen=true;
                     clause_seen=true;
                     self.need(":")?;
+                    if inspect {clauses.push((self.pos-2,self.pos));}
                 } else {
                     if !clause_seen {return self.token_error("Unexpected ",self.text(0),"");}
                     // ECMA-262 14.12.1 excludes bare using declarations
@@ -3448,6 +3509,7 @@ impl<'a> Parser<'a> {
                     self.statement()?;
                 }
             }
+            if inspect {self.requests.switch(self.src,self.tokens,open+1,&clauses,self.pos-1);}
             self.jumps.pop();
             self.strict.scope=old;
             self.declarations.leave();
@@ -3865,6 +3927,24 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // A namespace exotic object rejects writes to its own properties.
+    // Do not treat a deeper path such as ns.obj.field as a write to ns.
+    fn member_target(&mut self,a:usize,b:usize) {
+        if !self.requests.active || self.declarations.dynamic || a+2>=b {return;}
+        let suffix=if self.tokens[a].group_end>a {self.tokens[a].group_end}else{a+1};
+        if suffix>=b || self.tokens[suffix].left!=a || self.tokens[suffix].right!=b ||
+            !matches!(token_text(self.src,self.tokens,suffix),"."|"["|"?.") {return;}
+        // Optional names stay on the namespace object. Optional indexed
+        // access remains a computed property operation.
+        if token_text(self.src,self.tokens,suffix)=="?." && token_text(self.src,self.tokens,suffix+1)!="[" {return;}
+        let mut base=a;
+        let mut end=suffix;
+        while base<end && self.tokens[base].group_end==end {base+=1;end-=1;}
+        if base+1==end && self.tokens[base].atom {
+            self.requests.member_assignment(base,suffix);
+        }
+    }
+
     // In the substitution pass an assignment target is not a read.
     // Revisit computed keys and default initializers as normal expressions.
     fn protect_target(&mut self, mut i: usize, end: usize) {
@@ -3879,7 +3959,7 @@ impl<'a> Parser<'a> {
             if !self.declarations.dynamic && identifier(name) {
                 self.requests.assignment(a);
             }
-        }
+        } else {self.member_target(a,b);}
         if !self.requests.defining && !self.ts && !self.requests.live_imports { return; }
         while i < end {
             let t = self.tokens[i];
@@ -3905,6 +3985,12 @@ impl<'a> Parser<'a> {
         while i < self.pos {
             let token = self.tokens[i];
             if token.cover_name {self.tokens[i].rest_assignment=true;}
+            if self.requests.active && token.left>start && token.right>i && token.right<self.pos &&
+                matches!(token_text(self.src,self.tokens,i),"."|"[") &&
+                matches!(token_text(self.src,self.tokens,token.left-1),"["|"{"|","|":"|"...") &&
+                matches!(token_text(self.src,self.tokens,token.right),"]"|"}"|","|"=") {
+                self.member_target(token.left,token.right);
+            }
             // An initializer or computed access is a value expression.
             if token.right > i && matches!(token_text(self.src,self.tokens,i),"=" | "[" | "(") {
                 i = token.right;
@@ -4256,6 +4342,7 @@ impl<'a> Parser<'a> {
                 if generator && name=="yield" {return self.error_at(self.pos,"A generator function expression cannot be named \"yield\"");}
                 if first=="async" && name=="await" {return self.error_at(self.pos,"An async function cannot be named \"await\"");}
                 self.strict.name(self.pos,name,true);
+                self.tokens[self.pos].expression_name=true;
                 self.name()?;
             }
             self.generics()?;
@@ -4365,7 +4452,11 @@ impl<'a> Parser<'a> {
                 // Module this is undefined. Arrows inherit it, but
                 // ordinary functions, methods and field initializers
                 // establish their own receiver for development JSX.
-                if !self.origins.jsx_dev.is_empty() && matches!(self.context,Context::Top) &&
+                // In a derived constructor even a default parameter can run
+                // before super() has initialized the receiver. The generated
+                // self argument must never force an earlier read.
+                if !self.origins.jsx_dev.is_empty() && (matches!(self.context,Context::DerivedConstructor) ||
+                    self.origins.jsx_module && matches!(self.context,Context::Top)) &&
                     suffix==start+1 && !self.tokens[start].escaped && first==self.origins.jsx_dev &&
                     self.pos>=suffix+4 && token_text(self.src,self.tokens,self.pos-2)=="this" &&
                     token_text(self.src,self.tokens,self.pos-3)=="," {
@@ -4446,7 +4537,7 @@ impl<'a> Parser<'a> {
                     self.need(":")?;
                     let colon=self.pos-1;
                     self.tokens[colon].pad = true;
-                    if self.requests.active || self.ts_options & WARN_REQUIRE!=0 {
+                    if self.requests.active || self.requests.live_imports || self.ts_options & WARN_REQUIRE!=0 {
                         if self.requests.colons.is_empty() {self.requests.colons.resize(self.tokens.len(),0);}
                         self.requests.colons[mid]=self.pos-1;
                     }

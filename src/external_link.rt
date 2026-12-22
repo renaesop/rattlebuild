@@ -158,8 +158,13 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             let construct=script && start>0 && word(start-1)=="new" && word(end)=="(";
             let direct=kind!="alias" && !construct && (word(end)=="(" || word(end).starts_with('`') ||
                 word(end)=="?." && end+1<t.len() && word(end+1)=="(");
+            // An isolated argument or array element accepts a unary
+            // expression. Keep the grouping for member access, new,
+            // exponentiation and all other expression contexts.
+            let isolated=value=="(void 0)" && !t[i].key && i>0 &&
+                matches!(word(i-1),"("|"["|",") && matches!(word(i+1),")"|"]"|",");
             if direct {out.push_str("(0,");}
-            out.push_str(value);
+            out.push_str(if isolated {"void 0"}else{value});
             if direct {out.push(')');}
             offset=t[i].end;
         }

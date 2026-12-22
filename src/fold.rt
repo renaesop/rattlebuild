@@ -331,6 +331,9 @@ pub struct Fold {
     pub enabled: bool,
     pub syntax: bool,
     pub in_delete: bool,
+    // Until the linker assigns property names, __KEY__ literals are
+    // symbolic references. Folding their current spelling changes values.
+    pub mangle_keys: bool,
     mask: u8,
     pub intrinsics: bool,
     pub global_undefined: bool,
@@ -381,7 +384,7 @@ impl Fold {
         let intrinsics = enabled && !src.contains("eval") && !src.contains("with") &&
             !src.contains("prototype") && !src.contains("Prototype") && !src.contains("__proto__") &&
             !src.contains("definePropert") && !src.contains("Symbol") && !src.contains("\\u");
-        Fold {pool: Vec::new(),enabled,syntax,mask,in_delete:false,intrinsics,global_undefined,
+        Fold {pool: Vec::new(),enabled,syntax,mask,in_delete:false,mangle_keys:false,intrinsics,global_undefined,
             lone_undefined:undefined_reads==1,lone_string:strings==1}
     }
 
@@ -396,6 +399,7 @@ impl Fold {
         }
         if start >= end { return None; }
         let t = tokens[start];
+        if self.mangle_keys && t.key_annotation {return None;}
         if t.fold_end == end && t.replacement != 0 { return Value::read(&self.pool[t.replacement-1], self.mask); }
         if t.function_end == end { return Some(Value::Function); }
         if start + 1 == end { return Value::read(self.spelling(src,t), self.mask); }
@@ -411,7 +415,7 @@ impl Fold {
         // A computed primitive is a value. A bare built-in name would
         // instead be a deletable reference, or a strict-mode early error.
         if self.in_delete && matches!(value.as_str(),"NaN" | "Infinity" | "undefined") { return; }
-        if tokens[start..end].iter().any(|t| t.module_marker) { return; }
+        if tokens[start..end].iter().any(|t| t.module_marker || self.mangle_keys && t.key_annotation) { return; }
         self.pool.push(value);
         let last = tokens[end-1];
         let head = &mut tokens[start];
@@ -714,9 +718,28 @@ impl Fold {
     // Untagged substitution evaluation applies ToString to each value.
     // Join cooked text and quote the whole result so a boundary such as
     // a dollar followed by a brace cannot create a new interpolation.
+    pub fn key_substitution(&mut self,src:&str,t:&mut [Token],i:usize) {
+        // A tag observes the original raw strings. Work backwards so
+        // consecutive literal keys share the already-merged right edge.
+        if t[i-1].tag_next!=0 || t[i-1].tight || !t[i].atom || t[i].hidden {return;}
+        let a=self.spelling(src,t[i-1]);
+        let b=self.spelling(src,t[i+1]);
+        if !a.ends_with("\x24{") || !b.starts_with('}') || b.len()<2 {return;}
+        let Some(mut left)=template_value(a) else {return;};
+        let Some(middle)=string_value(self.spelling(src,t[i])) else {return;};
+        let Some(right)=template_value(b) else {return;};
+        if left.len()+middle.len()+right.len()>8192 {return;}
+        left.push_str(&middle);
+        left.push_str(&right);
+        self.pool.push(template_quote(&left,a.starts_with('\x60'),b.ends_with('\x60')));
+        t[i-1].replacement=self.pool.len();
+        t[i].hidden=true;
+        t[i+1].hidden=true;
+    }
+
     pub fn template_literals(&mut self, src: &str, tokens: &mut [Token], a: usize) {
         let b = tokens[a].template_end;
-        if b-a > 256 || tokens[a].tight || tokens[a..b].iter().any(|t| t.module_marker || t.jsx) { return; }
+        if b-a > 256 || tokens[a].tight || tokens[a..b].iter().any(|t| t.module_marker || t.jsx || self.mangle_keys && t.key_annotation) { return; }
         if tokens[a+1..b].iter().any(|t| t.hidden || t.template_end != 0) {
             if let Some(text)=self.constant_template(src,tokens,a,b,0) {
                 self.replace(tokens,a,b,template_quote(&text,true,true));
@@ -753,7 +776,7 @@ impl Fold {
     pub fn string_index(&mut self, src: &str, tokens: &mut [Token], open: usize) {
         let a = tokens[open].left;
         let b = tokens[open].right;
-        if open != a+1 || tokens[a].hidden || !tokens[a].atom ||
+        if open != a+1 || tokens[a].hidden || !tokens[a].atom || self.mangle_keys && tokens[a].key_annotation ||
             !matches!(self.spelling(src,tokens[a]).as_bytes()[0],34 | 39) { return; }
         tokens[open].tight = true;
         if a == 0 || tokens[a].expr_stmt || b > open+4 || tokens[b].hidden ||
@@ -906,7 +929,7 @@ impl Fold {
     // Merge only the two static edges. Leave the original expression
     // tokens and the order of their ToString conversions in place.
     pub fn add(&mut self, src: &str, tokens: &mut [Token], start: usize, mid: usize, end: usize, tail: usize) -> usize {
-        if !self.enabled || end - start > 256 { return 0; }
+        if !self.enabled || end - start > 256 || self.mangle_keys && tokens[start..end].iter().any(|t|t.key_annotation) { return 0; }
         let a = if tail == 0 { start } else { tail };
         let left_template = tokens[a].template_end == mid;
         let right_template = tokens[mid+1].template_end == end;

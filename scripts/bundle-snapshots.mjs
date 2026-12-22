@@ -45,6 +45,26 @@ const jsFeatures=new Set((
   'object-extensions optional-chain template-literal using'
 ).split(' '))
 
+const cssFeatures=new Set((
+  'color-functions gradient-double-position gradient-interpolation gradient-midpoints '+
+  'hwb hex-rgba inline-style inset-property is-pseudo-class media-range modern-rgb-hsl nesting rebecca-purple'
+).split(' '))
+
+// Map only reviewed regexp.MustCompile literals to fixed matchers. Go's
+// unflagged dot excludes LF alone. JS dot also excludes CR, LS and PS.
+// Both languages anchor $ at the end of the input without multiline mode.
+function propertyFilter(value) {
+  switch(value) {
+    case '_': return /_/
+    case 'x': return /x/
+    case '^_': return /^_/
+    case '_$': return /_$/
+    case '.': return /[^\n]/u
+    case '^_.*_$': return /^_[^\n]*_$/u
+    default: assert.fail('Unsupported Go property filter')
+  }
+}
+
 function validateExternals(value) {
   assert.ok(dictionary(value))
   for(const [phase,rules] of Object.entries(value)) {
@@ -88,16 +108,39 @@ export function snapshotOptions(row) {
   assert.ok(strings(row.EntryPaths) && row.EntryPaths.length>0)
   const o=row.Options
   assert.ok(dictionary(o))
+  const properties={}
   for(const [name,v] of Object.entries(o)) {
-    if(['MinifySyntax','MinifyWhitespace','MinifyIdentifiers','TreeShaking','KeepNames','CodeSplitting','ExternalPackages'].includes(name)) assert.equal(typeof v,'boolean')
+    if(['MinifySyntax','MinifyWhitespace','MinifyIdentifiers','TreeShaking','KeepNames','CodeSplitting','ExternalPackages','IgnoreDCEAnnotations'].includes(name)) assert.equal(typeof v,'boolean')
     else if(['AbsOutputDir','AbsOutputFile','AbsOutputBase','PublicPath','Mode','OutputFormat','Platform'].includes(name)) assert.equal(typeof v,'string')
     else if(['ExtensionOrder','MainFields','Conditions'].includes(name)) assert.ok(strings(v))
-    else if(name==='InjectPaths') assert.ok(strings(v) && v.every(x=>posix.isAbsolute(x) && !x.includes('\0')))
+    else if(name==='MangleProps') properties.mangleProps=propertyFilter(v)
+    else if(name==='ReserveProps') properties.reserveProps=propertyFilter(v)
+    else if(name==='MangleQuoted') {
+      assert.equal(typeof v,'boolean')
+      properties.mangleQuoted=v
+    }
+    else if(name==='JSX') {
+      assert.ok(dictionary(v) && !(v.Preserve && v.AutomaticRuntime))
+      for(const [k,value] of Object.entries(v)) {
+        if(k==='Factory' || k==='Fragment') assert.ok(strings(value) && value.length &&
+          value.every(part=>/^[$_a-zA-Z][$_a-zA-Z0-9]*$/.test(part)) && value.join('.').length<=256)
+        else assert.ok(['Development','SideEffects','AutomaticRuntime','Preserve'].includes(k) && typeof value==='boolean')
+      }
+    } else if(name==='TS') {
+      assert.ok(dictionary(v) && Object.keys(v).length===1 && typeof v.UseDefineForClassFields==='boolean')
+      assert.ok(!o.TSConfigPath && !Object.keys(files).some(f=>/\/(?:ts|js)config\.json$/.test(f)))
+    }
+    else if(name==='JSBanner') assert.equal(typeof v,'string')
+    else if(name==='OutputExtensionJS') assert.ok(typeof v==='string' && /^\.[a-zA-Z0-9_.-]+$/.test(v))
+    else if(name==='InjectPaths' || name==='AbsNodePaths') assert.ok(strings(v) && v.every(x=>posix.isAbsolute(x) && !x.includes('\0')))
     else if(name==='TSConfigPath') assert.ok(typeof v==='string' && posix.isAbsolute(v) && !v.includes('\0'))
     else if(name==='GlobalName') assert.ok(strings(v) && v.length && v.every(x=>/^[$_a-zA-Z][$_a-zA-Z0-9]*$/.test(x)))
     else if(name==='ExternalSettings') validateExternals(v)
     else if(name==='UnsupportedJSFeatures') assert.ok(typeof v==='string' ? /^es(5|201[5-9]|202[0-5])$/.test(v) :
       strings(v) && v.length && v.every(x=>jsFeatures.has(x)))
+    else if(name==='UnsupportedCSSFeatures') assert.ok(strings(v) && v.length && v.every(x=>cssFeatures.has(x)))
+    else if(name==='OriginalTargetEnv') assert.ok(typeof v==='string' && !/[\r\n\0]/.test(v) &&
+      o.Mode==='config.ModeBundle' && o.UnsupportedCSSFeatures && !o.UnsupportedJSFeatures)
     else if(name==='ExtensionToLoader') assert.ok(dictionary(v) && strings(Object.values(v)))
     else assert.fail('Unmapped bundler option')
   }
@@ -107,6 +150,7 @@ export function snapshotOptions(row) {
   const format=lookup(formats,o.OutputFormat??'config.FormatPreserve') ?? (bundle?'esm':undefined)
   const cwd=row.AbsWorkingDir || '/'
   const options={
+    ...properties,
     files,entryPoints:row.EntryPaths,absWorkingDir:cwd,write:false,
     bundle,format,platform:lookup(platforms,o.Platform??'config.PlatformBrowser'),
     resolveExtensions:o.ExtensionOrder??['.tsx','.ts','.jsx','.js','.css','.json'],
@@ -114,6 +158,19 @@ export function snapshotOptions(row) {
     minifySyntax:!!o.MinifySyntax,minifyWhitespace:!!o.MinifyWhitespace,
   }
   if(o.MinifyIdentifiers) options.minifyIdentifiers=true
+  if(o.JSX) {
+    const j=o.JSX
+    if(j.Factory) options.jsxFactory=j.Factory.join('.')
+    if(j.Fragment) options.jsxFragment=j.Fragment.join('.')
+    if(j.Development!==undefined) options.jsxDev=j.Development
+    if(j.SideEffects!==undefined) options.jsxSideEffects=j.SideEffects
+    if(j.Preserve || j.AutomaticRuntime) options.jsx=j.Preserve?'preserve':'automatic'
+  }
+  if(o.TS) options.tsconfigRaw={compilerOptions:{useDefineForClassFields:o.TS.UseDefineForClassFields}}
+  if(o.JSBanner!==undefined) options.banner={js:o.JSBanner}
+  if(o.IgnoreDCEAnnotations!==undefined) options.ignoreAnnotations=o.IgnoreDCEAnnotations
+  if(o.AbsNodePaths) options.nodePaths=o.AbsNodePaths
+  if(o.OutputExtensionJS) options.outExtension={'.js':o.OutputExtensionJS}
   if(o.MainFields) options.mainFields=o.MainFields
   if(o.Conditions) options.conditions=o.Conditions
   if(o.InjectPaths) options.inject=o.InjectPaths
@@ -124,7 +181,8 @@ export function snapshotOptions(row) {
   if(o.CodeSplitting!==undefined) options.splitting=o.CodeSplitting
   const features=o.UnsupportedJSFeatures
   if(typeof features==='string') options.target=features
-  else if(features) options.supported=Object.fromEntries(features.map(name=>[name,false]))
+  const mask=[...(Array.isArray(features)?features:[]),...(o.UnsupportedCSSFeatures??[])]
+  if(mask.length) options.supported=Object.fromEntries(mask.map(name=>[name,false]))
   if(o.AbsOutputFile) options.outfile=o.AbsOutputFile
   else options.outdir=o.AbsOutputDir||cwd
   if(o.AbsOutputBase) options.outbase=o.AbsOutputBase
@@ -172,7 +230,7 @@ function logText(errors,warnings,cwd) {
 export function compareBundle(row,buildSync) {
   const options=snapshotOptions(row)
   let result,threw=false
-  try { result=buildSync(options,row.Options.ExternalSettings) } catch(error) {
+  try { result=buildSync(options,row.Options.ExternalSettings,row.Options.OriginalTargetEnv) } catch(error) {
     if(!error?.errors?.length) return 'Build failed'
     result=error
     threw=true

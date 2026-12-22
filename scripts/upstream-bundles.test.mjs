@@ -237,3 +237,117 @@ test('read the scan and link assertions without inventing snapshots for fatal er
   assert.deepEqual(Pending.map(x=>x.ID.split('/').pop()),
     ['TestMissing','TestUnreachable','TestStale','TestUnknown','TestTruncated'])
 })
+
+test('CSS flags are a literal union of pinned CSS enum values, separate from JS flags',t=>{
+  const {write,read}=suite(t)
+  const compat='import "github.com/evanw/esbuild/internal/compat"\n'
+  const fields=[
+    'UnsupportedCSSFeatures:compat.Nesting | (compat.IsPseudoClass | compat.Modern_RGB_HSL),OriginalTargetEnv:"engine-12"',
+    'UnsupportedJSFeatures:compat.Arrow,UnsupportedCSSFeatures:compat.HWB | compat.HexRGBA',
+    'UnsupportedCSSFeatures:compat.Arrow',
+    'UnsupportedJSFeatures:compat.Nesting',
+    'UnsupportedCSSFeatures:compat.UndefinedFeature',
+    'UnsupportedCSSFeatures:compat.Nesting & compat.InlineStyle',
+    'UnsupportedCSSFeatures:compat.Nesting | other.HexRGBA',
+    'UnsupportedCSSFeatures:compat.Nesting | loadMask()',
+    'UnsupportedCSSFeatures:^compat.CSSFeature(0)',
+    'OriginalTargetEnv:"label"',
+    'UnsupportedCSSFeatures:compat.Nesting,OriginalTargetEnv:buildLabel()',
+    'UnsupportedCSSFeatures:compat.Nesting,OriginalTargetEnv:"line\\nbreak"',
+  ]
+  const source=declaration+fields.map((text,i)=>fn('CSS'+i,call(fixture.replace('Mode:',text+',Mode:')))).join('')
+  const snapshots=fields.map((_,i)=>'TestCSS'+i+'\noutput').join(separator)
+  write(compat+source,snapshots)
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(c=>[c.Name,c.Options.UnsupportedCSSFeatures,c.Options.OriginalTargetEnv,c.Options.UnsupportedJSFeatures]),[
+    ['TestCSS0',['nesting','is-pseudo-class','modern-rgb-hsl'],'engine-12',undefined],
+    ['TestCSS1',['hwb','hex-rgba'],undefined,['arrow']],
+  ])
+  assert.equal(Pending.length,fields.length-2)
+  write(compat.replace('github.com/evanw/esbuild','example.invalid')+source,snapshots)
+  assert.equal(read().Checks.length,0)
+})
+
+test('read literal JSX members, field semantics and output settings without evaluating Go expressions',t=>{
+  const {write,read}=suite(t)
+  const options=[
+    'JSX:config.JSXOptions{AutomaticRuntime:true,Development:true,SideEffects:false}',
+    'JSX:config.JSXOptions{Factory:config.DefineExpr{Parts:[]string{"lib","h"}},Fragment:config.DefineExpr{Parts:[]string{"frag"}}}',
+    'TS:config.TSOptions{Config:config.TSConfig{UseDefineForClassFields:config.False}}',
+    'IgnoreDCEAnnotations:true,JSBanner:"// hello",OutputExtensionJS:".mjs",AbsNodePaths:[]string{"/packages"}',
+    'JSX:config.JSXOptions{Preserve:true}',
+    'JSX:config.Other{Preserve:true}',
+    'JSX:config.JSXOptions{Development:compute()}',
+    'JSX:config.JSXOptions{Preserve:true,AutomaticRuntime:true}',
+    'JSX:config.JSXOptions{Factory:config.DefineExpr{Constant:compute()}}',
+    'JSX:config.JSXOptions{Factory:config.DefineExpr{Parts:[]string{"call()"}}}',
+    'JSX:config.JSXOptions{Factory:config.DefineExpr{Parts:[]string{"f"},Parts:[]string{"g"}}}',
+    'JSX:config.JSXOptions{Parse:true}',
+    'TS:config.TSOptions{Config:config.TSConfig{UseDefineForClassFields:other.True}}',
+    'TS:config.TSOptions{Config:config.TSConfig{UseDefineForClassFields:config.True,Other:true}}',
+    'OutputExtensionJS:"../dir"',
+    'AbsNodePaths:[]string{"relative"}',
+    'IgnoreDCEAnnotations:exec()',
+  ]
+  write(declaration+options.map((v,i)=>fn('Settings'+i,call(fixture.replace('Mode:',v+',Mode:')))).join(''),
+    options.map((_,i)=>'TestSettings'+i+'\ncontents').join(separator))
+  const {Checks,Pending}=read()
+  assert.deepEqual(Checks.map(x=>x.Name),['TestSettings0','TestSettings1','TestSettings2','TestSettings3','TestSettings4'])
+  assert.deepEqual(Checks[0].Options.JSX,{AutomaticRuntime:true,Development:true,SideEffects:false})
+  assert.deepEqual(Checks[1].Options.JSX,{Factory:['lib','h'],Fragment:['frag']})
+  assert.deepEqual(Checks[2].Options.TS,{UseDefineForClassFields:false})
+  assert.deepEqual(Checks[3].Options,{Mode:'config.ModeBundle',AbsOutputFile:'/out.js',
+    IgnoreDCEAnnotations:true,JSBanner:'// hello',OutputExtensionJS:'.mjs',AbsNodePaths:['/packages']})
+  assert.deepEqual(Checks[4].Options.JSX,{Preserve:true})
+  assert.equal(Pending.length,12)
+})
+
+test('property filters come only from literal calls on the standard regexp package',t=>{
+  const {dir,write,read,snapshot}=suite(t)
+  const regexp='import "regexp"\n'
+  const option=(name,fields)=>fn(name,call(fixture.replace('Mode:',fields+',Mode:')))
+  const filters=option('Filters','MangleProps:regexp.MustCompile("_$"),ReserveProps:regexp.MustCompile("^_.*_$"),MangleQuoted:false')
+  const go=declaration+filters+option('Quoted','MangleProps:regexp.MustCompile("_"),MangleQuoted:true')+
+    option('Prefix','MangleProps:regexp.MustCompile("^" + "_")')+option('Dot','MangleProps:regexp.MustCompile(".")')+
+    option('Literal','MangleProps:regexp.MustCompile(`x`)')
+  const text='TestFilters\nout\n'+separator+'TestQuoted\nQ\n'+separator+'TestPrefix\nP\n'+separator+'TestDot\nD\n'+separator+'TestLiteral\nX\n'
+  write(regexp+go,text)
+  const {Checks,Pending}=read()
+  assert.deepEqual(Pending,[])
+  assert.deepEqual(Checks.map(c=>[c.Name,c.Options.MangleProps,c.Options.ReserveProps,c.Options.MangleQuoted,c.Expected]),[
+    ['TestFilters','_$','^_.*_$',false,'out\n'],['TestQuoted','_',undefined,true,'Q\n'],
+    ['TestPrefix','^_',undefined,undefined,'P\n'],['TestDot','.',undefined,undefined,'D\n'],
+    ['TestLiteral','x',undefined,undefined,'X\n'],
+  ])
+  assert.equal(readFileSync(snapshot,'utf8'),text)
+  for(const imports of ['', 'import "example.invalid/regexp"\n', 'import regexp "example.invalid/other"\n',
+    'import r "regexp"\n', 'import "regexp"\nimport "regexp"\n',
+    'import "regexp"\nimport "example.invalid/regexp"\n', 'import . "regexp"\n']) {
+    write(imports+declaration+filters,'TestFilters\nout\n')
+    assert.equal(read().Checks.length,0,imports)
+  }
+  write(regexp+declaration+filters,'TestFilters\nout\n')
+  writeFileSync(join(dir,'shadow_test.go'),'package bundler_tests\nvar regexp = substitute\n')
+  assert.equal(read().Checks.length,0)
+})
+
+test('computed property filters, arbitrary regexes and non-boolean quoting stay pending',t=>{
+  const {write,read}=suite(t)
+  const target='MangleProps:regexp.MustCompile("_"),'
+  const fields=[
+    'MangleProps:regexp.MustCompile("(a+)+$")','MangleProps:regexp.MustCompile(".*")',
+    'MangleProps:regexp.MustCompile("x" + suffix)','MangleProps:regexp.MustCompile(load())',
+    'MangleProps:other.MustCompile("_")','MangleProps:magic().MustCompile("_")',
+    'MangleProps:regexp.MustCompilePOSIX("_")','MangleProps:regexp.Compile("_")',
+    'MangleProps:regexp.MustCompile("_"...)','MangleProps:regexp.MustCompile("_","x")',
+    'MangleProps:regexp.MustCompile()','MangleProps:regexp.MustCompile("\\xff")',
+    'MangleProps:regexp.MustCompile(string(readFile()))','MangleProps:"_"',
+    target+'ReserveProps:regexp.MustCompile("(?i)x")',target+'MangleQuoted:"true"',
+    target+'MangleQuoted:getFlag()',target+'MangleProps:regexp.MustCompile("x")'
+  ]
+  write('import "regexp"\n'+declaration+fields.map((v,i)=>fn('Bad'+i,
+    call(fixture.replace('Mode:',v+',Mode:')))).join(''),fields.map((_,i)=>'TestBad'+i+'\noutput').join(separator))
+  const report=read()
+  assert.deepEqual(report.Checks,[])
+  assert.equal(report.Pending.length,fields.length)
+})

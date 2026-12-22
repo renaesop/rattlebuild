@@ -18,11 +18,16 @@ fn meta_property(src:&str,t:&[Token],i:usize)->bool {
 }
 
 // 1 is an ordinary property, 2 a shorthand with a separate lexical
-// reference, and 3 a quoted property. Strings elsewhere are data.
+// reference, 3 a quoted property, and 4 an explicitly annotated key.
 pub(crate) fn kind(src:&str,t:&[Token],i:usize)->u8 {
     let raw=word(src,t,i);
     if meta_property(src,t,i) {return 0;}
     let quoted=raw.starts_with('"') || raw.starts_with('\'');
+    if quoted && t[i].key_annotation && crate::print::key_comment(src,t[i].start)==crate::print::QUOTED_KEY {return 3;}
+    // A tagged template exposes raw source to the tag. Only untagged,
+    // substitution-free templates can become ordinary key literals.
+    if t[i].key_annotation && (quoted && t[i].atom ||
+        raw.starts_with('`') && !t[i].tight && t[i].template_end==i+1) {return 4;}
     if t[i].property_name!=0 {
         if quoted {return 3;}
         if identifier(raw) {return t[i].property_name;}
@@ -37,10 +42,63 @@ pub(crate) fn kind(src:&str,t:&[Token],i:usize)->u8 {
     0
 }
 
+// The property allocator produces IdentifierNames. A simple annotated
+// write to the current receiver can use its final dotted spelling.
+fn key_write(src:&str,t:&[Token],i:usize)->bool {
+    i>=2 && i+2<t.len() && word(src,t,i-2)=="this" && word(src,t,i-1)=="[" &&
+        t[i-1].left==i-2 && t[i-1].right==i+2 && word(src,t,i+1)=="]" && word(src,t,i+2)=="="
+}
+
 fn property(raw:&str,kind:u8)->Option<String> {
-    if kind==3 {fold::string_value(raw)}
+    if kind==3 || kind==4 {fold::string_value(raw)}
     else if kind!=0 {Some(String::from(raw))}
     else {None}
+}
+
+// Computed keys, member references and the left operand of "in" use
+// ToPropertyKey on the result. Only the final operand of a sequence and
+// the two result branches of a conditional can supply that string. Do
+// not descend into arbitrary arguments, tests or array literals.
+fn key_values(src:&str,t:&[Token],colons:&[usize],kinds:&mut [u8]) {
+    let mut work=Vec::new();
+    let mut stack=Vec::new();
+    let mut ends=vec![0usize;t.len()];
+    for i in 0..t.len()-1 {
+        match word(src,t,i) {
+            "in" if t[i].left<i && t[i].right>i => work.push((t[i].left,i)),
+            "("|"["|"{" => stack.push(i),
+            ")"|"]"|"}" => if let Some(a)=stack.pop() {
+                ends[a]=i+1;
+                if word(src,t,a)=="[" && (t[a].property_name!=0 || t[a].right==i+1 ||
+                    a>0 && word(src,t,a-1)=="?." && t[a-1].right==i+1) {work.push((a+1,i));}
+            },
+            _=>{}
+        }
+    }
+    while let Some((mut a,mut b))=work.pop() {
+        while a+2<b && t[a].paren_end==b {a+=1;b-=1;}
+        if a>=b {continue;}
+        if a+1==b {
+            if kinds[a]==0 && matches!(word(src,t,a).as_bytes()[0],34|39) {kinds[a]=3;}
+            continue;
+        }
+        let mut last=a;
+        let mut i=a;
+        while i<b {
+            if ends[i]>i {i=ends[i];continue;}
+            if t[i].template_end>i {i=t[i].template_end;continue;}
+            let text=word(src,t,i);
+            if text=="," {last=i+1;}
+            if text=="?" && t[i].left==last && t[i].right==b && !colons.is_empty() && colons[i]>i {
+                work.push((i+1,colons[i]));
+                work.push((colons[i]+1,b));
+                last=a;
+                break;
+            }
+            i+=1;
+        }
+        if last>a {work.push((last,b));}
+    }
 }
 
 const DIGITS:&str="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
@@ -98,6 +156,14 @@ fn alphabet(freq:&[i32;128])->(Vec<u8>,Vec<u8>) {
     (first,more)
 }
 
+// Minified lexical and property symbols draw from the same character
+// frequency table. A shorthand token counts as a use of each symbol.
+fn ranked(mut freq:[i32;128],adjust:&mut [i32;128])->(Vec<u8>,Vec<u8>) {
+    for i in 0..128 {freq[i]+=adjust[i];}
+    *adjust=freq;
+    alphabet(&freq)
+}
+
 // Private names occupy a separate namespace. Nested classes reserve
 // all ancestor slots, and siblings can reuse each other's short names.
 fn private_names(src:&str,t:&[Token],private:&[(usize,usize,bool)],original:&[&str])->Vec<(usize,String)> {
@@ -134,7 +200,7 @@ fn linked_default(name:&str)->bool {
 // Keep a spelling if any use could resolve outside the scopes that
 // bind it. This also protects top-level exports and references in
 // default parameters that precede the function's var environment.
-fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,reserve:usize,original:&[&str],styles:&[(&str,&str)],linked:&[&str])->Vec<String> {
+fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,reserve:usize,original:&[&str],styles:&[(&str,&str)],linked:&[&str],adjust:&mut [i32;128])->Vec<String> {
     let mut replacements=vec![String::new();graph.names.len()];
     let observed=compact_only && src.contains(".name");
     if src.contains("eval") || t.iter().any(|v|v.with_stmt || v.escaped) {
@@ -271,7 +337,7 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
         order.push((-count,position,i+1));
     }
     order.sort_unstable();
-    let (first,more)=alphabet(&freq);
+    let (first,more)=ranked(freq,adjust);
     let mut id=0;
     while labels.len()<max_label {
         let alias=name(id,&first,&more);
@@ -395,7 +461,7 @@ fn ordinary(src:&str,t:&[Token],scope:&requests::Scope)->bool {
         !(scope.start>0 && word(src,t,scope.start-1)=="async" && t[scope.start-1].function_end==scope.end)
 }
 
-fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)],readable:bool)->Option<Plan> {
+fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)],readable:bool,adjust:&mut [i32;128])->Option<Plan> {
     if t.len()>32768 || t.iter().any(|v|v.escaped || v.label_slot!=0 || v.jsx || v.module_alias) {return None;}
     let scopes=&graph.scopes;
     let w=|i:usize|word(src,t,i);
@@ -539,7 +605,19 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
         // no initializer whose inferred name could be observed. Pin
         // assigned names too, since a later assignment can infer one.
         let mut eligible=vec![false;symbols.len()];
+        let mut iteration=vec![false;symbols.len()];
+        let mut free=taken.clone();
+        free.sort_unstable();
         for i in 0..t.len()-1 {
+            // ForIn/OfHeadEvaluation creates a lexical binding around
+            // the iterable, and each iteration initializes its own copy.
+            if i>=2 && i+2<t.len() && w(i-2)=="for" && w(i-1)=="(" &&
+                matches!(w(i),"const"|"let") && matches!(w(i+2),"in"|"of") && ids[i+1]!=0 {
+                let id=ids[i+1]-1;
+                eligible[id]=true;
+                iteration[id]=true;
+                continue;
+            }
             if w(i)!="let" || t[i].statement_end<=i+2 {continue;}
             let end=t[i].statement_end-1;
             if w(end)!=";" || (end-i)%2!=0 || !(i+1..end).all(|k|
@@ -562,7 +640,9 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
                 budget=budget.checked_sub(1)?;
                 j=scopes[j].parent;
             }
-            if j==0 || scopes[j].mask&16==0 {continue;}
+            if iteration[id] {
+                if j==0 && lookup(0,symbol.name).is_none() && free.binary_search(&symbol.name).is_err() {continue;}
+            } else if j==0 || scopes[j].mask&16==0 {continue;}
             let mut n=2;
             loop {
                 budget=budget.checked_sub(1+aliases.len())?;
@@ -574,6 +654,51 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
                     break;
                 }
                 n+=1;
+            }
+        }
+        // A named expression has a private binding visible in its own
+        // defaults and body. Disambiguate siblings in the same parent
+        // scope, without changing unrelated declarations or eval targets.
+        let mut expressions=Vec::new();
+        for i in 0..t.len()-1 {
+            if t[i].expression_name && w(i+1)=="(" {
+                // The spelling precedes the parameter scope. It declares
+                // this expression's name and never reads an outer binding.
+                ids[i]=0;
+                expressions.push((owner[i],w(i),i));
+            }
+        }
+        expressions.sort_unstable();
+        // Separate containing scopes can reuse a spelling. Scope indices
+        // are in preorder, so earlier overlapping scopes are ancestors.
+        let mut owners=vec![0usize;aliases.len()];
+        let mut previous=None;
+        let mut suffix=2;
+        for (parent,name,at) in expressions {
+            let same=previous==Some((parent,name));
+            previous=Some((parent,name));
+            if !same {suffix=2;continue;}
+            let j=owner[at+1];
+            let scope=&scopes[j];
+            if scope.start!=at+1 || scope.mask&16==0 || scope.parent!=parent {continue;}
+            let id=lookup(j,name)?;
+            // The scope table merges a same-named parameter with the
+            // expression name. Leave that pair intact.
+            if symbols[id].fixed || symbols[id].slot!=0 ||
+                scope.declared.iter().filter(|&&k|graph.names[k]==name).count()!=1 {continue;}
+            loop {
+                budget=budget.checked_sub(1+aliases.len())?;
+                let mut next=String::from(name);
+                next.push_str(&suffix.to_string());
+                suffix+=1;
+                if taken.binary_search(&next.as_str()).is_err() &&
+                    !aliases.iter().enumerate().any(|(k,a)|a==&next && scopes[owners[k]].end>scopes[parent].start) {
+                    aliases.push(next);
+                    owners.push(parent);
+                    symbols[id].slot=aliases.len();
+                    ids[at]=id+1;
+                    break;
+                }
             }
         }
         for id in &mut ids {if *id!=0 {*id=symbols[*id-1].slot;}}
@@ -647,7 +772,7 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
     }
     taken.sort_unstable();
     counts.sort_unstable();
-    let (first,more)=alphabet(&freq);
+    let (first,more)=ranked(freq,adjust);
     let mut aliases=vec![String::new();counts.len()];
     let mut id=0;
     for (_,_,slot) in counts {
@@ -674,10 +799,56 @@ fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:
     Some(Plan{ids,aliases,roles})
 }
 
+// Once property names have their final spelling, a marked string is
+// again a literal. Fold only the affected key and template positions.
+// In particular, do not run a second minification or module conversion.
+fn final_keys(code:String)->String {
+    if !code.is_ascii() || code.contains("/*!") || code.contains("//!") ||
+        code.contains("@license") || code.contains("@preserve") {return code;}
+    let Ok(mut t)=lexer::scan(&code) else {return code;};
+    if !(1..t.len()-1).any(|i|t[i].key_annotation && (word(&code,&t,i-1)=="[" ||
+        word(&code,&t,i-1).ends_with("\x24{") && word(&code,&t,i+1).starts_with('}'))) {return code;}
+    let Ok((_,pool))=parser::parse(&code,&mut t,false,false,"",false,"","",false,false,false,false,Vec::new(),0)
+        else {return code;};
+    let mut fold=fold::Fold::new(&code,&t,true,true);
+    fold.pool=pool;
+    for i in (1..t.len()-1).rev() {
+        if t[i].key_annotation {fold.key_substitution(&code,&mut t,i);}
+    }
+    for i in 0..t.len()-1 {
+        if word(&code,&t,i)=="[" && t[i+1].key_annotation && t[i+1].atom {
+            if t[i].right>i {
+                crate::syntax::member(&code,&mut t,&mut fold,i);
+            } else if i>0 && word(&code,&t,i-1)=="?." {
+                crate::syntax::member(&code,&mut t,&mut fold,i-1);
+            }
+        }
+        // Semicolon-separated assignment expressions in a statement
+        // list have the same order and completion as a comma expression.
+        let next=t[i].statement_end;
+        if t[i].expr_stmt && t[i].in_list && next>i+3 && next<t.len() && t[next].expr_stmt && t[next].in_list &&
+            word(&code,&t,next-1)==";" && word(&code,&t,next)!="debugger" &&
+            identifier(word(&code,&t,i)) && next-i<=256 && (i+1..next-1).any(|j|
+                t[j].left==i && t[j].right>j && word(&code,&t,j)=="=") {
+            fold.pool.push(String::from(","));
+            t[next-1].replacement=fold.pool.len();
+            t[next-1].finish=false;
+            t[next-1].semi=false;
+        }
+    }
+    crate::syntax::computed_keys(&code,&mut t,&mut fold.pool);
+    crate::print::emit(&code,&t,0,"",&fold.pool,&code,true,true)
+}
+
 // A request starts with '?' for a property inventory, or a numeric
 // mask for lexical, compact and quoted modes followed by key=value pairs.
 pub fn run(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing rename header")?;
+    // "x" selects preserved JSX. "t?" inventories authored TSX before
+    // lowering, for tie-breaking only. Neither mode can rename bindings.
+    let tsx=header=="t?";
+    let markup=tsx || header.starts_with('x');
+    let header=if markup {&header[1..]}else{header};
     let mut fields=header.split_ascii_whitespace();
     let mode=if header=="?" {0} else {fields.next().ok_or("Missing rename mode")?.parse::<usize>().map_err(|_|"Invalid rename mode")?};
     let mut src=src;
@@ -712,7 +883,17 @@ pub fn run(input:&str)->Result<String,&'static str> {
         }
         linked.sort_unstable();
     }
-    let mut t=lexer::scan(src)?;
+    let mut jsx=crate::jsx::State::new();
+    let mut t=if markup {
+        if mode & 1 != 0 {return Err("Cannot rename identifiers in preserved JSX");}
+        jsx.preserve=true;
+        jsx.track_props=true;
+        let mut tokens=Vec::new();
+        let end=lexer::walk(src,0,if tsx {9}else{8},0,&mut tokens,&mut String::new(),&mut jsx)?;
+        if jsx.log.failed {return Err("Invalid JSX during property renaming");}
+        tokens.push(lexer::token(end,end,jsx.trailing_newline));
+        tokens
+    } else {lexer::scan(src)?};
     // Resolve escaped names with the same spelling as the parser, but
     // copy unmodified output from the original (possibly ASCII) text.
     let printed=src;
@@ -724,15 +905,34 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     let src=if ends.is_empty() {printed} else {normalized.as_str()};
     let mut bindings=Bindings{private:Vec::new(),top:Vec::new(),bundle:!layout.is_empty(),readable:mode&1024!=0};
-    let graph=parser::rename_bindings(src,&mut t,mode&8!=0,&linked,if mode&1!=0 {Some(&mut bindings)}else{None})?;
+    let graph=if markup {
+        parser::rename_with_markup(src,&mut t,false,&[],None,jsx.pool,tsx)?
+    } else {parser::rename_bindings(src,&mut t,mode&8!=0,&linked,if mode&1!=0 {Some(&mut bindings)}else{None})?};
     let mut kinds=Vec::new();
     let mut out=String::new();
-    for i in 0..t.len()-1 {
-        let tag=kind(src,&t,i);
-        kinds.push(tag);
-        if header=="?" && tag!=0 {
+    let mut prop=0;
+    for i in 0..t.len()-1 {kinds.push(if t[i].jsx {0}else{kind(src,&t,i)});}
+    if (header=="?" || mode&4!=0) && (src.contains('?') || src.contains(',') || src.contains('(')) {
+        key_values(src,&t,&graph.colons,&mut kinds);
+    }
+    if header=="?" {
+        for (i,&tag) in kinds.iter().enumerate() {
+            if t[i].jsx {
+                let end=if ends.is_empty() {t[i].end} else {ends[i]};
+                while prop<jsx.props.len() && jsx.props[prop].0<end {
+                    let (a,b,role)=jsx.props[prop];
+                    if role==1 {
+                        out.push_str("P ");
+                        out.push_str(&printed[a..b]);
+                        out.push('\n');
+                    } else if role==3 {out.push_str("C\n");}
+                    else if role==4 {out.push_str("F\n");}
+                    prop+=1;
+                }
+            }
+            if tag==0 {continue;}
             if let Some(key)=property(word(src,&t,i),tag) {
-                if identifier(&key) {
+                if identifier(&key) || markup && !key.is_empty() && crate::jsx::identifier_end(&key,0)==key.len() {
                     out.push_str(if tag==3 {"Q "}else{"P "});
                     out.push_str(&key);
                     out.push('\n');
@@ -743,21 +943,43 @@ pub fn run(input:&str)->Result<String,&'static str> {
     if header=="?" {return Ok(out);}
     let mut pairs=Vec::new();
     for pair in fields {
+        if mode&2048!=0 {
+            if !identifier(pair) {return Err("Invalid property name");}
+            pairs.push((pair,pair));
+            continue;
+        }
         let (a,b)=pair.split_once('=').ok_or("Invalid property name mapping")?;
-        if !identifier(a) || !identifier(b) {return Err("Invalid property name mapping");}
+        let valid=if markup {!a.is_empty() && crate::jsx::identifier_end(a,0)==a.len()}else{identifier(a)};
+        if !valid || !identifier(b) {return Err("Invalid property name mapping");}
         pairs.push((a,b));
     }
     pairs.sort_unstable();
+    let mut adjust=[0i32;128];
+    if mode&1!=0 && !pairs.is_empty() {
+        for (i,&tag) in kinds.iter().enumerate() {
+            if tag==0 || tag==3 && mode&4==0 {continue;}
+            if let Some(s)=property(word(src,&t,i),tag) {
+                if pairs.binary_search_by_key(&s.as_str(),|x|x.0).is_ok() {
+                    for b in s.bytes() {if b<128 {adjust[b as usize]-=1;}}
+                }
+            }
+        }
+    }
     let mut labels=Vec::new();
     let readable=mode&1024!=0;
     let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && (original.is_empty() || !layout.is_empty()) &&
         (readable || !bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
          src.contains("arguments") || src.contains("=>") || t.iter().any(|v|v.with_stmt)) {
-        scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0,&original,&layout,readable)
+        scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0,&original,&layout,readable,&mut adjust)
     } else {None};
     if readable && scoped.is_none() {return Ok(String::from(printed));}
     if scoped.is_none() && !layout.is_empty() {return Ok(String::new());}
-    let renamed=if scoped.is_none() && mode&289!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&288,&original,&styles,&linked)}else{Vec::new()};
+    let renamed=if scoped.is_none() && mode&289!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&288,&original,&styles,&linked,&mut adjust)}else{Vec::new()};
+    if mode&2048!=0 {
+        let (_,more)=alphabet(&adjust);
+        for c in more {out.push(c as char);}
+        return Ok(out);
+    }
     if !linked.is_empty() {
         // Only return bindings visible at the chunk boundary. The host
         // uses this map for export lists and local import aliases.
@@ -790,6 +1012,22 @@ pub fn run(input:&str)->Result<String,&'static str> {
     for i in 0..t.len()-1 {
         let raw=word(src,&t,i);
         let tag=kinds[i];
+        if t[i].jsx {
+            let end=if ends.is_empty() {t[i].end} else {ends[i]};
+            while prop<jsx.props.len() && jsx.props[prop].0<end {
+                let (a,b,role)=jsx.props[prop];
+                if role<=2 {
+                    let key=&printed[a..b];
+                    if let Ok(k)=pairs.binary_search_by_key(&key,|p|p.0) {
+                        out.push_str(&printed[offset..a]);
+                        out.push_str(pairs[k].1);
+                        offset=b;
+                    }
+                }
+                prop+=1;
+            }
+            continue;
+        }
         if !final_semi.is_empty() && final_semi[i] {
             out.push_str(&printed[offset..t[i].start]);
             offset=t[i].end;
@@ -816,8 +1054,60 @@ pub fn run(input:&str)->Result<String,&'static str> {
                 if let Ok(k)=pairs.binary_search_by_key(&original.as_str(),|x|x.0) {key=pairs[k].1;}
             }
         }
-        if local==raw && key==raw {continue;}
         let (start,end)=if ends.is_empty() {(t[i].start,t[i].end)} else {(t[i].original,ends[i])};
+        if t[i].key_annotation {
+            if key!=raw && key.is_ascii() && key_write(src,&t,i) {
+                let open=if ends.is_empty() {t[i-1].start}else{t[i-1].original};
+                let close=if ends.is_empty() {t[i+1].start}else{t[i+1].original};
+                if open>=offset && open<start && end==close && &printed[open+1..start]==crate::print::KEY_COMMENT {
+                    out.push_str(&printed[offset..open]);
+                    out.push('.');
+                    out.push_str(key);
+                    offset=if ends.is_empty() {t[i+1].end}else{ends[i+1]};
+                    continue;
+                }
+            }
+            let note=crate::print::key_comment(printed,start);
+            if mode&2!=0 || note!=crate::print::KEY_COMMENT {
+                if let Some(prefix)=printed[offset..start].strip_suffix(note) {
+                    out.push_str(prefix);
+                    if mode&2==0 && key!=raw {out.push_str(crate::print::KEY_COMMENT);}
+                    offset=start;
+                }
+            }
+        }
+        // Delay shortening a quoted name until after property selection.
+        // Never erase brackets belonging to a computed definition.
+        if tag==3 && (key!=raw || mode&4096!=0) {
+            let literal=if key==raw {fold::string_value(raw)}else{Some(String::from(key))};
+            if let Some(s)=literal {
+                if s.is_ascii() && identifier(&s) && !matches!(s.as_str(),"__proto__"|"prototype"|"constructor") {
+                    if t[i].property_name==1 {
+                        out.push_str(&printed[offset..start]);
+                        if start>0 && (printed.as_bytes()[start-1].is_ascii_alphanumeric() ||
+                            matches!(printed.as_bytes()[start-1],95|36)) {out.push(' ');}
+                        out.push_str(&s);
+                        offset=end;
+                        continue;
+                    }
+                    if i>=2 && word(src,&t,i-1)=="[" && word(src,&t,i+1)=="]" && t[i-1].property_name==0 &&
+                        (t[i-1].right==i+2 || word(src,&t,i-2)=="?." && t[i-2].right==i+2) &&
+                        !word(src,&t,i-2).as_bytes()[0].is_ascii_digit() {
+                        let open=t[i-1].original;
+                        let close=t[i+1].original+1;
+                        if open>=offset && start==open+1 && close==end+1 {
+                            out.push_str(&printed[offset..open]);
+                            if word(src,&t,i-2)!="?." {out.push('.');}
+                            out.push_str(&s);
+                            if close<printed.len() && crate::unicode::identifier(printed,close,true)!=0 {out.push(' ');}
+                            offset=close;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if local==raw && key==raw {continue;}
         out.push_str(&printed[offset..start]);
         let spelling=&printed[start..end];
         if key==raw {key=spelling;}
@@ -832,12 +1122,13 @@ pub fn run(input:&str)->Result<String,&'static str> {
             if key=="__proto__" {out.push_str("[\"__proto__\"]");} else {out.push_str(key);}
             out.push_str(if mode&2!=0 {":"}else{": "});
             out.push_str(local);
-        } else if tag==3 {
+        } else if tag==3 || tag==4 {
             crate::data::quote(key,&mut out);
         } else if tag!=0 {out.push_str(key);}
         else {out.push_str(local);}
         offset=end;
     }
     out.push_str(&printed[offset..]);
+    if mode&4098==4096 && out.contains(crate::print::KEY_COMMENT) {return Ok(final_keys(out));}
     Ok(out)
 }

@@ -44,6 +44,7 @@ struct Lower<'a> {
     key: String,
     value: String,
     math: bool,
+    pow: String,
     reflect: bool,
     undefined: bool,
     direct_eval: bool,
@@ -87,14 +88,8 @@ fn temporary(stem: &str, edit: Rewrite) -> String {
 // negations preserve signed zero and the Number/BigInt distinction while
 // invoking user-defined conversion only once. Construct zero and one from
 // the operand itself so no BigInt syntax or global binding is required.
-fn power(left: &str, right: &str, features:u32) -> String {
-    let binding=if features & crate::es5::TARGET!=0 {"var "} else {"let "};
-    cat(&["((a,b)=>{",binding,"x=- -a,y=- -b;",
-        "if(typeof x!==\"bigint\"||typeof y!==\"bigint\")return Math.pow(x,y);",
-        "if(y<0)throw new RangeError(\"Exponent must be positive\");",
-        binding,"one=x-x;one++;",binding,"result=one;",
-        "while(y){if(y&one)result*=x;y>>=one;if(y)x*=x;}",
-        "return result;})(",left,",",right,")"])
+fn power_function()->&'static str {
+    "function(a,b){var x=- -a,y=- -b;if(typeof x!==\"bigint\"||typeof y!==\"bigint\")return Math.pow(x,y);if(y<0)throw new RangeError(\"Exponent must be positive\");var one=x-x;one++;var result=one;while(y){if(y&one)result*=x;y>>=one;if(y)x*=x;}return result;}"
 }
 
 fn nullish(name: &str, yes: &str, no: &str) -> String {
@@ -342,6 +337,15 @@ impl<'a> Lower<'a> {
     }
 
     fn capture_index(&self,key:usize,end:usize)->bool {
+        // The pre-link optimizer can repeat pure primitive keys, including
+        // lowered BigInt literals. Executable code still converts once.
+        if self.before && self.text(key)=="[" && self.text(end)=="**=" &&
+            (key+4==end && self.text(key+1)=="void" && self.text(key+2)=="0" ||
+            key+6==end && self.text(key+1)=="BigInt" && self.tokens[key+1].pure &&
+                self.text(key+2)=="(" && self.text(key+4)==")" &&
+                (self.text(key+3).starts_with('"') || self.text(key+3).as_bytes()[0].is_ascii_digit())) {
+            return false;
+        }
         !self.static_key(key,end) && !(self.before && self.repeatable(key+1,end-1))
     }
 
@@ -477,7 +481,7 @@ impl<'a> Lower<'a> {
         let op=self.text(e.op);
         if e.parameter && self.suspended(e.base,e.end) {return None;}
         let mut n=if self.simple(e) {0}else{1};
-        if matches!(op,"??=" | "||=" | "&&=") {
+        if matches!(op,"??=" | "||=" | "&&=") || op=="**=" && self.before && !self.pow.is_empty() {
             if n!=0 {
                 let key=self.member(e.base,e.op);
                 if key==0 || self.text(e.base)=="super" || self.infers_name(e.base,key) {return None;}
@@ -587,6 +591,11 @@ impl<'a> Lower<'a> {
                 target=cat(&[&owner,&access]);
             }
         }
+        if op=="**=" {
+            // Evaluate bases and computed keys on the assignment's left
+            // edge, then read the saved reference before the right operand.
+            return Ok(self.group(e,cat(&[&read,"=",&self.power(&target,rhs)])));
+        }
         if op=="??" || op=="??=" && self.features&16!=0 {
             let value=if simple {target.as_str()} else {self.names[slot].as_str()};
             if !simple {read=cat(&["(",value,"=",&read,")"]);}
@@ -597,8 +606,15 @@ impl<'a> Lower<'a> {
         Ok(self.group(e,cat(&[&read,&op[..2],"(",&target,"=",rhs,")"])))
     }
 
+    fn power(&self,left:&str,right:&str)->String {
+        if self.pow.is_empty() {
+            return cat(&["(",power_function(),")(",left,",",right,")"]);
+        }
+        cat(&[&self.pow,"(",left,",",right,")"])
+    }
+
     fn assign(&self, edit: Rewrite, op: &str, lhs: &str, rhs: &str) -> String {
-        if op == "**=" { return cat(&["(",lhs,"=",&power(lhs,rhs,self.features),")"]); }
+        if op == "**=" { return cat(&["(",lhs,"=",&self.power(lhs,rhs),")"]); }
         let write = cat(&["(",lhs,"=",rhs,")"]);
         if op == "??=" && self.features & 16 != 0 {
             let name = temporary(&self.value,edit);
@@ -613,11 +629,19 @@ impl<'a> Lower<'a> {
         let mid = edit.op;
         let end = edit.end;
         let rhs = self.range(mid+1,end,depth)?;
-        if edit.inline {return self.inline_binary(edit,&rhs,depth);}
         if matches!(op,"**" | "**=") && !self.math {
             return Err("Cannot lower exponentiation with a shadowed Math or RangeError binding");
         }
-        if op == "**" { return Ok(power(&self.range(a,mid,depth)?,&rhs,self.features)); }
+        if edit.inline {return self.inline_binary(edit,&rhs,depth);}
+        if op=="**" {
+            // A rewritten power is a call. Its surrounding grouping can
+            // disappear inside an argument, but keep sequences grouped.
+            let (left,right)=self.ungroup(a,mid);
+            let head=self.heads[left];
+            let nested=head!=0 && self.edits[head-1].end==right && self.text(self.edits[head-1].op)=="**";
+            let lhs=if nested {self.range(left,right,depth)?}else{self.range(a,mid,depth)?};
+            return Ok(self.power(&lhs,&rhs));
+        }
         if op == "??" {
             let lhs = self.range(a,mid,depth)?;
             if !edit.suspended { self.moved(mid+1,end)?; }
@@ -1027,13 +1051,24 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets:u32) -> Result<
         t.atom && &src[t.start..t.end]=="eval" && i+1<tokens.len() &&
         !matches!(&src[tokens[i+1].start..tokens[i+1].end],"?." | "." | "["));
     let mut occupied=Vec::new();
+    let mut powers=0;
     for (i,t) in tokens.iter().enumerate() {
         let word=&src[t.start..t.end];
         if word.starts_with('_') {occupied.push((word,i));}
+        if matches!(word,"**"|"**=") {powers+=1;}
     }
     occupied.sort_unstable();
+    // A bundle printer leaves the helper symbol unresolved. For actual
+    // output, share the ToNumeric implementation across multiple powers
+    // without changing a directive prologue or binding visible to eval.
+    let before=targets & (1<<23)!=0;
+    let pow=if features&8!=0 && powers>0 && (before || powers>1) &&
+        !direct_eval && !matches!(src.as_bytes().get(tokens[0].start),Some(34|39)) &&
+        !tokens.iter().any(|t|t.escaped) {
+        crate::lower_class::fresh(src,tokens,"__pow")
+    }else{String::new()};
     let mut state = Lower {
-        src, tokens, features, before:targets & (1<<23)!=0, heads:Vec::new(), edits:Vec::new(),
+        src, tokens, features, before, pow, heads:Vec::new(), edits:Vec::new(),
         object:cat(&[&stem,"o"]), key:cat(&[&stem,"k"]), value:cat(&[&stem,"v"]),
         math:true, reflect:true,locals:Vec::new(),declarations:Vec::new(),
         direct_eval, occupied,names:Vec::new(),next:0,scopes:Vec::new(),
@@ -1100,6 +1135,13 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets:u32) -> Result<
     if dynamic { return Err("Cannot lower operators in a dynamic with scope"); }
     let body = state.range(0,tokens.len()-1,0)?;
     let mut out = String::from(&src[..tokens[0].start]);
+    if !before && !state.pow.is_empty() {
+        out.push_str("var ");
+        out.push_str(&state.pow);
+        out.push('=');
+        out.push_str(power_function());
+        out.push(';');
+    }
     out.push_str(&body);
     out.push_str(&src[tokens[tokens.len()-2].end..]);
     Ok(Some(out))

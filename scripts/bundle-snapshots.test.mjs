@@ -183,3 +183,121 @@ test('internal bundle diagnostics use the compiler phase, independent of the exp
   assert.equal(compareBundle(linked,printBundle),undefined)
   assert.ok(compareBundle({...linked,ExpectedScanLog:linked.ExpectedCompileLog,ExpectedCompileLog:''},printBundle))
 })
+
+test('CSS feature masks combine with JS settings without enabling unrelated browser transforms',()=>{
+  const first={UnsupportedJSFeatures:['arrow'],UnsupportedCSSFeatures:['nesting','hex-rgba']}
+  assert.deepEqual(snapshotOptions({...fixture,Options:first}).supported,{arrow:false,nesting:false,'hex-rgba':false})
+  const second=snapshotOptions({...fixture,Options:{...first,UnsupportedJSFeatures:'es2019'}})
+  assert.equal(second.target,'es2019')
+  assert.deepEqual(second.supported,{nesting:false,'hex-rgba':false})
+  for(const bad of [{UnsupportedCSSFeatures:['arrow']},{UnsupportedCSSFeatures:[]},
+      {UnsupportedCSSFeatures:'nesting'},{UnsupportedCSSFeatures:['unsupported']},{OriginalTargetEnv:'chrome20'},
+      {UnsupportedCSSFeatures:['nesting'],OriginalTargetEnv:'line\nbreak'}])
+    assert.throws(()=>snapshotOptions({...fixture,Options:bad}))
+})
+
+test('a CSS target label belongs to scan diagnostics and does not select browser prefixes',()=>{
+  const row={...fixture,EntryPaths:['/main.css'],Files:{'/main.css':'a b{.c &{color:red;user-select:none}}'},
+    Options:{Mode:'config.ModeBundle',AbsOutputFile:'/out.css',
+      UnsupportedCSSFeatures:['nesting','is-pseudo-class'],OriginalTargetEnv:'chrome20'},
+    ExpectedScanLog:'main.css: WARNING: Transforming this CSS nesting syntax is not supported in the configured target environment (chrome20)\n'+
+      'NOTE: The nesting transform for this case must generate an ":is(...)" but the configured target environment does not support the ":is" pseudo-class.\n',
+    Expected:'---------- /out.css ----------\n/* main.css */\n.c :is(a b) {\n  color: red;\n  user-select: none;\n}\n'}
+  assert.equal(snapshotOptions(row).target,undefined)
+  assert.equal(compareBundle(row,printBundle),undefined)
+  assert.equal(compareBundle({...row,ExpectedScanLog:'',ExpectedCompileLog:row.ExpectedScanLog},printBundle),'Scan log differs')
+  assert.equal(compareBundle({...row,Options:{...row.Options,OriginalTargetEnv:'engine-2'}},printBundle),'Scan log differs')
+  const r=buildSync(snapshotOptions(row))
+  assert.equal(r.warnings[0].text,'Transforming this CSS nesting syntax is not supported in the configured target environment')
+  assert.equal(r.warnings[0].location.column,7)
+})
+
+test('a shared sheet reports a nesting diagnostic once at the original selector before wrapping',()=>{
+  const options={files:{'main.css':'@import "./theme.css" screen;@import "./theme.css" print;',
+    'theme.css':'a b{.c &{color:red}}'},entryPoints:['main.css'],bundle:true,write:false,
+    supported:{nesting:false,'is-pseudo-class':false}}
+  const result=printBundle(options)
+  assert.equal(result.scanWarningCount,1)
+  assert.deepEqual(result.warnings.map(w=>[w.id,w.location.file,w.location.column,w.location.length]),[
+    ['unsupported-css-nesting','theme.css',7,1],
+  ])
+  assert.equal(printBundle({...options,logOverride:{'unsupported-css-nesting':'silent'}}).warnings.length,0)
+  assert.throws(()=>printBundle({...options,logOverride:{'unsupported-css-nesting':'error'}}),
+    e=>e.scanWarningCount===null && e.errors.length===1 && e.errors[0].location.file==='theme.css')
+})
+
+test('translate literal JSX, class field and output defaults without changing virtual inputs',()=>{
+  const opts=extra=>snapshotOptions({...fixture,Options:{...fixture.Options,...extra}})
+  const classic=opts({JSX:{Factory:['lib','h'],Fragment:['F'],SideEffects:true}})
+  assert.equal(classic.jsxFactory,'lib.h')
+  assert.equal(classic.jsxFragment,'F')
+  assert.equal(classic.jsxSideEffects,true)
+  assert.equal(classic.jsx,undefined)
+  assert.equal(opts({JSX:{Preserve:true}}).jsx,'preserve')
+  const dev=opts({JSX:{AutomaticRuntime:true,Development:true}})
+  assert.equal(dev.jsx,'automatic')
+  assert.equal(dev.jsxDev,true)
+  const o=opts({TS:{UseDefineForClassFields:false},IgnoreDCEAnnotations:true,JSBanner:'// banner',
+    OutputExtensionJS:'.cjs',AbsNodePaths:['/packages']})
+  assert.deepEqual(o.tsconfigRaw,{compilerOptions:{useDefineForClassFields:false}})
+  assert.equal(o.ignoreAnnotations,true)
+  assert.deepEqual(o.banner,{js:'// banner'})
+  assert.deepEqual(o.outExtension,{'.js':'.cjs'})
+  assert.deepEqual(o.nodePaths,['/packages'])
+  assert.equal(o.write,false)
+  assert.deepEqual(o.files,{'/src/demo.js':'console.log(42)'})
+  for(const settings of [{JSX:{Preserve:true,AutomaticRuntime:true}},{JSX:{Factory:['f()']}},
+    {JSX:{Unknown:false}},{JSX:{Factory:[]}},{TS:{UseDefineForClassFields:1}},
+    {TS:{UseDefineForClassFields:true,Extra:true}},{OutputExtensionJS:'../x'},{AbsNodePaths:['sub']}])
+    assert.throws(()=>opts(settings),assert.AssertionError)
+})
+
+test('Go property filters keep RE2 anchors, line breaks and explicit quoted settings',()=>{
+  const make=opts=>snapshotOptions({...fixture,Options:{...fixture.Options,...opts}})
+  const o=make({MangleProps:'_$',ReserveProps:'^_.*_$',MangleQuoted:false})
+  assert.equal(o.mangleQuoted,false)
+  assert.equal(o.mangleProps.test('a_'),true)
+  assert.equal(o.mangleProps.test('a_\n'),false)
+  assert.equal(o.reserveProps.test('_'),false)
+  assert.equal(o.reserveProps.test('__'),true)
+  assert.equal(o.reserveProps.test('_outer_'),true)
+  assert.equal(o.reserveProps.test('_a\nb_'),false)
+  assert.equal(o.reserveProps.test('_a\rb_'),true)
+  assert.equal(o.reserveProps.test('_a\u2028b_'),true)
+  assert.equal(o.reserveProps.test('_a\u2029b_'),true)
+  assert.equal(o.reserveProps.test('_🍀_'),true)
+  const any=make({MangleProps:'.'}).mangleProps
+  for(const x of ['', '\n', '\n\n']) assert.equal(any.test(x),false)
+  for(const x of ['\r','\u2028','\u2029','\nX','🟢']) assert.equal(any.test(x),true)
+  const prefix=make({MangleProps:'^_'})
+  assert.equal(prefix.mangleProps.test('_foo'),true)
+  assert.equal(prefix.mangleProps.test('x\n_foo'),false)
+  assert.equal(Object.hasOwn(prefix,'reserveProps'),false)
+  assert.equal(Object.hasOwn(prefix,'mangleQuoted'),false)
+  assert.equal(make({MangleProps:'_',MangleQuoted:true}).mangleQuoted,true)
+  assert.equal(make({MangleProps:'_'}).mangleProps.test('a_b'),true)
+  assert.equal(make({MangleProps:'x'}).mangleProps.test('prefix'),true)
+  assert.equal(make({MangleProps:'x'}).mangleProps.test('X'),false)
+})
+
+test('unknown property filters cannot reach the compiler or coerce arbitrary objects',()=>{
+  let called=false
+  const object={toString(){called=true;return '_'}}
+  for(const invalid of [null,0,object,['_'],/_/,'(a+)+$','.*','(?i)x','__proto__','constructor','x\n','x\0']){
+    for(const key of ['MangleProps','ReserveProps']) {
+      const row={...fixture,Options:{MangleProps:'_',[key]:invalid}}
+      assert.throws(()=>compareBundle(row,()=>{called=true}))
+    }
+  }
+  for(const v of ['true',0,1,null,{},undefined])
+    assert.throws(()=>snapshotOptions({...fixture,Options:{MangleProps:'_',MangleQuoted:v}}))
+  assert.equal(called,false)
+})
+
+test('the snapshot adapter applies both property filters and still checks exact bytes',()=>{
+  const input={...fixture,Files:{'/src/demo.js':'send(obj.keep, obj._both_, obj.rename_)'},
+    Options:{Mode:'config.ModePassThrough',AbsOutputFile:'/out.js',MangleProps:'_$',ReserveProps:'^_.*_$'},
+    Expected:'---------- /out.js ----------\nsend(obj.keep, obj._both_, obj.a);\n'}
+  assert.equal(compareBundle(input,printBundle),undefined)
+  assert.equal(compareBundle({...input,Expected:'---------- /out.js ----------\nsend(obj.keep, obj._both_, obj.b);\n'},printBundle),'Output differs')
+})

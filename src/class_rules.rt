@@ -54,6 +54,41 @@ pub fn fail(tokens:&[Token], i:usize, prefix:&str, name:&str, suffix:&str) -> Re
     Err("")
 }
 
+// ClassDefinitionEvaluation creates an immutable inner binding. The
+// unlinked printer only merges it with the class name if there is a live
+// reference. Keep the original spelling when a binding, property key or
+// dynamic lookup could instead account for a use of the same name.
+pub fn unlinked_names(src:&str,t:&mut [Token],pool:&mut Vec<String>) {
+    if t.iter().any(|v|v.escaped || v.jsx || v.with_stmt || &src[v.start..v.end]=="eval") {return;}
+    let mut reserved=Vec::new();
+    for token in t.iter() {
+        let name=&src[token.start..token.end];
+        if name.starts_with('_') {reserved.push(name);}
+    }
+    reserved.sort_unstable();
+    for i in 0..t.len()-1 {
+        let end=t[i].inert_end;
+        if t[i].class_body!=i+2 || end<=i+3 || t[i].hidden || t[i+1].hidden {continue;}
+        let name=&src[t[i+1].start..t[i+1].end];
+        let mut reads=Vec::new();
+        for j in i+3..end-1 {
+            let token=t[j];
+            if &src[token.start..token.end]!=name {continue;}
+            if !token.atom || token.key || token.single_param || token.hidden || token.replacement!=0 {
+                reads.clear();
+                break;
+            }
+            reads.push(j);
+        }
+        if reads.is_empty() || !crate::lower::live_sites(src,t,i+3,end-1,&reads).is_empty() {continue;}
+        let mut alias=String::from("_");
+        alias.push_str(name);
+        if reserved.binary_search(&alias.as_str()).is_ok() {continue;}
+        pool.push(alias);
+        for j in reads {t[j].replacement=pool.len();}
+    }
+}
+
 // Only LiteralPropertyName contributes a static name. Even a computed
 // string literal named "constructor" is an ordinary property.
 pub fn special_name(key:&str) -> &str {

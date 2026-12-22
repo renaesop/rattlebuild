@@ -69,7 +69,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                     // emit a reference to the same unlinked helper.
                     free_task=targets & (1<<23)!=0 && features & 128!=0 &&
                         !tokens.iter().any(|t|raw(&code,*t)=="__async");
-                    lower_class::lower(&code,&tokens,features,targets,field_keys,flags & 1!=0,plan.as_deref_mut())?
+                    lower_class::lower(&code,&tokens,features,targets,field_keys,flags,plan.as_deref_mut())?
                 }
                 4 if features & lower_async::ASYNC != 0 => lower_async::lower(&code,&tokens,features,targets,free_task)?,
                 5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features,targets)?,
@@ -156,18 +156,24 @@ fn condition(src:&str,t:&[lexer::Token],mut a:usize,mut b:usize)->Option<(bool,b
 // unselected arms. The statement boundaries already resolve dangling
 // else and the padded colons are the parser's conditional separators.
 pub(crate) fn unreachable_arms(src:&str,t:&[lexer::Token])->Vec<usize> {
-    let mut ends=vec![0usize;t.len()];
+    unreachable_in(src,t,0,t.len()-1)
+}
+
+// Limit work to one parsed statement list. The vector is indexed
+// relative to start, while token metadata and interval ends are absolute.
+fn unreachable_in(src:&str,t:&[lexer::Token],start:usize,end:usize)->Vec<usize> {
+    let mut ends=vec![0usize;end-start+1];
     let mut questions=Vec::new();
-    for i in 0..t.len()-1 {
+    for i in start..end {
         let token=t[i];
         let word=raw(src,token);
         if token.if_body>i+2 {
             let yes=token.if_body;
             let split=t[yes].statement_end;
             if let Some((take,_))=condition(src,t,i+2,yes-1) {
-                if !take {ends[yes]=split;}
+                if !take {ends[yes-start]=split;}
                 else if split>yes && split<token.statement_end && raw(src,t[split])=="else" {
-                    ends[split+1]=token.statement_end;
+                    ends[split+1-start]=token.statement_end;
                 }
             }
         } else if word=="?" && token.right>i {
@@ -175,14 +181,14 @@ pub(crate) fn unreachable_arms(src:&str,t:&[lexer::Token])->Vec<usize> {
         } else if word==":" && token.pad {
             if let Some(q)=questions.pop() {
                 if let Some((take,_))=condition(src,t,t[q].left,q) {
-                    if take {ends[i+1]=t[q].right;}
-                    else {ends[q+1]=i;}
+                    if take {ends[i+1-start]=t[q].right;}
+                    else {ends[q+1-start]=i;}
                 }
             }
         } else if matches!(word,"&&"|"||"|"??") && token.right>i {
             if let Some((truth,nullish))=condition(src,t,token.left,i) {
                 if (word=="&&" && !truth) || (word=="||" && truth) || (word=="??" && !nullish) {
-                    ends[i+1]=token.right;
+                    ends[i+1-start]=token.right;
                 }
             }
         }
@@ -190,34 +196,57 @@ pub(crate) fn unreachable_arms(src:&str,t:&[lexer::Token])->Vec<usize> {
     ends
 }
 
+// Read sites in source order and merge nested skipped ranges. This
+// does not change the parser's tokens or suppress any early errors.
+pub(crate) fn live_sites(src:&str,t:&[lexer::Token],start:usize,end:usize,sites:&[usize])->Vec<usize> {
+    let skipped=unreachable_in(src,t,start,end);
+    let mut live=Vec::new();
+    let mut cursor=start;
+    let mut until=0;
+    for &site in sites {
+        while cursor<=site {until=until.max(skipped[cursor-start]);cursor+=1;}
+        if site>=until {live.push(site);}
+    }
+    live
+}
+
 // ECMA-262 ImportMeta returns the same object throughout one module.
-// The synchronous bundle has no host metadata. Reserve one fresh binding
-// and keep the existing rejection for nested scopes and direct eval.
-pub(crate) fn sync_meta(src:&str,t:&mut [lexer::Token],pool:&mut Vec<String>,cjs:bool,log:&mut crate::diagnostics::Log)->String {
+// Old targets and synchronous bundles have no host metadata. Reserve a
+// single symbol across the file before replacing individual reads.
+pub(crate) fn sync_meta(src:&str,t:&mut [lexer::Token],pool:&mut Vec<String>,cjs:bool,old:bool,jsx:Option<crate::parser::Origins>,log:&mut crate::diagnostics::Log)->String {
     let mut sites=Vec::new();
     let mut until=0;
     for (i,token) in t.iter().enumerate() {
         until=until.max(token.function_end).max(token.param_end);
-        if token.class_body!=0 || token.with_stmt || token.directive || raw(src,*token)=="eval" {return String::new();}
+        if token.class_body!=0 || token.with_stmt || raw(src,*token)=="eval" {return String::new();}
         if !token.module_marker || token.hidden || raw(src,*token)!="import" {continue;}
-        if i<until || i+2>=t.len() || raw(src,t[i+1])!="." || raw(src,t[i+2])!="meta" ||
+        if !old && i<until || i+2>=t.len() || raw(src,t[i+1])!="." || raw(src,t[i+2])!="meta" ||
             t[i..i+3].iter().any(|v|v.hidden || v.escaped || v.replacement!=0) {return String::new();}
         sites.push(i);
     }
     if sites.is_empty() {return String::new();}
     let name=lower_class::fresh(src,t,"import_meta");
     pool.push(name.clone());
-    let message=if cjs {"\"import.meta\" is not available with the \"cjs\" output format and will be empty"}
+    let message=if old {"\"import.meta\" is not available in the configured target environment and will be empty"}
+        else if cjs {"\"import.meta\" is not available with the \"cjs\" output format and will be empty"}
         else {"\"import.meta\" is not available with the \"iife\" output format and will be empty"};
     for i in sites {
-        let start=t[i].original;
-        log.add_id(false,start,t[i+2].original+4-start,message,None,
-            "You need to set the output format to \"esm\" for \"import.meta\" to work correctly.","","empty-import-meta");
+        // A JSX factory or fragment may itself expand to import.meta.
+        // Rewrite it too, but only diagnose user-written references.
+        let position=if let Some(origins)=jsx {
+            crate::jsx::original(origins.spans,origins.imports,t[i].original)
+        }else{Some(t[i].original)};
+        if let Some(start)=position {
+            log.add_id(false,start,t[i+2].original+4-t[i].original,message,None,
+                if old {""} else {"You need to set the output format to \"esm\" for \"import.meta\" to work correctly."},"","empty-import-meta");
+        }
         t[i].module_marker=false;
         t[i].atom=true;
         t[i].replacement=pool.len();
         t[i].finish=t[i+2].finish;
         t[i].semi=t[i+2].semi;
+        t[i+2].finish=false;
+        t[i+2].semi=false;
         t[i+1].hidden=true;
         t[i+2].hidden=true;
     }

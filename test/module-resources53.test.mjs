@@ -46,8 +46,10 @@ test('hoisted functions and exported classes retain lexical initialization and i
  assert.equal(mod.value,1)
  assert.deepEqual(mod.default.read(),['Example',1,2])
  assert.deepEqual(log,[2,1])
+ assert.throws(()=>lower('using a=open(1);export const x=1; x=2'),/Cannot assign to "x" because it is a constant/)
+ // A deferred write can still fail during evaluation, after registration.
  for(const src of ['export const value=later;let later=42','export class C extends Later{} class Later{}',
-    'export default b;using b=open(2)','export const x=1; x=2','export class X{static {throw 3}}']){
+    'export default b;using b=open(2)','export const x=1;function assign(){x=2} assign()','export class X{static {throw 3}}']){
    log.length=0
    await assert.rejects(run('using a=open(1);'+src,make),err=>src.includes('throw')?err===3:
      src.includes('x=2')?err instanceof TypeError:err instanceof ReferenceError)

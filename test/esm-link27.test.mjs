@@ -85,7 +85,11 @@ for (const minify of [false,true]){
     const dep='export const n=7;export function write(){n=9}'
     assert.throws(()=>link({'app.js':'import {n,write} from "./dep";export {n,write}',
       'dep.js':dep},{minify}),/dep\.js:1:41: ERROR: Cannot assign to "n" because it is a constant/)
-    const m=await load(transformSync(dep,{format:'esm',minify}).code)
+    if(minify) assert.throws(()=>transformSync(dep,{format:'esm',minify:true}),
+      /Cannot assign to "n" because it is a constant/)
+    const result=transformSync(dep,{format:'esm',minifyWhitespace:minify,minifyIdentifiers:minify})
+    assert.deepEqual(result.warnings.map(w=>w.id),['assign-to-constant'])
+    const m=await load(result.code)
     assert.throws(m.write,TypeError)
     assert.equal(m.n,7)
   })

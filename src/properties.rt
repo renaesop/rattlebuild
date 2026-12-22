@@ -48,7 +48,7 @@ impl Keys {
         self.items.push((open,group,name,i,tag));
     }
 
-    pub fn validate(&mut self,t:&[Token],warn:bool) -> Result<(),&'static str> {
+    pub fn validate(&mut self,t:&[Token],warn:bool,origins:crate::parser::Origins) -> Result<(),&'static str> {
         if self.items.len()<2 {return Ok(());}
         self.items.sort_unstable();
         let mut duplicates=Vec::new();
@@ -63,15 +63,24 @@ impl Keys {
                     prev_kind=GET|SET;
                     continue;
                 }
-                if kind==PROTOTYPE || warn {duplicates.push((next.3,i));}
+                if kind==PROTOTYPE || warn || origins.mapped_keys {duplicates.push((next.3,i));}
             }
             prev_kind=kind;
         }
         duplicates.sort_unstable();
         for (at,i) in duplicates {
             let next=&self.items[i];
-            let point=Some(location(t,self.items[i-1].3));
-            let (pos,len)=location(t,at);
+            let (mut prev,size)=location(t,self.items[i-1].3);
+            let (mut pos,len)=location(t,at);
+            // JSX props are synthesized and attributes already have their
+            // own diagnostics. Both property tokens must come from source.
+            if !warn && origins.mapped_keys {
+                let first=crate::jsx::original(origins.spans,origins.imports,prev);
+                let second=crate::jsx::original(origins.spans,origins.imports,pos);
+                if let (Some(a),Some(b))=(first,second) {prev=a;pos=b;}
+                else if next.4!=PROTOTYPE {continue;}
+            }
+            let point=Some((prev,size));
             if next.4==PROTOTYPE {
                 self.log.add(true,pos,len,"Cannot specify the \"__proto__\" property more than once per object",
                     point,"The earlier \"__proto__\" property is here:","");

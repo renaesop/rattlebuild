@@ -226,6 +226,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     // keep the actual receiver supplied by init.call instead.
     let alias_receiver=factory && args.0=="exports" && !src.contains("exports") && !src.contains("arguments");
     let mut receivers=Vec::new();
+    let mut function_end=0;
     let mut until=0;
     for i in 0..t.len()-1 {
         let start=next;
@@ -240,10 +241,13 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             }
         }
         let raw=word(i);
+        // Only a top-level return needs a CommonJS wrapper. A nested
+        // function, including a block-bodied arrow, owns its return.
+        if raw=="{" && t[i].function_end>function_end {function_end=t[i].function_end;}
         // A multiline template or a continued string cannot be indented
         // line by line. Keep the isolated module path for these bodies.
         if t[i].escaped || t[i].with_stmt || raw=="eval" || raw.contains('\n') ||
-            !factory && matches!(raw,"this"|"arguments"|"return"|"new.target") {
+            !factory && (matches!(raw,"this"|"arguments"|"new.target") || raw=="return" && i>=function_end) {
             return Ok(String::new());
         }
         // Arrow functions have lexical this and arguments. If either
