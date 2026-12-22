@@ -45,7 +45,7 @@ pub fn check(src:&str,t:&mut [Token],extra:u8,features:u32)->Result<(),&'static 
             token.tight && i>0 && text(src,t,i-1)=="function") {
             report(&mut log,t,i,"generator functions");
         }
-        if word=="for" && token.right>i && text(src,t,i+1)=="await" && features & 384==384 {
+        if word=="for" && token.right>i && text(src,t,i+1)=="await" && features & 128!=0 && features & crate::lower_async::FOR_AWAIT!=0 {
             report(&mut log,t,i+1,"for-await loops");
         }
     }

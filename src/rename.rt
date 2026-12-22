@@ -113,7 +113,7 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
             // A sloppy block-level function can also introduce a binding
             // in the surrounding var scope (ECMA-262 Annex B.3.2).
             if i>0 && word(src,t,i-1)=="function" {functions[slot]=true;}
-            if compact_only && unicode::identifier(raw,0,true)==raw.len() || observed && i>0 && matches!(word(src,t,i-1),"function"|"class") {
+            if compact_only && unicode::identifier(raw,0,true)==raw.len() || observed && i>0 && word(src,t,i-1)=="class" {
                 allowed[slot]=false;
             }
             if visible[slot]<=i && t[i].atom && !t[i].module_marker && !t[i].module_alias {

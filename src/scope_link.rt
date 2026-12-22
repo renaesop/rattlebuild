@@ -455,7 +455,9 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if pos==used.len() || pos>0 && used[pos-1].0==key {continue;}
         pos+=1;
         let visible=if key==synthetic {allocated}else{key};
-        if !early && (hoisted_end!=0 && pos<used.len() && used[pos].0==key ||
+        // References after every hoisted function cannot be inside one
+        // of those functions. Any earlier read still needs the TDZ.
+        if !early && (pos<used.len() && used[pos].0==key && used[pos].1<hoisted_end ||
             exposed.binary_search(&visible).is_ok()) {continue;}
         if !simple && !single(src,&t[a+3..end]) {continue;}
         let mut safe=true;

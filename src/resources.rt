@@ -121,10 +121,10 @@ fn external(region:&Region,edits:&mut Edits,limit:usize) {
     edits.push((region.end,limit-region.owner,region.end,leave.replace("@",&region.suffix).replace("#",&region.promise)));
 }
 
-// A top-level function must remain in the module environment, outside
-// the generated try. A binding can become a var only when no source
-// reference can observe its initialization or mutability. Otherwise
-// retain lexical declarations and the normal TDZ-preserving path.
+// ModuleRequests preserves source order across static imports and
+// re-exports. Keep them and function declarations outside the generated
+// try. Widen an unlinked binding only when no source reference can
+// observe initialization or writes. Live exports use module_scope.
 fn movable(src:&str,t:&[Token],start:usize,names:&[&str])->Vec<usize> {
     let word=|i:usize| &src[t[i].start..t[i].end];
     if names.is_empty() || t.iter().enumerate().any(|(i,_)|
@@ -133,11 +133,15 @@ fn movable(src:&str,t:&[Token],start:usize,names:&[&str])->Vec<usize> {
     let mut i=0;
     while i<t.len()-1 {
         let end=t[i].statement_end;
-        if end<=i || end>=t.len() || matches!(word(i),"let"|"const"|"class"|"export") {
-            return Vec::new();
-        }
-        if !t[i].expr_stmt && (word(i)=="function" || word(i)=="async" && word(i+1)=="function") {
-            if t[i].start<start {return Vec::new();}
+        if end<=i || end>=t.len() || matches!(word(i),"let"|"const"|"class") {return Vec::new();}
+        let export=word(i)=="export";
+        let first=if !export {i} else if word(i+1)=="default" {i+2} else {i+1};
+        let function=word(first)=="function" || word(first)=="async" && word(first+1)=="function";
+        let request=word(i)=="import" && !matches!(word(i+1),"("|".") ||
+            export && (word(i+1)=="*" || word(i+1)=="{" &&
+                (i+2..end-1).any(|j|word(j)=="}" && word(j+1)=="from"));
+        if export && !function && !request {return Vec::new();}
+        if !t[i].expr_stmt && (function || request) && t[i].start>=start {
             moves.push(t[i].start);
             moves.push(t[end-1].end);
         }
@@ -146,7 +150,7 @@ fn movable(src:&str,t:&[Token],start:usize,names:&[&str])->Vec<usize> {
     moves
 }
 
-// Function ranges refer to original byte offsets. Translate them as
+// Statement ranges refer to original byte offsets. Translate them as
 // edits are applied, including nested resource blocks inside a function.
 fn hoist(src:&str,start:usize,moves:&[usize])->String {
     let mut out=String::from(&src[..start]);
@@ -217,6 +221,7 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
     let mut module=false;
     let mut parents=Vec::new();
     let mut declarations=Vec::new();
+    let mut outer_names=Vec::new();
     let mut functions=vec![0usize;t.len()+1];
     let mut enclosing=vec![0usize;t.len()+1];
     let mut ends=vec![0usize;t.len()+1];
@@ -261,6 +266,7 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
         let loop_head=loop_declaration(src,t,first);
         let iteration=loop_head && text(i+2)=="of";
         let owner=if loop_head {i+1} else {parents.last().copied().unwrap_or(0)};
+        if !loop_head && functions[owner]==owner {outer_names.push((owner,text(i+1)));}
         if loop_head {
             if t[i].resource_targets & features == 0 {continue;}
         } else if !selected[owner] {continue;}
@@ -284,6 +290,10 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
                         start+=1;
                     }
                     if start==end {return Err("Missing using loop body");}
+                    if start+2==end && text(start)=="{" && text(start+1)=="}" &&
+                        src[t[start].end..t[start+1].start].trim().is_empty() {
+                        edits.push((t[start].start,2*limit+2,t[start+1].end,String::new()));
+                    }
                 } else {
                     start=head;
                     while start>=2 && text(start-1)==":" && t[start-2].statement_end==end {start-=2;}
@@ -323,15 +333,13 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
     }
     // Avoid capturing a source name. The private prefix also covers
     // module declarations whose cleanup runs across multiple try blocks.
-    let public_names=!module && !src.contains("\\") && !t.iter().any(|tok|
+    let safe_names=!src.contains("\\") && !t.iter().any(|tok|
         tok.with_stmt || matches!(&src[tok.start..tok.end],"eval"|"__using"|"__callDispose") ||
         src[tok.start..tok.end].starts_with('_'));
-    let imported=unlinked && public_names;
-    if public_names {slots(&mut regions,&functions,&enclosing,limit);}
     let mut top=Vec::new();
     let mut moves=Vec::new();
     let mut prefix=0;
-    if imported && region_at[0]!=0 {
+    if safe_names && !records && region_at[0]!=0 && (unlinked || module) {
         for &(i,_,owner,_,_) in &declarations {
             if owner!=0 {continue;}
             if text(t[i+2].right)=="," {top.clear();break;}
@@ -341,6 +349,33 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
         prefix=regions[region_at[0]-1].start;
         moves=movable(src,t,prefix,&top);
     }
+    // If the linker already extracted module records a getter may
+    // still refer to a binding outside the generated lifetime.
+    if !moves.is_empty() {module=false;}
+    let public_names=safe_names && !module;
+    // Reusing a resource name for a loop variable introduces a child
+    // lexical binding. Give an unused child its own display name. A
+    // reference in the body or a capture in the RHS needs a full scope
+    // rewrite, so preserve the lexical spelling in those cases.
+    let mut loop_names=Vec::new();
+    if public_names && !outer_names.is_empty() {
+        outer_names.sort_unstable();
+        for (i,head) in t.iter().enumerate() {
+            let body=head.right;
+            if head.left<=i+3 || body>=t.len() || body+2!=head.statement_end ||
+                text(i)!="for" || text(i+1)!="await" || text(body)!="{" || text(body+1)!="}" {continue;}
+            let k=if text(i+3)=="await" {i+4}else{i+3};
+            if k+5!=body || !matches!(text(k),"let"|"const"|"using") ||
+                !crate::parser::binding_name(text(k+3)) || text(k+1)==text(k+3) ||
+                outer_names.binary_search(&(functions[k+1],text(k+1))).is_err() {continue;}
+            let alias=crate::lower_class::fresh(src,t,text(k+1));
+            if t[k].resource_targets & features==0 {
+                edits.push((t[k+1].start,2*limit+2,t[k+1].end,alias));
+            } else {loop_names.push((k,alias));}
+        }
+    }
+    let imported=unlinked && public_names;
+    if public_names {slots(&mut regions,&functions,&enclosing,limit);}
     let register=crate::lower_class::fresh(src,t,"__using");
     for (i,first,owner,iteration,asynchronous) in declarations {
         let region=&mut regions[region_at[owner]-1];
@@ -363,7 +398,9 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
                 head.push_str(name);
                 edits.push((t[first].start,2*limit+2,t[i+1].end,head));
                 region.register.push_str("const ");
-                region.register.push_str(name);
+                if let Ok(slot)=loop_names.binary_search_by(|v|v.0.cmp(&i)) {
+                    region.register.push_str(&loop_names[slot].1);
+                } else {region.register.push_str(name);}
                 region.register.push('=');
                 call.push('_');
             } else {
@@ -374,7 +411,7 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
             call.push(';');
             region.register.push_str(&call);
         } else {
-            let wide=owner==0 && !moves.is_empty();
+            let wide=imported && owner==0 && !moves.is_empty();
             edits.push((t[first].start,2*limit+2,t[i].end,String::from(if wide {"var"} else {"const"})));
             if !moves.is_empty() && functions[owner]!=0 && top.binary_search(&text(i+1)).is_ok() {
                 let name=crate::lower_class::fresh(src,t,text(i+1));

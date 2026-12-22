@@ -221,7 +221,9 @@ console.log(code)
 - 设置 `supported: { using: false }` 可降级函数、代码块、部分循环和 [ES 模块](test/module-resources53.test.mjs)中的 `using` 与 `await using`。静态导入和导出仍保留在模块顶层。[异步函数降级](test/async-resources53.test.mjs)也会处理移入生成器的资源声明。正常返回或抛错时，资源都按注册的逆序释放。生成代码需要词法绑定和标准内置对象。暂不支持将资源管理降级到 ES5。
 - 设置 `bundle: true` 和 `format: 'esm'` 后，[独立依赖、循环依赖和动态导入](test/async-link54.test.mjs)可使用顶层 `await`。异步依赖图启用分块时，每个输入模块分别生成一个原生 ES 模块。与 CommonJS、CSS 或数据模块混用仍有限制。同步 `require` 不能加载异步依赖，经转导出的间接依赖也一样。
 - ESM 输出可保留外部模块的 [`import defer` 和 `import source`](test/phase-link54.test.mjs)，运行环境需要支持对应语法。关闭打包时，[注入文件](test/inject-forward54.test.mjs)可以转导出包中的字符串名称。
-- [对象剩余属性降级](test/rest-bindings54.test.mjs)已支持默认参数、`catch` 绑定和循环头。生成器参数和部分计算属性模式仍不支持。
+- [对象剩余属性降级](test/rest-bindings54.test.mjs)已支持默认参数、`catch` 绑定和循环头。变量声明中的[计算属性键](test/object68.test.mjs)只求值一次。即使求值时给源变量重新赋值，剩余属性也会从原对象读取。生成器参数和部分嵌套模式仍不支持。
+- 设置 `supported: { 'for-await': false }` 可以单独降级异步循环，保留目标环境支持的[异步生成器](test/async68.test.mjs)。
+- TypeScript 的 [`export =`](test/export68.test.mjs) 可以引用名为 `module` 的局部变量。如果重命名可能改变 `eval` 读到的值，编译器会报错。
 - 设置 `platform: 'node'` 时，打包器将内置模块留给运行时加载。可在 `supported` 中分别设置 `node-colon-prefix-import` 和 `node-colon-prefix-require`。未知名称和 `node:test` 等必须带前缀的模块会保留 `node:`，避免旧版运行时误加载同名包。[Node 模块测试](test/node-modules36.test.mjs)还覆盖了动态导入降级后的加载时机。
 - `try` 块内的字面量 `require` 未找到模块时可以保留到运行时。同一文件的其他位置如果必须加载这个模块，构建仍需解析成功。插件和已找到的依赖内部报错时构建会失败，见[可选依赖测试](test/optional-require33.test.mjs)。
 - 单独转换 JS 和 TS 时，默认将标识符和字符串中的非 ASCII 字符转义。使用 `charset: "utf8"` 可以保留 Unicode 字符。正则表达式和带标签模板的原始文本保留原字符。浏览器目标默认会把含 `</script>` 或 `<!--` 的带标签模板转换为[缓存的模板对象](test/template42.test.mjs)，保留标签函数收到的原始文本。Node 和 neutral 目标默认跳过这一转换。转义尚未覆盖所有语法，在 HTML 中请使用独立脚本文件。
@@ -296,10 +298,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.67 的 Wasm 为 2,138,996 字节，gzip 后为 788,660 字节。加上单独压缩的 JavaScript 接口共 906,739 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.68 的 Wasm 为 2,192,983 字节，gzip 后为 808,607 字节。加上单独压缩的 JavaScript 接口共 926,841 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev67-linux-test-run)中 16,291 项通过，229 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev68-linux-test-run)中 16,309 项通过，211 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

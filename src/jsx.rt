@@ -10,6 +10,7 @@ pub struct State {
     // (generated start, original start, length) for verbatim JS spans.
     pub spans: Vec<(usize,usize,usize)>,
     pub automatic_at: Option<usize>,
+    pub fragment_reads: Vec<usize>,
     pub last_html: Option<(usize,usize)>,
     pub trailing_newline: bool,
     pub start: usize,
@@ -34,7 +35,7 @@ fn member(value: &str) -> bool {
 
 impl State {
     pub fn new() -> Self {
-        Self { pool: Vec::new(), spans:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
+        Self { pool: Vec::new(), spans:Vec::new(), fragment_reads:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
             start: 0, newline: false, preserve: false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
@@ -531,7 +532,16 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         call = out.len();
         if tag.is_empty() {
             if automatic { state.runtime.reference(0,out); }
-            else { out.push_str(if state.fragment.is_empty() { "React.Fragment" } else { &state.fragment }); }
+            else {
+                // Only the outer lexer writes directly to the final buffer.
+                // Mark these generated reads by offset, never by guessing
+                // whether a user-authored member expression was a fragment.
+                if depth==1 && !state.effects && !state.collecting &&
+                    state.factory=="React.createElement" && state.fragment=="React.Fragment" {
+                    state.fragment_reads.push(out.len());
+                }
+                out.push_str(if state.fragment.is_empty() { "React.Fragment" } else { &state.fragment });
+            }
         } else if (b[begin].is_ascii_lowercase() && !tag.contains(".") && tag != "this") || tag.contains("-") || tag.contains(":") {
             quoted(&tag,out);
         } else { state.copy(out,begin,&tag); }

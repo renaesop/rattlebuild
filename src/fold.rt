@@ -72,7 +72,7 @@ pub fn decode_string(raw:&str)->Option<String> {
 
 // Decode only the literal part of a fragment delimited by either a
 // backtick or a substitution boundary.
-fn template_value(raw: &str) -> Option<String> {
+pub(crate) fn template_value(raw: &str) -> Option<String> {
     if raw.len() < 2 || raw.len() > 8192 { return None; }
     let end = if raw.ends_with("\x24{") { raw.len()-2 } else { raw.len()-1 };
     if end < 1 { return None; }
@@ -228,7 +228,7 @@ impl Value {
             Value::Num(n) if *n == 0.0 => Some(String::from("0")),
             // Decimal shortest-spelling tie-breaking differs from JS for
             // some non-integral values. Let the engine coerce those.
-            Value::Num(n) if n.abs() <= 9007199254740991.0 && (*n as i64) as f64 == *n => Some(n.to_string()),
+            Value::Num(n) if *n>=-2147483648.0 && *n<=2147483647.0 && (*n as i32) as f64 == *n => Some(n.to_string()),
             _ => None,
         }
     }
@@ -375,7 +375,7 @@ impl Fold {
         // The printer can exclude complete with statements after parsing.
         // Earlier folds cannot yet tell where the dynamic scope ends.
         let global_undefined=mask & 1!=0 && undefined_reads!=0;
-        if src.contains("with") {mask=0;}
+        if src.contains("with") && tokens.iter().any(|t|word(src,*t)=="with") {mask=0;}
         // As in esbuild, assume standard built-in prototypes for literal
         // conversions. Bail out for visible hooks and dynamic scope.
         let intrinsics = enabled && !src.contains("eval") && !src.contains("with") &&

@@ -508,6 +508,21 @@ fn group_comments(src:&str,t:&[Token],pool:&[String],compact:bool,layout:&mut [u
     for i in 0..t.len()-1 {
         let head=t[i];
         if head.hidden || head.jsx {continue;}
+        // A leading ordinary comment on a call initializer needs a
+        // multiline wrapper. A recognized annotation has its own printer
+        // and does not request comment layout.
+        let stop=head.statement_end;
+        if !compact && stop>i+5 && stop<t.len() && matches!(text(i),"var"|"let"|"const") &&
+            text(i+2)=="=" && !t[i+2].hidden && !t[i+3].hidden && t[i+2].end<t[i+3].start {
+            let end=if text(stop-1)==";" {stop-1} else {stop};
+            let value=i+3;
+            let call=if text(value)=="new" {value+2} else {value+1};
+            if call<end && text(call)=="(" && t[call].left==call-1 && t[call].right==end &&
+                !t[end-1].hidden && text(end-1)==")" &&
+                comments(&src[t[i+2].end..t[value].start],0,false,true,None) {
+                layout[i+2]|=COMMENT_OPEN;
+            }
+        }
         // A grouped target can be the first expression in a loop head.
         // Place its leading comment before the target, preserving any
         // mandatory inner grouping (for example around the name let).
@@ -628,6 +643,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
     }
     let mut templates: Vec<bool> = Vec::new();
     let mut bodies: Vec<usize> = Vec::new();
+    let mut initializers:Vec<usize>=Vec::new();
     let mut nested_ifs: Vec<usize> = Vec::new();
     let mut inner_if=0;
     let mut switches = Vec::new();
@@ -958,6 +974,12 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 out.push('}');
             } else if pretty && text == ";)" { out.push_str("; )"); }
             else { out.push_str(text); }
+            if pretty && text=="=" && ctor[index]&COMMENT_OPEN!=0 && index>=2 {
+                let end=tokens[index-2].statement_end;
+                let last=if spelling(src,&tokens[end-1],pool)==";" {end-2}else{end-1};
+                initializers.push(last);
+                out.push_str(" (");
+            }
             if pretty && t.enum_comment!=0 {
                 let name=&pool[t.enum_comment-1];
                 if !ascii || name.is_ascii() {
@@ -981,6 +1003,14 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         }
         if ctor[index]&CLOSE_CTOR!=0 { out.push(')'); previous=")"; }
         if ctor[index]&ADD_ARGS!=0 { out.push_str("()"); previous=")"; }
+        if initializers.last()==Some(&index) {
+            initializers.pop();
+            if indent>0 {indent-=1;}
+            out.push('\n');
+            for _ in 0..indent {out.push_str("  ");}
+            out.push(')');
+            previous=")";
+        }
         if t.default_end { out.push_str("}).default"); }
         // A class-valued field needs separation from a following key,
         // but the enclosing brace terminates the final field on its own.

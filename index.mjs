@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.67'
+export const version = '0.3.0-dev.68'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -467,7 +467,7 @@ const featureTargets = [
   ['optional-chain',64,2020,91,91,74,13.4,16.9,13.1,1.9,77],
   ['async-await',128,2017,55,15,52,11,7.6,11,1,42],
   ['async-generator',256,2018,63,79,57,12,10,12,1,50],
-  ['for-await',256,2018,63,79,57,12,10,12,1,50],
+  ['for-await',0,2018,63,79,57,12,10,12,1,50],
   ['object-rest-spread',512,2018,60,79,55,11.3,8.3,11.1,1,47],
   ['optional-catch-binding',1024,2019,66,79,58,11.3,10,11.1,1,53],
   [null,2048,2017,58,14,52,10,8,10,1,45], // trailing commas in calls and parameters
@@ -647,8 +647,8 @@ function globalPrefix(module, name, format, features, compact, charset) {
 
 // Bit positions shared with the Rattle target passes.
 // The pre-link printer shares the build pipeline up to runtime linking.
-const omitLinkedHelpers=8, nativeStaticFields=16
-const compatibilityFeatures=new Map([['typeof-exotic-object-is-object',1],['function-or-class-property-access',2],['export-star-as',4]])
+const omitLinkedHelpers=8, nativeStaticFields=16, separateForAwait=32
+const compatibilityFeatures=new Map([['typeof-exotic-object-is-object',1],['function-or-class-property-access',2],['export-star-as',4],['for-await',separateForAwait]])
 const extraFeatures=new Map([
   'import-assertions','import-attributes','generator','const-and-let',
   'class','default-argument','destructuring','for-of','rest-argument',
@@ -769,6 +769,9 @@ function targetFeatures({target, supported},css=false,frame={}) {
   for (const [name,bit] of rows) {
     if (name && supported && Object.hasOwn(supported,name) && !supported[name]) mask |= bit
   }
+  // Older frames used bit 256 for both async generators and iteration.
+  // Send a difference bit only when the requested capabilities diverge.
+  if(!css && mask&256) frame.compat ^= separateForAwait
   return mask
 }
 

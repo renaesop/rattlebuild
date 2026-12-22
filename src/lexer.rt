@@ -20,6 +20,8 @@ pub struct Token {
     pub unary: bool,
     pub tight: bool,
     pub pure: bool,
+    pub explicit_pure: bool,
+    pub generated_fragment: bool,
     pub no_side: u8,
     pub var_tail: usize,
     pub multiline: bool,
@@ -90,6 +92,8 @@ pub fn token(start: usize, end: usize, newline: bool) -> Token {
             unary: false,
             tight: false,
             pure: false,
+            explicit_pure: false,
+            generated_fragment: false,
             no_side: 0,
             var_tail: 0,
             multiline: false,
@@ -674,6 +678,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             let mut t = token(start,i,newline);
             t.escaped = escaped_name;
             t.pure = pure;
+            t.explicit_pure = pure;
             if no_side { t.no_side = crate::annotations::RAW; }
             tokens.push(t);
             if mode == 32 { return Ok(i); }

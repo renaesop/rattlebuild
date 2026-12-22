@@ -834,17 +834,21 @@ impl<'a> Flow<'a> {
         let head=self.tokens[start];
         if head.hidden || !head.in_list || head.statement_end<=start ||
             !matches!(self.text(start),"return"|"throw"|"break"|"continue") {return;}
-        let mut i=head.statement_end;
+        self.unreachable_siblings(start,head.statement_end);
+    }
+
+    fn unreachable_siblings(&mut self,start:usize,mut i:usize)->usize {
         while i<self.tokens.len() {
             let t=self.tokens[i];
             let end=t.statement_end;
             if t.hidden || !t.in_list || end<=i || end-start>1024 ||
-                !(t.expr_stmt || matches!(self.text(i),"try"|"return"|"throw"|"break"|"continue"|"debugger")) {return;}
+                !(t.expr_stmt || matches!(self.text(i),"try"|"return"|"throw"|"break"|"continue"|"debugger")) {break;}
             if (i..end).any(|j|self.tokens[j].jsx || self.tokens[j].module_marker || self.tokens[j].resource ||
-                matches!(self.text(j),"var"|"function"|"import"|"export")) {return;}
+                matches!(self.text(j),"var"|"function"|"import"|"export")) {break;}
             hide(&mut self.tokens[i..end]);
             i=end;
         }
+        i
     }
 
     // Only a single abrupt statement can be unwrapped. Retain any
@@ -2147,13 +2151,28 @@ impl<'a> Flow<'a> {
             // when no child declares a lexical binding.
             if !self.single_body(start,body,end,false) && head.in_list {
                 let mut i=first;
+                let mut last=first;
                 while i<stop {
                     let t=self.tokens[i];
                     if t.statement_end<=i || t.statement_end>stop ||
                         !t.expr_stmt && !matches!(self.text(i),"break"|"continue"|"throw"|"return"|"debugger") {break;}
+                    last=i;
                     i=self.next(t.statement_end,stop);
                 }
-                if i==stop {self.unbrace(body,first,stop,false);}
+                if i==stop {
+                    // Once the unused label is gone a direct return or
+                    // throw also skips the label's following siblings.
+                    // Keep declarations and any enclosing finally intact.
+                    if matches!(self.text(last),"return"|"throw") {
+                        let next=self.unreachable_siblings(start,end);
+                        let exit=self.tokens[last].statement_end;
+                        if next<self.tokens.len() && !self.tokens[next].hidden && self.tokens[next].function_close &&
+                            self.text(last)=="return" && (exit==last+1 || exit==last+2 && self.text(last+1)==";") {
+                            hide(&mut self.tokens[last..exit]);
+                        }
+                    }
+                    self.unbrace(body,first,stop,false);
+                }
             }
         }
         if !self.tokens[start].guard_else {hide(&mut self.tokens[start..start+2]);}

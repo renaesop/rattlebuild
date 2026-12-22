@@ -15,7 +15,15 @@ struct Decl {
 }
 
 #[derive(Clone)]
-enum Value { Number(f64), Text(String), Unknown }
+enum Value { Number(f64), Text(String), RuntimeText, Unknown }
+
+// The numeric formatter can use a different exponent spelling than
+// ECMAScript ToString. Leave that conversion to JS outside the integral
+// range used for enum concatenation. Both signs of zero stringify to "0".
+fn number_text(n:f64)->Option<String> {
+    if !n.is_finite() {return Some(number(n));}
+    if n>=-2147483648.0 && n<=2147483647.0 && (n as i32) as f64==n {Some((n as i32).to_string())}else{None}
+}
 
 #[derive(Clone)]
 struct Member {
@@ -25,13 +33,25 @@ struct Member {
     value: Value,
 }
 
+pub struct Names {
+    pub before_link:bool,
+    pub blocks:bool,
+}
+
 struct Runtime<'a> {
+    name_helper:String,
+    named:bool,
+    blocks:bool,
     src: &'a str,
     tokens: &'a [Token],
     work: Vec<Token>,
     pairs: Vec<usize>,
     members: Vec<Member>,
     syntax: bool,
+    globals:crate::fold::Fold,
+    closed:Vec<String>,
+    jsx:Vec<usize>,
+    calls:Vec<usize>,
     legacy: bool,
     compact: bool,
     logical: bool,
@@ -47,6 +67,7 @@ struct Runtime<'a> {
     angles:Vec<(usize,usize,usize)>,
     strict: crate::strict::Rules<'a>,
     module: Option<usize>,
+    assignments:Vec<usize>,
 }
 
 fn id(s: &str) -> bool {
@@ -116,7 +137,7 @@ fn number(n: f64) -> String {
     n.to_string()
 }
 
-pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>) -> Result<Option<Lowered>, &'static str> {
+pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,logical:bool,unsupported_lexical:bool,link_names:bool,options:u32,angles:&mut Vec<(usize,usize,usize)>,names:Option<Names>) -> Result<Option<Lowered>, &'static str> {
     if tokens.len()<4 {return Ok(None);}
     if !(src.contains("enum") || src.contains("namespace") || src.contains("module")) &&
         !(0..tokens.len()-1).any(|i| &src[tokens[i].start..tokens[i].end]=="export" &&
@@ -140,7 +161,21 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,l
     if !stack.is_empty() { return Ok(None); }
     let mut work=Vec::new();
     work.extend_from_slice(tokens);
-    let mut rt = Runtime { src, tokens, work, pairs, syntax,legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None };
+    // User-written calls can expose their receiver even with a purity
+    // annotation. Only a JSX factory inserted outside the verbatim JS
+    // spans is known to be a generated call.
+    let mut jsx=Vec::new();
+    if !angles.is_empty() {
+        let mut span=0;
+        for (i,t) in tokens.iter().enumerate() {
+            if !t.pure {continue;}
+            while span<angles.len() && angles[span].0+angles[span].2<=t.start {span+=1;}
+            if span==angles.len() || t.start<angles[span].0 {jsx.push(i);}
+        }
+    }
+    let name_helper=if names.is_some() {crate::lower_class::fresh(src,tokens,"__name")}else{String::new()};
+    let blocks=matches!(&names,Some(n) if n.blocks);
+    let mut rt = Runtime { name_helper,named:false,blocks,closed:Vec::new(),jsx,calls:Vec::new(),src, tokens, work, pairs, syntax,globals:crate::fold::Fold::new(src,tokens,false,false),legacy,compact,logical,enums:Vec::new(),comments:Vec::new(),members:Vec::new(), locals:Vec::new(), parents:Vec::new(), floor:0, changed:false, unsupported_lexical,link_names,options,angles:Vec::new(), strict:crate::strict::Rules::new(),module:None,assignments:Vec::new() };
     let last = tokens.len()-1;
     let mut out = String::from(&src[..tokens[0].start]);
     out.push_str(&rt.scope(0,last,0,tokens[0].start)?);
@@ -155,8 +190,44 @@ pub fn lower(src: &str, tokens: &[Token], syntax:bool,legacy:bool,compact:bool,l
         rt.strict.validate(src,&rt.work,true,None,false)?;
     }
     out.push_str(&src[tokens[last-1].end..]);
+    if !rt.assignments.is_empty() && src.contains("module") {
+        let mut t=crate::lexer::scan(&out)?;
+        let edits=crate::parser::export_local(&out,&mut t,options,&rt.assignments)?;
+        if !edits.is_empty() {
+            let name=crate::lower_class::fresh(&out,&t,"module");
+            let mut next=String::new();
+            let mut offset=0;
+            let mut shifts=Vec::new();
+            for i in edits {
+                next.push_str(&out[offset..t[i].start]);
+                if t[i].property_name==2 {next.push_str("module:");}
+                next.push_str(&name);
+                offset=t[i].end;
+                shifts.push((offset,next.len()-offset));
+            }
+            next.push_str(&out[offset..]);
+            let remap=|at:usize| match shifts.binary_search_by_key(&at,|x|x.0) {
+                Ok(i)=>at+shifts[i].1,
+                Err(0)=>at,
+                Err(i)=>at+shifts[i-1].1,
+            };
+            for e in &mut rt.enums {
+                e.scope=remap(e.scope);
+                e.limit=remap(e.limit);
+                for pair in &mut e.parts {pair.0=remap(pair.0);pair.1=remap(pair.1);}
+            }
+            for x in &mut rt.comments {x.0=remap(x.0);}
+            for x in &mut rt.calls {*x=remap(*x);}
+            if options!=0 {for x in angles {x.0=remap(x.0);}}
+            out=next;
+        }
+    }
+    if rt.named && matches!(&names,Some(n) if !n.before_link) {
+        out.push_str(&join(&["\nfunction ",&rt.name_helper,
+            "(target,name){return ({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}"]));
+    }
     for e in &mut rt.enums { e.values.sort_unstable_by(|a,b|a.name.cmp(&b.name)); }
-    Ok(Some(Lowered {js:out,enums:rt.enums,comments:rt.comments}))
+    Ok(Some(Lowered {js:out,enums:rt.enums,comments:rt.comments,calls:rt.calls}))
 }
 
 impl<'a> Runtime<'a> {
@@ -190,6 +261,7 @@ impl<'a> Runtime<'a> {
         if start>=end { return Ok(String::new()); }
         let mark=self.members.len();
         let local=self.enums.len();
+        let paths=self.closed.len();
         let saved=self.floor;
         self.floor=mark;
         let mut bound:Vec<(&str,bool)> = Vec::new();
@@ -222,6 +294,9 @@ impl<'a> Runtime<'a> {
             let raw=self.text(i);
             // Member expressions are checked while still in the original
             // token stream. Track copied angles across declaration edits.
+            if self.tokens[i].pure && self.jsx.binary_search(&i).is_ok() {
+                self.calls.push(offset+out.len()+self.tokens[i].start-cursor);
+            }
             if self.options!=0 && raw=="<" {
                 self.angles.push((offset+out.len()+self.tokens[i].start-cursor,self.tokens[i].original,1));
             }
@@ -233,6 +308,7 @@ impl<'a> Runtime<'a> {
                     let (expr_end,next)=crate::parser::export_assignment(self.src,&mut self.work,i+2,self.options)?;
                     out.push_str(&self.src[cursor..self.tokens[i].start]);
                     if i>start && !matches!(self.text(i-1),";"|"}") {out.push(';');}
+                    self.assignments.push(postlude.len());
                     postlude.push_str("module.exports=");
                     postlude.push_str(&self.src[self.tokens[i+2].start..self.tokens[expr_end-1].end]);
                     postlude.push(';');
@@ -274,17 +350,21 @@ impl<'a> Runtime<'a> {
                         after+1<end && self.text(after)=="return" && !self.tokens[after+1].newline &&
                         !matches!(self.text(after+1),";"|"}");
                     let object=self.object(d,"","",&mut bound,depth,join_return)?;
+                    let begin=offset+out.len();
+                    for item in &mut self.comments[comment..] {item.0+=begin;}
                     if d.enumeration {
-                        let begin=offset+out.len();
-                        for item in &mut self.comments[comment..] { item.0+=begin; }
                         // Reopened top-level enums share a runtime object.
                         // Keep separate byte ranges so code between them
                         // is never mistaken for part of an initializer.
                         let private=depth==0 && !d.exported;
                         let mut k=self.enums.len();
-                        if private && existing {
+                        if depth==0 && existing {
                             for j in local..k {
-                                if self.enums[j].private && self.enums[j].name==name {k=j;break;}
+                                if self.enums[j].scope==offset && self.enums[j].name==name {
+                                    k=j;
+                                    self.enums[k].private=self.enums[k].private && private;
+                                    break;
+                                }
                             }
                         }
                         if k==self.enums.len() {
@@ -293,6 +373,20 @@ impl<'a> Runtime<'a> {
                         }
                         self.enums[k].values.extend_from_slice(&self.members[first..]);
                         self.enums[k].parts.push((begin,begin+object.len()));
+                    }
+                    // A namespace with no added members or references to
+                    // its own receiver cannot modify existing enum keys.
+                    // Ignore the generated merge expression, retaining the
+                    // original enum object and the namespace's effects.
+                    if depth==0 && !d.enumeration && existing && self.members.len()==first &&
+                        !(d.open+1..after).any(|i|self.text(i)==name) {
+                        for e in &mut self.enums[local..] {
+                            if e.scope==offset && e.name==name {
+                                e.private=false;
+                                let at=offset+out.len();
+                                e.parts.push((at,at+object.len()));
+                            }
+                        }
                     }
                     if !d.enumeration && !existing && !object.is_empty() {
                         namespaces.push(name);
@@ -332,11 +426,13 @@ impl<'a> Runtime<'a> {
         declarations.validate(self.tokens,false)?;
         if !postlude.is_empty() {
             if !out.is_empty() {out.push('\n');}
+            for x in &mut self.assignments {*x+=offset+out.len();}
             out.push_str(&postlude);
         }
         for entry in &mut self.enums[local..] {
             if entry.limit==0 {entry.limit=offset+out.len();}
         }
+        self.closed.truncate(paths);
         self.members.truncate(mark);
         self.floor=saved;
         Ok(out)
@@ -355,11 +451,134 @@ impl<'a> Runtime<'a> {
         None
     }
 
+    // Read a qualified name, accepting literal string indexes at any
+    // level. The final segment is a data key, not a lexical binding.
+    fn qualified(&self,start:usize,end:usize)->Option<(String,String,usize)> {
+        if start+2>=end || !id(self.text(start)) {return None;}
+        let mut path=String::from(self.text(start));
+        let mut i=start+1;
+        loop {
+            if i+1>=end || path.len()>1024 {return None;}
+            let key=if self.text(i)=="." && id(self.text(i+1)) {
+                i+=2;
+                String::from(self.text(i-1))
+            } else if self.text(i)=="[" && i+2<end && quoted(self.text(i+1)) && self.text(i+2)=="]" {
+                i+=3;
+                crate::fold::string_value(self.text(i-2))?
+            } else {return None;};
+            if i>=end || !matches!(self.text(i),"."|"[") {return Some((path,key,i));}
+            if key.is_empty() || crate::unicode::name_end(&key,0)!=key.len() {return None;}
+            path.push('.');
+            path.push_str(&key);
+        }
+    }
+
+    // A nested enum is reachable through both a local and the namespace.
+    // Bail out on dynamic scope, rebinding, writes, bare object escapes or
+    // aliases of any namespace in that path. Check later closures too.
+    fn closed_path(&self,path:&str)->bool {
+        if !path.contains('.') {return false;}
+        let mut parts=Vec::new();
+        for part in path.split('.') {parts.push(part);}
+        for i in 0..self.tokens.len()-1 {
+            let raw=self.text(i);
+            if matches!(raw,"eval"|"with") {return false;}
+            if !parts.contains(&raw) {continue;}
+            let prev=if i>0 {self.text(i-1)}else{""};
+            if matches!(prev,"."|"enum"|"module"|"namespace") {continue;}
+            if !matches!(prev,"("|","|"="|"+"|"-"|"*"|"/"|"%"|"**"|"<<"|">>"|">>>"|"|"|"&"|"^") {return false;}
+            if prev=="(" && i>=2 && matches!(self.text(i-2),"delete"|"++"|"--"|"new"|"@") {return false;}
+            let Some((base,key,after))=self.qualified(i,self.tokens.len()-1) else {return false;};
+            let next=self.text(after);
+            if self.jsx.binary_search(&i).is_ok() && next=="(" {continue;}
+            let mut tail=after;
+            while self.text(tail)==")" {tail+=1;}
+            if matches!(self.text(tail),"++"|"--"|"of"|"in") || self.text(tail).ends_with('=') {return false;}
+            if !matches!(next,","|")"|";"|"}"|"+"|"-"|"*"|"/"|"%"|"**"|"<<"|">>"|">>>"|"|"|"&"|"^") {
+                return false;
+            }
+            // If this access stops at an intermediate object, the value
+            // can escape even though the syntax is an ordinary read.
+            let full=join(&[&base,".",&key]);
+            if path==full || path.starts_with(&join(&[&full,"."])) ||
+                path.ends_with(&join(&[".",&full])) || path.contains(&join(&[".",&full,"."])) {return false;}
+        }
+        true
+    }
+
+    // Resolve relative names from the nearest enclosing declaration.
+    // Crossing a namespace boundary requires an exported enum, while
+    // the enum's own previous entries are visible during initialization.
+    fn qualified_value(&self,owner:&str,path:&str,key:&str)->Option<&Member> {
+        let mut scope=owner;
+        loop {
+            let candidate=if scope.is_empty() {String::from(path)}else{join(&[scope,".",path])};
+            if let Some(v)=self.known(&candidate,key,true) {
+                if self.known(&candidate,key,false).is_some() {return None;}
+                if candidate==owner || !candidate.contains('.') || self.closed.contains(&candidate) {
+                    return Some(v);
+                }
+                return None;
+            }
+            if scope.is_empty() {return None;}
+            scope=if let Some(i)=scope.rfind('.') {&scope[..i]}else{""};
+        }
+    }
+
+    fn template(&self,start:usize,end:usize,owner:&str,depth:usize)->Option<String> {
+        let mut out=String::new();
+        let mut part=start;
+        while part<end {
+            let raw=self.text(part);
+            let chunk=crate::fold::template_value(raw)?;
+            if out.len()+chunk.len()>8192 {return None;}
+            out.push_str(&chunk);
+            if raw.ends_with('`') {return if part+1==end {Some(out)}else{None};}
+            let mut next=part+1;
+            while next<end {
+                let text=self.text(next);
+                if text.starts_with('}') && text.len()>1 {break;}
+                let nested=self.work[next].template_end;
+                next=if nested>next {nested}else{next+1};
+            }
+            if next>=end {return None;}
+            let item=self.constant(part+1,next,owner,depth+1);
+            out.push_str(&self.as_text(item,part+1,next)?);
+            part=next;
+        }
+        None
+    }
+
+    // Primitive conversions are only allowed in an actual string context.
+    // Never reinterpret an arbitrary enum initializer as a string member.
+    fn as_text(&self,value:Value,start:usize,end:usize)->Option<String> {
+        match value {
+            Value::Text(s)=>Some(s),
+            Value::Number(n)=>number_text(n),
+            Value::Unknown if end==start+1=>{
+                let raw=self.text(start);
+                if matches!(raw,"null"|"true"|"false") {return Some(String::from(raw));}
+                if let Some(big)=raw.strip_suffix('n') {
+                    if !big.is_empty() && big.as_bytes()[0].is_ascii_digit() && big.bytes().all(|c|c==b'_' || c.is_ascii_digit()) {
+                        return Some(big.replace("_",""));
+                    }
+                }
+                None
+            }
+            _=>None,
+        }
+    }
+
     fn constant(&self,start:usize,end:usize,owner:&str,depth:usize) -> Value {
         if start>=end || depth>=64 { return Value::Unknown; }
         let t=self.work[start];
         let raw=self.text(start);
         if t.group_end==end { return self.constant(start+1,end-1,owner,depth+1); }
+        if t.template_end==end && end>start+1 {
+            return match self.template(start,end,owner,depth) {
+                Some(text)=>Value::Text(text),None=>Value::Unknown,
+            };
+        }
         if end==start+1 {
             if quoted(raw) || raw.starts_with('\x60') {
                 if let Some(s)=crate::fold::string_value(raw) { return Value::Text(s); }
@@ -368,13 +587,12 @@ impl<'a> Runtime<'a> {
                 if let Some(n)=crate::number::value(raw) { return Value::Number(n); }
             }
             if let Some(m)=self.known(owner,raw,true) { return m.value.clone(); }
+            if raw=="NaN" && self.globals.unbound(raw) {return Value::Number(f64::NAN);}
+            if raw=="Infinity" && self.globals.unbound(raw) {return Value::Number(f64::INFINITY);}
         }
-        if id(raw) && end==start+3 && self.text(start+1)=="." {
-            if let Some(m)=self.known(raw,self.text(start+2),true) { return m.value.clone(); }
-        }
-        if id(raw) && end==start+4 && self.text(start+1)=="[" && quoted(self.text(start+2)) {
-            if let Some(key)=crate::fold::string_value(self.text(start+2)) {
-                if let Some(m)=self.known(raw,&key,true) { return m.value.clone(); }
+        if let Some((path,key,after))=self.qualified(start,end) {
+            if after==end {
+                if let Some(m)=self.qualified_value(owner,&path,&key) {return m.value.clone();}
             }
         }
         if t.unary && t.right==end {
@@ -392,11 +610,22 @@ impl<'a> Runtime<'a> {
                 let right=self.constant(i+1,end,owner,depth+1);
                 return match (left,right) {
                     (Value::Number(a),Value::Number(b))=>numeric(op,a,b),
-                    (Value::Text(a),Value::Text(b)) if op=="+"=>Value::Text(join(&[&a,&b])),
-                    (Value::Text(a),Value::Number(b)) if op=="+" && b.abs()<=9007199254740991.0 && (b as i64) as f64==b =>
-                        Value::Text(join(&[&a,&(b as i64).to_string()])),
-                    (Value::Number(a),Value::Text(b)) if op=="+" && a.abs()<=9007199254740991.0 && (a as i64) as f64==a =>
-                        Value::Text(join(&[&(a as i64).to_string(),&b])),
+                    (Value::Text(a),b) if op=="+"=>{
+                        let numeric=matches!(b,Value::Number(_));
+                        match self.as_text(b,i+1,end) {
+                            Some(s) if a.len()+s.len()<=8192=>Value::Text(join(&[&a,&s])),
+                            None if numeric=>Value::RuntimeText,
+                            _=>Value::Unknown,
+                        }
+                    }
+                    (a,Value::Text(b)) if op=="+"=>{
+                        let numeric=matches!(a,Value::Number(_));
+                        match self.as_text(a,start,i) {
+                            Some(s) if s.len()+b.len()<=8192=>Value::Text(join(&[&s,&b])),
+                            None if numeric=>Value::RuntimeText,
+                            _=>Value::Unknown,
+                        }
+                    }
                     _=>Value::Unknown,
                 };
             }
@@ -463,7 +692,11 @@ impl<'a> Runtime<'a> {
                 if i==begin+1 && self.known(owner,first,true).is_some() {self.strict.name(begin,first,false);}
                 if i==begin+1 && first.starts_with('`') {template=first;}
                 let val=self.constant(begin,i,owner,0);
-                if matches!(val,Value::Unknown) {
+                if matches!(val,Value::RuntimeText) {
+                    string=true;
+                    pure=false;
+                    dynamic=self.rewrite(begin,i,owner,param,true)?;
+                } else if matches!(val,Value::Unknown) {
                     if i!=begin+1 || first!=param && !matches!(first,"true"|"false"|"null") {pure=false;}
                     // Fold a whole left operand, never reassociate a sum
                     // across a dynamic operand (which can coerce to text).
@@ -481,9 +714,10 @@ impl<'a> Runtime<'a> {
                     if dynamic.is_empty() { dynamic=self.rewrite(begin,i,owner,param,true)?; }
                     string=first.starts_with('\x60') && self.work[begin].template_end==i;
                 } else if track && id(first) {
-                    if i==begin+1 { alias=String::from(first); }
-                    else if i==begin+3 && self.text(begin+1)=="." { alias=String::from(self.text(begin+2)); }
-                    else if i==begin+4 && self.text(begin+1)=="[" { alias=name(self.text(begin+2))?; }
+                    if i==begin+1 && self.known(owner,first,true).is_some() {alias=String::from(first);}
+                    else if let Some((_,key,after))=self.qualified(begin,i) {
+                        if after==i {alias=key;}
+                    }
                 }
                 val
             } else if let Some(n)=next { Value::Number(n) } else { Value::Unknown };
@@ -498,7 +732,7 @@ impl<'a> Runtime<'a> {
             let expression=match &value {
                 Value::Number(n)=>{next=Some(*n+1.0);number(*n)}
                 Value::Text(text)=>{string=true;if template.is_empty() {property(text)} else {String::from(template)}}
-                Value::Unknown=>if initialized {dynamic} else {String::from("void 0")},
+                Value::Unknown|Value::RuntimeText=>if initialized {dynamic} else {String::from("void 0")},
             };
             let quoted=property(&key);
             if concise && !out.is_empty() {out.push(',');}
@@ -548,6 +782,11 @@ impl<'a> Runtime<'a> {
     }
 
     fn rewrite(&self,start:usize,end:usize,owner:&str,param:&str,enumeration:bool) -> Output {
+        self.rewrite_reads(start,end,owner,param,enumeration,None)
+    }
+
+    fn rewrite_reads(&self,start:usize,end:usize,owner:&str,param:&str,enumeration:bool,
+                     mut annotations:Option<&mut Vec<(usize,String)>>) -> Output {
         if start>=end { return Ok(String::new()); }
         let mut cursor=self.tokens[start].start;
         let mut out=String::new();
@@ -558,7 +797,7 @@ impl<'a> Runtime<'a> {
         for i in start..end {
             let t=self.work[i];
             let word=self.text(i);
-            if t.hidden { continue; }
+            if t.hidden || t.start<cursor { continue; }
             if t.class_body>i {class_end=self.pairs[t.class_body];initializer=false;}
             if i<class_end {
                 if word=="=" || (word=="{" && i>0 && self.text(i-1)=="static") { initializer=true; }
@@ -573,6 +812,34 @@ impl<'a> Runtime<'a> {
             }
             if word=="this" && t.atom && i>=ordinary && !(i<class_end && initializer) { return Err("Cannot use \"this\" here:"); }
             if word=="await" && (t.unary || self.work[i+1].resource) && i>=function { return Err("\"await\" can only be used inside an \"async\" function"); }
+            // Restrict propagation to eager value arguments. Methods,
+            // optional chains, assignment targets and closures need the
+            // original Reference Record and lexical environment.
+            if let Some(notes)=&mut annotations {
+                if !self.closed.is_empty() && t.atom && !t.enum_write && i>start &&
+                    i>=function && i>=class_end && matches!(self.text(i-1),"("|",") {
+                    if let Some((path,key,after))=self.qualified(i,end) {
+                        if after<end && matches!(self.text(after),","|")") && !self.shadowed(start,i,word) {
+                            if let Some(member)=self.qualified_value(owner,&path,&key) {
+                                if self.closed.contains(&member.owner) {
+                                    let literal=match &member.value {
+                                        Value::Text(s)=>property(s),
+                                        Value::Number(n) if n.is_finite()=>number(*n),
+                                        _=>String::new(),
+                                    };
+                                    if !literal.is_empty() {
+                                        out.push_str(&self.src[cursor..self.tokens[i].start]);
+                                        notes.push((out.len()+if literal.starts_with('-'){1}else{0},key));
+                                        out.push_str(&literal);
+                                        cursor=self.tokens[after-1].end;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let shorthand=t.key && matches!(self.text(i+1),"," | "}" | "=");
             if t.single_param || !(t.atom || shorthand) || self.locals.iter().any(|entry| entry.0==owner && entry.1==word) {continue;}
             let mut target=param;
@@ -636,7 +903,7 @@ impl<'a> Runtime<'a> {
         let mut single=false;
         let first=self.members.len();
         let mark=self.comments.len();
-        let (mut body,pure)=if d.enumeration { self.enumeration(d,&path,&param,concise,parent.is_empty())? }
+        let (mut body,pure)=if d.enumeration { self.enumeration(d,&path,&param,concise,true)? }
         else if d.name+1<d.open {
             let child=Decl {name:d.name+2,open:d.open,exported:true,ambient:false,enumeration:false};
             let body=self.object(child,&param,&path,&mut Vec::new(),depth+1,false)?;
@@ -689,9 +956,22 @@ impl<'a> Runtime<'a> {
             out.push_str(if concise {"=>("}else if single {"=>"}else{"=>{"});
         }
         if (single || function && !global && d.enumeration) && body.ends_with(';') {body.pop();}
-        if d.enumeration {
-            for item in &mut self.comments[mark..] { item.0+=out.len(); }
+        if d.enumeration && !parent.is_empty() && d.exported {
+            let mut keys=Vec::new();
+            let mut stable=true;
+            for member in &self.members[self.floor..] {
+                if member.owner!=path {continue;}
+                if !member.enumeration || member.name=="__proto__" || member.name.parse::<f64>().is_ok() ||
+                    !matches!(member.value,Value::Text(_)|Value::Number(_)) {stable=false;break;}
+                keys.push(member.name.as_str());
+            }
+            keys.sort_unstable();
+            for item in &mut self.closed {if item==&path {item.clear();}}
+            if stable && !keys.windows(2).any(|pair|pair[0]==pair[1]) && self.closed_path(&path) {
+                self.closed.push(path.clone());
+            }
         }
+        for item in &mut self.comments[mark..] {item.0+=out.len();}
         out.push_str(&body);
         if concise {
             if global {
@@ -716,6 +996,45 @@ impl<'a> Runtime<'a> {
         Ok(out)
     }
 
+    // Replacing a lexical initializer with a property assignment loses
+    // NamedEvaluation for an anonymous function, but an explicit name is
+    // observable and must not be overwritten.
+    fn anonymous_function(&self,start:usize,end:usize)->bool {
+        if start>=end || self.work[start].function_end!=end {return false;}
+        let mut i=start;
+        if self.text(i)=="async" {i+=1;}
+        if self.text(i)!="function" {return true;}
+        i+=1;
+        if self.text(i)=="*" {i+=1;}
+        matches!(self.text(i),"("|"<")
+    }
+
+    // Named class evaluation precedes static initializers. Leave classes
+    // with their own name overrides or inner references in declaration
+    // form instead of introducing a conflicting inner binding.
+    fn class_name(&mut self,first:usize,end:usize,statement:&str,body:&mut String)->Option<String> {
+        let open=self.work[first].class_body;
+        if open!=first+2 || open>=end {return None;}
+        let key=self.text(first+1);
+        if (open+1..end).any(|i|self.text(i)==key || matches!(self.text(i),"name"|"eval") ||
+            !self.blocks && self.text(i)=="static" || self.work[i].property_name==1 &&
+            (self.text(i)=="[" || quoted(self.text(i)) && crate::fold::string_value(self.text(i)).as_deref()==Some("name"))) {return None;}
+        let head=&self.src[self.tokens[first].start..self.tokens[open].end];
+        let tail=statement.strip_prefix(head)?;
+        let label=property(key);
+        self.named=true;
+        if self.blocks {
+            body.push_str(&join(&[head,"static{",&self.name_helper,"(this,",&label,");}",tail]));
+            Some(String::from(key))
+        } else {
+            let mut temp=crate::lower_class::fresh(self.src,self.tokens,&join(&["_",key]));
+            if temp==self.name_helper {temp=crate::lower_class::fresh(self.src,self.tokens,&join(&["_",&temp]));}
+            body.push_str(&join(&["const ",&temp,"=class ",&temp,"{",tail,";",&self.name_helper,
+                "(",&temp,",",&label,");let ",key,"=",&temp,";"]));
+            Some(temp)
+        }
+    }
+
     fn namespace(&mut self,d:Decl,path:&str,param:&str,depth:usize) -> Result<Option<(String,bool)>,&'static str> {
         let end=self.pairs[d.open];
         let mut single=false;
@@ -728,6 +1047,7 @@ impl<'a> Runtime<'a> {
         // precedes their declaration. Local bindings in a reopened namespace
         // hide older properties only within this particular declaration.
         let mark=self.locals.len();
+        let before=self.comments.len();
         let mut scan=i;
         let mut variables=Vec::new();
         while scan<end {
@@ -766,7 +1086,9 @@ impl<'a> Runtime<'a> {
             if let Some(child)=self.declaration(i,end) {
                 if !child.ambient {
                     self.parents.push((String::from(path),String::from(param)));
+                    let comments=self.comments.len();
                     let object=self.object(child,param,path,&mut bound,depth+1,false)?;
+                    for item in &mut self.comments[comments..] {item.0+=body.len();}
                     self.parents.pop();
                     runtime=runtime || !object.is_empty();
                     if !object.is_empty() {self.locals.push((String::from(path),self.text(child.name)));}
@@ -868,7 +1190,12 @@ impl<'a> Runtime<'a> {
                     let marker=if (annotated && kind=="const" && position==0 ||
                         self.tokens[var.value].no_side==crate::annotations::RAW) &&
                         self.work[var.value].function_end>var.value {"/* @__NO_SIDE_EFFECTS__ */"} else {""};
-                    body.push_str(&join(&[&target,"=",marker,&expr]));
+                    if !self.name_helper.is_empty() && var.pattern_end==var.start+1 &&
+                        self.anonymous_function(var.value,var.end) {
+                        self.named=true;
+                        let label=property(self.text(var.start));
+                        body.push_str(&join(&[&target,"=/* @__PURE__ */ ",&self.name_helper,"(",marker,&expr,",",&label,")"]));
+                    } else {body.push_str(&join(&[&target,"=",marker,&expr]));}
                     if object {body.push(')');}
                     // Only an emitted assignment can use the enclosing
                     // brace as its terminator. A user loop may require ';'.
@@ -894,15 +1221,24 @@ impl<'a> Runtime<'a> {
                     // Erasing the type may expose an object literal. Group
                     // the expression so it cannot turn into a block.
                     let limit=if assertion && self.text(last-1)==";" {last-1}else{last};
-                    let statement=self.rewrite(first,limit,path,param,false)?;
+                    let mut notes=Vec::new();
+                    let statement=self.rewrite_reads(first,limit,path,param,false,if declaration {None}else{Some(&mut notes)})?;
                     if assertion {body.push('(');}
                     if annotated && self.text(p)=="function" {body.push_str("/* @__NO_SIDE_EFFECTS__ */");}
-                    body.push_str(&statement);
+                    for (pos,key) in notes {self.comments.push((body.len()+pos,key));}
+                    let local=if exported && kind=="class" && !self.name_helper.is_empty() {
+                        self.class_name(first,limit,&statement,&mut body)
+                    }else{None};
+                    if local.is_none() {body.push_str(&statement);}
                     if assertion {body.push_str(");");}
                     else if self.text(last-1)!=";" && (!declaration || self.text(last-1)!="}") {body.push(';');}
                     if exported {
                         if !declaration && kind!="import" {return Err("Unsupported namespace declaration");}
-                        body.push_str(&join(&[param,".",key,"=",key]));
+                        body.push_str(&join(&[param,".",key,"=",local.as_deref().unwrap_or(key)]));
+                        if self.text(p)=="function" && !self.name_helper.is_empty() {
+                            self.named=true;
+                            body.push_str(&join(&[";",&self.name_helper,"(",key,",",&property(key),")"]));
+                        }
                         if !self.compact || self.syntax || last!=end {body.push(';');}
                         self.members.push(Member {owner:String::from(path),name:String::from(key),enumeration:false,value:Value::Unknown});
                     }
@@ -931,6 +1267,15 @@ impl<'a> Runtime<'a> {
                         used.push(aliases[i].3);
                     }
                 }
+            }
+            let mut removed=0;
+            let mut slot=0;
+            for item in &mut self.comments[before..] {
+                while slot<aliases.len() && aliases[slot].1<=item.0 {
+                    if !live[slot] {removed+=aliases[slot].1-aliases[slot].0;}
+                    slot+=1;
+                }
+                item.0-=removed;
             }
             let mut result=String::new();
             let mut cursor=0;
@@ -963,6 +1308,7 @@ pub struct Lowered {
     pub js:String,
     enums:Vec<Enum>,
     comments:Vec<(usize,String)>,
+    calls:Vec<usize>,
 }
 
 fn safe_comment(name:&str)->bool {
@@ -979,7 +1325,7 @@ fn annotate(t:&mut Token,pool:&mut Vec<String>,name:&str) {
 
 impl Lowered {
     pub fn inline(&self,t:&mut [Token],pool:&mut Vec<String>,syntax:bool,shake:bool) {
-        if self.enums.is_empty() {return;}
+        if self.enums.is_empty() && self.comments.is_empty() {return;}
         let src=self.js.as_str();
         let raw=|i:usize| &src[t[i].start..t[i].end];
         let mut index=Vec::new();
@@ -1041,7 +1387,11 @@ impl Lowered {
                 let Some(key)=crate::fold::string_value(part) else {valid[k]=false;continue;};
                 key
             } else {valid[k]=false;continue;};
-            let Ok(member)=e.values.binary_search_by(|v|v.name.cmp(&key)) else {valid[k]=false;continue;};
+            let Ok(member)=e.values.binary_search_by(|v|v.name.cmp(&key)) else {
+                if token.pure && tail=="(" && self.calls.binary_search(&token.start).is_ok() {continue;}
+                valid[k]=false;
+                continue;
+            };
             if token.hidden || optional || matches!(tail,"("|"?.") || tail.starts_with('`') {continue;}
             let member=&e.values[member];
             // Avoid introducing a directive, or changing the target of
@@ -1051,7 +1401,7 @@ impl Lowered {
             let literal=match &member.value {
                 Value::Number(n)=>{
                     let s=number(*n);
-                    if s.starts_with('-') || tail=="." {join(&["(",&s,")"])} else {s}
+                    if s.starts_with('-') && !matches!(tail,","|")"|"]"|";"|"}") || tail=="." {join(&["(",&s,")"])} else {s}
                 }
                 Value::Text(s)=>{
                     // ECMA-262 String exotic objects expose a non-writable
@@ -1112,7 +1462,7 @@ impl Lowered {
 fn static_enum(e:&Enum)->bool {
     (1..e.values.len()).all(|i|e.values[i-1].name!=e.values[i].name) &&
         e.values.iter().all(|v|v.name!="__proto__" && v.name.parse::<f64>().is_err() &&
-        match v.value {Value::Number(n)=>n.is_finite(),Value::Text(_)=>true,_=>false})
+        match v.value {Value::Number(n)=>n.is_finite(),Value::Text(_)|Value::RuntimeText=>true,_=>false})
 }
 
 // Only TS declarations supply constants. A user-authored IIFE, even with
@@ -1120,12 +1470,12 @@ fn static_enum(e:&Enum)->bool {
 pub(crate) fn exported_enums(src:&str,compact:bool)->Output {
     let tokens=crate::lexer::scan(src)?;
     if tokens.iter().any(|t|t.escaped) {return Ok(String::new());}
-    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,true,0,&mut Vec::new())? else {
+    let Some(lowered)=lower(src,&tokens,false,false,false,false,false,true,0,&mut Vec::new(),None)? else {
         return Ok(String::new());
     };
     let mut out=String::new();
     for e in &lowered.enums {
-        if e.scope!=tokens[0].start || e.parts.len()!=1 || !static_enum(e) {continue;}
+        if e.scope!=tokens[0].start || e.parts.len()!=1 || !static_enum(e) || e.values.iter().any(|v|matches!(v.value,Value::RuntimeText)) {continue;}
         for v in &e.values {
             let mut literal=match &v.value {
                 Value::Text(s)=>property(s),

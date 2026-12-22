@@ -41,7 +41,7 @@ fn literal(s:&str)->bool {
 
 // Split only the outer argument list. A template substitution has its own
 // delimiter rules, so it must not be scanned as a comma-separated list.
-fn parts(src:&str,t:&[Token],mut a:usize,b:usize)->Option<Vec<(usize,usize)>> {
+pub(crate) fn parts(src:&str,t:&[Token],mut a:usize,b:usize)->Option<Vec<(usize,usize)>> {
     let mut list=Vec::new();
     let mut depth=0usize;
     for i in a..b {
@@ -69,6 +69,23 @@ fn member(src:&str,t:&[Token],a:usize,b:usize)->bool {
 
 fn single_call(src:&str,t:&[Token],a:usize,b:usize)->bool {
     a+2<b && t[a].atom && word(src,t,a+1)=="(" && t[a+1].left==a && t[a+1].right==b
+}
+
+// A direct argument is passed as a value. Only remove the wrapper at
+// an actual argument-list boundary. A parenthesized operand could feed a
+// typeof, delete, or direct eval and still be a Reference after printing.
+fn argument(src:&str,t:&[Token],i:usize,end:usize)->bool {
+    if i==0 || !matches!(word(src,t,i-1),"("|",") || !matches!(word(src,t,end),")"|",") {return false;}
+    let mut open=i;
+    while open>0 && i-open<256 {
+        open-=1;
+        let stop=t[open].right;
+        if stop<=end || t[open].left>=open || word(src,t,open)!="(" {continue;}
+        if stop>=t.len() || stop-open>256 || t[open].hidden || t[open].paren_end!=0 ||
+            word(src,t,stop-1)!=")" {return false;}
+        return parts(src,t,open+1,stop-1).map_or(false,|args|args.contains(&(i,end)));
+    }
+    false
 }
 
 // Removing the initial call in (empty(), value) must still apply GetValue.
@@ -152,7 +169,7 @@ fn apply(src:&str,t:&mut [Token],pool:&mut Vec<String>,i:usize,kind:u8,compact:b
         // A syntactic group around the original call can carry a Reference
         // into a later call, tag or delete expression. Leave ambiguous
         // contexts intact, especially under typeof and new.
-        if !(name && call && !delete || grouped && delete ||
+        if !(name && !delete && (call || statement || argument(src,t,i,end)) || grouped && delete ||
             (scalar || single_call(src,t,a,b)) && (statement || matches!(next,","|";"|"]"|")"|"")) && !delete) {
             return;
         }

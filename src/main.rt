@@ -99,7 +99,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            if compat>31 {return Err("Invalid JS feature header");}
+            if compat>63 {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -167,7 +167,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let format=if to_esm {0} else {output_format};
     let node_mode=format!=0 && features & 268435456!=0;
     let records = bundle || format != 0;
-    let keep_names = features & 524288 != 0 || format != 0;
+    let preserve_names=features & 524288!=0;
+    let keep_names = preserve_names || format != 0;
     // alwaysStrict applies to JS as well. TS field and import policies
     // only affect TS/TSX, including mixed-language module graphs.
     // The high bit selects structured import records for plugin graphs.
@@ -199,6 +200,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             _ => Err("Unknown data loader"),
         };
     }
+    // Older target frames use a single bit for both ES2018 features.
+    // The format bits have already been consumed by this point.
+    let features=if (features & 256!=0)!=(compat & 32!=0) {
+        features | lower_async::FOR_AWAIT
+    } else {features};
     let mut jsx = jsx::State::new();
     if flags & 72 == 72 {
         // Source maps are currently JS/TS only. For JSX this bit indicates
@@ -261,6 +267,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             lowered.insert_str(offset,&imports);
         }
     }
+    let fragments=!ignored && !jsx.fragment_reads.is_empty() && jsx_imports.1==0 &&
+        !source.contains("React") && !source.contains("globalThis") && !source.contains("window");
     let source = if flags & 8 != 0 && !jsx.preserve { lowered.as_str() } else { source };
     if jsx.preserve { tokens.push(lexer::token(source.len(),source.len(),jsx.trailing_newline)); }
     else if restricted {
@@ -270,6 +278,11 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     else if flags & 8==0 {tokens=lexer::scan_with_state(source,&mut jsx)?;}
     else { tokens = lexer::scan(source)?; }
+    if fragments && !tokens.iter().any(|t|t.escaped) {
+        for t in &mut tokens {
+            if jsx.fragment_reads.binary_search(&t.start).is_ok() {t.generated_fragment=true;}
+        }
+    }
     let targets=if source.contains('/') {
         // Validate literal copies so the parser still sees offsets into
         // the exact JS text that was scanned.
@@ -290,7 +303,10 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let runtime = if flags & 1 != 0 && !jsx.preserve &&
         (source.contains("enum") || source.contains("namespace") || source.contains("module") ||
             source.contains("export") && source.contains('=')) {
-        ts_runtime::lower(source,&tokens,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans)?
+        let names=if preserve_names {
+            Some(ts_runtime::Names{before_link:compat&8!=0 || targets & (1<<23)!=0,blocks:features&4==0})
+        }else{None};
+        ts_runtime::lower(source,&tokens,syntax,es5,flags&2!=0,features&32==0,extra & 8 != 0,targets & (1<<23 | 1<<29)==0,if restricted {parser::NO_AMBIGUOUS}else{0},&mut jsx.spans,names)?
     } else { None };
     let source = if let Some(ref result) = runtime {
         let js=&result.js;
@@ -358,7 +374,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         }
     }
     let ts_options=if to_esm && !bundle && original_positions {ts_options | parser::WARN_REQUIRE} else {ts_options};
-    if ignored {for t in &mut tokens {t.pure=false;t.no_side=0;}}
+    if ignored {for t in &mut tokens {t.pure=false;t.explicit_pure=false;t.no_side=0;}}
     let reference_policy=if targets & (1<<23)!=0 {syntax::UNLINKED_REFERENCES} else {0};
     let symbols=shake && flags & 128==0 && !es5 && targets & es5::OBJECT==0 &&
         source==original && shake::symbol_source(source,&tokens);
@@ -386,6 +402,10 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     // Validate strict mode first. Only the lowering pass can prove that an
     // await is unreachable and remove it for a synchronous output format.
     let mut features=features;
+    if common_bindings && features & 128!=0 && plan.lines().any(|line|line=="C") &&
+        !plan.lines().any(|line|line=="S") {
+        features|=lower_async::COMMONJS_RECEIVER;
+    }
     if records && tokens.iter().any(|t| t.module_marker && &source[t.start..t.end]=="await") {
         if bundle && ts_options & 67108864==0 {
             return Err("Asynchronous modules are not supported by the relative linker");

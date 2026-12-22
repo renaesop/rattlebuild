@@ -26,16 +26,59 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
         return Err("Unsupported object rest binding context for target lowering");
     }
     let end = tokens[equals].right;
-    let mut exclusions = String::from("[");
-    let mut i = open+1;
-    while i < dots {
-        let key = raw(src,tokens,i);
-        if crate::unicode::identifier(key,0,true) == 0 {
-            return Err("Unsupported computed or literal object rest binding key");
+    let mut exclusions=String::from("[");
+    let mut pattern=String::new();
+    let mut offset=tokens[open].start;
+    let mut keys=String::from(name);
+    keys.push_str("_keys");
+    let mut slot=0usize;
+    let mut i=open+1;
+    while i<dots {
+        let key=raw(src,tokens,i);
+        if key=="[" {
+            let start=i;
+            i+=1;
+            let mut depth=1;
+            while i<dots && depth>0 {
+                match raw(src,tokens,i) {
+                    "["=>depth+=1, "]"=>depth-=1, _=>{}
+                }
+                i+=1;
+            }
+            if depth!=0 || i>=dots || raw(src,tokens,i)!=":" {
+                return Err("Invalid computed object rest key");
+            }
+            // Keep the expression in the binding pattern so the source is
+            // checked first and earlier defaults have run. The only own
+            // key of this literal is already a string or a symbol. Reuse
+            // it for the property read and for CopyDataProperties.
+            pattern.push_str(&src[offset..tokens[start].end]);
+            pattern.push_str(&keys);
+            pattern.push('[');
+            pattern.push_str(&slot.to_string());
+            pattern.push_str("]=Reflect.ownKeys({");
+            pattern.push_str(&src[tokens[start].start..tokens[i-1].end]);
+            pattern.push_str(":0})[0]");
+            offset=tokens[i-1].start;
+            exclusions.push('0');
+        } else {
+            if key.starts_with('"') || key.starts_with('\'') {
+                exclusions.push_str(key);
+            } else if key.as_bytes()[0].is_ascii_digit() || key.starts_with('.') {
+                exclusions.push_str("\"\"+");
+                exclusions.push_str(key);
+            } else if key.contains('\\') {
+                // IdentifierName escapes have the same meaning in strings.
+                exclusions.push('"');
+                exclusions.push_str(key);
+                exclusions.push('"');
+            } else {
+                crate::data::quote(key,&mut exclusions);
+            }
+            i+=1;
         }
-        crate::data::quote(key,&mut exclusions);
         exclusions.push(',');
-        i += 1;
+        slot+=1;
         if raw(src,tokens,i) == ":" { i += 2; }
         if i<dots && raw(src,tokens,i)=="=" && tokens[i].right>i {i=tokens[i].right;}
         if i >= dots || raw(src,tokens,i) != "," {
@@ -50,7 +93,15 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
     out.push('=');
     out.push_str(&src[tokens[equals+1].start..tokens[end-1].end]);
     out.push(',');
-    out.push_str(&src[tokens[open].start..tokens[dots].start]);
+    if !pattern.is_empty() {
+        out.push_str(&keys);
+        out.push('=');
+        out.push_str(&exclusions);
+        out.push(',');
+        out.push_str(&pattern);
+        exclusions=keys;
+    }
+    out.push_str(&src[offset..tokens[dots].start]);
     out.push_str("}=");
     out.push_str(name);
     out.push(',');

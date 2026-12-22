@@ -422,6 +422,41 @@ pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str]
     Ok(p.requests)
 }
 
+
+// An export assignment writes through the CommonJS host parameter.
+// A local called module can shadow it, including in a TDZ. Only change
+// references resolved to the top-level declaration. The parser also marks
+// shorthand keys and inner parameter scopes in this pass.
+pub(crate) fn export_local(src:&str,t:&mut [Token],options:u32,host:&[usize]) -> Result<Vec<usize>,&'static str> {
+    let fold=crate::fold::Fold::new(src,t,false,false);
+    let mut graph=crate::requests::Graph::new(false);
+    graph.track_imports();
+    let mut p=Parser::new(src,t,fold,true,options,graph);
+    program(&mut p,false)?;
+    let mut edits=Vec::new();
+    if !p.declarations.module_declarations().iter().any(|&(name,i,_)|name=="module" && !p.tokens[i].hidden) {
+        return Ok(edits);
+    }
+    if p.tokens.iter().enumerate().any(|(i,token)|token.with_stmt ||
+        token.atom && token_text(src,p.tokens,i)=="eval") {
+        return Err("Cannot rename a local module binding across dynamic scope in an export assignment");
+    }
+    p.requests.leave(p.tokens.len());
+    p.requests.collect_names();
+    let slot=p.requests.names.binary_search(&String::from("module")).ok();
+    let mut next=0;
+    let mut shadow=vec![0usize;p.requests.names.len()];
+    for i in 0..p.tokens.len()-1 {
+        p.requests.advance(&mut next,i,&mut shadow);
+        let token=p.tokens[i];
+        if token.hidden || token.label_slot!=0 || token.module_alias || token.module_marker ||
+            token_text(src,p.tokens,i)!="module" || host.binary_search(&token.start).is_ok() ||
+            slot.map_or(false,|k|i<shadow[k]) || crate::rename::kind(src,p.tokens,i)==1 {continue;}
+        edits.push(i);
+    }
+    Ok(edits)
+}
+
 // The linker analyzes the emitted JS, so generated helpers and lowered
 // declarations participate in capture checks along with authored names.
 pub(crate) fn link_scope(src:&str,t:&mut [Token],graph:crate::requests::Graph)
@@ -523,6 +558,14 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     warnings.push_str(&p.properties.log.records);
     let strict = p.directive(0).is_some();
     let force_strict = ts_options & 33554432 != 0;
+    // In (/* @__PURE__ */ name)(args) the annotated expression is
+    // only the identifier. The call starts outside that grouping.
+    for i in 1..p.tokens.len() {
+        if p.tokens[i].explicit_pure && p.tokens[i].atom && p.tokens[i-1].paren_end==i+2 {
+            p.tokens[i].pure=false;
+            p.tokens[i].explicit_pure=false;
+        }
+    }
     if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
     p.requests.calls(src,p.tokens,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
@@ -579,7 +622,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
             }
         }
         let keep = if keep == "*" { roots.as_str() } else { keep };
-        crate::shake::prune(src, p.tokens, &ranges, keep, imports, default_name, &mut p.plan,p.requests.active);
+        crate::shake::prune(src, p.tokens, &ranges, keep, imports, default_name, &mut p.plan,p.requests.active,p.fold.intrinsics && src==original);
         if p.requests.active && keep.starts_with('#') {
             crate::chunks::ranges(src,p.tokens,&ranges,keep.starts_with("#entry "),&mut p.plan);
         }
@@ -594,9 +637,19 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
             let next=p.functions[k];
             if scope!=next.0 || name!=next.1 || scope==0 && p.module {continue;}
             let end=p.tokens[start].statement_end;
-            // Only merge adjacent declarations. A following string must
-            // not become a directive, nor can a binding statement move.
-            if end!=next.2 || p.tokens[start..end].iter().any(|t|t.module_marker) {continue;}
+            if end!=next.2 {
+                // In a linked script, hoisting selects the last top-level
+                // declaration even when there are statements in between.
+                // Never apply this to a block function or expose a string
+                // expression as a directive after removing a declaration.
+                if scope!=0 || !shake || !p.requests.active ||
+                    ranges.binary_search(&(start,end)).is_err() ||
+                    ranges.binary_search(&(next.2,p.tokens[next.2].statement_end)).is_err() {continue;}
+                let mut after=end;
+                while after<next.2 && p.tokens[after].hidden {after+=1;}
+                if matches!(token_text(src,p.tokens,after).as_bytes().first(),Some(34|39)) {continue;}
+            }
+            if p.tokens[start..end].iter().any(|t|t.module_marker) {continue;}
             for t in &mut p.tokens[start..end] {t.hidden=true;t.finish=false;t.semi=false;}
         }
         if ts_options & crate::syntax::UNLINKED_REFERENCES!=0 && !bundle {
@@ -1886,10 +1939,10 @@ impl<'a> Parser<'a> {
         // A moved async body becomes a synchronous generator. Its
         // await-using declarations must be lowered before that move.
         let mut targets=32768;
-        if asynchronous && self.await_mode==1 {
+        if (asynchronous || for_await) && self.await_mode==1 {
             targets|=if self.generator {256}else{128};
         }
-        if for_await {targets|=256;}
+        if for_await {targets|=crate::lower_async::FOR_AWAIT;}
         self.tokens[start].resource_targets=targets;
         let mut names = Vec::new();
         let mut nullable = self.fold.syntax && !asynchronous && !in_loop;

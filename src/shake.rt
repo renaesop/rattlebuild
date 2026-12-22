@@ -8,6 +8,10 @@ fn text<'a>(src: &'a str, t: Token) -> &'a str {
 // For a dead binding discard the initializer only if every argument
 // is inert. Retain reads (even undefined), coercions and computed keys.
 pub(crate) fn inert_call(src:&str,t:&[Token],base:usize)->bool {
+    inert_invocation(src,t,base,&[])
+}
+
+fn inert_invocation(src:&str,t:&[Token],base:usize,ready:&[&str])->bool {
     if t.len()<2 || !t[0].pure || t.iter().any(|v|v.hidden || v.jsx || v.module_marker || v.replacement!=0) {return false;}
     let word=|i:usize|text(src,t[i]);
     let end=if word(t.len()-1)==";" {t.len()-1} else {t.len()};
@@ -17,19 +21,44 @@ pub(crate) fn inert_call(src:&str,t:&[Token],base:usize)->bool {
     open+=1;
     while open+1<end && word(open)=="." {open+=2;}
     if ctor && end==open {return t[0].right==base+end;}
-    // The annotation covers just this invocation. A later call, access
-    // or comma expression can still be effectful.
+    // A source comment covers the outermost CallExpression, including
+    // its target. A configured pure name applies only to that name.
+    // Follow parsed call boundaries, never a binary operator or sequence.
+    if t[0].explicit_pure {
+        let receiver=base+if ctor {1}else{0};
+        while open+2<=end && word(open)=="(" && t[open].left==receiver &&
+            t[open].right>base+open+1 && t[open].right<base+end {
+            open=t[open].right-base;
+            while open+1<end && word(open)=="." && t[open].left==receiver {open+=2;}
+        }
+    }
     if open+2>end || word(open)!="(" || t[open].right!=base+end || word(end-1)!=")" {return false;}
     let mut arg=open+1;
     while arg<end-1 {
         let s=word(arg);
         if s.as_bytes()[0].is_ascii_digit() || s.starts_with("'") || s.starts_with('"') ||
-            matches!(s,"true"|"false"|"null") {arg+=1;}
+            matches!(s,"true"|"false"|"null") || read(src,t,arg,ready) {arg+=1;}
+        else if arg==open+1 && arg+2<end-1 && t[arg].generated_fragment && s=="React" &&
+            word(arg+1)=="." && word(arg+2)=="Fragment" {arg+=3;}
         else if arg+1<end-1 && (s=="[" && word(arg+1)=="]" || s=="{" && word(arg+1)=="}") {arg+=2;}
         else {return false;}
         if arg==end-1 {break;}
         if word(arg)!="," {return false;}
         arg+=1;
+    }
+    true
+}
+
+// A discarded array still evaluates each element. Require an ordinary
+// list of primitive values, initialized reads, or removable calls. Never
+// infer that an array spread is inert just because its operand is local.
+fn inert_array(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str])->bool {
+    if b<=a+2 || b-a>256 || text(src,t[a])!="[" || text(src,t[b-1])!="]" ||
+        t[a..b].iter().any(|x|x.jsx || x.module_marker || x.hidden || x.replacement!=0) {return false;}
+    let Some(elements)=crate::inline::parts(src,t,a+1,b-1) else {return false;};
+    for (first,last) in elements {
+        if first+1==last && (scalar(src,t,first,false) || read(src,t,first,ready)) {continue;}
+        if !inert_invocation(src,&t[first..last],first,ready) {return false;}
     }
     true
 }
@@ -243,17 +272,67 @@ fn template(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str])->bool {
     true
 }
 
+// ArrayBindingPattern uses the iterator protocol, including IteratorClose.
+// Only inspect literal array inputs under the same unmodified-intrinsics
+// assumption as Fold. A spread must itself be a literal array.
+fn array_end(src:&str,t:&[Token],a:usize,b:usize,depth:usize)->Option<usize> {
+    if a>=b || depth>12 || text(src,t[a])!="[" {return None;}
+    let mut i=a+1;
+    while i<b {
+        match text(src,t[i]) {
+            "]"=>return Some(i+1),
+            ","=>{i+=1;continue;}
+            "..."=>i=array_end(src,t,i+1,b,depth+1)?,
+            "["=>i=array_end(src,t,i,b,depth+1)?,
+            _ if scalar(src,t,i,false)=>i+=1,
+            _=>return None,
+        }
+        if i>=b || !matches!(text(src,t[i]),","|"]") {return None;}
+    }
+    None
+}
+
+fn array_binding<'a>(src:&'a str,t:&[Token],a:usize,b:usize,names:&mut Vec<&'a str>)->bool {
+    if b-a>256 || t[a..b].iter().any(|x|x.hidden || x.jsx || x.replacement!=0 || x.module_marker) {return false;}
+    let mut i=a+1;
+    while i<b && text(src,t[i])!="]" {
+        if text(src,t[i])=="," {i+=1;continue;}
+        let rest=text(src,t[i])=="...";
+        if rest {i+=1;}
+        if i>=b || !crate::parser::binding_name(text(src,t[i])) {return false;}
+        names.push(text(src,t[i]));
+        i+=1;
+        if i>=b || text(src,t[i])!="]" && (rest || text(src,t[i])!=",") {return false;}
+    }
+    i+2<b && text(src,t[i+1])=="=" && array_end(src,t,i+2,b,0)==Some(b)
+}
+
+// Reading an ordinary built-in constructor has no effect. A local binding,
+// a reassignment, a getter, or a second occurrence that may be an alias
+// prevents this optimization. Restrict heritage folding to empty bodies.
+fn standard_base(src:&str,t:&[Token],a:usize,b:usize)->bool {
+    if b!=a+6 || t[a].class_body!=a+4 || !t[a+3].atom || text(src,t[a+2])!="extends" ||
+        text(src,t[a+4])!="{" || text(src,t[a+5])!="}" {return false;}
+    let base=text(src,t[a+3]);
+    matches!(base,"Object"|"Array"|"Date"|"Error"|"Iterator"|"Map"|"Promise"|"RegExp"|"Set"|
+        "WeakMap"|"WeakSet") && !(0..t.len()).any(|i|i!=a+3 && text(src,t[i])==base)
+}
+
 // Collect all names owned by one statement. Retaining any name keeps
 // the complete declaration so the remaining bindings stay in scope.
-fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,ready:&mut Vec<&'a str>,
+fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,intrinsics:bool,ready:&mut Vec<&'a str>,
     names:&mut Vec<&'a str>) {
     while a<b && t[a].hidden && !t[a].init {a+=1;}
     if a+1>=b || t[a].init || t[a..b].iter().any(|item|item.init || !bundle && item.module_marker) {return;}
     let word=|i:usize|text(src,t[i]);
     if word(a)=="async" && word(a+1)=="function" {a+=1;}
-    if word(a)=="function" || word(a)=="class" && t[a].inert_end==b {
+    if word(a)=="function" || word(a)=="class" && (t[a].inert_end==b ||
+        intrinsics && standard_base(src,t,a,b)) {
         let index=if word(a+1)=="*" {a+2}else{a+1};
-        if index<b && crate::parser::binding_name(word(index)) {names.push(word(index));}
+        if index<b && crate::parser::binding_name(word(index)) {
+            names.push(word(index));
+            if word(a)=="function" {ready.push(word(index));}
+        }
         return;
     }
     if t[a].resource && word(a)=="using" && t[a].inert_end==b {
@@ -261,6 +340,12 @@ fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,ready:&
         return;
     }
     if !matches!(word(a),"var"|"let"|"const") {return;}
+    if intrinsics && word(a+1)=="[" {
+        if array_binding(src,t,a+1,b,names) {
+            for &name in names.iter() {ready.push(name);}
+        } else {names.clear();}
+        return;
+    }
     let mut i=a+1;
     while i<b {
         if t[i].hidden || !crate::parser::binding_name(word(i)) {names.clear();return;}
@@ -269,7 +354,7 @@ fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,ready:&
         while i<b && t[i].hidden {i+=1;}
         if i<b && word(i)=="=" {
             i+=1;
-            if i>=b || !(value(src,t,i,b) || inert_call(src,&t[i..b],i) ||
+            if i>=b || !(value(src,t,i,b) || inert_invocation(src,&t[i..b],i,ready) || inert_array(src,t,i,b,ready) ||
                 template(src,t,i,b,ready) || type_test(src,t,i,b,ready,bundle)) {names.clear();return;}
             i=b;
         }
@@ -289,7 +374,7 @@ fn mark_imports(imports: &str, plan: &mut String) {
 }
 
 pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
-             keep: &str, imports: &str, default_name:&str, plan: &mut String,bundle:bool) {
+             keep: &str, imports: &str, default_name:&str, plan: &mut String,bundle:bool,intrinsics:bool) {
     // Bail out instead of doing unbounded name lookup on large modules.
     let size = ranges.len() + imports.split_ascii_whitespace().count();
     if size > 8_000_000 / tokens.len() || src.contains("eval") || tokens.iter().any(|t| t.jsx || t.with_stmt) {
@@ -298,6 +383,11 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
     }
 
     let global_undefined=tokens.iter().all(|t|text(src,*t)!="undefined" || t.atom && !t.key && !t.hidden);
+    // Follow Fold's built-in assumptions only in the initial declaration
+    // prefix, without imported code or visible hooks into the prototypes.
+    let mut standard=bundle && intrinsics && !src.contains("import") && !src.contains("global") &&
+        !src.contains("window") && !src.contains("self") && !src.contains("this") &&
+        !src.contains("Function") && !src.contains("Reflect") && !tokens.iter().any(|v|v.escaped);
     let mut ready=Vec::new();
     let mut owned=Vec::new();
     let mut names = Vec::new();
@@ -315,9 +405,25 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
             if matches!(value,"true"|"false"|"null") || value.starts_with('"') || value.starts_with("'") ||
                 value.as_bytes()[0].is_ascii_digit() {owned.push(default_name);}
         } else if global_undefined || !tokens[start..end].iter().any(|v|text(src,*v)=="undefined") {
-            candidates(src,tokens,start,stop,bundle,&mut ready,&mut owned);
+            candidates(src,tokens,start,stop,bundle,standard,&mut ready,&mut owned);
         }
-        let removable = tokens[start].expr_stmt && (inert_call(src,&tokens[start..end],start) ||
+        if standard && start<stop {
+            // Any earlier expression statement, computed write or
+            // arbitrary initializer can change a built-in by alias.
+            let word=|i:usize|text(src,tokens[i]);
+            standard=match word(start) {
+                "var"|"let"|"const" if start+1<stop => {
+                    if word(start+1)=="[" {!owned.is_empty()}
+                    else {crate::parser::binding_name(word(start+1)) && (stop==start+2 ||
+                        stop==start+4 && word(start+2)=="=" && (scalar(src,tokens,start+3,false) ||
+                        crate::parser::binding_name(word(start+3))))}
+                }
+                "class" => tokens[start].class_body+2==stop && (stop==start+4 ||
+                    stop==start+6 && word(start+2)=="extends" && tokens[start+3].atom),
+                _=>false,
+            };
+        }
+        let removable = tokens[start].expr_stmt && (inert_invocation(src,&tokens[start..end],start,&ready) ||
             inert_statement(src,tokens,start,stop,&ready));
         // A following string may become a Directive Prologue if all
         // preceding statements are removed. Keep its nearest boundary.

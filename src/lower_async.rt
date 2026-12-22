@@ -1,5 +1,9 @@
 use crate::lexer::Token;
 
+pub const FOR_AWAIT:u32=1<<21;
+pub const COMMONJS_RECEIVER:u32=1<<19;
+pub const ASYNC:u32=128 | 256 | FOR_AWAIT;
+
 type Check = Result<(), &'static str>;
 
 // ECMA-262 AsyncFunctionStart / Await. Start inside the Promise executor
@@ -189,6 +193,9 @@ struct Lower<'a> {
     run: bool,
     task: String,
     generator: bool,
+    external_generator: bool,
+    loop_id: usize,
+    single_loops: Vec<usize>,
     iterator: bool,
     compact_iterator: bool,
     compact_names: bool,
@@ -203,7 +210,7 @@ struct Lower<'a> {
 }
 
 pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result<Option<String>, &'static str> {
-    if features & 384 == 0 || tokens.len() < 2 { return Ok(None); }
+    if features & ASYNC == 0 || tokens.len() < 2 { return Ok(None); }
     let mut prefix = String::from("__ra");
     let mut n = 0;
     while src.contains(prefix.as_str()) {
@@ -225,8 +232,36 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         names.sort_unstable();
     }
     let task=crate::lower_class::fresh(src,tokens,"__async");
-    let compact_names = features & 256 != 0 && !src.contains("\\") &&
-        !tokens.iter().any(|t| matches!(&src[t.start..t.end],"iter"|"more"|"temp"|"error"|"eval"|"__forAwait"));
+    // The CommonJS factory binds its receiver and exports parameter
+    // to the same object. Only use the parameter if no nested receiver,
+    // mapped arguments, rebinding or dynamic scope could change it.
+    let mut features=features;
+    if features & COMMONJS_RECEIVER!=0 && tokens.iter().enumerate().any(|(i,t)|{
+        let word=&src[t.start..t.end];
+        t.with_stmt || t.escaped || matches!(word,"arguments"|"eval"|"class"|"function"|"super") ||
+            word=="{" && t.function_end>i && (i==0 || &src[tokens[i-1].start..tokens[i-1].end]!="=>") ||
+            word=="exports" && (!t.atom || i+1>=tokens.len() ||
+                !matches!(&src[tokens[i+1].start..tokens[i+1].end],"."|"["))
+    }) {features &= !COMMONJS_RECEIVER;}
+    let mut external_generator=targets & (1<<23)!=0;
+    let mut compact_names=!src.contains("\\");
+    let mut single_loops=Vec::new();
+    let mut repeated=0;
+    for (i,t) in tokens.iter().enumerate() {
+        let word=&src[t.start..t.end];
+        if matches!(word,"__await"|"__asyncGenerator"|"__yieldStar") {external_generator=false;}
+        if matches!(word,"eval"|"__forAwait") {compact_names=false;}
+        for base in ["iter","more","temp","error"] {
+            if let Some(tail)=word.strip_prefix(base) {
+                if tail.as_bytes().iter().all(|b| b.is_ascii_digit()) {compact_names=false;}
+            }
+        }
+        if t.statement_end>i && matches!(word,"while"|"for"|"do") {
+            if repeated<=i && word=="for" && i+1<tokens.len() &&
+                &src[tokens[i+1].start..tokens[i+1].end]=="await" {single_loops.push(i);}
+            repeated=repeated.max(t.statement_end);
+        }
+    }
     // Reserve unbound references before turning loop bindings into
     // ordinary declarations. Keep property names out of this set.
     let mut globals=Vec::new();
@@ -249,11 +284,19 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
         globals.sort_unstable();
     }
     let mut pass = Lower {src,tokens,features,targets,module,names,prefix,task,run:false,generator:false,iterator:false,
-        compact_names,globals,alias:("",String::new()),compact_iterator:false,
+        external_generator,loop_id:0,single_loops,compact_names,globals,alias:("",String::new()),compact_iterator:false,
         super_read:false,super_write:false,super_bind:false,reflect:false,captures:0,out:String::new()};
     let end = tokens.len()-1;
     pass.out.push_str(&src[..tokens[0].start]);
-    pass.range(0,end,plain())?;
+    // A module can support AwaitExpression while its target lacks
+    // ForAwaitOfStatement or AsyncFunctionDeclaration. Only the module
+    // evaluation context inherits that capability. Nested synchronous
+    // functions still open a plain scope.
+    let mut root=plain();
+    if features & 8192==0 && tokens.iter().any(|t|t.module_marker && &src[t.start..t.end]=="await") {
+        root.kind=Kind::Native;
+    }
+    pass.range(0,end,root)?;
     if !pass.run && !pass.generator && !pass.iterator && !pass.compact_iterator { return Ok(None); }
     for i in 0..end {
         let t = tokens[i];
@@ -269,7 +312,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     // Declarations are hoisted. Appending them preserves the hashbang,
     // directive prologue and evaluation order of the original program.
     if pass.run && targets & (1<<23)==0 { pass.code(RUN); }
-    if pass.generator { pass.code(GENERATOR); }
+    if pass.generator && !pass.external_generator { pass.code(GENERATOR); }
     if pass.iterator { pass.code(ITERATOR); }
     Ok(Some(pass.out))
 }
@@ -450,6 +493,17 @@ impl<'a> Lower<'a> {
         }
         if !block && !arrow { return Err("Unsupported async function body"); }
         let count = self.arity(first,last)?;
+        if arrow && !block && !outer.moved && self.features & COMMONJS_RECEIVER!=0 &&
+            self.text(body)=="this" && self.local_params(first,last,last) &&
+            (body+1==end || body+3==end && self.text(body+1)==".") {
+            self.run=true;
+            self.out.push('(');
+            self.range(first,last,outer)?;
+            self.code(")=>@run(exports,null,function*(){return exports");
+            self.out.push_str(&self.src[self.tokens[body].end..self.tokens[end-1].end]);
+            self.out.push_str(";})");
+            return Ok(());
+        }
         let returned=self.alias.0=="arguments";
         if arrow && block && !generator && !outer.moved && (returned || self.local_params(first,last,end)) {
             self.run=true;
@@ -516,13 +570,17 @@ impl<'a> Lower<'a> {
         let write = self.super_write;
         let bind = self.super_bind;
         if own { self.super_read = false; self.super_write = false; self.super_bind = false; }
-        if generator { self.generator = true; self.code("return @gen("); }
+        if generator {
+            self.generator = true;
+            if self.external_generator {self.out.push_str("return __asyncGenerator(");}
+            else {self.code("return @gen(");}
+        }
         else { self.run = true; self.code("return @run("); }
         if arrow {
             self.out.push_str("void 0,[");
             self.placeholders(count,tail);
             self.out.push(']');
-        } else if !generator && first==last && !(body..end).any(|n|matches!(self.text(n),"arguments"|"eval")) {
+        } else if first==last && !(body..end).any(|n|matches!(self.text(n),"arguments"|"eval")) {
             self.out.push_str("this,null");
         } else { self.out.push_str("this,arguments"); }
         self.out.push_str(",function*(");
@@ -619,6 +677,10 @@ impl<'a> Lower<'a> {
     }
 
     fn suspend(&mut self, kind: Kind, open: bool) {
+        if self.external_generator && kind==Kind::Generator {
+            self.out.push_str(if open {"(yield new __await("} else {"))"});
+            return;
+        }
         self.out.push_str(match (kind,open) {
             (Kind::Task,true) => "(yield (",
             (Kind::Generator,true) => "(yield [1,(",
@@ -628,13 +690,48 @@ impl<'a> Lower<'a> {
         });
     }
 
-    // A loop occupying an entire function body can use function-scoped
-    // temporaries. Keep the block form for nested loops and for a lexical
-    // binding whose uninitialized value is observable from the RHS.
+    // A linked generator distinguishes an awaited value from a public
+    // yield with a tagged pair. The unlinked helper uses an __await box.
+    fn loop_await(&mut self, kind: Kind, call: &str, grouped: bool) {
+        let wrap=grouped && kind!=Kind::Native;
+        if wrap {self.out.push('(');}
+        self.out.push_str(match kind {
+            Kind::Generator if self.external_generator=>"yield new __await(",
+            Kind::Generator=>"yield [1,",
+            Kind::Task=>"yield ",
+            _=>"await ",
+        });
+        self.out.push_str(call);
+        if kind==Kind::Generator {self.out.push(if self.external_generator {')'} else {']'});}
+        if wrap {self.out.push(')');}
+    }
+
+    // An empty block has no bindings. Retain all other lexical scopes
+    // unless both the head and the body contain only var declarations
+    // and try statements, which supply their own nested block scopes.
+    fn flat_body(&self, mut body:usize, end:usize, var:bool)->bool {
+        if self.text(body)!="{" || self.text(end-1)!="}" ||
+            self.src[self.tokens[body].end..self.tokens[end-1].start].contains('/') {return false;}
+        body+=1;
+        while body<end-1 {
+            if !var || !matches!(self.text(body),"var"|"try") {return false;}
+            let after=self.tokens[body].statement_end;
+            if after<=body || after>=end {return false;}
+            body=after;
+        }
+        true
+    }
+
+    // A non-repeating loop site can use function-scoped temporaries.
+    // Distinct sites in one function need independent completion slots.
+    // Keep the block form for nested loops and for a lexical binding
+    // whose uninitialized value is observable from the RHS.
     fn simple_loop(&mut self, label: usize, i: usize, end: usize, scope: Scope) -> Check {
         let of = self.tokens[i].left;
         let body = self.tokens[i].right;
-        let task = scope.kind == Kind::Task;
+        self.loop_id+=1;
+        let id=if self.loop_id==1 {String::new()} else {self.loop_id.to_string()};
+        let part=|s:&str| s.replace("#",&id);
         // The unlinked helper contract uses next and return. The local
         // runtime uses close() so a return getter is read once and its
         // call cannot be intercepted by a user-defined .call property.
@@ -643,21 +740,22 @@ impl<'a> Lower<'a> {
         if linked { self.iterator = true; }
         self.out.push_str("try{");
         if label<i {self.out.push_str(&self.src[self.tokens[label].start..self.tokens[i].start]);}
-        self.out.push_str("for(var iter=");
+        self.out.push_str(&part("for(var iter#="));
         if linked { self.code("@iter("); }
         else { self.out.push_str("__forAwait("); }
         self.range(of+1,body-1,scope)?;
-        self.out.push_str("),more,temp,error;");
-        if !linked { self.out.push_str("more="); }
-        self.out.push_str("!(temp=");
+        self.out.push_str(&part("),more#,temp#,error#;"));
+        if !linked { self.out.push_str(&part("more#=")); }
+        self.out.push_str(&part("!(temp#="));
         if linked { self.code("@object("); }
-        self.out.push_str(if task {"yield iter.next()"} else {"await iter.next()"});
+        self.loop_await(scope.kind,&part("iter#.next()"),false);
         if linked { self.out.push(')'); }
-        self.out.push_str(if self.features & 8388608!=0 {").done;more=!1){"} else {").done;more=false){"});
+        self.out.push_str(&part(").done;more#="));
+        self.out.push_str(if self.features & 8388608!=0 {"!1){"} else {"false){"});
         // The linked adapter caches next but exposes the original result
         // object. Validate it and read value before entering the region
         // that closes the iterator on abrupt completion.
-        if linked { self.code("const @value=temp.value;more=true;"); }
+        if linked { self.code(&part("const @value=temp#.value;more#=true;")); }
         // Only rename a flat, unshadowed binding. An object shorthand
         // or a nested scope needs its own property and binding analysis.
         let name=self.text(i+4);
@@ -668,20 +766,21 @@ impl<'a> Lower<'a> {
         if rename { self.alias=(name,crate::lower_class::fresh(self.src,self.tokens,name)); }
         self.range(i+3,of,scope)?;
         if linked { self.code("=@value;"); }
-        else { self.out.push_str("=temp.value;"); }
-        self.range(body,end,scope)?;
+        else { self.out.push_str(&part("=temp#.value;")); }
+        if self.flat_body(body,end,self.text(i+3)=="var") {self.range(body+1,end-1,scope)?;}
+        else {self.range(body,end,scope)?;}
         if rename { self.alias=("",String::new()); }
-        self.out.push_str("}}catch(temp){error=[temp]}finally{try{more&&(temp=iter.");
+        self.out.push_str(&part("}}catch(temp#){error#=[temp#]}finally{try{more#&&(temp#=iter#."));
         if linked {
             self.code("close())&&@object(");
-            self.out.push_str(if task {"yield temp()"} else {"await temp()"});
+            self.loop_await(scope.kind,&part("temp#()"),false);
             self.out.push(')');
         } else {
             self.out.push_str("return)&&");
-            self.out.push_str(if task {"(yield temp.call(iter))"} else {"await temp.call(iter)"});
+            self.loop_await(scope.kind,&part("temp#.call(iter#)"),true);
         }
         // Re-throw the original completion even if return itself failed.
-        self.out.push_str("}finally{if(error)\nthrow error[0]}}");
+        self.out.push_str(&part("}finally{if(error#)\nthrow error#[0]}}"));
         Ok(())
     }
 
@@ -699,7 +798,7 @@ impl<'a> Lower<'a> {
         if matches!(binding,"using" | "await") { return Err("Unsupported resource in for-await loop"); }
         let lexical = matches!(binding,"const" | "let");
         let declaration = lexical || binding == "var";
-        if whole && self.compact_names && matches!(scope.kind,Kind::Native|Kind::Task) &&
+        if (whole || self.single_loops.binary_search(&i).is_ok()) && self.compact_names &&
             (declaration && of==first+2 && crate::parser::binding_name(self.text(first+1)) ||
              !declaration && (of==first+1 || of==first+3 && self.text(first+1)==".") && crate::parser::binding_name(binding)) &&
             (!lexical || of+3==body && self.text(first+1)!=self.text(of+1)) {
@@ -783,7 +882,7 @@ impl<'a> Lower<'a> {
             let mut head=i;
             while head+2<end && self.tokens[head].label_slot!=0 && self.tokens[head].statement_end>head &&
                 self.text(head+1)==":" {head+=2;}
-            if head+1<end && self.text(head)=="for" && self.text(head+1)=="await" && (self.features & 256 != 0 ||
+            if head+1<end && self.text(head)=="for" && self.text(head+1)=="await" && (self.features & FOR_AWAIT != 0 ||
                        matches!(scope.kind,Kind::Task | Kind::Generator)) {
                 after = self.tokens[head].statement_end;
                 if after > end { return Err("Invalid for-await boundary"); }
@@ -791,6 +890,8 @@ impl<'a> Lower<'a> {
             } else if word == "async" && t.function_end > i && next != "=>" {
                 after = t.function_end;
                 if after > end { return Err("Invalid async function boundary"); }
+                let saved_loop=self.loop_id;
+                self.loop_id=0;
                 let generator = self.text(i+2)=="*";
                 let lowered = self.features & (if generator {256} else {128}) != 0;
                 let method = next=="function" && self.targets & 2048 != 0 && lowered;
@@ -818,6 +919,7 @@ impl<'a> Lower<'a> {
                     hoisted.push(';');
                     self.out.truncate(from);
                 } else { self.function(i,after,scope)?; }
+                self.loop_id=saved_loop;
             } else if word == "{" && t.function_end > i {
                 after = t.function_end;
                 if after > end { return Err("Invalid async scope boundary"); }
@@ -846,10 +948,12 @@ impl<'a> Lower<'a> {
                 // Yield is an AssignmentExpression, so a complete
                 // argument can use it directly. Retain grouping for
                 // partial operands such as f(await a + b).
-                if scope.kind==Kind::Task && i>0 && self.text(i-1)=="(" &&
-                    matches!(self.text(after),")"|",") {
-                    self.out.push_str("yield ");
+                if (scope.kind==Kind::Task || self.external_generator) && i>0 &&
+                    matches!(self.text(i-1),"("|",") && matches!(self.text(after),")"|",") {
+                    if scope.kind==Kind::Generator {self.out.push_str("yield new __await(");}
+                    else {self.out.push_str("yield ");}
                     self.range(i+1,after,scope)?;
+                    if scope.kind==Kind::Generator {self.out.push(')');}
                 } else {
                     self.suspend(scope.kind,true);
                     self.range(i+1,after,scope)?;
@@ -858,16 +962,27 @@ impl<'a> Lower<'a> {
             } else if word == "yield" && t.right > i && scope.kind == Kind::Generator {
                 after = t.right;
                 if after > end { return Err("Invalid yield operand"); }
-                if next == "*" {
-                    self.iterator = true;
-                    self.code("(yield [2,@iter(");
-                    self.range(i+2,after,scope)?;
+                if self.external_generator {
+                    if next=="*" {
+                        self.out.push_str("yield* __yieldStar(");
+                        self.range(i+2,after,scope)?;
+                        self.out.push(')');
+                    } else {
+                        self.out.push_str("yield ");
+                        self.range(i+1,after,scope)?;
+                    }
                 } else {
-                    self.out.push_str("(yield [0,(");
-                    if i+1 == after { self.out.push_str("void 0"); }
-                    else { self.range(i+1,after,scope)?; }
+                    if next == "*" {
+                        self.iterator = true;
+                        self.code("(yield [2,@iter(");
+                        self.range(i+2,after,scope)?;
+                    } else {
+                        self.out.push_str("(yield [0,(");
+                        if i+1 == after { self.out.push_str("void 0"); }
+                        else { self.range(i+1,after,scope)?; }
+                    }
+                    self.out.push_str(")])");
                 }
-                self.out.push_str(")])");
             } else if word == "return" && t.statement_end > i+1 && next != ";" && scope.kind == Kind::Generator {
                 after = t.statement_end;
                 if after > end { return Err("Invalid async generator return"); }
