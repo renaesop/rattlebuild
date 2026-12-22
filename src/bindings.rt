@@ -9,7 +9,6 @@ pub struct Table<'a> {
     variables: Vec<(usize,&'a str,usize)>,
     scopes: Vec<(usize,usize,bool)>,
     current: usize,
-    writes: Vec<(usize,&'a str,usize)>,
     pub dynamic: bool,
     // Declaration site, scope, implicit if block, labeled statement.
     pub blocks: Vec<(usize,usize,bool,bool)>,
@@ -25,7 +24,7 @@ impl<'a> Table<'a> {
     pub fn new() -> Self {
         let mut scopes=Vec::new();
         scopes.push((0,0,true));
-        Self { lexical:Vec::new(),variables:Vec::new(),scopes,current:0,writes:Vec::new(),dynamic:false,blocks:Vec::new() }
+        Self { lexical:Vec::new(),variables:Vec::new(),scopes,current:0,dynamic:false,blocks:Vec::new() }
     }
 
     pub fn enter(&mut self, key:usize, isolated:bool) {
@@ -43,40 +42,6 @@ impl<'a> Table<'a> {
 
     pub fn constant(&mut self,name:&'a str,i:usize) {
         self.lexical.push((self.scopes[self.current].0,name,i,CONSTANT));
-    }
-
-    pub fn write(&mut self,name:&'a str,i:usize) {
-        if !self.dynamic { self.writes.push((self.current,name,i)); }
-    }
-
-    // Resolve after validation so a later lexical declaration can shadow
-    // an earlier one throughout the block. Do not infer a capture across
-    // function environments or the dynamic object environment of 'with'.
-    pub fn warn(&self,tokens:&[Token],out:&mut String) {
-        if self.writes.is_empty() || !self.lexical.iter().any(|d| d.3==CONSTANT) {return;}
-        let mut log=crate::diagnostics::Log::new();
-        for &(mut id,name,i) in &self.writes {
-            loop {
-                let (scope,parent,isolated)=self.scopes[id];
-                if let Ok(k)=self.lexical.binary_search_by_key(&(scope,name),|d| (d.0,d.1)) {
-                    let (_,_,binding,kind)=self.lexical[k];
-                    if kind==CONSTANT {
-                        let mut text=String::from("This assignment will throw because ");
-                        quote(name,&mut text);
-                        text.push_str(" is a constant");
-                        let mut note=String::from("The symbol ");
-                        quote(name,&mut note);
-                        note.push_str(" was declared a constant here:");
-                        let (at,len)=crate::strict::location(tokens,i);
-                        log.add_id(false,at,len,&text,Some(crate::strict::location(tokens,binding)),&note,"","assign-to-constant");
-                    }
-                    break;
-                }
-                if isolated {break;}
-                id=parent;
-            }
-        }
-        out.push_str(&log.records);
     }
 
     // Annex B permits a var redeclaration of a simple catch parameter.

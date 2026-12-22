@@ -78,8 +78,13 @@ test('nested require and shadowed module bindings stay in their original scopes'
 })
 
 test('CommonJS initialization respects early lexical reads, immutable variables and directives',()=>{
-  const code=build({'entry.js':'send(require("./a"))',
-    'a.js':'"use strict"; let result=[];try{result.push(x)}catch(e){result.push(e.name)} const x=1;try{x=2}catch(e){result.push(e.name)} module.exports=[result,x,(function(){return this})()]'})
+  const entry='send(require("./a"))'
+  const src='"use strict"; let result=[];try{result.push(x)}catch(e){result.push(e.name)} const x=1;try{x=2}catch(e){result.push(e.name)} module.exports=[result,x,(function(){return this})()]'
+  assert.throws(()=>build({'entry.js':entry,'a.js':src}),/a\.js:1:91: ERROR: Cannot assign to "x" because it is a constant/)
+  const mod={}
+  Function('module',compiler.transformSync(src).code)(mod)
+  assert.deepEqual(mod.exports,[['ReferenceError','TypeError'],1,undefined])
+  const code=build({'entry.js':entry,'a.js':src.replace('x=2','Object.freeze({}).x=2')})
   let result
   Function('send',code)(v=>result=v)
   assert.deepEqual(result,[['ReferenceError','TypeError'],1,undefined])

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {buildSync} from '../index.mjs'
+import {transformSync,buildSync} from '../index.mjs'
 function bundle(entry,others={},options={}){
   return buildSync({files:{'start.js':entry,...others},entryPoints:['start.js'],format:'esm',write:false,bundle:true,...options}).outputFiles[0].text
 }
@@ -24,7 +24,9 @@ test('multiple primitive declarations preserve two live aliases across re-export
   const api=await load(text)
   assert.deepEqual([api.a,api.b],[1,2])
   await assert.rejects(load(bundle('export const a=read(),b=1;function read(){return b}')),ReferenceError)
-  const immutable=await load(bundle('export const a=1,b=2;export function change(){b++}'))
+  const src='export const a=1,b=2;export function change(){b++}'
+  assert.throws(()=>bundle(src),/Cannot assign to "b" because it is a constant/)
+  const immutable=await load(transformSync(src).code)
   assert.throws(()=>immutable.change(),TypeError)
 })
 

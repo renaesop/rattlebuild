@@ -250,11 +250,15 @@ console.log(code)
 printf 'const n: number = 42' | node bin/rattlebuild.mjs --loader=ts --minify
 printf 'function read(x) { return x?.n ?? 42 }' | node bin/rattlebuild.mjs --target=es2015
 printf '<div>Hello</div>' | node bin/rattlebuild.mjs --loader=jsx --jsx=automatic
-node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js
+node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js --analyze
 node bin/rattlebuild.mjs app.ts --define:DEBUG=false --drop:debugger --minify-syntax
 node bin/rattlebuild.mjs app.ts worker.ts --bundle --platform=node --conditions=development --outdir=out --out-extension:.js=.cjs --sourcemap
 node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"compilerOptions":{"useDefineForClassFields":false}}'
 ```
+
+指定入口文件或启用 `--bundle` 时，`--analyze` 会把输出体积写到标准错误流，`--analyze=verbose` 还会列出导入路径。两种模式都可以和 `--metafile=graph.json` 一起用。参数错误或编译失败时会保留已有输出文件。
+
+给常量赋值时，单文件转换可发出 `assign-to-constant` 警告，打包时会报错。类体内的类名也受此约束。`logOverride` 也支持 `direct-eval` 和 `import-is-undefined`。参见[命令行与定位测试](test/cli-diagnostics56.test.mjs)。
 
 解析器可以保留延迟导入和源码阶段导入语法。`supported` 中的 `import-defer` 和 `import-source` 控制目标环境诊断，打包时这两种导入要求目标模块为外部依赖且输出为 ESM。
 
@@ -281,10 +285,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.55 的 Wasm 为 1,907,275 字节，gzip 后为 709,371 字节。加上单独压缩的 JavaScript 接口共 804,723 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.56 的 Wasm 为 1,915,725 字节，gzip 后为 711,480 字节。加上单独压缩的 JavaScript 接口共 809,002 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev55-linux-test-run)中 16,013 项通过，507 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev56-linux-test-run)中 16,051 项通过，469 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

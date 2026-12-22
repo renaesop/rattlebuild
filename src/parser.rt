@@ -471,6 +471,9 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     p.origins=origins;
     if ts_options & 2 != 0 { p.requests.track_imports(); }
     if !pure.is_empty() {p.requests.track_calls(pure);}
+    if ts_options & 134217728!=0 && (src.contains("class") || src.contains("const") || ts && src.contains("import")) {
+        p.requests.watch_writes();
+    }
     if ts_options & 134217728!=0 && src.contains("NaN") { p.requests.watch_nan(); }
     p.bundle=bundle;
     p.default_name=default_name;
@@ -484,7 +487,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
     }
     if ts_options & 134217728!=0 {
-        p.declarations.warn(p.tokens,warnings);
+        p.requests.check_writes(src,p.tokens,warnings)?;
         // Only adjacent list items form a suspicious return. A return in
         // an if/loop arm does not control the expression after that arm.
         let mut log=crate::diagnostics::Log::new();
@@ -699,6 +702,9 @@ impl<'a> Parser<'a> {
     }
 
     fn token_error(&self,prefix:&str,name:&str,suffix:&str)->Check {
+        if name.is_empty() && prefix=="Unexpected " && suffix.is_empty() {
+            return self.error_at(self.pos,"Unexpected end of file");
+        }
         if self.angles.failed {return self.fail_at(self.pos,prefix,name,suffix);}
         module_error(prefix,name,suffix)
     }
@@ -865,9 +871,13 @@ impl<'a> Parser<'a> {
         for (name,i) in names {
             if !var && name=="let" { return self.error_at(i,"Cannot use \"let\" as an identifier here:"); }
             if exported && !self.bundle {self.exported.push(i);}
-            self.requests.bind(name,var);
-            if constant {self.declarations.constant(name,i);}
-            else {self.declarations.bind(name,i,var);}
+            if constant {
+                self.requests.immutable(name,i);
+                self.declarations.constant(name,i);
+            } else {
+                self.requests.bind(name,var);
+                self.declarations.bind(name,i,var);
+            }
         }
         Ok(())
     }
@@ -1071,6 +1081,12 @@ impl<'a> Parser<'a> {
         let mut static_init=false;
         let mut computed=false;
         let named=self.pos==class+2;
+        // ClassDefinitionEvaluation creates a separate immutable binding
+        // inside a named class. Its outer declaration remains mutable.
+        if named {
+            self.requests.enter(self.pos,false);
+            self.requests.immutable(token_text(self.src,self.tokens,class+1),class+1);
+        }
         // Moving fields into a synthetic constructor is only valid if
         // there is no competing constructor or field evaluation site.
         let mut direct=lowering && !legacy && named && !expression;
@@ -1331,6 +1347,7 @@ impl<'a> Parser<'a> {
             self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,direct:direct && !derived,top:self.depth==1,heritage:(heritage_start,heritage_end)});
         }
         self.classes.leave(self.tokens);
+        if named {self.requests.leave(self.pos);}
         self.strict.ranges.push((class_start,self.pos,class));
         Ok(())
     }
@@ -2237,12 +2254,16 @@ impl<'a> Parser<'a> {
                 self.tokens[call+1].left=call;
                 self.tokens[call+1].right=call+4;
             }
-            self.requests.bind(name,false);
             if export { self.export_name(name, name); }
         }
         self.module_bindings.push(name);
         let kind=if self.ts_options & 1048576!=0 {"var"} else {"const"};
-        if kind=="const" {self.declarations.constant(name,call-2);}
+        if kind=="const" {
+            self.requests.immutable(name,call-2);
+            self.declarations.constant(name,call-2);
+        } else {
+            self.requests.bind(name,false);
+        }
         self.fold.pool.push(String::from(kind));
         self.tokens[if export { start+1 } else { start }].replacement = self.fold.pool.len();
         if !export && !require {
@@ -2505,7 +2526,7 @@ impl<'a> Parser<'a> {
                             "source"=>"source","defer"=>"defer",_=>""
                         }
                     }else{""};
-                    crate::requests::statement(self.src,self.tokens,m.path,m.end,phase,&mut plan)?;
+                    crate::requests::statement(self.src,self.tokens,m.path,m.end,phase,self.ts_options & 134217728!=0,&mut plan)?;
                 } else if m.path != 0 {
                     if m.path + 1 < m.end && matches!(token_text(self.src, self.tokens, m.path+1), "with" | "assert") {
                         return Err("Import attributes are unsupported in bundles");
@@ -3413,9 +3434,8 @@ impl<'a> Parser<'a> {
         if a+1==b && !(i>0 && token_text(self.src,self.tokens,i-1)=="delete") {
             let name=token_text(self.src,self.tokens,a);
             if matches!(name,"eval"|"arguments") {self.strict.issues.push((a,Issue::Assignment));}
-            if self.ts_options & 134217728!=0 && self.position==Position::Body &&
-                !matches!(self.context,Context::Initializer) && identifier(name) {
-                self.declarations.write(name,a);
+            if !self.declarations.dynamic && identifier(name) {
+                self.requests.assignment(a);
             }
         }
         if !self.requests.defining && !self.ts { return; }
@@ -3467,10 +3487,11 @@ impl<'a> Parser<'a> {
                 while a>start && b<self.pos && self.tokens[a-1].group_end==b+1 {a-=1;b+=1;}
                 if matches!(token_text(self.src,self.tokens,b),"]"|"}"|","|"=") { self.classes.writes.push(i); }
             }
-            if i>start && matches!(token_text(self.src,self.tokens,i),"eval"|"arguments") &&
-                matches!(token_text(self.src,self.tokens,i-1),"["|"{"|","|":"|"...") &&
+            if i>start && matches!(token_text(self.src,self.tokens,i-1),"["|"{"|","|":"|"...") &&
                 matches!(token_text(self.src,self.tokens,i+1),"]"|"}"|","|"=") {
-                self.strict.issues.push((i,Issue::Assignment));
+                let name=token_text(self.src,self.tokens,i);
+                if matches!(name,"eval"|"arguments") {self.strict.issues.push((i,Issue::Assignment));}
+                if !self.declarations.dynamic && identifier(name) {self.requests.assignment(i);}
             }
             if token.object_end != 0 || token_text(self.src,self.tokens,i)=="..." {
                 self.tokens[i].rest_assignment = true;

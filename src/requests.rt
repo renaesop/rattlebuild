@@ -19,6 +19,11 @@ struct Scope {
 pub struct Graph {
     pub active: bool,
     observe_nan: bool,
+    observe_writes: bool,
+    // (scope, name, one-based declaration token or zero for a mutable binding)
+    bindings: Vec<(usize,String,usize)>,
+    assignments: Vec<(usize,usize)>,
+    eval_calls: Vec<usize>,
     pub defining: bool,
     pub writes: Vec<usize>,
     pub colons: Vec<usize>,
@@ -32,7 +37,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn new(active: bool) -> Self {
-        let mut g = Self { active, observe_nan:false, defining:false, colons:Vec::new(), writes:Vec::new(), live_imports:false, direct_eval:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
+        let mut g = Self { active, observe_nan:false, observe_writes:false, bindings:Vec::new(), assignments:Vec::new(), eval_calls:Vec::new(), defining:false, colons:Vec::new(), writes:Vec::new(), live_imports:false, direct_eval:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
         g.enter(0, true);
         g
     }
@@ -66,6 +71,7 @@ impl Graph {
         if a+1==b && t[a].atom && raw(src,t,a)=="eval" {
             self.hide_nan(true);
             self.direct_eval=true;
+            if self.active {self.eval_calls.push(a);}
         }
     }
 
@@ -81,8 +87,63 @@ impl Graph {
         i>=*until
     }
 
+    pub fn watch_writes(&mut self) {
+        self.observe_writes=true;
+        if self.scopes.is_empty() { self.enter(0,true); }
+    }
+
+    pub fn immutable(&mut self,name:&str,i:usize) {
+        self.bind(name,false);
+        if self.observe_writes {
+            if let Some(last)=self.bindings.last_mut(){last.2=i+1;}
+        }
+    }
+
+    pub fn assignment(&mut self,i:usize) {
+        if self.observe_writes { self.assignments.push((i,self.current)); }
+    }
+
+    // Resolve after parsing. The same environments as module reads account
+    // for hoisted vars, catch bindings, concise arrows and parameter defaults.
+    pub fn check_writes(&mut self,src:&str,t:&[Token],warnings:&mut String)->Check {
+        if self.assignments.is_empty() || !self.bindings.iter().any(|b|b.2!=0) {return Ok(());}
+        self.bindings.sort_unstable();
+        // A target with a default may be seen both as an AssignmentExpression
+        // and during the subsequent assignment-pattern validation.
+        self.assignments.sort_unstable();
+        let mut last=None;
+        let mut log=crate::diagnostics::Log::new();
+        for &(i,mut scope) in &self.assignments {
+            if last==Some(i) {continue;}
+            last=Some(i);
+            let name=raw(src,t,i);
+            loop {
+                if let Ok(slot)=self.bindings.binary_search_by(|item|(item.0,item.1.as_str()).cmp(&(scope,name))) {
+                    let at=self.bindings[slot].2;
+                    if at!=0 {
+                        let mut text=String::from(if self.active {"Cannot assign to "} else {"This assignment will throw because "});
+                        crate::data::quote(name,&mut text);
+                        text.push_str(if self.active {" because it is a constant"}else{" is a constant"});
+                        let mut note=String::from("The symbol ");
+                        crate::data::quote(name,&mut note);
+                        note.push_str(" was declared a constant here:");
+                        let (offset,len)=crate::strict::location(t,i);
+                        log.add_id(self.active,offset,len,&text,Some(crate::strict::location(t,at-1)),&note,"",
+                            if self.active {""}else{"assign-to-constant"});
+                    }
+                    break;
+                }
+                if scope==0 {break;}
+                scope=self.scopes[scope].parent;
+            }
+        }
+        if log.failed {crate::write_all(2,log.records.as_bytes());return Err("");}
+        warnings.push_str(&log.records);
+        Ok(())
+    }
+
     pub fn enter(&mut self, start: usize, function: bool) {
-        if !self.active && !self.observe_nan && !self.live_imports && self.names.is_empty() {
+        if !self.active && !self.observe_nan && !self.observe_writes && !self.live_imports && self.names.is_empty() {
             return;
         }
         let index = self.scopes.len();
@@ -103,7 +164,7 @@ impl Graph {
     }
 
     pub fn leave(&mut self, end: usize) {
-        if !self.active && !self.observe_nan && !self.live_imports && self.names.is_empty() {
+        if !self.active && !self.observe_nan && !self.observe_writes && !self.live_imports && self.names.is_empty() {
             return;
         }
         self.scopes[self.current].end = end;
@@ -111,6 +172,10 @@ impl Graph {
     }
 
     pub fn bind(&mut self, name: &str, hoist: bool) {
+        if self.observe_writes {
+            let owner=if hoist {self.scopes[self.current].var}else{self.current};
+            self.bindings.push((owner,String::from(name),0));
+        }
         if name=="NaN" { self.hide_nan(hoist); }
         if self.defining || !self.names.is_empty() {
             if let Ok(key) = self.names.binary_search(&String::from(name)) {
@@ -211,8 +276,12 @@ impl Graph {
     // getter. Read at the reference, including inside closures and before
     // a cycle has finished evaluation. Parentheses keep new and tag calls
     // bound to the value, while shorthand properties keep their own key.
-    fn imports(&mut self,src:&str,t:&mut [Token],plan:&mut String,pool:&mut Vec<String>) {
+    fn imports(&mut self,src:&str,t:&mut [Token],plan:&mut String,pool:&mut Vec<String>,positions:bool) {
+        let mut namespaces=Vec::new();
         for line in plan.lines() {
+            if positions && self.active {
+                if let Some(name)=line.strip_prefix("B * ") {namespaces.push(String::from(name));}
+            }
             if let Some(rest)=line.strip_prefix("B ") {
                 if let Some((_,name))=rest.split_once(' ') { self.names.push(String::from(name)); }
             }
@@ -226,6 +295,7 @@ impl Graph {
         }
         let mut next=0;
         let mut shadow=vec![0usize;self.names.len()];
+        namespaces.sort_unstable();
         let mut read=vec![false;self.names.len()];
         for i in 0..t.len()-1 {
             self.advance(&mut next,i,&mut shadow);
@@ -235,6 +305,26 @@ impl Graph {
             let Ok(slot)=self.names.binary_search(&String::from(name)) else { continue; };
             if i<shadow[slot] { continue; }
             read[slot]=true;
+            // Record a static property only after resolving the namespace
+            // binding. Optional chains and computed expressions stay dynamic.
+            if !token.unreachable && i+2<t.len() && namespaces.binary_search(&self.names[slot]).is_ok() {
+                let op=raw(src,t,i+1);
+                let prop=raw(src,t,i+2);
+                if op=="." || op=="[" && literal(prop) && i+3<t.len() && raw(src,t,i+3)=="]" {
+                    if let Ok(key)=key(prop) {
+                        let (offset,length)=crate::strict::location(t,i+2);
+                        plan.push_str("Z [");
+                        crate::data::quote(name,plan);
+                        plan.push(',');
+                        plan.push_str(&key);
+                        plan.push(',');
+                        plan.push_str(&offset.to_string());
+                        plan.push(',');
+                        plan.push_str(&length.to_string());
+                        plan.push_str("]\n");
+                    }
+                }
+            }
             let mut text=String::new();
             if token.key {
                 // An ordinary __proto__: value is a prototype setter.
@@ -278,6 +368,13 @@ impl Graph {
         let mut common = false;
         let mut loose=Vec::new();
         let mut log=crate::diagnostics::Log::new();
+        if self.active && esm && positions {
+            for &i in &self.eval_calls {
+                let (offset,len)=crate::strict::location(t,i);
+                log.add_id(false,offset,len,"Using direct eval with a bundler is not recommended and may cause problems",
+                    None,"You can read more about direct eval and bundling here: https://esbuild.github.io/link/direct-eval","","direct-eval");
+            }
+        }
         let mut handlers:Vec<(usize,bool)>=Vec::new();
         let mut dead=0;
         let mut deferred:Vec<(usize,usize)>=Vec::new();
@@ -498,7 +595,8 @@ impl Graph {
                 plan.push_str("}\n");
             } else {
                 let optional=kind=="require-call" && !handlers.is_empty() && handlers[handlers.len()-1].1;
-                record(plan,value,kind,&attrs,&local,assertion,optional,path,phase)?;
+                record(plan,value,kind,&attrs,&local,assertion,optional,path,phase,
+                    if positions {Some(crate::strict::location(t,path))} else {None})?;
             }
             pool.push(local);
             t[i].replacement = pool.len();
@@ -533,7 +631,7 @@ impl Graph {
             // References in direct eval strings cannot be rewritten to
             // getter calls. Retain the original parameter values there.
             if self.direct_eval {plan.push_str("V\n");}
-            else {self.imports(src,t,plan,pool);}
+            else {self.imports(src,t,plan,pool,positions);}
         }
         if common && (self.active || !esm) {
             plan.push_str("C\n");
@@ -670,11 +768,17 @@ pub fn key(name: &str) -> Result<String, &'static str> {
     Ok(String::from(&decoded["string\n".len()..]))
 }
 
-fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool, position:usize, phase:&str) -> Check {
+fn record(plan: &mut String, path: &str, kind: &str, attrs: &str, local: &str, assertion: bool, optional:bool, position:usize, phase:&str, point:Option<(usize,usize)>) -> Check {
     plan.push_str("I {\"path\":");
     text(path, plan)?;
     plan.push_str(",\"position\":");
     plan.push_str(&position.to_string());
+    if let Some((offset,len))=point {
+        plan.push_str(",\"offset\":");
+        plan.push_str(&offset.to_string());
+        plan.push_str(",\"length\":");
+        plan.push_str(&len.to_string());
+    }
     if optional {plan.push_str(",\"optional\":true");}
     if !phase.is_empty(){plan.push_str(",\"phase\":");crate::data::quote(phase,plan);}
     plan.push_str(",\"kind\":");
@@ -768,10 +872,11 @@ pub fn options(src: &str, t: &[Token], start: usize, end: usize, out: &mut Strin
     Ok(i == end)
 }
 
-pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, plan: &mut String) -> Check {
+pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, positions:bool, plan: &mut String) -> Check {
     let mut attrs = String::new();
     if path + 1 < end && matches!(raw(src, t, path + 1), "with" | "assert") {
         attributes(src, t, path + 2, end, false, &mut attrs)?.ok_or("Invalid import attributes")?;
     }
-    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false,path,phase)
+    record(plan, raw(src, t, path), "import-statement", &attrs, "",path+1<end && raw(src,t,path+1)=="assert",false,path,phase,
+        if positions {Some(crate::strict::location(t,path))} else {None})
 }

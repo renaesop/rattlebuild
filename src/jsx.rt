@@ -126,6 +126,34 @@ impl State {
         }
     }
 
+    // JSX attribute quotes are literal delimiters. Only scan a hypothetical
+    // JS string to offer a fix after parsing has already failed.
+    fn unexpected_backslash(&mut self,src:&str,at:usize,start:usize,slash:usize)->&'static str {
+        let b=src.as_bytes();
+        let quote=b[start];
+        let mut end=start+1;
+        let mut replacement=String::new();
+        let mut notes=Vec::new();
+        while end<b.len() && !matches!(b[end],b'\n'|b'\r') {
+            if b[end]==quote {
+                if end>at {
+                    replacement.push('{');
+                    replacement.push_str(&src[start..end+1]);
+                    replacement.push('}');
+                    notes.push((start,end+1-start,
+                        "Consider using a JavaScript string inside {...} instead of a quoted JSX attribute:",replacement.as_str()));
+                }
+                break;
+            }
+            if b[end]==b'\\' {end+=1;}
+            end+=1;
+        }
+        self.log.record_with_notes(true,at,1,"Unexpected backslash in JSX element",Some((slash,2)),
+            "Quoted JSX attributes use XML-style escapes instead of JavaScript-style escapes:","","",
+            if quote==34 {"&quot;"} else {"&apos;"},&notes);
+        ""
+    }
+
     fn expected(&mut self, src: &str, i: usize, what: &str) -> &'static str {
         let mut msg = String::from("Expected ");
         msg.push_str(what);
@@ -517,6 +545,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     let mut multiline = false;
     let mut props = false;
     let mut attrs=Vec::new();
+    let mut backslash=None;
     let mut separate = true;
     let mut breaks = Vec::new();
     loop {
@@ -524,6 +553,11 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
         if src[mark..i].contains('\n') || src[mark..i].contains('\r') { multiline = true; }
         if i == b.len() { return Err(state.expected(src,i,"\">\"")); }
         if matches!(at(b,i), b'/' | b'>') { break; }
+        if b[i]==b'\\' {
+            if let Some((start,slash))=backslash {
+                return Err(state.unexpected_backslash(src,i,start,slash));
+            }
+        }
         let before = out.len();
         let had_props = props;
         if preserve {
@@ -584,6 +618,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
             i = begin;
             while i < b.len() && b[i] != quote { i += 1; }
             if i == b.len() { return Err("Unterminated JSX attribute"); }
+            if i>begin && b[i-1]==b'\\' {backslash=Some((begin-1,i-1));}
             if preserve { out.push_str(&src[begin-1..i+1]); }
             else { quoted(&src[begin..i],out); }
             i += 1;

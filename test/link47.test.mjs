@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {buildSync,printBundle} from '../index.mjs'
+import {transformSync,buildSync,printBundle} from '../index.mjs'
 
 const options=(files,extra)=>({bundle:true,format:'esm',entryPoints:['entry.js'],write:false,files,...extra})
 const code=(files,extra)=>buildSync(options(files,extra)).outputFiles[0].text
@@ -47,7 +47,9 @@ test('initializer reads through hoisted declarations and const writes preserve e
     'export const n=read();function read(){return n}','let a=read();let n=3;function read(){return n}']){
     await assert.rejects(load(code({'entry.js':source})),ReferenceError)
   }
-  const m=await load(code({'entry.js':'const a=f(1,2),b=3;function f(v){return v}export function write(){b=4}export {a,b}'}))
+  const src='const a=f(1,2),b=3;function f(v){return v}export function write(){b=4}export {a,b}'
+  assert.throws(()=>code({'entry.js':src}),/Cannot assign to "b" because it is a constant/)
+  const m=await load(transformSync(src).code)
   assert.throws(()=>m.write(),TypeError)
   assert.deepEqual([m.a,m.b],[1,3])
 })

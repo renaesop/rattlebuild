@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {buildSync} from '../index.mjs'
+import {transformSync,buildSync} from '../index.mjs'
 
 function link(files,options={}) {
   return buildSync({entryPoints:['app.js'],files,bundle:true,write:false,format:'esm',...options}).outputFiles[0].text
@@ -82,9 +82,10 @@ for (const minify of [false,true]){
       const text=link({'app.js':'import {n} from "./dep";export const value=n','dep.js':dep},{minify})
       await assert.rejects(load(text),ReferenceError)
     }
-    const text=link({'app.js':'import {n,write} from "./dep";export {n,write}',
-      'dep.js':'export const n=7;export function write(){n=9}'},{minify})
-    const m=await load(text)
+    const dep='export const n=7;export function write(){n=9}'
+    assert.throws(()=>link({'app.js':'import {n,write} from "./dep";export {n,write}',
+      'dep.js':dep},{minify}),/dep\.js:1:41: ERROR: Cannot assign to "n" because it is a constant/)
+    const m=await load(transformSync(dep,{format:'esm',minify}).code)
     assert.throws(m.write,TypeError)
     assert.equal(m.n,7)
   })

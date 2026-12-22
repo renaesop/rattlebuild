@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {buildSync} from '../index.mjs'
+import {transformSync,buildSync} from '../index.mjs'
 
 function bundle(main,format='esm',deps={},extra={}) {
   return buildSync({files:{'entry.js':main,...deps},entryPoints:['entry.js'],format,bundle:true,write:false,...extra}).outputFiles[0].text
@@ -55,7 +55,9 @@ test('unused binding can widen around an effect while closures retain TDZ and co
     await assert.rejects(load(bundle(code)),ReferenceError)
     assert.throws(()=>cjs(bundle(code,'cjs')),ReferenceError)
   }
-  const api=cjs(bundle('export const key=1; export function set(){key=2}','cjs'))
+  const src='export const key=1; export function set(){key=2}'
+  assert.throws(()=>bundle(src,'cjs'),/Cannot assign to "key" because it is a constant/)
+  const api=cjs(transformSync(src,{format:'cjs'}).code)
   assert.throws(api.set,TypeError)
   assert.equal(api.key,1)
 })

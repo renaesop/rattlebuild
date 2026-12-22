@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**804,723 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**809,002 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -252,12 +252,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.55 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.56 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,907,275 | 13,978,850 |
-| Wasm, gzip | 709,371 | 3,726,180 |
-| Wasm + JS | 2,235,771 | 14,032,885 |
-| Wasm + JS, gzip | 804,723 | 3,741,507 |
+| Wasm | 1,915,725 | 13,978,850 |
+| Wasm, gzip | 711,480 | 3,726,180 |
+| Wasm + JS | 2,251,306 | 14,032,885 |
+| Wasm + JS, gzip | 809,002 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -335,16 +335,20 @@ printf 'const n: number = 42' | node bin/rattlebuild.mjs --loader=ts --minify
 printf 'if (ready) run(6 * 7);' | node bin/rattlebuild.mjs --minify-syntax
 printf 'function read(x) { return x?.n ?? 42 }' | node bin/rattlebuild.mjs --target=es2015
 printf '<div>Hello</div>' | node bin/rattlebuild.mjs --loader=jsx --jsx=automatic
-node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js
+node bin/rattlebuild.mjs main.ts --bundle --format=esm --outfile=out/app.js --analyze
 node bin/rattlebuild.mjs app.ts worker.ts --bundle --platform=node --conditions=development --outdir=out --out-extension:.js=.cjs --sourcemap
 node bin/rattlebuild.mjs input.ts --format=cjs --keep-names --tsconfig-raw='{"compilerOptions":{"useDefineForClassFields":false}}'
 ```
+
+Use `--analyze` with an entry file or `--bundle` to print output sizes to stderr. `--analyze=verbose` also shows import paths. Both work with `--metafile=graph.json`. An invalid flag or a compilation error leaves previous outputs in place.
+
+Assignments to a constant, including a class name inside its own body, can produce an `assign-to-constant` warning during transformation and a build error during bundling. `logOverride` also supports `direct-eval` and `import-is-undefined`. The [diagnostic tests](test/cli-diagnostics56.test.mjs) cover CLI output and source positions.
 
 The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entries. CLI dependency reads, including package metadata and symlink targets, are restricted to the working directory. File builds normally identify modules by their resolved paths. `--preserve-symlinks` or `preserveSymlinks: true` keeps separate identities for distinct link paths and resolves dependencies from those paths. The CLI searches in-root `NODE_PATH` directories after local packages. Neither flag nor environment variable relaxes the CLI read boundary. The CLI stages outputs before replacing existing files. Neither the CLI nor the API runs the compiled output.
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev55-linux-test-run) records 16,013 passing and 507 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev56-linux-test-run) records 16,051 passing and 469 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

@@ -23,6 +23,12 @@ impl Log {
 
     pub(crate) fn record(&mut self, error: bool, at: usize, size: usize, text: &str,
               point: Option<(usize,usize)>, note: &str, suggestion: &str,id:&str, note_fix:&str) {
+        self.record_with_notes(error,at,size,text,point,note,suggestion,id,note_fix,&[]);
+    }
+
+    pub(crate) fn record_with_notes(&mut self, error: bool, at: usize, size: usize, text: &str,
+              point: Option<(usize,usize)>, note: &str, suggestion: &str,id:&str, note_fix:&str,
+              extra:&[(usize,usize,&str,&str)]) {
         if self.count >= 128 && (!error || self.failed) { return; }
         self.count += 1;
         self.failed = self.failed || error;
@@ -45,9 +51,22 @@ impl Log {
         quote(suggestion,r);
         r.push_str(if error {",\"error\","} else {",\"warning\","});
         quote(id,r);
-        if !note_fix.is_empty() {
+        if !note_fix.is_empty() || !extra.is_empty() {
             // Optional namespace, extra notes, then the first note's fix.
-            r.push_str(",\"file\",null,");
+            r.push_str(",\"file\",[");
+            for (i,&(start,len,message,fix)) in extra.iter().enumerate() {
+                if i>0 { r.push(','); }
+                r.push('[');
+                r.push_str(&start.to_string());
+                r.push(',');
+                r.push_str(&len.to_string());
+                r.push(',');
+                quote(message,r);
+                r.push(',');
+                quote(fix,r);
+                r.push(']');
+            }
+            r.push_str("],");
             quote(note_fix,r);
         }
         r.push_str("]\n");

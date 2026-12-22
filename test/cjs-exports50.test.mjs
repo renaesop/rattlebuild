@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {SourceMap} from 'node:module'
 import {pathToFileURL} from 'node:url'
-import {buildSync,printBundle} from '../index.mjs'
+import {transformSync,buildSync,printBundle} from '../index.mjs'
 
 function emit(entry,options={},files={},build=buildSync){
   return build({entryPoints:['entry.js'],files:{'entry.js':entry,...files},bundle:true,
@@ -93,7 +93,9 @@ test('the host exports fallback and generated helper names keep live values',()=
     assert.equal(again.entry_exports,1)
   }
   assert.throws(()=>load(emit('export const a=b;export let b=1')),ReferenceError)
-  assert.throws(()=>load(emit('export const state=1;export function write(){state=2}')).write(),TypeError)
+  const immutable='export const state=1;export function write(){state=2}'
+  assert.throws(()=>emit(immutable),/Cannot assign to "state" because it is a constant/)
+  assert.throws(()=>load(transformSync(immutable,{format:'cjs'}).code).write(),TypeError)
 })
 
 test('external star forwarding is lazy, ordered and skips the default and host marker',()=>{

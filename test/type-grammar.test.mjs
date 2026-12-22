@@ -59,7 +59,7 @@ test('type operators consume their operands and private names require a qualifyi
     ['type Q = T extends U ? keyof : X', 'Unexpected ":"'],
     ['type Q = T extends U ? readonly : X', 'Unexpected ":"'],
     ['type Q = T extends U ? infer : X', 'Expected identifier but found ":"'],
-    ['type R = T extends U', 'Expected "?" but found end of file'],
+    ['type R = T extends U', 'Transform failed with 1 error:\n<stdin>:1:20: ERROR: Expected "?" but found end of file'],
     ['let x: typeof #value', 'Expected identifier but found "#value"'],
     ['let x: {[new: string]: number}', 'Expected "(" but found ":"'],
     ['let x: {[import: string]: number}', 'Expected "(" but found ":"'],

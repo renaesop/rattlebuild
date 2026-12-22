@@ -1212,7 +1212,10 @@ impl<'a> Lower<'a> {
                 out.push_str(&self.src[copied..self.t[i].start]);
                 if first != 0 { out.push_str(&join(&["((",&arg,")=>",&arg,"==null?void 0:"])); }
                 out.push_str(&join(&[&self.prefix,"ref(",&receiver,",",&self.id(slot.id),
-                    if optional { ",true)?." } else { ")." }, if call { "f" } else { "v" }]));
+                    if slot.method && slot.accessor==0 {
+                        if optional { ",true,true)?." } else { ",false,true)." }
+                    } else if optional { ",true)?." } else { ")." },
+                    if call { "f" } else { "v" }]));
                 i = dot+2;
                 if first != 0 {
                     let close = self.t[first].chain_end;
@@ -1690,20 +1693,23 @@ fn private_helpers(prefix: &str, fixed: &str, targets: u32) -> String {
         if($g.Object(o)!==o)throw new $g.TypeError('Expected an object');
         return m.has(o);
     }
-    function $ref(o,m,opt){
+    function $ref(o,m,opt,method){
         if(opt&&o==null)return;
         return {
             get v(){
                 const d=m.get(o);
-                if(!d)throw new $g.TypeError('Cannot read from private field');
+                if(!d)throw new $g.TypeError(method?'Cannot access private method':'Cannot read from private field');
                 if(!d.method)return d.v;
                 if(d.method.value)return d.method.value;
+                if(!d.method.get)throw new $g.TypeError('member.get is not a function');
                 return $g.Reflect.apply(d.method.get,o,[]);
             },
             set v(x){
                 const d=m.get(o);
                 if(!d)throw new $g.TypeError('Cannot write to private field');
-                if(d.method)$g.Reflect.apply(d.method.set,o,[x]);else d.v=x;
+                if(!d.method){d.v=x;return}
+                if(!d.method.set)throw new $g.TypeError('member.set is not a function');
+                $g.Reflect.apply(d.method.set,o,[x]);
             },
             get f(){
                 const fn=this.v;

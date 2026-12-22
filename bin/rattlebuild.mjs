@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { build, formatMessagesSync, version } from '../index.mjs'
+import { analyzeMetafileSync, build, formatMessagesSync, version } from '../index.mjs'
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
   renameSync, rmSync, statSync, writeFileSync, lstatSync, mkdtempSync, unlinkSync } from 'node:fs'
 import { delimiter, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
@@ -67,10 +67,11 @@ function outside(path) {
 
 async function main(args, opts) {
   const entries=[]
-  let outfile,outdir,metafile,loader,sourcefile,bundle=false,format,globalName
+  const building=args.some(arg=>!arg.startsWith('-') || arg==='--bundle')
+  let outfile,outdir,metafile,analyze,loader,sourcefile,bundle=false,format,globalName
   for (const arg of args) {
     if (arg === '--version') return console.log(version)
-    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--abs-paths=code,log,metafile] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
+    if (arg === '--help') return console.log('rattlebuild [entry ...] [--bundle] [--analyze[=verbose]] [--preserve-symlinks] [--splitting] [--entry-names=path] [--chunk-names=path] [--abs-paths=code,log,metafile] [--platform=browser|node|neutral] [--external:package] [--inject:path] [--alias:name=path] [--conditions=list] [--define:key=value] [--drop:debugger|console] [--sourcemap] [--outdir=path] [--target=es2015] [--keep-names] [--supported:feature=true|false] [--minify] [--minify-syntax] [--minify-whitespace] [--minify-identifiers] [--mangle-props=pattern] [--reserve-props=pattern] [--mangle-quoted] [--loader=ts] [--log-level=warning] [--log-override:id=level] [--tsconfig=path] [--tsconfig-raw=json] [--jsx=transform|preserve|automatic] [--format=esm|iife|cjs] [--outfile=path]')
     const minify = /^--minify(?:-(syntax|whitespace|identifiers))?(?:=(true|false))?$/.exec(arg)
     if (minify) {
       const key = minify[1] === 'syntax' ? 'minifySyntax' : minify[1] === 'whitespace' ? 'minifyWhitespace' : minify[1]==='identifiers'?'minifyIdentifiers':'minify'
@@ -145,20 +146,34 @@ async function main(args, opts) {
       if(!match) throw new Error('Expected --log-override:id=level')
       ;(opts.logOverride??=Object.create(null))[match[1]]=match[2]
     }
-    else if (arg.startsWith('-')) throw new Error('Unsupported option ' + arg)
+    else if (building && (arg==='--analyze' || arg==='--analyze=verbose')) analyze={verbose:arg==='--analyze=verbose'}
+    else if (arg.startsWith("'--")) {
+      const text='Unexpected single quote character before flag: '+arg
+      const note="This typically happens when attempting to use single quotes to quote arguments with a shell that doesn't recognize single quotes. Try using double quote characters to quote arguments instead."
+      throw Object.assign(new Error(text),{errors:[{text,notes:[{text:note}]}]})
+    }
+    else if (arg.startsWith('-')) throw new Error('Invalid '+(building?'build':'transform')+' flag: '+JSON.stringify(arg))
     else entries.push(arg)
   }
   const root = realpathSync(process.cwd())
   const inputs = new Set()
   const paths = new Map()
+  const directories = new Set()
   // NODE_PATH supplements local packages without expanding the CLI read root.
   if(process.env.NODE_PATH) opts.nodePaths=process.env.NODE_PATH.split(delimiter)
     .filter(name=>name && !outside(relative(root,resolve(root,name))))
   function readFile(name) {
     const path = resolve(root,name)
     if (outside(relative(root,path))) throw new Error('Input escapes working directory')
-    const stat = statSync(path,{throwIfNoEntry:false})
-    if (!stat || stat.isDirectory()) return
+    let stat
+    try { stat=statSync(path,{throwIfNoEntry:false}) }
+    catch(error) {
+      if (error.code==='ENOTDIR') return
+      throw error
+    }
+    directories.delete(name)
+    if (!stat) return
+    if (stat.isDirectory()) {directories.add(name);return}
     const actual=realpathSync(path)
     if (!stat.isFile() || outside(relative(root,actual))) throw new Error('Invalid input path')
     const fd = openSync(actual,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -179,6 +194,9 @@ async function main(args, opts) {
 
   // Report only the target associated with the bytes already read.
   readFile.realpath=name=>paths.get(name)
+  // Only report the kind observed by the preceding lookup. This must
+  // not perform a second, unchecked filesystem probe.
+  readFile.isDirectory=name=>directories.has(name)
   readFile.readDir=name=>{
     const dir=resolve(root,name)
     if(outside(relative(root,dir))) throw new Error('Input escapes working directory')
@@ -231,16 +249,21 @@ async function main(args, opts) {
     // Only append the final line break for generated code, never for an asset.
     const generated=!file.isAsset && Object.hasOwn(result.metafile.outputs,key)
     if(generated && data.length && data.at(-1)!==10) data=Buffer.concat([data,Buffer.from('\n')])
-    if(metafile && generated) result.metafile.outputs[key].bytes=data.length
+    if((metafile || analyze) && generated) result.metafile.outputs[key].bytes=data.length
     return {path,data,executable:generated && Object.hasOwn(file,'isExecutable')}
   })
   if(metafile) outputs.push({path:metafile,data:JSON.stringify(result.metafile,null,2)+'\n'})
+  const report=analyze && analyzeMetafileSync(result.metafile,analyze)
   writeOutputs(outputs,inputs)
-
+  if(report) process.stderr.write(report+'\n')
 }
 
+const args=process.argv.slice(2)
 const options={}
-main(process.argv.slice(2),options).catch(error => {
-  if (options.logLevel!=='silent') console.error(error.message)
+main(args,options).catch(error => {
+  if (args.filter(arg=>arg.startsWith('--log-level=')).at(-1)!=='--log-level=silent') {
+    const messages=error.errors?.length ? error.errors : [{text:error.message}]
+    for(const formatted of formatMessagesSync(messages,{kind:'error'})) process.stderr.write(formatted)
+  }
   process.exitCode = 1
 })

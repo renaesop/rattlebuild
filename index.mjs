@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.55'
+export const version = '0.3.0-dev.56'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
@@ -96,15 +96,19 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
     if (!css && policy?.frame?.environment && message.startsWith('Transforming ')) {
       item.text=message.replace('target environment is not supported yet','target environment ('+policy.frame.environment+') is not supported yet')
     }
-    if(extraNotes) for(const [start,len,text] of extraNotes) item.notes.push({text,location:location(start,len)})
+    if(extraNotes) for(const [start,len,text,fix] of extraNotes) item.notes.push({text,location:location(start,len,fix)})
     diagnostics.push(item)
     if (severity === 'error') errors.push(item)
     else warnings.push(item)
   }
   if (errors.length) {
     let message = errors[0].text
-    if (policy && errors.some(e=>e.id && policy.overrides.get(e.id) === 'error')) {
-      message = policy.scope + ' failed with ' + errors.length + (errors.length === 1 ? ' error:' : ' errors:')
+    // A missing token at EOF has no excerpt of its own. Keep its
+    // insertion point in the summary, including on a final empty line.
+    const atEnd=!css && errors.some(e=>e.location?.length===0 && e.location.line===location(bytes.length,0).line &&
+      e.location.column===location(bytes.length,0).column)
+    if (atEnd || policy && errors.some(e=>e.id && policy.overrides.get(e.id) === 'error')) {
+      message = (policy?.scope??'Transform') + ' failed with ' + errors.length + (errors.length === 1 ? ' error:' : ' errors:')
       for (const {location:at,text} of errors) {
         message += '\n' + (at ? at.file + ':' + at.line + ':' + at.column + ': ' : '') + 'ERROR: ' + text
       }
@@ -455,7 +459,7 @@ const cssTargets=[
 ]
 
 // Strip JSONC comments outside strings and retain space between tokens.
-function jsonConfig(text, scope) {
+function jsonConfig(text, scope, spans) {
   if (text.length > maxInput) fail(scope,'tsconfigRaw exceeds 256 KiB')
   const chars = text.split('')
   if (chars[0] === '\uFEFF') chars[0] = ' '
@@ -486,8 +490,48 @@ function jsonConfig(text, scope) {
     }
     last = i
   }
-  try { return JSON.parse(chars.join('')) }
+  const json=chars.join('')
+  let value
+  try { value=JSON.parse(json) }
   catch { fail(scope,'Invalid JSON in tsconfigRaw') }
+  if(spans && (value?.extends!==undefined || typeof value?.compilerOptions?.target==='string'))
+    configLocations(json,text,spans)
+  return value
+}
+
+// The validated JSONC buffer has the same UTF-16 indices as the source.
+// Index only strings at extends, extends[i] and compilerOptions.target.
+// Count UTF-8 bytes against the original text, including non-ASCII comments.
+function configLocations(json,text,spans) {
+  let depth=0,rootKey,key,slot=0,previous=0,offset=0,location
+  function point(start,end) {
+    location??=sourceLocations(encoder.encode(text),spans.file)
+    offset+=encoder.encode(text.slice(previous,start)).length
+    previous=start
+    return location(offset,encoder.encode(text.slice(start,end)).length)
+  }
+  for(const match of json.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\],]/g)) {
+    const token=match[0]
+    if(token==='{' || token==='[') {depth++;continue}
+    if(token==='}' || token===']') {depth--;continue}
+    if(token===',') {
+      if(depth===2 && rootKey==='extends') slot++
+      continue
+    }
+    if(depth>2) continue
+    const start=match.index,end=start+token.length
+    let next=end
+    while(next<json.length && /\s/.test(json[next])) next++
+    if(json[next]===':') {
+      key=JSON.parse(token)
+      if(depth===1) {
+        rootKey=key
+        if(key==='extends') {spans.bases=[];slot=0}
+        if(key==='compilerOptions') spans.target=undefined
+      }
+    } else if(rootKey==='extends') spans.bases[slot]=point(start,end)
+    else if(depth===2 && rootKey==='compilerOptions' && key==='target') spans.target=point(start,end)
+  }
 }
 
 function rawConfig(value, scope) {
@@ -1884,7 +1928,12 @@ function projectSystem(o) {
       for(const t of targets) if(t.temp && (!t.installed || !t.saved || committed)) fs.rmSync(t.temp,{recursive:true,force:true})
     }
   }
-  return {cwd,fs,path,virtual,absolute,relative,dirname,read,has,identity,watch,watchPlugin,watched,inputs,commit,removeStale}
+  function outsideVirtualRoot(file) {
+    if(!virtual || cache.has(file)) return false
+    const name=relative(file)
+    return name==='..'||name.startsWith('../')||path?.isAbsolute(name)
+  }
+  return {cwd,fs,path,virtual,absolute,relative,dirname,read,has,identity,watch,watchPlugin,watched,inputs,commit,removeStale,outsideVirtualRoot}
 }
 
 function projectOptions(o) {
@@ -2026,11 +2075,11 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
   // A plain files map declares the files available for auto-discovery.
   // Keep its optional, on-demand module callback free of unrelated probes.
   const discover=!o.files || o.readFile?.readDir || Object.keys(o.files).some(configName)
-  function warn(text) {
+  function warn(text,location=null) {
     const level=o.logOverride?.['tsconfig.json']??'warning'
     if(level==='warning' || level==='error') {
       const list=level==='warning'?result.warnings:result.errors
-      list.push({...projectMessage(text),id:'tsconfig.json'})
+      list.push({...projectMessage(text),id:'tsconfig.json',location})
     }
   }
   function template(path,root) {
@@ -2091,35 +2140,50 @@ function projectConfigs(sys,o,result,raw,parent,isPath,packageConfig) {
       stack.add(path)
       const dir=path?dirname(path):cwd
       let options=raw,bases=[]
+      const spans={file:path && (o.absPaths?.includes('log')?path:relative(path))}
       if(path) {
         const bytes=read(path)
         try {
-          const data=jsonConfig(typeof bytes==='string'?bytes:new TextDecoder('utf8',{fatal:true}).decode(bytes),'Build')
+          const data=jsonConfig(typeof bytes==='string'?bytes:new TextDecoder('utf8',{fatal:true}).decode(bytes),'Build',spans)
           options=rawConfig(data,'Build')
           bases=Array.isArray(data.extends)?data.extends:[data.extends]
         } catch {throw new Error('Invalid TypeScript configuration in '+relative(path))}
       }
       const settings={options:Object.create(null)}
-      for(const name of bases) {
+      for(const [index,name] of bases.entries()) {
         if(typeof name!=='string' || !name || name.includes('\0')) continue
         let base
         if(isPath(name)) {
           const full=absolute(name==='.'||name==='..'?name+'/tsconfig.json':name,dir)
           if(has(full)) base=full
           else if(!full.endsWith('.json') && has(full+'.json')) base=full+'.json'
+          else if(full.endsWith('.json') && (sys.fs
+            ? sys.fs.statSync(full,{throwIfNoEntry:false})?.isDirectory()
+            : o.readFile && Object.hasOwn(o.readFile,'isDirectory') && typeof o.readFile.isDirectory==='function' &&
+              o.readFile.isDirectory(relative(full)))) {
+            const label=o.absPaths?.includes('log')?full:relative(full)
+            const error=projectMessage('Cannot read file '+JSON.stringify(label)+': is a directory')
+            error.location=spans.bases?.[index]??null
+            result.errors.push(error)
+            continue
+          }
         } else base=packageConfig(name,dir)
         if(!base) {
-          if(!projectDependency(dir)) warn('Cannot find base config file '+JSON.stringify(name))
+          if(!projectDependency(dir)) warn('Cannot find base config file '+JSON.stringify(name),spans.bases?.[index])
           continue
         }
         base=sys.identity(base)
         if(stack.has(base)) {
-          warn('Base config file '+JSON.stringify(name)+' forms cycle')
+          warn('Base config file '+JSON.stringify(name)+' forms cycle',spans.bases?.[index])
           continue
         }
         const {options:inherited,...locations}=extend(base)
         Object.assign(settings,locations)
         Object.assign(settings.options,inherited)
+      }
+      if(path && typeof options.target==='string' && !/^es(?:3|5|6|201[5-9]|202[0-5]|next)$/i.test(options.target)) {
+        if(!projectDependency(dir)) warn('Unrecognized target environment '+JSON.stringify(options.target),spans.target)
+        delete options.target
       }
       if(typeof options.baseUrl==='string') settings.baseUrl=absolute(template(options.baseUrl,root),dir)
       if(pluginObject(options.paths)) {
@@ -2569,6 +2633,9 @@ function projectPackages(sys,o,result,raw,module,settings) {
       const directory=/(?:^|[\\/])\.{0,2}$/.test(name)
       const path=absolute(name,dir||cwd)
       if(fileExternal(path,kind)) return {path,namespace:'file',external:true}
+      // An absolute specifier outside a virtual project must never be
+      // rebased to the working directory or sent to its file provider.
+      if(!entry && (sys.path?.isAbsolute(name) || name.startsWith('/')) && sys.outsideVirtualRoot(path)) return
       const file=asPath(path,kind,depth,undefined,skip,undefined,directory)
       if(file || isPath(name)) return file
     }
@@ -2620,7 +2687,7 @@ function projectPackages(sys,o,result,raw,module,settings) {
   return {resolve,configFor,external}
 }
 
-function* projectResolve(env, args, result, optional=false) {
+function* projectResolve(env, args, result, optional=false, request) {
   const {sys,hooks,options:o,state}=env
   const {path:name,kind,resolveDir}=args
   projectCheck(state)
@@ -2678,6 +2745,10 @@ function* projectResolve(env, args, result, optional=false) {
   if (kind==='require-resolve' || optional && kind==='require-call') return {path:name,namespace:'',external:true,suffix:'',sideEffects:true,with:args.with}
   const diagnostic=projectMessage('Could not resolve '+JSON.stringify(name))
   const parent=env.loading.get(JSON.stringify([args.namespace,args.importer]))
+  if(parent && !parent.css && Number.isInteger(request?.offset)) {
+    parent.locations??=sourceLocations(encoder.encode(parent.source),displayPath(parent,'log'))
+    diagnostic.location=parent.locations(request.offset,request.length)
+  }
   if (parent?.pluginName && !resolveDir) diagnostic.notes.push({location:null,text:'The plugin "'+parent.pluginName+'" didn\'t set a resolve directory for the file "'+args.namespace+':'+args.importer+'", so esbuild did not search for '+JSON.stringify(name)+' on the file system.'})
   result.errors.push(diagnostic)
 }
@@ -3422,6 +3493,7 @@ function projectBindings(node,lines) {
     else if(type==='U') (node.hostBindings??=new Set()).add(key)
     else if(type==='V') node.importValues=true
     else if(type==='J') node.imports.get(key).unread=true
+    else if(type==='Z') (node.namespaceReads??=[]).push(JSON.parse(line.slice(2)))
     else if(type==='P') node.scriptSafe=true
     else if(type==='L') node.literal=JSON.parse(line.slice(2))
     else if(type==='N') (node.injected??=[]).push([Number(key),name])
@@ -3757,7 +3829,7 @@ function* projectVisit(env,ref,depth=0,kind) {
       let resolved=resolutions.get(key)
       if(!resolved) {
         resolved=yield* projectResolve(env,{kind:edge.kind,path:edge.path,with:edge.with??{},namespace:ref.namespace,
-          importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result,edge.optional && !mandatory.has(edge.path))
+          importer:ref.path,resolveDir:node.resolveDir,pluginData:node.pluginData},result,edge.optional && !mandatory.has(edge.path),edge)
         if(!resolved || result.errors.length) return
         resolutions.set(key,resolved)
       }
@@ -3791,6 +3863,50 @@ function* projectVisit(env,ref,depth=0,kind) {
 // Wait for all entries before selecting the fallback. Keep this decision
 // on the request, not the shared module, so an explicit file import still
 // refers to its own file. The graph key includes suffix and attributes.
+// Keep CSS source locations on the decoded local names. Bound the size of
+// the typo index independently of the number of namespace property reads.
+function cssNameSuggestion(sheet,name) {
+  if(name.length>128) return
+  if(!sheet.typos) {
+    const index=sheet.typos=new Map()
+    for(const key of [...sheet.locals.keys()].sort()) {
+      if(key.length>128 || encoder.encode(key).length<=3) continue
+      if(index.size>32768) break
+      const chars=Array.from(key)
+      for(let i=0;i<chars.length;i++) index.set(chars.slice(0,i).concat(chars.slice(i+1)).join(''),key)
+    }
+  }
+  let match=sheet.typos.get(name)
+  const chars=Array.from(name)
+  for(let i=0;!match && i<chars.length;i++) match=sheet.typos.get(chars.slice(0,i).concat(chars.slice(i+1)).join(''))
+  if(match) return sheet.locals.get(match)
+}
+
+function projectNamespaceWarnings(env,node) {
+  if(!node.namespaceReads) return
+  const id='import-is-undefined'
+  const level=env.policy?.overrides.get(id)??(projectDependency(node.path)?'debug':'warning')
+  if(level!=='warning' && level!=='error') return
+  const seen=new Map()
+  for(const [local,name,at,len] of node.namespaceReads) {
+    const binding=node.imports.get(local)
+    if(binding?.key!==null) continue
+    const dep=binding.edge.dep
+    if(dep.external || dep.common || dep.dynamicStar || dep.exports.has(name) ||
+        !(dep.esm || dep.nodeMode || dep.sheet)) continue
+    if(!seen.has(local)) seen.set(local,new Set())
+    if(seen.get(local).has(name)) continue
+    seen.get(local).add(name)
+    const message=projectMessage('Import '+JSON.stringify(name)+' will always be undefined because there is no matching export in '+JSON.stringify(displayPath(dep,'log')))
+    message.id=id
+    const symbol=dep.sheet && cssNameSuggestion(dep.sheet,name)
+    node.locations??=sourceLocations(encoder.encode(node.source),displayPath(node,'log'))
+    message.location=node.locations(at,len,symbol?.key)
+    if(symbol) message.notes.push({text:'Did you mean to import '+JSON.stringify(symbol.key)+' instead?',location:cssLocation(symbol)})
+    env.result[level==='error'?'errors':'warnings'].push(message)
+  }
+}
+
 function projectLinkModules(env) {
   const nodes=env.pendingLinks
   if(!nodes?.length) return
@@ -3874,6 +3990,7 @@ function projectLinkModules(env) {
       if(dep.esm || dep.exports.size || dep.css) requireExport(dep,binding.key)
     }
     for(const key of node.explicit.keys()) if(!node.origins.has(key)) throw new Error('Circular re-export of '+key+' in '+node.path)
+    projectNamespaceWarnings(env,node)
     delete node.explicit
   }
   nodes.length=0
@@ -4624,14 +4741,22 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   const explicit=schedule.get(root).strict
   const strict=modules.some(node=>node.esm && schedule.get(node).strictBody)
   if(format==='iife') {
-    if(!compact && text.includes('\n') && (text.includes('\x60') || text.includes('\\\n'))) return
-    const head=legacy?(compact?'(function(){':'(function() {'):(compact?'(()=>{':'(() => {')
     if(!explicit && strict) text=directive+nl+text
-    if(!compact && text) text=text.split('\n').map(line=>line?'  '+line:line).join('\n')+nl
-    return (explicit?directive+nl:'')+head+nl+text+'})();\n'
+    const wrapped=projectIIFE(text,compact,legacy)
+    return wrapped===undefined?undefined:(explicit?directive+nl:'')+wrapped
   }
   if(format!=='cjs') return
   return (explicit || strict?directive+nl+nl:'')+text+(text?nl:'')
+}
+
+// Indent generated statements only when indentation cannot change a
+// template or continued literal. Otherwise retain the original bytes.
+function projectIIFE(text,compact,legacy) {
+  const nl=compact?'':'\n'
+  if(!compact && text.includes('\n') && (text.includes('\x60') || text.includes('\\\n'))) return
+  const head=legacy?(compact?'(function(){':'(function() {'):(compact?'(()=>{':'(() => {')
+  if(!compact && text) text=text.split('\n').map(line=>line?'  '+line:line).join('\n')+nl
+  return head+nl+text+'})();\n'
 }
 
 // Copy runs at build time but the copied module loads at run time.
@@ -5448,6 +5573,14 @@ function projectJS(env,root,out,graph) {
     if (format!=='iife' && !(format==='esm' && root.common)) {
       const comment=!compact && (before || root.code)?projectComment(root):''
       return projectJoin(env,root,out,[{node:root,before:flatHost+comment+before,after:''}],'')
+    }
+    // A lone script can require dynamic scope (with or direct eval).
+    // Keep the entire body intact, even when scope merging was rejected.
+    if(!compact && !root.common && !root.esm && !prefix && !before && !root.hashbang && !o.sourcemap &&
+        !o.preserveFormatting && !o.metafile && root.code) {
+      const text=projectComment(root)+root.code.trimEnd()
+      const wrapped=projectIIFE(text,compact,legacy)
+      if(wrapped!==undefined) return wrapped
     }
     if (!root.common) return projectJoin(env,root,out,[{node:root,before:prefix+wrapper+nl+before,after:nl+'})();'+nl}],'')
   }
@@ -6617,7 +6750,7 @@ function syncBuild(options,omitRuntime,externalSettings) {
 
 // The JavaScript API uses zero-based UTF-8 byte columns even in browsers.
 // Clamp the drawn range to the available line, keeping the reported position.
-const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
+const diagnosticNumbers={'assert-to-with':1,'assign-to-constant':3,'bigint':6,'class-name-will-throw':8,'confusing-typescript-cast':10,'delete-super-property':11,'direct-eval':12,'duplicate-case':13,'duplicate-class-member':14,'duplicate-object-key':15,'equals-nan':17,'equals-negative-zero':18,'equals-new-object':19,'html-comment-in-js':20,'empty-glob':47,'import-is-undefined':50,'impossible-typeof':21,'private-name-will-throw':23,'semicolon-after-return':24,'unsupported-require-call':33,'suspicious-define':26,'suspicious-logical-operator':27,'suspicious-nullish-coalescing':28,
   'undefined-composes-from':40,'unsupported-css-nesting':44,'css-syntax-error':34,'invalid-@layer':37,'unsupported-@namespace':42,'unsupported-css-property':43,'tsconfig.json':56}
 
 function sourceExcerpt(loc,terminalWidth,color) {
@@ -6638,15 +6771,19 @@ function sourceExcerpt(loc,terminalWidth,color) {
   }
   const a=Math.max(0,column),b=a+Math.max(0,length)
   const margin=' '.repeat(String(line).length+7)
-  const width=Math.max(8,(terminalWidth||80)-margin.length-2)
+  const width=Math.max(1,(terminalWidth||80)-margin.length-2-Number(a===raw.length))
   const chars=Array.from(expand(raw.length))
   const start=Array.from(expand(a)).length
   const end=Array.from(expand(b)).length
-  const first=Math.max(0,Math.min(start-Math.floor(width/5),chars.length-width))
+  // Center a short span. For a long one keep some context to its left.
+  const first=Math.max(0,Math.min(Math.floor((start+end-width)/2),start-Math.floor(width/5),chars.length-width))
   const last=first+width
-  const before=(first?'...':'')+chars.slice(first+(first?3:0),start).join('')
-  const marked=chars.slice(start,Math.min(end,last)).join('')
-  const after=chars.slice(end,chars.length>last?last-3:last).join('')+(chars.length>last?'...':'')
+  const left=first>0 && width>3,right=chars.length>last && width>3
+  const visibleEnd=right?last-3:last
+  const markerEnd=Math.max(start,Math.min(end,visibleEnd))
+  const before=(left?'...':'')+chars.slice(first+(left?3:0),start).join('')
+  const marked=chars.slice(start,markerEnd).join('')
+  const after=chars.slice(markerEnd,visibleEnd).join('')+(right?'...':'')
   const indent=' '.repeat(Array.from(before).length)
   const marker=Array.from(marked).length>1?'~'.repeat(Array.from(marked).length):'^'
   const green=value=>color?'\x1b[32m'+value+'\x1b[0m':value
