@@ -34,7 +34,7 @@ fn kind(src:&str,t:&[Token],i:usize,end:usize)->u8 {
     0
 }
 
-fn literal(s:&str)->bool {
+pub(crate) fn literal(s:&str)->bool {
     matches!(s,"true"|"false"|"null") || s.starts_with('"') || s.starts_with('\'') ||
         !s.is_empty() && s.as_bytes()[0].is_ascii_digit()
 }
@@ -427,5 +427,215 @@ pub fn finish(src:&str,t:&mut [Token],ranges:&[(usize,usize)],pool:&mut Vec<Stri
             hide(&mut t[a+2..a+3]);
             t[end-1].var_tail=a+3;
         }
+    }
+}
+
+// Classify an immediate arrow only if every parameter is a plain
+// identifier. Binding patterns and default values perform work before
+// the body, and async functions can assimilate a thenable result.
+fn arrow_body(src:&str,t:&[Token],i:usize,call:usize)->Option<usize> {
+    if call<i+5 || call>=t.len() || t[i+1].function_end!=call-1 ||
+        t[call].left!=i || word(src,t,call)!="(" {return None;}
+    let params=i+1;
+    if t[params].single_param && word(src,t,params+1)=="=>" {return Some(params+2);}
+    if word(src,t,params)!="(" {return None;}
+    let mut j=params+1;
+    while j<call && word(src,t,j)!=")" {
+        if !crate::parser::binding_name(word(src,t,j)) {return None;}
+        j+=1;
+        if word(src,t,j)=="," {j+=1;}
+        else if word(src,t,j)!=")" {return None;}
+    }
+    if j+2>=call || word(src,t,j+1)!="=>" {return None;}
+    Some(j+2)
+}
+
+// Preserve the argument list until tree shaking has considered every
+// operand. Only a discarded call or a complete initializer qualifies.
+pub fn arrows(src:&str,t:&mut [Token],ranges:&[(usize,usize)],after:bool) {
+    for &(start,end) in ranges {
+        let stop=if word(src,t,end-1)==";" {end-1}else{end};
+        if stop<=start+4 || t[start].hidden || stop-start>256 {continue;}
+        let init=matches!(word(src,t,start),"var"|"const"|"let") && word(src,t,start+2)=="=";
+        let i=if init {start+3} else if t[start].expr_stmt {start}else{continue;};
+        let call=t[i].group_end;
+        if call<i+5 || call+2>stop || t[call].right!=stop || t[call].left!=i ||
+            word(src,t,call)!="(" || t[i+1].function_end!=call-1 {continue;}
+        // Keep a top-level invocation at the boundary of its part, even
+        // when an earlier statement has turned into an assignment.
+        if !init {t[i].no_side=crate::annotations::EFFECTS;}
+        if t[i..stop].iter().any(|x|x.hidden || x.jsx || x.module_marker || x.replacement!=0) {continue;}
+        let Some(body)=arrow_body(src,t,i,call) else {continue;};
+        let b=call-1;
+        if after {
+            // In a retained initializer the result of an expression arrow
+            // is already the value of its body. Never move a direct eval.
+            if init && t[i].explicit_pure && call+2==stop && body==i+4 &&
+                single_call(src,t,body,b) && body+3==b && word(src,t,body)!="eval" {
+                let tail=t[stop-1];
+                hide(&mut t[i..body]);
+                hide(&mut t[b..stop]);
+                t[b-1].finish=tail.finish;
+                t[b-1].semi=tail.semi;
+            }
+            continue;
+        }
+        if body+1==b && literal(word(src,t,body)) {
+            t[i].pure=true;
+        } else if !init && word(src,t,body)=="{" && word(src,t,b-1)=="}" &&
+            (body+2==b || body+2<b && t[body+1].expr_stmt && t[body+1].statement_end==b-1 &&
+                crate::shake::inert_call(src,&t[body+1..b-1],body+1)) {
+            t[i].pure=true;
+        }
+    }
+}
+
+// Eager arguments are values. Also allow a complete array on the
+// right of an assignment, never a destructuring assignment target.
+fn value_read(src:&str,t:&[Token],i:usize)->bool {
+    if argument(src,t,i,i+1) {return true;}
+    if i<3 || !matches!(word(src,t,i-1),"["|",") || !matches!(word(src,t,i+1),"]"|",") {return false;}
+    let mut j=i;
+    while j>1 && i-j<128 {
+        j-=1;
+        if word(src,t,j)=="[" && word(src,t,j-1)=="=" {
+            let stop=t[j-1].right;
+            return stop>i+1 && stop-j<=128 && word(src,t,stop-1)=="]" &&
+                parts(src,t,j+1,stop-1).map_or(false,|args|args.contains(&(i,i+1)));
+        }
+    }
+    false
+}
+
+// A hoisted closure might be called before initialization. A prefix
+// consisting entirely of literal array elements cannot call user code.
+fn literal_prefix(src:&str,t:&[Token],mut i:usize,a:usize)->bool {
+    while i<a {
+        let end=t[i].statement_end;
+        if end<=i+3 || end>a || word(src,t,i)!="const" || !crate::parser::binding_name(word(src,t,i+1)) ||
+            word(src,t,i+2)!="=" || word(src,t,i+3)!="[" {return false;}
+        let stop=if word(src,t,end-1)==";"{end-1}else{end};
+        if word(src,t,stop-1)!="]" {return false;}
+        let mut j=i+4;
+        while j<stop-1 {
+            let w=word(src,t,j);
+            if w=="," {j+=1;continue;}
+            if literal(w) || w.starts_with('/') && w.len()>1 {j+=1;}
+            else if w=="{" && word(src,t,j+1)=="}" {j+=2;}
+            else if (w=="function" && word(src,t,j+1)=="(" && word(src,t,j+2)==")" ||
+                w=="(" && word(src,t,j+1)==")" && word(src,t,j+2)=="=>") &&
+                word(src,t,j+3)=="{" && word(src,t,j+4)=="}" {j+=5;}
+            else {return false;}
+            if j!=stop-1 && word(src,t,j)!="," {return false;}
+        }
+        i=end;
+    }
+    true
+}
+
+// A lexical binding is readable only after InitializeBinding. Confine
+// the analysis to straight-line statement lists, and abandon the whole
+// candidate at the first ambiguous reference, including a shadow.
+fn constant(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize,first:usize,close:usize,
+            dynamic:bool,undefined:bool)->bool {
+    let end=t[a].statement_end;
+    if end!=a+4 && !(end==a+5 && word(src,t,a+4)==";") || end>=close ||
+        !crate::parser::binding_name(word(src,t,a+1)) || word(src,t,a+2)!="=" ||
+        t[a..end].iter().any(|x|x.hidden || x.replacement!=0 || x.module_marker) {return false;}
+    let lit=word(src,t,a+3);
+    if lit.len()>32 || !literal(lit) && !(lit=="undefined" && undefined && !dynamic) ||
+        (lit.starts_with('"') || lit.starts_with('\'')) && lit.len()>5 {return false;}
+    let name=word(src,t,a+1);
+    let mut reads=Vec::new();
+    let mut inner=0;
+    let mut safe_prefix=false;
+    for j in first..close {
+        let w=word(src,t,j);
+        if j>=end && matches!(w,"class"|"switch"|"export") {return false;}
+        if t[j].function_end>inner {inner=t[j].function_end;}
+        if w!=name || j==a+1 {continue;}
+        if j<end || t[j].hidden || !t[j].atom || t[j].key || t[j].single_param || t[j].replacement!=0 {return false;}
+        if j<inner {
+            if dynamic || first==0 || word(src,t,j-1)!="return" || t[j-1].statement_end!=j+1 &&
+                !(t[j-1].statement_end==j+2 && word(src,t,j+1)==";") {return false;}
+            if !safe_prefix {
+                if !literal_prefix(src,t,first,a) {return false;}
+                safe_prefix=true;
+            }
+        } else if !value_read(src,t,j) {return false;}
+        reads.push(j);
+    }
+    if reads.is_empty() {return false;}
+    pool.push(String::from(lit));
+    for j in reads {t[j].replacement=pool.len();}
+    // Direct eval can still access the binding by its original name.
+    // Exposing a string expression could also create a new directive.
+    if first==0 || dynamic || matches!(word(src,t,end).as_bytes().first(),Some(34|39)) {return false;}
+    hide(&mut t[a..end]);
+    true
+}
+
+fn one_expression(src:&str,t:&mut [Token],open:usize,end:usize) {
+    let close=end-1;
+    let mut i=open+1;
+    while i<close && (t[i].hidden || word(src,t,i)==";") {i+=1;}
+    if i>=close || !t[i].expr_stmt || !t[i].in_list || t[i].statement_end!=close || !t[i].atom ||
+        !crate::parser::binding_name(word(src,t,i)) || matches!(word(src,t,i),"debugger"|"let"|"async") {return;}
+    let mut a=open;
+    let mut b=end;
+    if t[open].function_end!=0 {
+        if open<4 || end+3>=t.len() || word(src,t,open-1)!="=>" || word(src,t,open-2)!=")" ||
+            word(src,t,open-3)!="(" || t[open-4].group_end!=end+1 || !t[open-4].in_list ||
+            !t[open-4].expr_stmt || t[end+1].right!=end+3 || word(src,t,end+1)!="(" ||
+            (i..close).any(|j|matches!(word(src,t,j),"this"|"arguments"|"super"|"await"|"yield"|"new")) {return;}
+        a=open-4;
+        b=t[a].statement_end;
+        if b!=end+3 && !(b==end+4 && word(src,t,end+3)==";") {return;}
+    } else if !t[open].in_list {return;}
+    hide(&mut t[a..i]);
+    hide(&mut t[close..b]);
+    t[close-1].finish=true;
+    t[close-1].semi=word(src,t,close-1)!=";";
+}
+
+pub fn constants(src:&str,t:&mut [Token],pool:&mut Vec<String>,undefined:bool) {
+    if t.iter().any(|x|x.with_stmt || x.escaped || x.jsx) || src.contains('`') {return;}
+    let dynamic=src.contains("eval");
+    let mut stack=Vec::new();
+    let mut blocks=Vec::new();
+    let mut budget=262144usize;
+    for a in 0..t.len() {
+        let name=word(src,t,a);
+        if name=="{" {stack.push(a);continue;}
+        if name=="}" {stack.pop();continue;}
+        if name!="const" || !t[a].in_list || t[a].hidden || t[a].statement_end<=a {continue;}
+        let (first,close)=if let Some(&open)=stack.last() {
+            let end=t[open].function_end.max(t[open].statement_end);
+            if !t[open].block || end<=a || word(src,t,end-1)!="}" {continue;}
+            (open+1,end-1)
+        } else {(0,t.len()-1)};
+        if close-first>budget {break;}
+        budget-=close-first;
+        if constant(src,t,pool,a,first,close,dynamic,undefined) && blocks.last()!=Some(&(first-1,close+1)) {
+            blocks.push((first-1,close+1));
+        }
+    }
+    if !src.contains("//!") && !src.contains("/*!") && !src.contains("@license") && !src.contains("@preserve") {
+        for (open,end) in blocks {one_expression(src,t,open,end);}
+    }
+    // Merging adjacent const declarations preserves initializer order
+    // and creates all bindings before evaluating the first initializer.
+    for a in (0..t.len()).rev() {
+        let b=t[a].statement_end;
+        if b<=a || b>=t.len() || word(src,t,a)!="const" || word(src,t,b)!="const" ||
+            !t[a].in_list || !t[b].in_list || t[a].hidden || t[b].hidden || t[b].replacement!=0 ||
+            t[a].module_marker || t[b].module_marker || t[b].statement_end<=b {continue;}
+        if word(src,t,b-1)==";" {hide(&mut t[b-1..b]);}
+        else {t[b-1].finish=false;t[b-1].semi=false;}
+        put(&mut t[b],pool,",");
+        t[a].statement_end=t[b].statement_end;
+        t[b].newline=false;
+        t[b].in_list=false;
+        t[b].statement_end=0;
     }
 }

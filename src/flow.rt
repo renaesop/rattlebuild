@@ -2321,6 +2321,7 @@ impl<'a> Flow<'a> {
         if matches!(self.text(start),"while" | "for") { self.iteration(start,end); return; }
         if matches!(self.text(start),"(" | "return") {
             self.immediate(start,end);
+            if head.no_side==crate::annotations::EFFECTS {self.tokens[start].no_side=head.no_side;}
             self.out.clear();
             if self.tokens[start].hidden { return; }
         }

@@ -130,6 +130,8 @@ console.log(result.outputFiles.map(file => file.path))
 
 每个分块最多包含一个 ES 模块体时，链接器可以保留[原生导入和再导出](test/split-bindings41.test.mjs)。一个入口更新变量后，另一个入口和后续动态导入都能读到新值。文件名哈希会计入依赖、命名模板和公共路径。只转发绑定的入口在元数据中的输入贡献可以是 0 字节。复杂依赖图、源码映射和标识符压缩仍走原有的模块包装逻辑，结果可能与 esbuild 不同。
 
+当依赖模块动态导入转发其导出的入口时，部分 [ESM 依赖图](test/lazy69.test.mjs)在分块和单文件模式下都能复用入口的命名空间。修改导出变量后，再次读取会得到最新值。目标环境支持时，单文件模式可通过 `import(import.meta.url)` 引用入口自身。
+
 ## 按名称加载模块并注入变量
 
 ```js
@@ -298,10 +300,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.68 的 Wasm 为 2,192,983 字节，gzip 后为 808,607 字节。加上单独压缩的 JavaScript 接口共 926,841 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.69 的 Wasm 为 2,242,513 字节，gzip 后为 827,019 字节。加上单独压缩的 JavaScript 接口共 946,649 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev68-linux-test-run)中 16,309 项通过，211 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev69-linux-test-run)中 16,327 项通过，193 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

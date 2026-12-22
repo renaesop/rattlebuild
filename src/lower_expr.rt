@@ -51,7 +51,7 @@ struct Lower<'a> {
     declarations: Vec<(String,usize,bool)>,
     scopes: Vec<usize>,
     names: Vec<String>,
-    occupied: Vec<&'a str>,
+    occupied: Vec<(&'a str,usize)>,
     next: usize,
 }
 
@@ -835,7 +835,7 @@ impl<'a> Lower<'a> {
         None
     }
 
-    fn allocate(&mut self,count:usize) {
+    fn allocate(&mut self,count:usize,scope_end:usize) {
         for _ in 0..count {
             loop {
                 let n=self.next;
@@ -843,7 +843,14 @@ impl<'a> Lower<'a> {
                 let mut name=String::from("_");
                 name.push((b'a'+(n%26) as u8) as char);
                 if n>=26 {name.push_str(&(n/26).to_string());}
-                if self.occupied.binary_search(&name.as_str()).is_err() {
+                // Include parameters and every later use in this function,
+                // including nested closures. Names first appearing after
+                // the closing brace cannot be captured by this local var.
+                let at=match self.occupied.binary_search(&(name.as_str(),0)) {
+                    Ok(i)=>i,Err(i)=>i,
+                };
+                if at==self.occupied.len() || self.occupied[at].0!=name.as_str() ||
+                    self.occupied[at].1>=scope_end {
                     self.names.push(name);
                     break;
                 }
@@ -854,6 +861,7 @@ impl<'a> Lower<'a> {
     fn reserve(&mut self,e:Rewrite,count:usize)->bool {
         if count==0 {return true;}
         let Some((mut at,arrow_end))=self.scope(e.start,e.end) else {return false;};
+        let mut scope_end=self.tokens.len();
         if arrow_end==0 {
             if !self.tokens[at].expr_stmt && !matches!(self.text(at),"return"|"throw"|"var"|"let"|"const"|"if"|"for"|"while"|"switch") {
                 return false;
@@ -863,6 +871,7 @@ impl<'a> Lower<'a> {
             for &j in self.scopes.iter().rev() {
                 if j<at && self.tokens[j].function_end>=e.end {
                     if self.text(j)!="{" {return false;}
+                    scope_end=self.tokens[j].function_end;
                     at=j+1;
                     while at<e.start && (self.text(at).starts_with('"') || self.text(at).starts_with('\'')) &&
                         self.tokens[at].statement_end==at+2 && self.text(at+1)==";" {at+=2;}
@@ -870,7 +879,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        self.allocate(count);
+        self.allocate(count,scope_end);
         if self.locals.is_empty() {self.locals=vec![0;self.tokens.len()];}
         if self.locals[at]==0 {
             self.declarations.push((String::new(),arrow_end,false));
@@ -993,7 +1002,7 @@ impl<'a> Lower<'a> {
         edit.method=self.invocation(edit);
         if let Some(n)=self.inline_slots(edit) {
             if parameter {
-                self.allocate(n);
+                self.allocate(n,self.tokens.len());
                 edit.captures=n;
                 edit.inline=true;
             } else {edit.inline=self.reserve(edit,n);}
@@ -1018,9 +1027,9 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets:u32) -> Result<
         t.atom && &src[t.start..t.end]=="eval" && i+1<tokens.len() &&
         !matches!(&src[tokens[i+1].start..tokens[i+1].end],"?." | "." | "["));
     let mut occupied=Vec::new();
-    for t in tokens {
+    for (i,t) in tokens.iter().enumerate() {
         let word=&src[t.start..t.end];
-        if word.starts_with('_') {occupied.push(word);}
+        if word.starts_with('_') {occupied.push((word,i));}
     }
     occupied.sort_unstable();
     let mut state = Lower {

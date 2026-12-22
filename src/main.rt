@@ -326,12 +326,16 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let omit_helpers=if compat&8!=0 {1<<23} else {0};
     // Assignment-style field initialization changes the class body.
     // Capture decorator metadata before the class pass moves those fields.
+    // The field policy alone doesn't disable native auto-accessors.
+    // Keep the original target capability before deciding whether to
+    // lower decorated fields together with their initializers.
+    let native_accessors=ts_options & 2147483648u32==0 && features & 6==0;
     let ts_options=if ts_options & 16777216!=0 && ts_options & 536870912==0 && source.contains('@') {
         ts_options | 2147483648u32
     } else {ts_options};
     let mut field_keys=Vec::new();
     let decorated = if !jsx.preserve && source.contains('@') {
-        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0,&mut field_keys)?
+        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0,preserve_names,bundle && omit_helpers!=0,&mut field_keys)?
     } else { None };
     let source = if let Some(ref js) = decorated {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering decorators"); }
@@ -484,6 +488,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         // Parser-only mangling can run independently of printer shortening.
         let fields=if compat & 16!=0 {lower_class::NATIVE_STATIC}else{0};
+        let fields=if native_accessors && omit_helpers!=0 {fields | lower_class::NATIVE_ACCESSOR}else{fields};
         lower::apply(js,features | fields | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,records,&block_symbols,&field_keys)?
     };
     let code = if let Some(result) = lowered { result }

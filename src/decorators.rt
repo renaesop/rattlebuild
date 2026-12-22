@@ -12,6 +12,7 @@ pub struct Member {
     pub kind:&'static str,
     pub field_value:usize,
     pub field_end:usize,
+    pub end:usize,
     pub decorators:Vec<usize>,
     pub params:Vec<(usize,usize)>,
 }
@@ -49,6 +50,8 @@ struct Pass<'a> {
     apply:String,
     param:String,
     default_name:String,
+    name_helper:String,
+    named:bool,
     before_link:bool,
     key_helper:bool,
     field_keys:Vec<(usize,String)>,
@@ -141,6 +144,65 @@ impl<'a> Pass<'a> {
         out
     }
 
+    // Parameter decorators are evaluated outside the method. Give an
+    // unused parameter a distinct printed name when the outer expression
+    // reads a homonym. Preserve live bindings, patterns, and anything
+    // observable through direct eval or parameter name inference.
+    fn parameter_names(&mut self,m:&Member) {
+        if m.constructor || m.params.is_empty() || m.params.len()>32 {return;}
+        for &(_,at) in &m.params {
+            let binding=self.t[at].right;
+            let key=self.raw(binding);
+            if key.len()>128 || !crate::parser::binding_name(key) ||
+                !matches!(self.raw(binding+1),","|")"|"=") ||
+                !(at+1..binding).any(|i|self.raw(i)==key && !self.t[i].key) {continue;}
+            if (m.after..m.end).any(|i|self.t[i].escaped || self.raw(i)=="eval" ||
+                self.raw(i)==key && (i<at || i>binding)) {continue;}
+            if self.raw(binding+1)=="=" && !matches!(self.raw(binding+3),","|")") {continue;}
+            let alias=crate::lower_class::fresh(self.src,&self.t[m.after..m.end],key);
+            self.edits.push((self.t[binding].start,self.t[binding].end,alias));
+        }
+    }
+
+    // A class with both computed keys and static effects cannot release
+    // the outer binding from its TDZ early. A method called by a static
+    // initializer sees the in-progress constructor. Once evaluation ends
+    // the same method must follow the decorated, mutable outer binding.
+    fn deferred_reads(&mut self,c:&Class,head:&mut String,tail:&mut String) {
+        let name=self.raw(c.class+1);
+        if !crate::parser::binding_name(name) || name.len()>128 {return;}
+        let open=self.t[c.class].class_body;
+        let mut reads=Vec::new();
+        for i in open+1..c.end {
+            if self.t[i].escaped || matches!(self.raw(i),"eval"|"with") {return;}
+            if self.raw(i)!=name {continue;}
+            // A direct static initializer does not defer this read.
+            let first=if self.raw(i-1)=="new" {i-1}else{i};
+            if first>=3 && self.raw(first-3)=="static" && self.t[first-2].property_name==1 &&
+                self.raw(first-1)=="=" {continue;}
+            if !self.t[i].atom || !matches!(self.raw(i-1),"new"|"return") ||
+                !matches!(self.raw(i+1),"("|";"|"}") {return;}
+            reads.push(i);
+        }
+        if reads.is_empty() {return;}
+        // A decorator and a computed name are separate edit ranges.
+        for m in &c.members {
+            if m.after>m.key+1 && (m.key+1..m.after).any(|i|self.raw(i)==name) {return;}
+            if m.decorators.iter().any(|&i|(i+1..self.t[i].right).any(|k|self.raw(k)==name)) ||
+                m.params.iter().any(|&(_,i)|(i+1..self.t[i].right).any(|k|self.raw(k)==name)) {return;}
+        }
+        let index=c.class.to_string();
+        let read=join(&[&self.prefix,"read",&index]);
+        let current=join(&[&self.prefix,"current",&index]);
+        head.push_str(&join(&["let ",&current,";const ",&read,"=()=>", &current,"||",name,";"]));
+        let here=self.t[open].end;
+        self.edits.push((here,here,join(&["static{",&current,"=this;}"])));
+        for i in reads {
+            self.edits.push((self.t[i].start,self.t[i].end,join(&["(",&read,"())"])));
+        }
+        tail.push_str(&join(&[&current,"=void 0;"]));
+    }
+
     fn class(&mut self,c:&Class)->Result<(),&'static str> {
         // Removing @dec before a computed name can turn [key] into a
         // continuation of the previous field initializer. Materialize
@@ -173,7 +235,10 @@ impl<'a> Pass<'a> {
             // Initializers can observe the constructor during evaluation.
             // Computed keys precede initialization, so retain a named
             // declaration if they are interleaved with static initializers.
-            if c.static_init && c.computed {mutable=false;}
+            if c.static_init && c.computed && mutable {
+                self.deferred_reads(c,&mut head,&mut tail);
+                mutable=false;
+            }
             let (from,to)=c.heritage;
             if mutable && c.static_init && from<to {
                 // Evaluate the heritage in its original lexical context
@@ -185,12 +250,23 @@ impl<'a> Pass<'a> {
                 self.edits.push((lo,hi,base));
             }
             if mutable {tail.push(';');}
+            // The constructor passed to the first decorator still has its
+            // original name. A replacement class keeps its own name. Never
+            // overwrite a static member or the result of a static block.
+            if !self.name_helper.is_empty() && !c.static_init && !c.computed &&
+                !(self.t[c.class].class_body+1..c.end).any(|i|self.raw(i)=="static") {
+                self.named=true;
+                let mut label=String::new();
+                crate::data::quote(if anonymous {"default"}else{raw},&mut label);
+                tail.push_str(&join(&[&self.name_helper,"(",&name,",",&label,");"]));
+            }
             // TS Handbook: instance members first, then static members,
             // constructor parameters and finally the class itself.
             for static_ in [false,true] {
                 for m in &c.members {
                     if m.static_!=static_ {continue;}
                     if m.constructor {params=&m.params;continue;}
+                    if self.before_link {self.parameter_names(m);}
                     let key=self.key(m,&mut head);
                     let list=self.list(&m.decorators,&m.params,true);
                     let target=if static_ {""} else {".prototype"};
@@ -305,6 +381,10 @@ impl<'a> Pass<'a> {
         let p=self.prefix.as_str();
         self.plan.helpers(out,self.before_link);
         if !self.legacy && !self.plan.scoped {return;}
+        if self.named && !self.before_link {
+            out.push_str(&join(&["\nfunction ",&self.name_helper,
+                "(target,name){return ({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}"]));
+        }
         if self.parameter_helper && !self.before_link {
             out.push_str(&join(&["\nfunction ",&self.param,"(i,d){return (target,key)=>{d(target,key,i)}}"]));
         }
@@ -358,11 +438,93 @@ impl<'a> Pass<'a> {
     }
 }
 
-pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keys:&mut Vec<String>)->Result<Option<String>,&'static str>{
-    if options & (536870912 | 2147483648u32)==0 || !tokens.iter().any(|t| &src[t.start..t.end]=="@") {return Ok(None);}
+// Recognize simple immutable class-name reads. Any other occurrence
+// might declare a homonym, refer to a decorator's outer scope, or
+// require preserving a property key. Keep those classes intact.
+pub fn class_reads(src:&str,t:&[Token],c:&Class,fields:bool)->Option<Vec<usize>> {
+    let word=|i:usize|&src[t[i].start..t[i].end];
+    let name=word(c.class+1);
+    let mut reads=Vec::new();
+    let mut member=0;
+    for i in c.class+2..c.end {
+        if word(i)=="@" && (i+1..t[i].right).any(|k|word(k)==name) {return None;}
+        if word(i)!=name {continue;}
+        while member<c.members.len() && c.members[member].end<=i {member+=1;}
+        if fields && member<c.members.len() {
+            let m=&c.members[member];
+            if m.field_value!=0 && i>=m.field_value && i<m.field_end {
+                if m.field_value!=i || m.field_end!=i+1 {return None;}
+                reads.push(i);
+                continue;
+            }
+        }
+        if !t[i].atom || !matches!(word(i-1),"new"|"return") {return None;}
+        reads.push(i);
+    }
+    Some(reads)
+}
+
+// Prepare a retained class decorator for the bundle linker. Keep the
+// decorator list on the class expression so its evaluation and any
+// replacement happen at the original declaration. ClassDefinitionEvaluation
+// gives the original constructor a distinct immutable inner binding.
+fn retained(src:&str,t:&[Token],classes:&[Class])->Option<String> {
+    let word=|i:usize|&src[t[i].start..t[i].end];
+    if t.iter().enumerate().any(|(i,tok)|tok.escaped || tok.with_stmt || word(i)=="eval") {return None;}
+    let mut out=String::new();
+    let mut cursor=0;
+    let mut occupied=Vec::new();
+    for i in 0..t.len() {if word(i).starts_with('_') {occupied.push(word(i));}}
+    occupied.sort_unstable();
+    for c in classes {
+        if !c.top || c.expression || c.decorators.is_empty() || t[c.start].start<cursor {continue;}
+        let name=word(c.class+1);
+        if !crate::parser::binding_name(name) || name.len()>128 ||
+            src[t[c.start].start..t[c.class+1].end].contains("/*") ||
+            src[t[c.start].start..t[c.class+1].end].contains("//") {continue;}
+        let Some(refs)=class_reads(src,t,c,false) else {continue;};
+        let mut inner=join(&["_",name]);
+        if !refs.is_empty() {
+            let mut count=2usize;
+            while count<=128 && occupied.binary_search(&inner.as_str()).is_ok() {
+                inner=join(&["_",name,&count.to_string()]);
+                count+=1;
+            }
+            if count>128 {continue;}
+        }
+        out.push_str(&src[cursor..t[c.start].start]);
+        if c.export && !c.default {out.push_str("export ");}
+        out.push_str(&join(&["let ",name,"="]));
+        for &at in &c.decorators {
+            out.push_str(&src[t[at].start..t[t[at].right-1].end]);
+            out.push(' ');
+        }
+        out.push_str("class ");
+        if !refs.is_empty() {out.push_str(&inner);}
+        cursor=t[c.class+1].end;
+        for i in refs {
+            out.push_str(&src[cursor..t[i].start]);
+            out.push_str(&inner);
+            cursor=t[i].end;
+        }
+        out.push_str(&src[cursor..t[c.end-1].end]);
+        out.push(';');
+        if c.default {out.push_str(&join(&["export{",name," as default};"]));}
+        cursor=t[c.end-1].end;
+    }
+    if cursor==0 {return None;}
+    out.push_str(&src[cursor..]);
+    Some(out)
+}
+
+pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_names:bool,bundle:bool,keys:&mut Vec<String>)->Result<Option<String>,&'static str>{
+    let native=options & (536870912 | 2147483648u32)==0;
+    if native && (!bundle || keep_names) || !tokens.iter().any(|t| &src[t.start..t.end]=="@") {return Ok(None);}
     let mut t=Vec::new();
     for token in tokens {t.push(*token);}
-    let classes=crate::parser::decorated_classes(src,&mut t,options,ts)?;
+    let collect=if native {options|2147483648u32}else{options};
+    let classes=crate::parser::decorated_classes(src,&mut t,collect,ts)?;
+    if native {return Ok(retained(src,&t,&classes));}
     if classes.is_empty(){return Ok(None);}
     let mut taken=Vec::new();
     for token in &t {
@@ -382,7 +544,8 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keys:
     let apply=if legacy {crate::lower_class::fresh(src,&t,"__decorateClass")} else {join(&[&prefix,"apply"])};
     let param=if legacy {crate::lower_class::fresh(src,&t,"__decorateParam")} else {String::new()};
     let default_name=if legacy {crate::lower_class::fresh(src,&t,"stdin_default")} else {String::new()};
-    let plan=crate::decorator_plan::new(src,&t,&prefix);
+    let name_helper=if legacy && keep_names && !t.iter().any(|tok|tok.escaped || tok.with_stmt) {crate::lower_class::fresh(src,&t,"__name")}else{String::new()};
+    let plan=crate::decorator_plan::new(src,&t,&prefix,ts && options & 16777216!=0,bundle && !keep_names);
     // A top-level class runs once. Reserve storage for its decorated
     // fields before the class pass, which may reuse those exact bindings.
     // Nested classes need fresh lexical storage on every evaluation.
@@ -410,7 +573,7 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keys:
         }
         field_keys.sort_unstable();
     }
-    let mut pass=Pass{src,t:&t,plan,edits:Vec::new(),prefix,legacy,apply,param,default_name,before_link,field_keys,
+    let mut pass=Pass{src,t:&t,plan,edits:Vec::new(),prefix,legacy,apply,param,default_name,name_helper,named:false,before_link,field_keys,
         parameter_helper:false,key_helper:false,member_helper:false,captures:Vec::new()};
     if !prelude.is_empty() {
         prelude.push(';');

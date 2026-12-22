@@ -17,7 +17,9 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         let mut out=String::from("function ");
         out.push_str(helper);
         out.push_str("(table,bindings){var init=table[({}).constructor.getOwnPropertyNames(table)[0]],value,failed,error;");
-        out.push_str("return function(){if(init){var fn=init;init=void 0;try{fn();");
+        // An async module returns the same completion promise to all
+        // importers. A synchronous initializer returns undefined.
+        out.push_str("return function __init(){if(init){var fn=init;init=void 0;try{value=fn();");
         if !convert.is_empty() {
             out.push_str("value=");
             out.push_str(convert);

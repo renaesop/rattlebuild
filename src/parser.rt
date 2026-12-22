@@ -557,6 +557,24 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     warnings.push_str(&p.classes.warnings);
     warnings.push_str(&p.properties.log.records);
     let strict = p.directive(0).is_some();
+    // Transforming the function can invalidate the obsolete asm.js subset.
+    // Remove its opt-in after strict-mode validation, retaining every other
+    // directive. A string in a block or a larger expression is ordinary JS.
+    for start in 0..p.tokens.len() {
+        if start!=0 && (p.tokens[start-1].function_end==0 || token_text(src,p.tokens,start-1)!="{") {continue;}
+        let mut i=start;
+        while i<p.tokens.len() && p.tokens[i].expr_stmt {
+            let end=p.tokens[i].statement_end;
+            let raw=token_text(src,p.tokens,i);
+            if !matches!(raw.as_bytes().first(),Some(34|39)) ||
+                end!=i+1 && !(end==i+2 && token_text(src,p.tokens,i+1)==";") {break;}
+            if matches!(raw,"\"use asm\""|"'use asm'") ||
+                raw.contains('\\') && crate::fold::string_value(raw).as_deref()==Some("use asm") {
+                for t in &mut p.tokens[i..end] {t.hidden=true;t.finish=false;t.semi=false;}
+            }
+            i=end;
+        }
+    }
     let force_strict = ts_options & 33554432 != 0;
     // In (/* @__PURE__ */ name)(args) the annotated expression is
     // only the identifier. The call starts outside that grouping.
@@ -612,6 +630,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     if optimize || shake { crate::syntax::mark_pure(src,p.tokens,&p.fold,original); }
     if shake {
         if symbols {crate::shake::symbol_calls(src,p.tokens);}
+        if syntax && src.contains("=>") {crate::inline::arrows(src,p.tokens,&ranges,false);}
         let mut roots = String::new();
         if keep == "*" {
             for line in p.plan.lines() {
@@ -623,6 +642,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
         let keep = if keep == "*" { roots.as_str() } else { keep };
         crate::shake::prune(src, p.tokens, &ranges, keep, imports, default_name, &mut p.plan,p.requests.active,p.fold.intrinsics && src==original);
+        if syntax && src.contains("=>") {crate::inline::arrows(src,p.tokens,&ranges,true);}
         if p.requests.active && keep.starts_with('#') {
             crate::chunks::ranges(src,p.tokens,&ranges,keep.starts_with("#entry "),&mut p.plan);
         }
@@ -654,6 +674,10 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
         if ts_options & crate::syntax::UNLINKED_REFERENCES!=0 && !bundle {
             p.declarations.unlinked(src,p.tokens);
+        }
+        if !bundle && !shake && src.contains("const") {
+            let undefined=p.fold.unbound("undefined");
+            crate::inline::constants(src,p.tokens,&mut p.fold.pool,undefined);
         }
         crate::syntax::unused(src,p.tokens,&mut p.fold,ts_options,compact);
         crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options);
@@ -1391,7 +1415,8 @@ impl<'a> Parser<'a> {
                 // expressions using lexical "this" in the original class.
                 if constructor || !module_name(key) || (!is_method && annotations.is_empty()) ||
                     (field_value!=0 && (is_static && (field_end!=field_value+1 ||
-                        !literal(token_text(self.src,self.tokens,field_value))) ||
+                        !literal(token_text(self.src,self.tokens,field_value)) &&
+                        token_text(self.src,self.tokens,field_value)!=token_text(self.src,self.tokens,class+1)) ||
                         self.tokens[field_value..field_end].iter().any(|t| matches!(&self.src[t.start..t.end],
                             "arguments"|"eval"|"new"|"await"|"yield"|"function"|"class"|"=>")))) {
                     direct=false;
@@ -1409,7 +1434,7 @@ impl<'a> Parser<'a> {
                         constructor,method:is_method || auto,decorators:annotations,params:decorated_params,
                         kind:if auto {"accessor"} else if kind=="get" {"getter"} else if kind=="set" {"setter"}
                             else if is_method {"method"} else {"field"},
-                        field_value,field_end});
+                        field_value,field_end,end:self.pos});
                 }
             }
             if erased { self.hide(start); }
@@ -1419,7 +1444,7 @@ impl<'a> Parser<'a> {
         if self.requests.defining || !self.requests.names.is_empty() { self.requests.leave(self.pos); }
         if inert {self.tokens[class].inert_end=self.pos;}
         if (legacy || lowering) && (!members.is_empty() || !decorators.is_empty()) {
-            self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,direct:direct && !derived,top:self.depth==1,heritage:(heritage_start,heritage_end)});
+            self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,direct,top:self.depth==1,heritage:(heritage_start,heritage_end)});
         }
         self.classes.leave(self.tokens);
         if named {self.requests.leave(self.pos);}

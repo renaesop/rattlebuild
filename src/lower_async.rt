@@ -667,11 +667,19 @@ impl<'a> Lower<'a> {
             self.super_write=true;
             self.code("@ref(");
         } else {self.code("(@get(");}
+        // GetThisBinding precedes both a computed key and a setter's RHS.
+        // A derived constructor can invoke an async arrow before super().
+        // Keep this check inside the generator so failure rejects the promise.
+        if scope.capture && (computed || write) {
+            self.captures |= 1;
+            self.code("(@self(),");
+        }
         if computed {
             self.out.push('(');
             self.range(i+2,after-1,scope)?;
             self.out.push(')');
         } else { crate::data::quote(self.text(i+2),&mut self.out); }
+        if scope.capture && (computed || write) {self.out.push(')');}
         self.out.push_str(if write {")._"} else {"))"});
         Ok(after)
     }
@@ -931,7 +939,9 @@ impl<'a> Lower<'a> {
                 self.out.push('{');
                 self.range(i+1,after-1,child)?;
                 self.out.push('}');
-            } else if word == "(" && scope.capture && t.right == 0 {
+            } else if word == "(" && scope.moved && t.right == 0 {
+                // Ordinary methods establish their own this and super even
+                // in parameter initializers, before entering the body.
                 let close = self.close(i,end)?;
                 if self.text(close+1) == "{" && self.tokens[close+1].function_end != 0 {
                     self.out.push('(');

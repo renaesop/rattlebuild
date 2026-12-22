@@ -41,7 +41,7 @@ fn runtime(name:&str)->Result<String,&'static str> {
     // current value of module.exports is visible, even if it was replaced.
     // A throw invalidates only this factory's partially initialized module.
     out.push_str(" = function(definition, host) {\n  var init = definition[({}).constructor.getOwnPropertyNames(definition)[0]], cache;\n");
-    out.push_str("  return function() {\n    if (cache) return cache.exports;\n    var mod = cache = host || { exports: {} };\n");
+    out.push_str("  return function __require() {\n    if (cache) return cache.exports;\n    var mod = cache = host || { exports: {} };\n");
     out.push_str("    try {\n      init.call(mod.exports, mod.exports, mod);\n      return mod.exports;\n");
     out.push_str("    } catch (error) {\n      cache = void 0;\n      throw error;\n    }\n  };\n};\n");
     Ok(out)

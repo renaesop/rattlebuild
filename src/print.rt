@@ -705,6 +705,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         until=t.statement_end;
     }
     let mut deferred=Vec::new();
+    let mut joined=0;
     for (index,t) in tokens.iter().enumerate() {
         while bodies.last() == Some(&index) {
             bodies.pop();
@@ -1016,7 +1017,21 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         // but the enclosing brace terminates the final field on its own.
         let final_function=compact && text=="}" && index+1<tokens.len() && !tokens[index+1].hidden &&
             spelling(src,&tokens[index+1],pool)=="}";
-        if (t.semi && !final_function && (!preserve || flags & 20 != 0)) || (pretty && t.finish && (!t.block || t.field_tail) && text != ";") {
+        // ASI leaves no token slot for a comma between expressions.
+        // Keep both operands in the same lexical environment. A direct
+        // eval remains direct and can introduce bindings used by the RHS.
+        let next=t.statement_end;
+        if syntax && !preserve && !t.hidden && t.in_list && t.atom && t.expr_stmt &&
+            next>index && next<tokens.len() && tokens[next-1].semi && !tokens[next-1].hidden &&
+            tokens[next].in_list && tokens[next].expr_stmt && tokens[next].atom && !tokens[next].hidden &&
+            crate::parser::binding_name(spelling(src,&tokens[next],pool)) &&
+            (compact && next==index+1 && crate::parser::binding_name(text) ||
+             next>index+2 && text=="eval" && spelling(src,&tokens[index+1],pool)=="(" &&
+             tokens[index+1].left==index && tokens[index+1].right==next) {joined=next;}
+        if joined==index+1 {
+            out.push(',');
+            previous=",";
+        } else if (t.semi && !final_function && (!preserve || flags & 20 != 0)) || (pretty && t.finish && (!t.block || t.field_tail) && text != ";") {
             out.push(';');
             previous = "";
         }
@@ -1046,7 +1061,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             previous = "";
             newline = true;
         }
-        if t.finish || layout & SWITCH_CLOSE != 0 { newline = true; }
+        if t.finish && joined!=index+1 || layout & SWITCH_CLOSE != 0 { newline = true; }
         end = t.end;
     }
     if pretty && !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }

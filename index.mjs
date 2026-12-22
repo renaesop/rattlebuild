@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.68'
+export const version = '0.3.0-dev.69'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -4609,7 +4609,7 @@ function projectReexports(env,node) {
 function projectLazyScope(env,root,modules,graph) {
   const {options:o}=env
   const cjs=env.format==='cjs' && !root.esm && !root.wrapperConflict
-  if(env.format!=='esm' && !cjs || root.exports.size || env.compact || env.renamer?.pairs || o.keepNames ||
+  if(env.format!=='esm' && !cjs || env.compact || env.renamer?.pairs || o.keepNames ||
       o.minifyIdentifiers || o.charset==='ascii' || env.features&134217728 || env.frame.extra&4096) return
   const parts=new Map(),reserved=new Set(),lazy=new Set(),dynamic=new Set(),required=new Set()
   function fresh(base) {
@@ -4619,27 +4619,40 @@ function projectLazyScope(env,root,modules,graph) {
     return name
   }
   for(const node of modules) {
-    if(node.data || node.css || node.common || node.dynamicStar || node.topLevelAwait || node.injected ||
+    if(node.data || node.css || node.common || node.dynamicStar || node.injected ||
         node.indirect || node.importValues || node.hostRequire || !node.origins || typeof node.source!=='string' ||
         node.source.startsWith('#!') || node.source.includes('\\u')) return
     // A define or JSX transform can introduce names absent from the source.
     for(const text of [node.source,node.code]) for(const m of text.matchAll(/[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu)) reserved.add(m[0])
     const edges=node.requests.filter(e=>graph.edges.has(e))
     for(const e of edges) {
-      if(!parts.has(e.dep) || e.phase || e.glob || e.assert || Object.keys(e.with??{}).length) return
+      if(e.phase || e.glob || e.assert || Object.keys(e.with??{}).length) return
+      // A dynamic edge to the entry runs after the importing body.
+      // Only static edges participate in the dependency order here.
+      if(!parts.has(e.dep) && !(e.kind==='dynamic-import' && e.dep===root)) return
       if(e.kind==='import-statement') continue
       if(!e.local || !e.dep.esm || !['require-call','dynamic-import'].includes(e.kind)) return
       lazy.add(e.dep)
       ;(e.kind==='require-call'?required:dynamic).add(e.dep)
     }
-    parts.set(node,{edges,refs:new Map()})
+    const deps=edges.filter(e=>!e.local)
+    const async=node.topLevelAwait || deps.some(e=>parts.get(e.dep).async)
+    // Sibling async dependencies must start independently. Leave those
+    // graphs and true static cycles to the asynchronous scheduler.
+    if(async && deps.length>1) return
+    parts.set(node,{edges,refs:new Map(),async})
   }
-  if(!lazy.size || dynamic.size && reserved.has('Promise')) return
+  if(!lazy.size || root.exports.size && !dynamic.has(root)) return
+  const asynchronous=modules.some(node=>node.topLevelAwait)
+  if(asynchronous && (required.size || cjs || env.format!=='esm')) return
+  if(asynchronous && !lazy.has(root) && parts.get(root).edges.some(e=>!e.local)) return
+  const promise=dynamic.size && reserved.has('Promise')?fresh('__promise'):'Promise'
   for(const node of lazy) {
     if(!node.esm) return
     for(const e of parts.get(node).edges) {
-      if(e.local) return
-      lazy.add(e.dep)
+      if(e.local) {
+        if(e.kind!=='dynamic-import' || required.size) return
+      } else lazy.add(e.dep)
     }
   }
   if(cjs && lazy.size!==modules.length-1) return
@@ -4714,14 +4727,44 @@ function projectLazyScope(env,root,modules,graph) {
       part.reads=reads.split(' ').slice(1)
       for(const name of part.names) {
         if(owners.has(name) || cjs && ['exports','module','require','__filename','__dirname'].includes(name) ||
-            dynamic.size && ['Object','Proxy','Reflect','Symbol'].includes(name)) return
+            dynamic.size && ['Object','Proxy','Reflect','Symbol','Promise'].includes(name)) return
         owners.set(name,node)
       }
       const split=scope(part.init?'#initialize':'#evaluate',body.join('\n'))
       if(!split) return
-      const end=split.indexOf('\n')
-      part.unused=new Set(split.slice(0,end).split(' '))
-      part.body=split.slice(end+1).trimEnd()
+      const [discarded,slots,hoisted,...linesOut]=split.split('\n')
+      part.unused=new Set(discarded.split(' '))
+      part.slots=slots?slots.split(' '):[]
+      part.hoisted=JSON.parse(hoisted)
+      part.body=linesOut.join('\n').trim()
+    }
+    function request(edits,part,e) {
+      const dep=parts.get(e.dep)
+      if(!dep?.init) return false
+      let call=dep.init+'()'
+      if(e.kind==='dynamic-import') {
+        const table=env.omitRuntime?dep.table:dep.view
+        // The pre-link printer can discard an unused namespace. At run
+        // time, start evaluation in a new job even for a self import.
+        if(env.omitRuntime && dep.async) {
+          if(!part.unused.has(e.local)) call+='.then(() => '+table+')'
+        } else {
+          const value=dep.async?call+'.then(() => '+table+')':'('+call+', '+table+')'
+          call=promise+'.resolve().then(() => '+value+')'
+        }
+      } else if(!part.unused.has(e.local)) {
+        const value=convert+'('+dep.table+')'
+        call='('+call+', '+(env.omitRuntime?value:dep.cache+' || ('+dep.cache+' = '+value+')')+')'
+      }
+      edits.push('call '+e.local+' '+call)
+      return true
+    }
+    function rewrite(code,edits) {
+      if(!edits.length || !code) return code
+      const input=edits.join('\n')+'\n\n'+code
+      if(encoder.encode(input).length>maxInput) return
+      const linked=projectExternalEdit(env,input)
+      if(linked) return linked.slice(1)
     }
     const blocks=[]
     for(const [node,part] of parts) {
@@ -4742,11 +4785,19 @@ function projectLazyScope(env,root,modules,graph) {
         if(!env.omitRuntime && part.view) text+='var '+part.view+' = '+view+'('+part.table+');\n'
         if(!env.omitRuntime && part.cache) text+='var '+part.cache+';\n'
       }
-      if(part.names.length) text+='var '+part.names.join(', ')+';\n'
-      text+='var '+part.init+' = '+initialize+'({\n  '+jsQuoted(displayPath(node,'code'))+'() {\n'
+      const edits=[]
+      for(const edge of part.edges) if(edge.local && !request(edits,part,edge)) return
+      const hoisted=rewrite(part.hoisted,edits),body=rewrite(part.body,edits)
+      if(hoisted===undefined || body===undefined || cjs && hoisted) return
+      if(part.slots.length) text+='var '+part.slots.join(', ')+';\n'
+      text+=hoisted
+      text+='var '+part.init+' = '+initialize+'({\n  '+(part.async?'async ':'')+jsQuoted(displayPath(node,'code'))+'() {\n'
       if(cjs && !env.omitRuntime) text+='    "use strict";\n'
-      for(const e of part.edges) text+='    '+parts.get(e.dep).init+'();\n'
-      if(part.body) text+=part.body.split('\n').map(s=>s?'    '+s:s).join('\n')+'\n'
+      for(const edge of part.edges) if(!edge.local) {
+        const dep=parts.get(edge.dep)
+        text+='    '+(dep.async?'await ':'')+dep.init+'();\n'
+      }
+      if(body) text+=body.split('\n').map(s=>s?'    '+s:s).join('\n')+'\n'
       blocks.push(text+'  }\n});\n')
     }
     const visited=new Set()
@@ -4768,26 +4819,25 @@ function projectLazyScope(env,root,modules,graph) {
           else if(!visit(e.dep)) return false
           continue
         }
-        let call=dep.init+'()'
-        if(e.kind==='dynamic-import') call='Promise.resolve().then(() => ('+call+', '+(env.omitRuntime?dep.table:dep.view)+'))'
-        else if(!part.unused.has(e.local)) {
-          const value=convert+'('+dep.table+')'
-          call='('+call+', '+(env.omitRuntime?value:dep.cache+' || ('+dep.cache+' = '+value+')')+')'
-        }
-        edits.push('call '+e.local+' '+call)
+        if(!request(edits,part,e)) return false
       }
-      let code=part.body
-      if(edits.length) {
-        const input=edits.join('\n')+'\n\n'+code
-        if(encoder.encode(input).length>maxInput) return false
-        const linked=projectExternalEdit(env,input)
-        if(!linked) return false
-        code=linked.slice(1)
-      }
+      const code=rewrite(part.body,edits)
+      if(code===undefined) return false
       append(node,code)
       return true
     }
-    if(!visit(root)) return
+    const entry=parts.get(root)
+    if(entry.init) {
+      blocks[blocks.length-1]+=(entry.async?'await ':'')+entry.init+'();\n'
+      const exposed=[]
+      for(const key of [...graph.needed.get(root)].sort()) {
+        const origin=root.origins.get(key),local=symbol(origin)
+        if(!local || owners.get(local)!==origin.node) return
+        exposed.push(projectAlias(local,exportName(key)))
+      }
+      if(exposed.length) blocks[blocks.length-1]+='export {\n  '+exposed.join(',\n  ')+'\n};\n'
+    } else if(!visit(root)) return
+    if(promise!=='Promise') blocks.unshift('var '+promise+' = Promise;\n')
     if(!env.omitRuntime) {
       const runtime=projectExternalEdit(env,'esm '+initialize+' ')+projectNamespaceRuntime(env,dynamic.size?view:'',register)+
         (required.size?projectFactory(env,'isolated '+convert+' '):'')
@@ -6674,7 +6724,32 @@ function projectJS(env,root,out,graph) {
     host=format==='esm' && o.platform==='node' && queue.some(node=>node.conditional && node.hostRequire)?
       projectRequire(env,env.hostRequire).trimEnd():projectExternalEdit(env,'host '+mode+env.hostRequire).trimEnd()
   }
-  if(independent)return projectAsyncBundle(env,root,modules,graph,out,spec,host)
+  // A single native entry already owns the namespace that a dynamic
+  // import of itself must resolve to. Preserve the host's URL, including
+  // query and fragment, without inventing an output filename or a copy.
+  if(!split && !asynchronous && !host && !env.omitRuntime && format==='esm' &&
+      !(env.features&131072) && !(env.frame.extra&(1<<26)) &&
+      modules.some(node=>node.requests.some(e=>edges.has(e) && e.kind==='dynamic-import' && e.dep===root))) {
+    const part={...graph,ownURL:true,queue:modules,root,name:'entry',pattern:'[name]',dynamic:new Set()}
+    const owner=new Map(modules.map(node=>[node,part]))
+    try {
+      const linked=projectBindingChunks(env,[part],owner,new Map([[root,part]]))
+      if(linked?.length===1) {
+        graph.sizes=linked[0].sizes
+        graph.renamed=linked[0].renamed
+        return linked[0].linked
+      }
+    } catch(error) {
+      if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
+    }
+  }
+  if(independent) {
+    if(!host && !o.sourcemap && !o.preserveFormatting && !o.metafile) {
+      const lazy=projectLazyScope(env,root,modules,graph)
+      if(lazy!==undefined) return lazy
+    }
+    return projectAsyncBundle(env,root,modules,graph,out,spec,host)
+  }
   const hostScope=asynchronous || root?.conditional && format==='esm' && o.platform!=='node' &&
     !['Error','Proxy','require'].some(key=>root.hostBindings?.has(key) || root.imports.has(key))
   const flatHost=hostScope && host?host+'\n':''
@@ -6934,13 +7009,21 @@ function projectJS(env,root,out,graph) {
     const failed=esm?'if('+cache+'.failed)throw '+cache+'.error;':''
     const onError=esm?cache+'={failed:true,error:error}':cache+'=void 0'
     const entryModule=node===root && hostModule?hostModule+'||':''
-    const before='var '+cache+';function '+id+'(){if('+cache+'){'+failed+'return '+cache+'.exports}'+nl+
+    // Name frames through property inference, without introducing an
+    // __init or __require binding visible to the module. Split wrappers
+    // must stay hoisted for re-entrant imports from other chunks.
+    const named=!compact && !env.renamer?.identifiers && !split && !legacy && !env.omitRuntime && node!==root &&
+      !node.data && !(env.frame.extra&4096) && o.charset!=='ascii'
+    const frame=named?(esm?'__init':'__require'):''
+    const key=named?jsQuoted(displayPath(node,'code')):''
+    const wrapperHead=named?'var '+id+'={'+frame:'function '+id
+    const before='var '+cache+';'+wrapperHead+'(){if('+cache+'){'+failed+'return '+cache+'.exports}'+nl+
       declare+mod+'='+cache+'='+entryModule+'{exports:{}'+(esm?',failed:false':'')+'};try{'+nl+(inside?'':run+nl)+
       (evalScope?'var module='+mod+',exports=module.exports;'+nl:'')+
-      '(function('+params.join(',')+'){'+(esm?'"use strict";':'')+initialize+nl
-    const after=nl+'}).call('+
+      (named?'({['+key+']:':'(')+'function('+params.join(',')+'){'+(esm?'"use strict";':'')+initialize+nl
+    const after=nl+(named?'}})['+key+']':'})')+'.call('+
       [esm?'void 0':mod+'.exports',...args].join(',')+');'+nl+
-      'return '+mod+'.exports}catch(error){'+onError+';throw error}}'
+      'return '+mod+'.exports}catch(error){'+onError+';throw error}}'+(named?'}.'+frame+';':'')
     if(node.jsonMembers) {
       const code=projectJSONBindings(node,needed.get(node),declare)
       chunks.push({node:{...node,code},before,after})
@@ -7364,7 +7447,7 @@ function projectCommonJSChunks(env,parts,owner,roots,entryRoots) {
 // scopes would expose a local or reorder effects, try separate ES modules.
 function projectBindingChunks(env,parts,owner,roots) {
   const {options:o}=env
-  if(env.hostRequire || o.sourcemap || o.preserveFormatting || o.keepNames || o.treeShaking===false ||
+  if(env.hostRequire || o.sourcemap || o.preserveFormatting || o.treeShaking===false ||
       env.renamer.filter) return
   const names=new Map()
   for(const part of parts) for(const node of part.queue) {
@@ -7372,10 +7455,12 @@ function projectBindingChunks(env,parts,owner,roots) {
         node.indirect || node.injected || node.topLevelAwait || node.code.includes('\0') ||
         node.label.includes('\0') || node.requests.some(e=>e.dep.external || e.dep.loader==='copy' ||
           e.assert || Object.keys(e.with??{}).length || !['import-statement','dynamic-import'].includes(e.kind))) return
-    if(node.generatedDefault) names.set(node,projectDefaultName(env,node))
+    if(node.generatedDefault) {
+      if(o.keepNames) return
+      names.set(node,projectDefaultName(env,node))
+    }
   }
   const grouped=parts.some(part=>part.queue.length>1)
-  if(env.renamer.identifiers && parts.some(part=>part.dynamic.size)) return
   const linked=projectLinkBindings(env,parts,owner,roots,names,grouped,false)
   if(linked || !grouped) return linked
 
@@ -7454,15 +7539,19 @@ function projectLinkBindings(env,parts,owner,roots,names,grouped,separate) {
     if(root && !part.queue.includes(root) && !dependency(root)) return
     for(const node of part.queue) {
       const aliases=separate?['^']:[]
+      if(part.ownURL) aliases.push(':self')
+      const targetOffset=part.targets.length
       for(const edge of node.requests) {
         if(!part.edges.has(edge)) continue
         if(edge.kind==='import-statement') {
           if(!dependency(edge.dep)) return
         } else {
           const other=roots.get(edge.dep)
-          if(!edge.local || !other || part.queue.length>1) return
-          part.dynamic.add(other)
-          part.targets.push({local:edge.local,other:plans.get(other)})
+          if(!edge.local || !other) return
+          if(!part.ownURL) {
+            part.dynamic.add(other)
+            part.targets.push({local:edge.local,other:plans.get(other)})
+          }
           aliases.push('?'+edge.local)
         }
       }
@@ -7502,14 +7591,19 @@ function projectLinkBindings(env,parts,owner,roots,names,grouped,separate) {
       if(!node.esm && (!context.includes('P') || context.includes('T'))) return
       if(grouped && !root && !context.includes('D')) return
       if(grouped && root && part.queue.length>1 && node.requests.some(edge=>
-          part.edges.has(edge) && (owner.get(edge.dep)!==owner.get(node) || order.get(edge.dep)>=order.get(node)))) return
+          edge.kind==='import-statement' && part.edges.has(edge) &&
+          (owner.get(edge.dep)!==owner.get(node) || order.get(edge.dep)>=order.get(node)))) return
       for(const name of declarations) {
         const previous=part.locals.get(name)
         if(previous && previous!==node) return
         part.locals.set(name,node)
       }
       for(const key of keep) if(!declarations.includes(symbol(node,key))) return
-      records.push({node,ranges,references,locals,declarations,body:result.slice(third+1).trim()})
+      // The native linker numbers path slots within each source. Convert
+      // to chunk slots before dependency ordering moves the units.
+      let body=result.slice(third+1).trim()
+      if(targetOffset) body=body.replace(/\0(\d+)\0/g,(_,i)=>'\0'+(targetOffset+Number(i))+'\0')
+      records.push({node,ranges,references,locals,declarations,body})
     }
     if(root) for(const key of [...part.needed.get(root)].sort()) {
       const name=read(root.origins.get(key))
@@ -7617,6 +7711,12 @@ function projectFinishChunks(env,plans,roots,ext) {
       'export{'+part.expose.join(',')+'};':'export {\n  '+part.expose.join(',\n  ')+'\n};')
     if(code) code+='\n'
     part.code=code
+    // A single entry using import.meta.url has no chunk path slots.
+    // It can be written to stdout without an output directory.
+    if(part.ownURL) {
+      if(targets.length) return
+      continue
+    }
     const pieces=code.split(/\0\d+\0/)
     if(pieces.length!==targets.length+1) return
     pieces[0]=(root?.hashbang??'')+(o.banner?.js?o.banner.js+'\n':'')+pieces[0]
@@ -7628,6 +7728,7 @@ function projectFinishChunks(env,plans,roots,ext) {
     part.dependencies=[...new Set(deps.map(dep=>plans.get(dep)??dep))]
   }
   for(const part of plans.values()) {
+    if(part.ownURL) continue
     const hash=part.pattern.includes('[hash]')?projectLinkedHash(part):''
     part.path=projectPath(env,part.pattern,part.name,ext,hash)
   }

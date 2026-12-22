@@ -910,8 +910,8 @@ impl<'a> Runtime<'a> {
             if body.is_empty() {return Ok(String::new());}
             (body,false)
         } else {
-            let Some((body,expression))=self.namespace(d,&path,&param,depth)? else {return Ok(String::new());};
-            single=short && expression;
+            let Some((body,expression,sequence))=self.namespace(d,&path,&param,depth)? else {return Ok(String::new());};
+            single=short && expression || sequence;
             (body,false)
         };
         let mut out=String::new();
@@ -1035,7 +1035,59 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn namespace(&mut self,d:Decl,path:&str,param:&str,depth:usize) -> Result<Option<(String,bool)>,&'static str> {
+    // Combine literal namespace initializers with a final call. Only
+    // eager, direct arguments before any other operation are values.
+    // Reopened namespaces, local captures and mutations retain the block.
+    fn namespace_values(&self,d:Decl,param:&str,call:usize,end:usize)->Option<String> {
+        if d.name==0 || call<=d.open+1 || end-call<3 || end-d.open>256 || self.tokens.len()>2048 ||
+            self.src.contains("/*") || self.src.contains("//") || self.src.contains("with") ||
+            self.work[d.open+1..end].iter().any(|v|v.hidden || v.escaped || v.jsx || v.module_marker) {return None;}
+        let key=self.text(d.name);
+        if (0..self.tokens.len()).any(|i|i!=d.name && self.text(i)==key) {return None;}
+        let mut values=Vec::new();
+        let mut out=String::from("(");
+        let mut i=d.open+1;
+        while i<call {
+            let exported=self.text(i)=="export";
+            if exported {i+=1;}
+            if i+4>call || self.text(i)!="const" || self.text(i+2)!="=" ||
+                !crate::parser::binding_name(self.text(i+1)) || !crate::inline::literal(self.text(i+3)) ||
+                self.text(i+3).len()>32 {return None;}
+            let name=self.text(i+1);
+            if name=="__proto__" || values.iter().any(|&(n,_)|n==name) {return None;}
+            if exported {out.push_str(&join(&[param,".",name,"=",self.text(i+3),","]));}
+            else if self.src.contains("eval") {return None;}
+            values.push((name,self.text(i+3)));
+            i+=4;
+            if self.text(i)==";" {i+=1;}
+            else if i<call && !self.tokens[i].newline {return None;}
+        }
+        if out.len()==1 || !crate::parser::binding_name(self.text(call)) {return None;}
+        let stop=if self.text(end-1)==";" {end-1}else{end};
+        let mut open=call+1;
+        while open+1<stop && self.text(open)=="." && id(self.text(open+1)) {open+=2;}
+        if open>=stop || self.text(open)!="(" || self.pairs[open]+1!=stop ||
+            self.work[open].left!=call || self.work[open].right!=stop {return None;}
+        let args=crate::inline::parts(self.src,&self.work,open+1,stop-1)?;
+        let mut cursor=self.tokens[call].start;
+        let mut eager=true;
+        let mut replaced=false;
+        for j in call..stop {
+            if let Some(&(_,value))=values.iter().find(|&&(name,_)|name==self.text(j)) {
+                if !eager || !self.work[j].atom || !args.contains(&(j,j+1)) {return None;}
+                out.push_str(&self.src[cursor..self.tokens[j].start]);
+                out.push_str(value);
+                cursor=self.tokens[j].end;
+                replaced=true;
+            } else if j>open && self.text(j)!="," && !crate::inline::literal(self.text(j)) {eager=false;}
+        }
+        if !replaced {return None;}
+        out.push_str(&self.src[cursor..self.tokens[stop-1].end]);
+        out.push(')');
+        Some(out)
+    }
+
+    fn namespace(&mut self,d:Decl,path:&str,param:&str,depth:usize) -> Result<Option<(String,bool,bool)>,&'static str> {
         let end=self.pairs[d.open];
         let mut single=false;
         let mut i=d.open+1;
@@ -1082,6 +1134,7 @@ impl<'a> Runtime<'a> {
             scan+=1;
         }
         let mut variable=0;
+        let mut final_call=None;
         while i<end {
             if let Some(child)=self.declaration(i,end) {
                 if !child.ambient {
@@ -1223,6 +1276,7 @@ impl<'a> Runtime<'a> {
                     let limit=if assertion && self.text(last-1)==";" {last-1}else{last};
                     let mut notes=Vec::new();
                     let statement=self.rewrite_reads(first,limit,path,param,false,if declaration {None}else{Some(&mut notes)})?;
+                    if !exported && last==end && self.work[first].expr_stmt && !assertion {final_call=Some(first);}
                     if assertion {body.push('(');}
                     if annotated && self.text(p)=="function" {body.push_str("/* @__NO_SIDE_EFFECTS__ */");}
                     for (pos,key) in notes {self.comments.push((body.len()+pos,key));}
@@ -1289,7 +1343,12 @@ impl<'a> Runtime<'a> {
             body=result;
         }
         self.locals.truncate(mark);
-        if runtime {Ok(Some((body,single)))}else{Ok(None)}
+        if runtime && self.syntax && !self.legacy && depth==0 && self.comments.len()==before {
+            if let Some(call)=final_call {
+                if let Some(sequence)=self.namespace_values(d,param,call,end) {return Ok(Some((sequence,false,true)));}
+            }
+        }
+        if runtime {Ok(Some((body,single,false)))}else{Ok(None)}
     }
 }
 

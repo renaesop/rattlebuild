@@ -20,13 +20,17 @@ pub struct Plan<'a> {
     pub direct:bool,
     pub scoped:bool,
     fields:bool,
+    assign:bool,
+    bundle:bool,
+    dynamic:bool,
     accessors:bool,
     shadow_map:bool,
 }
 
-pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str)->Plan<'a>{
+pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str,assign:bool,bundle:bool)->Plan<'a>{
     let mut helper=String::from("__");
     let mut shadow_map=false;
+    let mut dynamic=false;
     let mut occupied=Vec::new();
     for token in t {
         let name=&src[token.start..token.end];
@@ -34,9 +38,10 @@ pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str)->Plan<'a>{
         if matches!(name,"__decorateElement"|"__runInitializers"|"__decoratorStart"|
             "__decoratorMetadata"|"__privateAdd"|"__publicField") {helper=String::from(prefix);}
         if name=="WeakMap" {shadow_map=true;}
+        if name=="eval" || token.with_stmt || token.escaped {dynamic=true;}
     }
     occupied.sort_unstable();
-    Plan{src,t,occupied,prefix:String::from(prefix),names:Vec::new(),helper,direct:false,scoped:false,fields:false,accessors:false,shadow_map}
+    Plan{src,t,occupied,prefix:String::from(prefix),names:Vec::new(),helper,direct:false,scoped:false,fields:false,assign,bundle,dynamic,accessors:false,shadow_map}
 }
 
 // Bit 3 distinguishes static from instance elements. The low bits are
@@ -89,8 +94,27 @@ impl<'a> Plan<'a>{
             self.scoped=true;
             return false;
         }
+        let outer=self.raw(c.class+1);
+        let (from,to)=c.heritage;
+        let derived=from<to;
+        let reads=if !self.dynamic && c.decorators.is_empty() && outer.len()<96 {
+            match crate::decorators::class_reads(self.src,self.t,c,true) {
+                Some(indices)=>indices,
+                None=>Vec::new(),
+            }
+        }else{Vec::new()};
+        // A computed base or a shadowed self-reference needs the scoped
+        // path. Moving a static self-read must never expose the mutable
+        // outer binding in the interval before decoration completes.
+        let capture=!reads.is_empty();
+        if derived && (!capture || to!=from+1 || !crate::parser::binding_name(self.raw(from))) ||
+            !capture && c.members.iter().any(|m|m.static_ && m.field_value!=0 && self.raw(m.field_value)==outer) {
+            self.scoped=true;
+            return false;
+        }
         self.direct=true;
-        let name=self.raw(c.class+1);
+        let inner=if capture {self.temp(&join(&["_",outer]),&mut String::new())}else{String::new()};
+        let name=if capture {inner.as_str()}else{outer};
         let mut decls=String::new();
         let mut lists=vec![String::new();c.members.len()];
         for i in (0..c.members.len()).rev(){
@@ -104,11 +128,12 @@ impl<'a> Plan<'a>{
             class_list=self.temp(&join(&["_",name,"_decorators"]),&mut decls);
             self.evaluate(&mut evals,&c.decorators,&class_list);
         }
+        let base=if derived {self.temp("_a",&mut decls)}else{String::from("null")};
         let state=self.temp("_init",&mut decls);
         let p=self.helper.clone();
         let run=join(&[&p,"runInitializers(",&state,","]);
         let apply=join(&[&p,"decorateElement(",&state,","]);
-        let mut tail=join(&[&state,"=",&p,"decoratorStart(null);"]);
+        let mut tail=join(&[if capture {";"}else{""},&state,"=",&p,"decoratorStart(",&base,");"]);
         let mut storage=vec![String::new();c.members.len()];
         for (i,m) in c.members.iter().enumerate(){
             self.evaluate(&mut evals,&m.decorators,&lists[i]);
@@ -124,9 +149,39 @@ impl<'a> Plan<'a>{
                 tail.push_str(&join(&[&storage[i],"=new WeakMap();"]));
             }
         }
-        let mut head=join(&[if c.top {"var "} else {"let "},&decls,";",&evals,";"]);
-        if c.export && !c.default {head.push_str("export ");}
-        edits.push((self.t[c.start].start,self.t[c.class].start,head));
+        let mut head=join(&[if c.top {"var "} else {"let "},&decls,";"]);
+        if derived {
+            // Evaluate the base once, before the member decorators, and
+            // reuse that same object for inherited decorator metadata.
+            let expr=if self.bundle && c.top && c.members.iter().all(|m|
+                m.decorators.iter().all(|&i|self.t[i].right==i+2)) {
+                join(&["(",&base,"=",self.raw(from),",",&evals,",",&base,")"])
+            }else{
+                // An invalid superclass must throw before any factory is
+                // called. The superclass's prototype may be a proxy read.
+                // No computed names or static effects survive this path.
+                tail=join(&[";",&evals,&tail]);
+                join(&["(",&base,"=",self.raw(from),")"])
+            };
+            edits.push((self.t[from].start,self.t[from].end,expr));
+        }else{head.push_str(&evals);head.push(';');}
+        if capture {
+            let linked=self.bundle && c.top;
+            let binding=if linked {name}else{outer};
+            head.push_str(&join(&[if linked {"var "}else{"const "},name,"=class ",binding," "]));
+            edits.push((self.t[c.start].start,self.t[c.class+1].end,head));
+            if linked {
+                let mut member=0;
+                for i in reads {
+                    while member<c.members.len() && c.members[member].end<=i {member+=1;}
+                    if member<c.members.len() && c.members[member].field_value==i {continue;}
+                    edits.push((self.t[i].start,self.t[i].end,String::from(name)));
+                }
+            }
+        }else{
+            if c.export && !c.default {head.push_str("export ");}
+            edits.push((self.t[c.start].start,self.t[c.class].start,head));
+        }
 
         // The first three queues are for class, static and instance
         // initializers. Slot 3 is metadata. Each field or accessor gets
@@ -163,6 +218,8 @@ impl<'a> Plan<'a>{
             let dest=if m.static_ {&mut statics} else {&mut ctor};
             if m.kind=="accessor" {
                 dest.push_str(&join(&[&p,"privateAdd(",receiver,",",&storage[i],","]));
+            } else if self.assign {
+                dest.push_str(&join(&[receiver,".",self.raw(m.key),"="]));
             } else {
                 self.fields=true;
                 dest.push_str(&join(&[&p,"publicField(",receiver,",\"",self.raw(m.key),"\","]));
@@ -170,17 +227,29 @@ impl<'a> Plan<'a>{
             dest.push_str(&join(&[&run,&slots[i].to_string(),",",receiver]));
             if m.field_value!=0 {
                 dest.push(',');
-                dest.push_str(&self.src[self.t[m.field_value].start..self.t[m.field_end-1].end]);
+                if capture && self.raw(m.field_value)==outer {dest.push_str(name);}
+                else {dest.push_str(&self.src[self.t[m.field_value].start..self.t[m.field_end-1].end]);}
             }
-            dest.push_str(&join(&[")),",&run,&(slots[i]+3).to_string(),",",receiver,");"]));
+            if !self.assign || m.kind=="accessor" {dest.push(')');}
+            dest.push_str(&join(&["),",&run,&(slots[i]+3).to_string(),",",receiver,");"]));
         }
         if !ctor.is_empty(){
             let here=self.t[self.t[c.class].class_body].end;
-            edits.push((here,here,join(&["constructor(){",&ctor,"}"])));
+            let parent=if derived {"super(...arguments);"}else{""};
+            edits.push((here,here,join(&["constructor(){",parent,&ctor,"}"])));
         }
-        tail.push_str(&statics);
+        // Class bodies are strict even inside a sloppy script. A failed
+        // assignment to an inherited getter must throw before the next
+        // initializer, just as it would inside a static block.
+        if self.assign && c.members.iter().any(|m|m.static_ && m.kind=="field") {
+            tail.push_str(&join(&["(function(){'use strict';",&statics,"})();"]));
+        }else{tail.push_str(&statics);}
         if !class_list.is_empty(){tail.push_str(&join(&[&run,"1,",name,");"]));}
-        if c.default {tail.push_str(&join(&["export{",name," as default};"]));}
+        if capture {
+            if c.export && !c.default {tail.push_str("export ");}
+            tail.push_str(&join(&["let ",outer,"=",name,";"]));
+        }
+        if c.default {tail.push_str(&join(&["export{",outer," as default};"]));}
         let end=self.t[c.end-1].end;
         edits.push((end,end,tail));
         true

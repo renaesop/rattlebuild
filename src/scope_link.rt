@@ -158,25 +158,40 @@ fn initializer(src:&str,lazy:bool)->Result<String,&'static str> {
     for i in 0..t.len()-1 {
         let raw=word(i);
         if t[i].escaped || t[i].with_stmt || raw.contains('\n') ||
-            matches!(raw,"this"|"super"|"arguments"|"await"|"yield"|"eval"|"import"|"export"|"delete"|"function"|"class"|"return"|"require"|"module"|"exports") ||
+            matches!(raw,"this"|"super"|"arguments"|"yield"|"eval"|"import"|"export"|"delete"|"class"|"require"|"module"|"exports") ||
+            !lazy && matches!(raw,"function"|"return") ||
             raw=="new" && word(i+1)=="." || !lazy && (raw.ends_with('=') && !matches!(raw,"=="|"==="|"!="|"!=="|">="|"<=") &&
                 !(raw=="=" && i>1 && word(i-2)=="var") ||
                 matches!(raw,"++"|"--"|"{"|"}")) {return Ok(String::new());}
     }
     if !lazy && !graph.writes.is_empty() {return Ok(String::new());}
     let mut calls=String::new();
+    let mut functions=String::new();
+    let mut slots=String::new();
     let mut body=String::new();
     let mut offset=0;
     let mut count=0;
     for &(a,stop) in &ranges {
         let end=if word(stop-1)==";" {stop-1}else{stop};
         if end==a {continue;}
-        if word(a)=="var" {
+        if lazy && (word(a)=="function" || word(a)=="async" && word(a+1)=="function") {
+            // Function declarations are instantiated before evaluation.
+            // Keep the declaration outside the once-only initializer.
+            let key=if word(a)=="async" {a+2}else{a+1};
+            if key>=end || !name(word(key)) {return Ok(String::new());}
+            functions.push_str(&src[t[a].start..t[stop-1].end]);
+            functions.push('\n');
+            body.push_str(&src[offset..t[a].start]);
+            offset=t[stop-1].end;
+            count+=1;
+        } else if word(a)=="var" {
             if end<a+4 || !name(word(a+1)) || word(a+2)!="=" || !single(src,&t[a+3..end]) {
                 return Ok(String::new());
             }
             count+=1;
             if lazy {
+                if !slots.is_empty() {slots.push(' ');}
+                slots.push_str(word(a+1));
                 body.push_str(&src[offset..t[a].start]);
                 offset=t[a+1].start;
             }
@@ -190,6 +205,10 @@ fn initializer(src:&str,lazy:bool)->Result<String,&'static str> {
         }
     }
     if count!=bindings.len() {return Ok(String::new());}
+    calls.push('\n');
+    calls.push_str(&slots);
+    calls.push('\n');
+    crate::data::quote(&functions,&mut calls);
     calls.push('\n');
     body.push_str(&src[offset..]);
     calls.push_str(&body);
@@ -261,6 +280,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut reentrant=false;
     let mut join_decls=false;
     let mut module=true;
+    let mut own_url=false;
     let mut dynamic=Vec::new();
     let mut synthetic="";
     let mut allocated="";
@@ -277,6 +297,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             allocated=target;
             continue;
         }
+        if pair==":self" {own_url=true;continue;}
         if pair=="&" {join_decls=true;continue;}
         if pair=="^" {reentrant=true;continue;}
         if pair=="%" {module=false;continue;}
@@ -447,7 +468,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         let uninitialized=kind=="let" && end==a+2;
         if !uninitialized && (end<a+4 || word(a+2)!="=") {pure_prefix=false;continue;}
         let value=if uninitialized {""}else{word(a+3)};
-        let simple=uninitialized || end==a+4 && (matches!(value,"true"|"false"|"null") ||
+        // Creating an arrow does not evaluate its body. Only accept
+        // an entire function initializer, never an invocation or a
+        // comma expression containing a function.
+        let deferred=!dynamic.is_empty() && end>a+3 && t[a+3].function_end==end;
+        let simple=uninitialized || deferred || end==a+4 && (matches!(value,"true"|"false"|"null") ||
             value.starts_with('"') || value.starts_with('\'') || value.as_bytes()[0].is_ascii_digit());
         let early=pure_prefix && simple;
         pure_prefix=early;
@@ -593,9 +618,13 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             if let Ok(j)=dynamic.binary_search_by(|item|item.0.cmp(raw)) {
                 if i+2>=t.len() || word(i+1)!="(" || word(i+2)!=")" {return Ok(String::new());}
                 out.push_str(&src[offset..t[i].start]);
-                out.push_str("import(\"\0");
-                out.push_str(&dynamic[j].1.to_string());
-                out.push_str("\0\")");
+                if own_url {
+                    out.push_str("import(import.meta.url)");
+                } else {
+                    out.push_str("import(\"\0");
+                    out.push_str(&dynamic[j].1.to_string());
+                    out.push_str("\0\")");
+                }
                 offset=t[i+2].end;
                 continue;
             }

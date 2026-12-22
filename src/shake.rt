@@ -17,9 +17,15 @@ fn inert_invocation(src:&str,t:&[Token],base:usize,ready:&[&str])->bool {
     let end=if word(t.len()-1)==";" {t.len()-1} else {t.len()};
     let ctor=word(0)=="new";
     let mut open=if ctor {1} else {0};
-    if !t[open].atom {return false;}
-    open+=1;
-    while open+1<end && word(open)=="." {open+=2;}
+    if !ctor && t[0].group_end>base+3 && t[0].group_end<base+end &&
+        t[1].function_end+1==t[0].group_end {
+        open=t[0].group_end-base;
+        if word(open)!="(" || t[open].left!=base || t[open].right!=base+end {return false;}
+    } else {
+        if !t[open].atom {return false;}
+        open+=1;
+        while open+1<end && word(open)=="." {open+=2;}
+    }
     if ctor && end==open {return t[0].right==base+end;}
     // A source comment covers the outermost CallExpression, including
     // its target. A configured pure name applies only to that name.
