@@ -152,6 +152,8 @@ console.log(await app.read('one')) // 42
 
 Rattle 解析器识别 `import()` 和 `require()` 中用字符串拼接或模板生成的相对路径。紧接斜杠的动态部分可以跨目录匹配。构建时收集候选文件，运行时每次调用只计算一次路径，按需执行对应模块。路径不存在时，`import()` 返回拒绝的 Promise，`require()` 抛出异常。没有匹配文件时构建会报告 `empty-glob`。
 
+输出为单个文件时，等价的模板和字符串拼接可以[共用查找表](test/glob61.test.mjs)，每次调用仍会计算自己的路径。同一 CommonJS 模块成功加载后，`require()` 和 `import()` 可以复用结果。多次动态导入会拿到同一个命名空间。即使匹配同一个文件，不同的导入属性也会保留各自的模块。
+
 命令行支持 `rattlebuild 'src/**/*.ts' --bundle --outdir=out` 和 `--inject:./settings.js`。注入文件经过插件解析，局部声明优先。不打包时，入口的同名声明仍可能遮蔽注入模块引用的全局变量。跨循环依赖的注入与注入代码的源码映射仍不完整。
 
 ## 构建时替换常量
@@ -287,10 +289,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.60 的 Wasm 为 1,945,752 字节，gzip 后为 722,068 字节。加上单独压缩的 JavaScript 接口共 826,424 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.61 的 Wasm 为 1,956,779 字节，gzip 后为 725,995 字节。加上单独压缩的 JavaScript 接口共 833,120 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev60-linux-test-run)中 16,099 项通过，421 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev61-linux-test-run)中 16,127 项通过，393 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

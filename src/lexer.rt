@@ -357,6 +357,8 @@ pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result
     let mut copied = 0;
     let mut shift = 0;
     let mut previous="";
+    let mut preceding="";
+    let mut parameter_list=false;
     for t in tokens {
         let spelling=&src[t.start..t.end];
         t.original = t.start;
@@ -375,7 +377,7 @@ pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result
                 "new" | "this" | "super" | "default" | "true" | "false" | "null" |
                 "in" | "instanceof" | "typeof" | "void" | "delete" | "break" | "continue" | "case" |
                 "switch" | "catch" | "try" | "finally" | "else" | "extends" | "debugger" | "enum") {
-                let binding=matches!(previous,"let"|"var"|"const"|"class"|"function");
+                let binding=parameter_list || matches!(previous,"let"|"var"|"const"|"class"|"function");
                 let mut msg=String::from(if binding {"Expected identifier but found "}else{"Unexpected "});
                 crate::data::quote(spelling,&mut msg);
                 let mut log=crate::diagnostics::Log::new();
@@ -386,6 +388,11 @@ pub fn normalize(src: &str, tokens: &mut [Token], output: &mut String) -> Result
             output.push_str(&value);
             copied = t.end;
         }
+        // A Unicode escape cannot spell a reserved word in a binding
+        // position, including the first parameter of a generic declaration.
+        parameter_list=spelling=="<" && matches!(preceding,"class"|"function"|"type"|"interface") &&
+            crate::unicode::identifier(previous,0,true)!=0;
+        preceding=previous;
         previous=spelling;
         t.start -= shift;
         if t.escaped { shift = copied-output.len(); }
@@ -428,13 +435,15 @@ pub fn first(source: &str) -> Result<String, &'static str> {
 fn generic_arrow(src: &str, mut i: usize, state:&mut crate::jsx::State) -> Result<bool,&'static str> {
     let b = src.as_bytes();
     i=crate::jsx::spaces(src,state,i)?;
-    loop {
-        let start = i;
-        i = crate::unicode::name_end(src,i);
-        if start == i { return Ok(false); }
-        let part = &src[start..i];
-        i=crate::jsx::spaces(src,state,i)?;
-        if part != "const" || crate::unicode::identifier(src,i,true) == 0 { break; }
+    let start = i;
+    i = crate::unicode::name_end(src,i);
+    if start == i { return Ok(false); }
+    let part = &src[start..i];
+    i=crate::jsx::spaces(src,state,i)?;
+    // Only a single leading const belongs to TSX lookahead. Subsequent
+    // identifiers can instead be boolean attributes of a JSX element.
+    if part == "const" && crate::unicode::identifier(src,i,true) != 0 {
+        i=crate::jsx::spaces(src,state,crate::unicode::name_end(src,i))?;
     }
     if matches!(at(b,i), b',' | b'=') { return Ok(true); }
     if !src[i..].starts_with("extends") || crate::unicode::identifier(src,i+7,false) != 0 { return Ok(false); }
@@ -461,6 +470,7 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
     let mut generic=None;
     let lower = jsx && !state.preserve;
     let mut type_line = false;
+    let mut after_break = false;
     let mut pure = false;
     let bytes = source.as_bytes();
     let mut i = offset;
@@ -547,7 +557,10 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             if lower { state.copy(output,copied,&source[copied..i]); }
             return Ok(i);
         }
-        let element=jsx && c == b'<' && (before_value(prev) || (tsx && newline && type_line));
+        // A function type starts with type parameters, never a JSX
+        // fragment. Leave even an empty parameter list to the type parser.
+        let type_head=tsx && type_line && matches!(prev,"="|":");
+        let element=jsx && c == b'<' && !type_head && (before_value(prev) || (tsx && newline && type_line));
         if element && tsx && generic_arrow(source,i+1,state)? {
             generic=Some(i);
         } else if element {
@@ -639,10 +652,11 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
             if matches!(text,";"|"=>") {generic=None;}
             // A type-only declaration can end before a JSX statement.
             // A colon in a method signature or conditional cannot.
-            if text == "=" { type_line = earlier == "type"; }
+            if text == "=" { type_line = earlier == "type" && !after_break; }
             if text == ":" { type_line = matches!(earlier,"let" | "const" | "var"); }
             if matches!(text,";" | "{" | "}") { type_line = false; }
         }
+        after_break = newline;
         earlier = prev;
         prev = if statement || ((c == 96 || continuation) && text.ends_with("{")) { "" } else { text };
         if !lower {

@@ -408,12 +408,7 @@ fn four_sides<'a>(rules: [&Rule<'a>;4]) -> Option<Vec<Token<'a>>> {
         if !(group != 1 && end == 3 && t[2].raw == "auto") {
             let n = crate::css_min::compact_scalar(t,2,end)?;
             if n.end != end || (group == 1 && n.number.starts_with('-')) { return None; }
-            let unit = n.unit.to_ascii_lowercase();
-            if !matches!(unit.as_str(),"px"|"em"|"ex"|"in"|"cm"|"mm"|"pt"|"pc"|"%") &&
-                !(unit.is_empty() && n.number == "0") {
-                if !crate::css_min::length(&unit) || n.number == "0" { return None; }
-                class = unit;
-            }
+            class = crate::css_min::box_support(&n)?;
         }
         if index > 0 && class != support { return None; }
         support = class;
@@ -457,8 +452,7 @@ fn expand(t: &[Token], group: u8, slot: usize) -> Option<BoxParts> {
                 let n = crate::css_min::compact_scalar(t,i,end)?;
                 // Preserve fallbacks using newer units (e.g. rem or vw).
                 if (!auto && n.number.starts_with('-')) ||
-                    !(matches!(n.unit.as_str(),"px" | "em" | "ex" | "cm" | "mm" | "in" | "pt" | "pc" | "%") ||
-                      (n.number == "0" && n.unit.is_empty())) { return None; }
+                    !crate::css_min::box_support(&n)?.is_empty() { return None; }
                 i = n.end;
             }
             values[base+count] = (start,i);

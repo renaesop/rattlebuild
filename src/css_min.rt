@@ -53,20 +53,30 @@ fn hex_alpha(raw: &str, compact: bool) -> Option<String> {
 fn inset<'a>(source: &'a str, t: &[Token], mut i: usize, end: usize) -> Option<[&'a str;4]> {
     let mut sides = ["";4];
     let mut count = 0;
+    let mut support = String::new();
     while i < end {
         if count == 4 || (count > 0 && !t[i].space) { return None; }
         let a = i;
         let key = t[i].raw.to_ascii_lowercase();
+        let mut extra = String::new();
         if matches!(key.as_str(),"inherit"|"initial"|"unset"|"revert"|"revert-layer") {
             if count != 0 || i+1 != end { return None; }
             i += 1;
         } else if key == "auto" { i += 1; }
         else {
-            let n = scalar(t,i,end)?;
-            if n.unit != "%" && !length(&n.unit.to_ascii_lowercase()) &&
-                !(n.number == "0" && n.unit.is_empty()) { return None; }
+            let n = numeric_scalar(t,i,end)?;
+            let unit = box_support(&n)?;
+            // Line-height and logical viewport units can be unavailable
+            // even on engines that already support physical viewport units.
+            if !unit.is_empty() && (!length(&unit) || matches!(unit.as_str(),"lh"|"rlh"|"vi"|"vb")) {
+                extra = unit;
+            }
             i = n.end;
         }
+        // Splitting a shorthand that mixes new units could leave only
+        // some sides applied on an engine that rejects one of them.
+        if count > 0 && extra != support { return None; }
+        support = extra;
         sides[count] = &source[t[a].offset..t[i-1].offset+t[i-1].raw.len()];
         count += 1;
     }
@@ -609,6 +619,28 @@ pub fn length(unit: &str) -> bool {
         "ch" | "ex" | "lh" | "rlh" | "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax")
 }
 
+// CSS Values 4 §6 and CSS Contain 3 §6. A zero with a newer
+// unit still tests support for that unit. Replacing 0lh with 0 could
+// make an older browser discard a fallback. Keep these units local
+// to boxes, separate from the grammars in media queries and calc().
+pub fn box_support(n: &Scalar) -> Option<String> {
+    let unit = n.unit.to_ascii_lowercase();
+    if matches!(unit.as_str(), "px"|"em"|"ex"|"in"|"cm"|"mm"|"pt"|"pc"|"%") ||
+        (unit.is_empty() && n.number == "0") { return Some(String::new()); }
+    if length(&unit) || matches!(unit.as_str(),
+        "cap"|"ic"|"rcap"|"rex"|"rch"|"ric"|
+        "svw"|"svh"|"svi"|"svb"|"svmin"|"svmax"|
+        "lvw"|"lvh"|"lvi"|"lvb"|"lvmin"|"lvmax"|
+        "dvw"|"dvh"|"dvi"|"dvb"|"dvmin"|"dvmax"|
+        "cqw"|"cqh"|"cqi"|"cqb"|"cqmin"|"cqmax") { Some(unit) } else { None }
+}
+
+fn box_dimension(mut n: Scalar) -> Option<String> {
+    let support = box_support(&n)?;
+    if n.number != "0" || n.unit == "%" || !support.is_empty() { n.number.push_str(&n.unit); }
+    Some(n.number)
+}
+
 fn dimension(mut value: Scalar, percent: bool, angle: bool) -> Option<String> {
     let unit = value.unit.to_ascii_lowercase();
     if value.number == "0" && unit.is_empty() { return Some(value.number); }
@@ -992,26 +1024,24 @@ pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Opt
 // the four corners clockwise from top left). Reduce each axis separately.
 fn axis(t: &[Token], start: usize, end: usize, property: &str) -> Option<String> {
     let corner = property.ends_with("-radius") && property != "border-radius";
-    let auto = matches!(property,"margin" | "inset");
+    // CSS Logical 1 §§4.1–4.3. The block and inline shorthands
+    // accept exactly one or two values, in start/end order.
+    let pair = corner || property.ends_with("-block") || property.ends_with("-inline");
+    let auto = property.starts_with("margin") || property.starts_with("inset");
     let mut values = Vec::new();
     let mut i = start;
     while i < end {
         if values.len() == 4 || (i != start && !t[i].space) { return None; }
-        if auto && t[i].raw == "auto" { values.push(String::from("auto")); i += 1; }
+        if auto && t[i].raw.eq_ignore_ascii_case("auto") { values.push(String::from("auto")); i += 1; }
         else {
             let n = compact_scalar(t,i,end)?;
             if !auto && n.number.starts_with('-') { return None; }
             i = n.end;
-            // A percentage can have a different basis from an absolute 0.
-            if n.unit == "%" {
-                let mut number = n.number;
-                number.push('%');
-                values.push(number);
-            } else { values.push(dimension(n,false,false)?); }
+            values.push(box_dimension(n)?);
         }
     }
     let mut size = values.len();
-    if size == 0 || (corner && size > 2) { return None; }
+    if size == 0 || (pair && size > 2) { return None; }
     if size == 4 && values[1] == values[3] { size = 3; }
     if size == 3 && values[0] == values[2] { size = 2; }
     if size == 2 && values[0] == values[1] { size = 1; }
@@ -1264,18 +1294,17 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
         "margin-top"|"margin-right"|"margin-bottom"|"margin-left"|
         "padding-top"|"padding-right"|"padding-bottom"|"padding-left" if i == start => {
             let n = compact_scalar(t,i,end)?;
-            if n.end != end || !matches!(n.unit.to_ascii_lowercase().as_str(),
-                "px"|"em"|"ex"|"in"|"cm"|"mm"|"pt"|"pc") { return None; }
-            if property.starts_with("padding-") && n.number.starts_with('-') { return None; }
+            if n.end != end || (property.starts_with("padding-") && n.number.starts_with('-')) { return None; }
             next = end;
-            dimension(n,false,false)?
+            box_dimension(n)?
         }
         "top" | "right" | "bottom" | "left" if i == start => {
             let n = compact_scalar(t,i,end)?;
-            if n.end != end || n.unit == "%" { return None; }
+            if n.end != end { return None; }
             next = end;
-            dimension(n,false,false)?
+            box_dimension(n)?
         }
+        "margin-block" | "margin-inline" | "padding-block" | "padding-inline" | "inset-block" | "inset-inline" |
         "margin" | "padding" | "inset" | "border-radius" | "border-top-left-radius" |
         "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius" => {
             if i != start { return None; }

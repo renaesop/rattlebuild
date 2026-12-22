@@ -122,6 +122,7 @@ struct Import {
     plan: usize,
     kind: &'static str,
     items: Vec<Binding>,
+    keep_effects: bool,
 }
 
 pub(crate) fn module_error(prefix: &str, raw: &str, suffix: &str) -> Check {
@@ -2276,7 +2277,7 @@ impl<'a> Parser<'a> {
         self.fold.pool.push(String::from(kind));
         self.tokens[if export { start+1 } else { start }].replacement = self.fold.pool.len();
         if !export && !require {
-            self.imports.push(Import { start, end: self.pos, path: 0, named: 0,
+            self.imports.push(Import { keep_effects:false, start, end: self.pos, path: 0, named: 0,
                 plan: self.plan.len(), kind: "alias", items: Vec::new() });
         }
         Ok(())
@@ -2343,7 +2344,7 @@ impl<'a> Parser<'a> {
                     self.declarations.bind(token_text(self.src,self.tokens,i),i,false);
                 }
             }
-            self.imports.push(Import { start, end: self.pos, named, path, plan: self.plan.len(),
+            self.imports.push(Import { keep_effects:false, start, end: self.pos, named, path, plan: self.plan.len(),
                 kind: if side_effect { "side" } else { "B" }, items });
         }
         Ok(())
@@ -2378,7 +2379,7 @@ impl<'a> Parser<'a> {
         else { path = self.pos; self.module_path()?; }
         if self.bundle || erased { self.hide(start); }
         if !erased {
-            self.imports.push(Import { start, end: self.pos, named, path, plan: self.plan.len(), kind, items });
+            self.imports.push(Import { keep_effects:false, start, end: self.pos, named, path, plan: self.plan.len(), kind, items });
         }
         Ok(())
     }
@@ -2390,6 +2391,15 @@ impl<'a> Parser<'a> {
         let mut values = Vec::new();
         let mut types = Vec::new();
         let mut aliases = Vec::new();
+        // TypeScript elides type-only names but a reference in a dead
+        // arm is still a value use. Preserve the module's evaluation
+        // even if none of its bindings survives. The bundle linker and
+        // direct eval both need the original bindings.
+        let trim_dead=self.ts && !self.bundle &&
+            !self.tokens.iter().any(|t|t.escaped || &self.src[t.start..t.end]=="eval");
+        let mut dead_values=Vec::new();
+        let mut dead=0;
+        let mut deferred:Vec<(usize,usize)>=Vec::new();
         let mut i = 0;
         let mut clause = 0;
         let mut previous = "";
@@ -2416,9 +2426,29 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if t.jsx { return; }
+            if trim_dead {
+                while let Some(&(start,end))=deferred.last() {
+                    if start>=i {break;}
+                    dead=dead.max(end);
+                    deferred.pop();
+                }
+                let arm=t.if_body;
+                if i>dead && arm==i+3 && arm<self.tokens.len() && name=="if" {
+                    let end=self.tokens[arm].statement_end;
+                    if let Some(truth)=crate::fold::literal_truth(token_text(self.src,self.tokens,i+1)) {
+                        if !truth {dead=end;}
+                        else if end>arm && end+1<self.tokens.len() && token_text(self.src,self.tokens,end)=="else" {
+                            deferred.push((end+1,self.tokens[end+1].statement_end));
+                        }
+                    }
+                }
+            }
             if module_name(name) && !matches!(previous, "." | "?.") {
                 let object_key = matches!(previous, "{" | ",") && token_text(self.src, self.tokens, i) == ":";
-                if !object_key { values.push(name); }
+                if !object_key {
+                    if i<=dead {dead_values.push(name);}
+                    else {values.push(name);}
+                }
             }
             previous = name;
         }
@@ -2426,10 +2456,11 @@ impl<'a> Parser<'a> {
         // alias graphs instead of allowing quadratic work on untrusted input.
         if aliases.len() > 2048 { return; }
         values.sort_unstable();
+        dead_values.sort_unstable();
         types.sort_unstable();
         let mut live = Vec::new();
         for &(name, _) in &aliases {
-            if values.binary_search(&name).is_ok() { live.push(name); }
+            if values.binary_search(&name).is_ok() || dead_values.binary_search(&name).is_ok() { live.push(name); }
         }
         let mut cursor = 0;
         while cursor < live.len() {
@@ -2458,6 +2489,7 @@ impl<'a> Parser<'a> {
             for b in &mut m.items {
                 if m.kind == "B" {
                     let name = token_text(self.src, self.tokens, b.end-1);
+                    if dead_values.binary_search(&name).is_ok() {m.keep_effects=true;}
                     // TypeScript value elision precedes resolution. The
                     // legacy in-memory API also validates unused bindings.
                     b.keep = values.binary_search(&name).is_ok() || live.binary_search(&name).is_ok() ||
@@ -2521,6 +2553,7 @@ impl<'a> Parser<'a> {
             let mut comma = 0;
             let mut named = false;
             let empty = !m.items.iter().any(|b| b.keep);
+            let preserve_effects=preserve_effects || m.keep_effects;
             // A value-less import may still evaluate its module. Explicit
             // "import type" was erased earlier and never reaches this pass.
             if empty && m.kind=="B" && (trim_js || self.ts && preserve_effects && (!preserve_values || m.named==0)) {
@@ -3760,7 +3793,12 @@ impl<'a> Parser<'a> {
             } else if first != "new" { unary_left = true; }
             // A moved constructor must never use an argument boundary
             // from the original token stream to change another call.
-            if first=="new" { self.tokens[start].left=start; }
+            if first=="new" {
+                if !self.ts && self.text(0)=="!" && !self.tokens[self.pos].newline {
+                    return self.error_at(self.pos,"Unexpected \"!\"");
+                }
+                self.tokens[start].left=start;
+            }
             self.tokens[start].right = self.pos;
             self.fold.unary(self.src,self.tokens,start,self.pos);
         } else if self.generator && self.eat("yield") {

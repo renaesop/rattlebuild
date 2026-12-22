@@ -8,6 +8,24 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     if let Some(data)=input.strip_prefix("entry ") {return crate::async_link::bindings(data,true);}
     if let Some(data)=input.strip_prefix("forward ") {return crate::async_link::bindings(data,false);}
     if let Some(data)=input.strip_prefix("async ") {return crate::async_link::emit(data);}
+    if let Some(record)=input.strip_prefix("esm ") {
+        let (helper,convert)=record.split_once(' ').ok_or(bad)?;
+        if !parser::binding_name(helper) || unicode::name_end(helper,0)!=helper.len() ||
+            !convert.is_empty() && (!parser::binding_name(convert) || unicode::name_end(convert,0)!=convert.len()) {return Err(bad);}
+        // Link native bindings first. A require then creates one stable
+        // host view, memoizing both success and abrupt completion.
+        let mut out=String::from("function ");
+        out.push_str(helper);
+        out.push_str("(table,bindings){var init=table[({}).constructor.getOwnPropertyNames(table)[0]],value,failed,error;");
+        out.push_str("return function(){if(init){var fn=init;init=void 0;try{fn();");
+        if !convert.is_empty() {
+            out.push_str("value=");
+            out.push_str(convert);
+            out.push_str("(bindings)");
+        }
+        out.push_str("}catch(e){failed=true;error=e}}if(failed)throw error;return value}}");
+        return Ok(out);
+    }
     if let Some(record)=input.strip_prefix("host ") {
         let global=record.starts_with("global ");
         let name=if global {&record[7..]}else{record.strip_prefix("intrinsics ").unwrap_or(record)};
@@ -53,6 +71,11 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         lower_import::runtime(&mut out,&getter,name,true,loader);
         return Ok(out);
     }
+    // A strict module may only share the script scope when all remaining
+    // expressions have the same meaning there. Also permit construct
+    // expressions, without admitting new.target or lexical this.
+    let script=input.starts_with("script\n");
+    let input=input.strip_prefix("script\n").unwrap_or(input);
     let (header,src)=input.split_once("\n\n").ok_or(bad)?;
     let mut edits=Vec::new();
     for row in header.lines() {
@@ -81,6 +104,12 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         graph.advance(&mut next,i,&mut shadow);
         let raw=word(i);
         if t[i].escaped || t[i].with_stmt || matches!(raw,"eval"|"export") {return Ok(String::new());}
+        if script && (matches!(raw,"this"|"arguments"|"delete"|"function"|"class"|"async"|"await"|"yield"|"import"|"super") ||
+            raw=="new" && word(i+1)=="." ||
+            !t[i].atom && !t[i].key && !(i>0 && matches!(word(i-1),"."|"?.")) &&
+            !matches!(raw,"new"|";"|"("|")"|"["|"]"|"."|"?."|","|"!"|"&&"|"||"|"??"|"+"|"-"|"*"|"/")) {
+            return Ok(String::new());
+        }
         if t[i].hidden || t[i].single_param {continue;}
         let write=graph.writes.binary_search(&i).is_ok();
         if !t[i].atom && !write {continue;}
@@ -108,7 +137,10 @@ pub fn emit(input:&str)->Result<String,&'static str> {
                 start-=1;
                 end+=1;
             }
-            let direct=kind!="alias" && (word(end)=="(" || word(end).starts_with('`') ||
+            // EvaluateNew does not pass a receiver. In new (f()) the
+            // inner call still needs to lose its reference.
+            let construct=script && start>0 && word(start-1)=="new" && word(end)=="(";
+            let direct=kind!="alias" && !construct && (word(end)=="(" || word(end).starts_with('`') ||
                 word(end)=="?." && end+1<t.len() && word(end+1)=="(");
             if direct {out.push_str("(0,");}
             out.push_str(value);

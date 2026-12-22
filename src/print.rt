@@ -151,6 +151,28 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
         (open.expr_stmt || i>0 && spelling(src,&tokens[i-1],pool)=="=") {return true;}
     if tokens[i..end].iter().any(|t|t.pure) {return false;}
     let first = spelling(src,&tokens[i+1],pool);
+    // A whole object literal can occupy either arm of a conditional.
+    // Unlike an arrow body or expression statement it cannot be a block.
+    if matches!(first,"{"|"(") && open.group_end==end {
+        let mut a=i;
+        let mut b=end;
+        let mut inner=i+1;
+        let mut stop=end-1;
+        while inner+2<stop && tokens[inner].group_end==stop && spelling(src,&tokens[inner],pool)=="(" {
+            inner+=1;
+            stop-=1;
+        }
+        while a>0 && b+1<tokens.len() && tokens[a-1].group_end==b+1 &&
+            spelling(src,&tokens[a-1],pool)=="(" && spelling(src,&tokens[b],pool)==")" {
+            a-=1;
+            b+=1;
+        }
+        if a>0 && tokens[inner].object_end==stop && spelling(src,&tokens[inner],pool)=="{" {
+            let prev=spelling(src,&tokens[a-1],pool);
+            if prev=="?" && tokens[a-1].right>b && tokens[b].pad && spelling(src,&tokens[b],pool)==":" ||
+                prev==":" && tokens[a-1].pad {return true;}
+        }
+    }
     if matches!(first,"let" | "function" | "class" | "{") ||
         first == "async" && spelling(src,&tokens[i+2],pool) == "function" { return false; }
     if first.starts_with("'") || first.starts_with('"') || tokens[i+1].function_end == end-1 { return false; }
@@ -166,6 +188,15 @@ fn redundant_group(src: &str, tokens: &[Token], pool: &[String], i: usize, ts: b
             matches!(spelling(src,&rhs,pool),"("|"class"|"async"|"function") {return false;}
     }
     if end == i+3 && tokens[i+1].atom { return true; }
+    // Instantiation expressions erase to their operand. Keep the same
+    // boundary checks when an outer application disappears as well.
+    if ts && erased && open.group_end==end && tokens[i+1].atom &&
+        crate::unicode::name_end(first,0)==first.len() && spelling(src,&tokens[i+2],pool)=="<" &&
+        tokens[i+2..end-1].iter().all(|t|t.hidden) {
+        let mut next=end;
+        while next<tokens.len() && tokens[next].hidden {next+=1;}
+        if next<tokens.len() && matches!(spelling(src,&tokens[next],pool),""|";"|","|")"|"]"|"}"|":") {return true;}
+    }
     if ts && erased && open.group_end==end && tokens[i+1].atom &&
         crate::unicode::name_end(first,0)==first.len() &&
         matches!(spelling(src,&tokens[i+2],pool),"as"|"satisfies") &&
@@ -569,7 +600,22 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         if pretty && previous=="}" && raw=="else" && !t.hidden && out.ends_with('}') {newline=t.newline;}
         // Keep a grouped operand after a TS closing angle. It marks a
         // potential argument list at the boundary of a type argument scan.
-        let keep_angle = flags & 1 != 0 && previous == ">";
+        let mut keep_angle = flags & 1 != 0 && previous == ">";
+        if keep_angle && raw=="(" && index>1 && spelling(src,&tokens[index-1],pool)==">" {
+            // A unary operator that cannot begin a type makes this a
+            // relational chain, even when there is no whitespace.
+            let start=tokens[index-1].left;
+            if index>start+3 && index-start<=256 && tokens[index-1].right>index {
+                for lt in start+1..index-2 {
+                    if tokens[lt].left==start && tokens[lt].right==index-1 &&
+                        spelling(src,&tokens[lt],pool)=="<" && tokens[lt+1].unary &&
+                        matches!(spelling(src,&tokens[lt+1],pool),"+"|"!"|"~"|"++"|"--"|"delete") {
+                        keep_angle=false;
+                        break;
+                    }
+                }
+            }
+        }
         // Both decorator placements are valid. Print the declaration
         // prefix immediately before class, after the final decorator.
         if !preserve && flags & 4 == 0 && !t.hidden && raw == "export" && index+2 < tokens.len() {
@@ -591,10 +637,10 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 let n=spelling(src,&tokens[index+1],pool);
                 !n.is_empty() && n.as_bytes()[0].is_ascii_digit() && !n.ends_with('n')
             };
-        let trailing=pretty && t.multiline && raw=="," && index+1<tokens.len() &&
-            tokens[index+1].multiline && (matches!(spelling(src,&tokens[index+1],pool),")"|"}") ||
-                spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
-                    !matches!(spelling(src,&tokens[index-1],pool),"["|","));
+        let trailing=pretty && raw=="," && !t.jsx && index+1<tokens.len() &&
+            (spelling(src,&tokens[index+1],pool)=="}" || t.multiline && tokens[index+1].multiline &&
+                (spelling(src,&tokens[index+1],pool)==")" || spelling(src,&tokens[index+1],pool)=="]" && index>0 &&
+                    !matches!(spelling(src,&tokens[index-1],pool),"["|",")));
         let omit = if trailing || plus || index < export_end || ctor[index]&OMIT_NEW!=0 { true }
         else if !preserve && !keep_angle && raw == "(" && t.paren_end > index && redundant_group(src,tokens,pool,index,flags & 1!=0) {
             omitted.push(t.paren_end-1);

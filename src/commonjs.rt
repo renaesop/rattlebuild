@@ -7,6 +7,32 @@ fn valid(name:&str)->bool {
     parser::binding_name(name) && unicode::name_end(name,0)==name.len()
 }
 
+// A dispatch table has no entries inherited from Object.prototype.
+// Evaluate the path at the call site. Only the import form rejects a miss.
+fn dispatch(name:&str)->Result<String,&'static str> {
+    if !valid(name) {return Err("Invalid glob helper name");}
+    let mut out=String::from("function ");
+    out.push_str(name);
+    out.push_str("(map,later){return function(path){if(({}).hasOwnProperty.call(map,path))return map[path]();");
+    out.push_str("var error=new Error('Module not found in bundle: '+path);if(later)return Promise.reject(error);throw error}}\n");
+    Ok(out)
+}
+
+// Cache by factory, not by the exported value. Two unrelated CommonJS
+// modules can both export the same primitive or even the same object.
+fn cached_bridge(header:&str)->Result<String,&'static str> {
+    let bad="Invalid cached module bridge";
+    let (mode,name)=header.split_once(' ').ok_or(bad)?;
+    if !valid(name) || !matches!(mode,"0"|"1") {return Err(bad);}
+    let mut out=String::from("var ");
+    out.push_str(name);
+    out.push_str("=(function(){");
+    crate::lower_import::bridge(&mut out,"wrap",mode=="1");
+    out.push_str("return function(value,factory,view){if(!factory)return wrap(value);if(({}).hasOwnProperty.call(factory,'view'))return factory.view;");
+    out.push_str("var ns=view?view({default:value}):wrap(value);({}).constructor.defineProperty(factory,'view',{value:ns});return ns}})();\n");
+    Ok(out)
+}
+
 fn runtime(name:&str)->Result<String,&'static str> {
     if !valid(name) {return Err("Invalid CommonJS helper name");}
     let mut out=String::from("var ");
@@ -99,6 +125,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     if let Some(header)=input.strip_prefix("facade ") {return facade(header,false);}
     if let Some(header)=input.strip_prefix("isolated ") {return facade(header,true);}
     if let Some(items)=input.strip_prefix("annotate ") {return annotate(items);}
+    if let Some(name)=input.strip_prefix("dispatch ") {return dispatch(name);}
+    if let Some(header)=input.strip_prefix("cached ") {return cached_bridge(header);}
     if let Some(name)=input.strip_prefix("runtime ") {return runtime(name);}
     let bad="Invalid CommonJS module header";
     let (header,src)=input.split_once('\n').ok_or(bad)?;

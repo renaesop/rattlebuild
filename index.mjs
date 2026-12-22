@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.60'
+export const version = '0.3.0-dev.61'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -3825,6 +3825,12 @@ function projectPaths(env,resolveDir,parts,deep) {
   return paths.sort()
 }
 
+function projectGlobPattern(parts) {
+  let pattern=parts[0]
+  for(let i=1;i<parts.length;i++)pattern+=(parts[i-1].endsWith('/')?'**/*':'*')+parts[i]
+  return pattern
+}
+
 function projectGlob(env,node,request) {
   const parts=request.segments
   if(!node.resolveDir) throw new Error('Relative import pattern needs a resolve directory')
@@ -3841,8 +3847,7 @@ function projectGlob(env,node,request) {
   if(!matches.length) {
     const id='empty-glob', level=env.policy?.overrides.get(id)??'warning'
     if(level==='error'||level==='warning') {
-      let pattern=parts[0]
-      for(let i=1;i<parts.length;i++) pattern+=(parts[i-1].endsWith('/')?'**/*':'*')+parts[i]
+      const pattern=projectGlobPattern(parts)
       const call=request.kind==='dynamic-import'?'import':'require'
       const message=projectMessage('The glob pattern '+call+'('+JSON.stringify(pattern)+') did not match any files')
       message.id=id
@@ -4430,7 +4435,7 @@ function projectStaticValue(env,node,out,needed) {
       return value.startsWith('({')?value.slice(1,-1):value
     }
     case 'text':return JSON.stringify(node.source)
-    case 'base64':case 'dataurl':case 'empty':return node.expression
+    case 'binary':case 'base64':case 'dataurl':case 'empty':return node.expression
     case 'file':return JSON.stringify(projectAssetURL(env,node,out))
   }
 }
@@ -4636,6 +4641,8 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         schedule.set(node,{local,json,keep:new Set(),references:new Map(),names:[]})
         continue
       }
+      if(node.loader==='binary' && modules.some(item=>!item.data && (item.code.includes('\\u') ||
+          /\bUint8Array\b/.test(item.code)))) return
       const value=projectStaticValue(env,node,out,graph.needed.get(node))
       if(node.loader==='json' && value?.startsWith('JSON.parse(') &&
           modules.some(item=>!item.data && /\bJSON\b/.test(item.code))) return
@@ -5222,7 +5229,9 @@ function projectRequire(env,name) {
 function projectHostCalls(env,root,spec,groups,flat) {
   const esm=env.format==='esm',compact=env.compact,legacy=!!(env.features&134217728)
   if(root.exports.size || root.topLevelAwait && !esm || root.common && root.esm ||
-      !esm && root.esm && !root.scriptSafe || root.source.includes('\\u') || env.renamer?.pairs) return
+      root.source.includes('\\u') || env.renamer?.pairs) return
+  const script=!esm && root.esm && !root.scriptSafe
+  if(script && groups.some(([edge])=>edge.local)) return
   const used=new Set([...root.source.matchAll(/[A-Za-z_$][\w$]*/g),...flat.code.matchAll(/[A-Za-z_$][\w$]*/g)].map(m=>m[0]))
   function unique(base) {
     let n=1,name=base
@@ -5233,6 +5242,12 @@ function projectHostCalls(env,root,spec,groups,flat) {
   }
   const helper=unique('__toESM'),load=esm?unique('__require'):'require'
   const edits=[],imports=[],modules=new Map()
+  const visible=items=>env.options.treeShaking===false?items:items.filter(({local})=>!root.imports.get(local)?.unread)
+  if(!esm && !env.omitRuntime) for(const [{dep,local},items] of groups) if(!local) {
+    if(!modules.has(dep)) modules.set(dep,[])
+    const bindings=modules.get(dep)
+    for(const item of visible(items)) bindings.push(item)
+  }
   let bridge=false,loader=false
   for(const [edge,items] of groups) {
     const {dep,kind,local}=edge
@@ -5256,27 +5271,33 @@ function projectHostCalls(env,root,spec,groups,flat) {
       imports.push(projectImportStatement(spec(dep),items))
       continue
     }
-    if(!items.length) {
+    // Runtime output caches the load and namespace for each resolved
+    // module at its first evaluation point, including side effect imports.
+    // The printed plan retains the separate declarations.
+    const bindings=env.omitRuntime?visible(items):modules.get(dep)
+    if(!bindings) continue
+    modules.delete(dep)
+    loader=true
+    if(!bindings.length) {
       imports.push('require('+spec(dep)+');')
-      loader=true
       continue
     }
-    let name=modules.get(dep)
-    if(!name) {
-      const base=edge.path.split('/').pop().replace(/\.[^.]*$/,'').replace(/[^A-Za-z0-9_$]+/g,'_')
-      name=unique('import_'+base)
-      modules.set(dep,name)
-      imports.push('var '+name+'='+helper+'(require('+spec(dep)+'));')
-      bridge=loader=true
-    }
-    for(const {local,key} of items) {
+    const base=edge.path.split('/').pop().replace(/\.[^.]*$/,'').replace(/[^A-Za-z0-9_$]+/g,'_')
+    const star=bindings.length===1 && bindings[0].key===null && bindings[0].local
+    // Other imported names can occur under a shadow of the namespace.
+    const name=star && projectFactory(env,'local '+star) || unique('import_'+base)
+    const wrap=bindings.some(b=>b.key===null || b.key==='default' || b.key==='__esModule')
+    const request='require('+spec(dep)+')'
+    imports.push('var '+name+'='+(wrap?helper+'('+request+')':request)+';')
+    if(wrap) bridge=true
+    for(const {local,key} of bindings) {
       const field=key===null?'':/^[$A-Z_a-z][$\w]*$/.test(key)?'.'+key:'['+jsQuoted(key)+']'
       edits.push('read '+local+' '+name+field)
     }
   }
   if(loader && !esm && (/\brequire\b/.test(flat.code) || root.imports.has('require'))) return
   if(!edits.length) return
-  const input=edits.join('\n')+'\n\n'+flat.code
+  const input=(script?'script\n':'')+edits.join('\n')+'\n\n'+flat.code
   if(encoder.encode(input).length>maxInput) return
   try {
     const linked=projectExternalEdit(env,input)
@@ -5284,7 +5305,9 @@ function projectHostCalls(env,root,spec,groups,flat) {
     const source=imports.join('\n')+'\n'+linked.slice(1)
     const options={loader:'js',minifyWhitespace:compact,charset:env.options.charset}
     const code=transformWith(env.module,source,options,false,'Build').code
-    const before=(loader && esm?projectRequire(env,load):'')+(bridge?projectModuleBridge(env,helper,root.nodeMode):'')
+    const plan=env.omitRuntime && !groups.some(([e])=>e.kind==='dynamic-import')
+    const before=plan?'':(loader && esm?projectRequire(env,load):'')+
+      (bridge?projectModuleBridge(env,helper,root.nodeMode):'')
     return before+(compact?'':projectComment(root))+code
   } catch(error) {
     if(error instanceof SyntaxError || error instanceof RangeError) return
@@ -5353,8 +5376,7 @@ function projectPhasedImports(env,node,spec,edges) {
       const ext=/\.([a-zA-Z0-9_$]+)$/.exec(parts.at(-1))?.[1]
       name=fresh(ext?'globImport_'+ext:'globImport')
       byMatches.set(matches,name)
-      let pattern=parts[0]
-      for(let i=1;i<parts.length;i++)pattern+=(parts[i-1].endsWith('/')?'**/*':'*')+parts[i]
+      const pattern=projectGlobPattern(parts)
       const hint=env.compact?'':'// '+projectImportCall(request,jsQuoted(pattern))+' in '+label.slice(3)
       const lines=matches.map(e=>'  '+jsQuoted(e.path)+': () => '+projectImportCall(e.dep,spec(e.dep,true)))
       const body='var '+name+' = '+helper+'({\n'+lines.join(',\n')+'\n});'
@@ -5379,9 +5401,140 @@ function projectPhasedImports(env,node,spec,edges) {
   return parts.join(nl+nl)+'\n'
 }
 
+// A CommonJS entry can retain native static imports outside its factory.
+// Resolve host calls inside the factory so try/catch and conditional
+// evaluation still surround the actual load.
+function projectHostEntry(env,root,spec,entries,flat) {
+  const o=env.options
+  if(env.compact || env.renamer?.pairs || o.minifyIdentifiers || o.charset==='ascii' ||
+      env.features&134217728 || env.frame.extra&4096 || root.topLevelAwait || root.exports.size ||
+      root.wrapperConflict || root.hostRequire || root.source.includes('\\u') ||
+      root.imports.has('module') || root.imports.has('exports') ||
+      entries.some(([e])=>e.kind!=='import-statement' && e.kind!=='require-call' || !e.dep.external)) return
+  const fresh=base=>{
+    let name=base,i=1
+    while(root.source.includes(name) || flat.code.includes(name))name=base+(++i)
+    return name
+  }
+  const helper=fresh('__commonJS'),load=fresh('__require')
+  const main=fresh('require_'+projectDefaultName(env,root).slice(0,-8))
+  const imports=[],calls=[]
+  for(const [edge,items] of entries) {
+    if(edge.local) calls.push('call '+edge.local+' '+load+'('+spec(edge.dep)+')')
+    else imports.push(projectImportStatement(spec(edge.dep),items))
+  }
+  if(calls.length && (['require','Proxy','Error','globalThis'].some(name=>root.imports.has(name)) ||
+      o.platform==='node' && root.source.includes(load+'Create'))) return
+  try {
+    let code=flat.code
+    if(calls.length) {
+      const input=calls.join('\n')+'\n\n'+code
+      if(encoder.encode(input).length>maxInput) return
+      const linked=projectExternalEdit(env,input)
+      if(!linked) return
+      code=linked.slice(1)
+    }
+    const factory=projectFactory(env,helper+' '+main+' '+jsQuoted(displayPath(root,'code'))+'\n'+code)
+    if(!factory) return
+    const head=imports.length?transformWith(env.module,imports.join('\n'),{loader:'js'},false,'Build').code:''
+    let runtime=''
+    if(!env.omitRuntime) {
+      if(calls.length) runtime=o.platform==='node'?projectRequire(env,load):projectExternalEdit(env,'host '+load)
+      const init=projectFactory(env,'runtime '+helper)
+      if(!init) return
+      runtime+=init+'\n'
+    }
+    return runtime+projectComment(root)+head+factory.slice(1)+'export default '+main+'();\n'
+  } catch(error) {
+    if(error instanceof SyntaxError || error instanceof RangeError) return
+    throw error
+  }
+}
+
+// A script can require leaf ES modules that only forward host bindings.
+// Keep the host imports static, but materialize each CommonJS view at
+// the original require site. Other graphs need the full loader.
+function projectHostFacades(env,root,spec,edges) {
+  const o=env.options
+  if(root.esm || root.common || root.indirect || root.importValues ||
+      root.injected || root.hostRequire || root.topLevelAwait || root.source.includes('\\u') ||
+      root.code.startsWith('#!') || root.exports.size || env.compact || env.renamer?.pairs ||
+      o.minifyIdentifiers || o.charset==='ascii' || env.features&134217728 || env.frame.extra&4096 ||
+      root.requests.some(e=>!edges.has(e) || !e.local)) return
+  const names=new Set(root.code.match(/[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu))
+  function fresh(base) {
+    let name=base,i=1
+    while(names.has(name))name=base+(++i)
+    names.add(name)
+    return name
+  }
+  const esm=fresh('__esm'),register=fresh('__export'),convert=fresh('__toCommonJS'),forward=fresh('__reExport')
+  const blocks=[],calls=[],loaders=new Map()
+  let stars=false
+  try {
+    for(const {dep:node,local} of root.requests) {
+      if(!loaders.has(node)) {
+        if(node.common || node.code || node.injected || node.indirect ||
+            node.importValues || node.topLevelAwait || node.data || node.css || !node.requests.length ||
+            node.requests.filter(e=>e.star).length>1 || node.requests.some(e=>!edges.has(e) ||
+              !e.dep.external || e.kind!=='import-statement' || e.phase || e.assert || Object.keys(e.with??{}).length)) return
+        const base=projectDefaultName(env,node).slice(0,-8)
+        const name=fresh(base+'_exports'),init=fresh('init_'+base)
+        loaders.set(node,init)
+        const getters=[],byEdge=new Map(),body=[]
+        const bindings=new Set(node.exports.values())
+        if([...node.imports.values()].some(b=>!bindings.has(b))) return
+        for(const [key,b] of node.exports) {
+          if(!b?.edge || key==='__proto__' || key==='__esModule' || !projectFactory(env,'local '+key)) return
+          const alias=fresh(key)
+          if(!byEdge.has(b.edge))byEdge.set(b.edge,[])
+          byEdge.get(b.edge).push({local:alias,key:b.key})
+          getters.push('  '+key+': () => '+alias)
+        }
+        let part=projectComment(node)+'var '+name+' = {};\n'
+        if(getters.length) part+=register+'('+name+', {\n'+getters.sort().join(',\n')+'\n});\n'
+        for(const e of node.requests) {
+          const items=byEdge.get(e)??[]
+          if(e.star) {
+            stars=true
+            const alias=fresh(projectDefaultName(env,e.dep).slice(0,-8)+'_star')
+            items.push({local:alias,key:null})
+            body.push('    '+forward+'('+name+', '+alias+');\n')
+          }
+          // A single import clause cannot combine a namespace and a
+          // named list. Keep the isolated linker for mixed re-exports.
+          if(items.length>1 && items.some(b=>b.key===null)) return
+          part+=transformWith(env.module,projectImportStatement(spec(e.dep),items),{loader:'js'},false,'Build').code
+        }
+        part+='var '+init+' = '+esm+'({\n  '+jsQuoted(displayPath(node,'code'))+'() {\n'+
+          body.join('')+'  }\n}'+(env.omitRuntime?'':', '+name)+');\n'
+        blocks.push(part)
+      }
+      calls.push('call '+local+' '+loaders.get(node)+'()')
+    }
+    const input='script\n'+calls.join('\n')+'\n\n'+root.code
+    if(encoder.encode(input).length>maxInput) return
+    const linked=projectExternalEdit(env,input)
+    if(!linked) return
+    if(!env.omitRuntime) {
+      const runtime=projectFactory(env,'isolated '+convert+' '+(stars?forward:''))
+      if(!runtime) return
+      blocks.unshift(projectExternalEdit(env,'esm '+esm+' '+convert)+runtime+projectNamespaceRuntime(env,'',register)+'\n')
+    }
+    blocks.push(projectComment(root)+linked.slice(1))
+    return blocks.join('\n')
+  } catch(error) {
+    if(error instanceof SyntaxError || error instanceof RangeError) return
+    throw error
+  }
+}
+
 function projectNativeImports(env,root,spec,edges) {
   if(root.requests.some(e=>e.phase))return projectPhasedImports(env,root,spec,edges)
-  if(!root.requests.length || root.common && env.format!=='cjs' || root.indirect || root.injected || root.importValues ||
+  if(env.format==='esm' && root.requests.length && root.requests.every(e=>
+      !e.glob && e.kind==='require-call' && !e.dep.external && e.dep.esm))
+    return projectHostFacades(env,root,spec,edges)
+  if(!root.requests.length || root.indirect || root.injected || root.importValues ||
       root.requests.some(e=>!e.dep.external && e.dep.loader!=='copy' || e.kind!=='import-statement' && !e.local || e.star ||
         e.dep.external && (e.assert || Object.keys(e.with??{}).length)) ||
       [...root.imports.values()].some(b=>b.injected) || root.code.startsWith('#!')) return
@@ -5404,6 +5557,7 @@ function projectNativeImports(env,root,spec,edges) {
   // Discovery includes requests pruned after resolving plugin metadata.
   // Only emit imports retained by this entry's reachability pass.
   const entries=[...groups].filter(([edge])=>edges.has(edge))
+  if(root.common && env.format==='esm') return projectHostEntry(env,root,spec,entries,flat)
   if(!entries.length && !flat.code && !root.exports.size) return ''
   if(env.format==='cjs' || entries.some(([edge])=>edge.local)) return projectHostCalls(env,root,spec,entries,flat)
   for(let i=0;i<entries.length;i++) {
@@ -5449,23 +5603,31 @@ function projectFactory(env,text) {
 // before the entry body, including an unused import retained for effects.
 function projectCommonJS(env,root,modules,graph,out) {
   const {format,options:o}=env
+  const lazy=root?.indirect || root?.requests.some(edge=>edge.kind==='dynamic-import')
   if(!root || root.exports.size || root.data || root.css || root.common && root.esm ||
       env.compact || env.renamer?.pairs || o.globalName || o.keepNames || o.minifyIdentifiers ||
       env.features&134217728 || env.frame.extra&4096 || o.charset==='ascii' ||
-      !modules.some(n=>n.common || n.requests.some(e=>e.kind==='require-call'))) return
+      !lazy && !modules.some(n=>n.common || n.requests.some(e=>e.kind==='require-call'))) return
+  if(root.indirect?.some(({request,matches})=>!matches || request.phase ||
+      !['require-call','dynamic-import'].includes(request.kind))) return
   // A standalone CommonJS file already has a host wrapper. Keep its
   // module object, direct return value and directive prologue intact.
   if(format==='cjs' && modules.length===1 && !root.requests.length) return
   const required=new Set(),names=new Set(),loaders=new Map(),values=new Map(),starOnly=new Map(),dependencyNames=new Set()
-  const wrapped=new Set(),generated=new Set()
+  const wrapped=new Set(),generated=new Set(),dynamic=new Set(),json=new Map()
   for(const node of modules) {
-    if(node.indirect || node.importValues || node.injected || node.css || node.topLevelAwait ||
+    if(node.indirect && node!==root || node.importValues || node.injected || node.css || node.topLevelAwait ||
         node!==root && !node.data && node.exports.size ||
         node.source?.startsWith('#!') || !node.data && node.code.includes('\\u')) return
     for(const edge of node.requests) {
       if(!graph.edges.has(edge)) continue
-      if(edge.dep.external || edge.dep.css || edge.dep.loader==='copy' || edge.star || edge.glob ||
-          !['require-call','import-statement'].includes(edge.kind)) return
+      if(edge.dep.external || edge.dep.css || edge.dep.loader==='copy' || edge.star ||
+          !['require-call','import-statement','dynamic-import'].includes(edge.kind)) return
+      if(edge.kind==='dynamic-import') {
+        if(node!==root || !edge.local || edge.phase || edge.dep===root ||
+            edge.dep.loader==='json' && !edge.dep.standardJSON) return
+        dynamic.add(edge.dep)
+      }
       if(edge.local) required.add(edge.dep)
       if(edge.local || edge.bound || edge.dep.common || edge.dep.data) wrapped.add(edge.dep)
     }
@@ -5480,6 +5642,17 @@ function projectCommonJS(env,root,modules,graph,out) {
     }
   }
   if(required.has(root) && root.esm) return
+  // Keep generated intrinsic reads outside scopes which can shadow them.
+  if(lazy && (names.has('Promise') || names.has('Error')) ||
+      names.has('Uint8Array') && modules.some(node=>node.loader==='binary')) return
+  const dataView=[...dynamic].some(node=>node.data)
+  if(dataView && ['Object','Reflect','Proxy','Symbol'].some(key=>names.has(key))) return
+  if(dynamic.size && modules.some(node=>node.nodeMode!==root.nodeMode &&
+      node.requests.some(edge=>dynamic.has(edge.dep) && edge.kind==='import-statement'))) return
+  for(const node of dynamic) if(node.standardJSON) {
+    if(modules.some(m=>m.requests.some(e=>e.dep===node && e.kind!=='dynamic-import'))) return
+    json.set(node,null)
+  }
   // A module reached only by static side-effect imports can be evaluated
   // in dependency order. Keep the entire subtree of a lazy module lazy.
   if(root.common || format!=='esm') wrapped.add(root)
@@ -5494,6 +5667,7 @@ function projectCommonJS(env,root,modules,graph,out) {
   }
   const native=text=>projectFactory(env,text)
   const helper=fresh('__commonJS'),bridge=fresh('__toESM')
+  const dispatch=fresh('__glob'),initialize=fresh('__esm'),register=fresh('__export'),view=fresh('__namespace')
   const blocks=[],order=[],visited=new Set()
   // Definition order follows the original source. The entry prelude below
   // still runs every static import before evaluating any require call.
@@ -5514,20 +5688,46 @@ function projectCommonJS(env,root,modules,graph,out) {
         continue
       }
       values.set(node,{value})
+      if(json.has(node)) {
+        const stem=projectDefaultName(env,node).slice(0,-8)
+        json.set(node,{init:fresh('init_'+stem),name:fresh(stem+'_default'),ns:fresh(stem+'_exports')})
+        continue
+      }
     }
     if(node!==root && wrapped.has(node) || node===root && (node.common || required.has(node))) {
       const stem=projectDefaultName(env,node).slice(0,-8)
       loaders.set(node,fresh('require_'+stem))
     }
   }
-  if(!loaders.size) return
+  if(!loaders.size && !json.size && !root.indirect) return
   let usesBridge=false
+  function namespace(node,load) {
+    usesBridge=true
+    // Executable bundles pass the factory as the runtime's cache key.
+    const key=dynamic.has(node) && !env.omitRuntime?', '+load+(node.data?', '+view:''):''
+    return bridge+'('+load+'()'+key+')'
+  }
+  function deferred(dep) {
+    const data=json.get(dep)
+    const value=data?'('+data.init+'(), '+data.ns+')':namespace(dep,loaders.get(dep))
+    return 'Promise.resolve().then(() => '+value+')'
+  }
   const print=source=>transformWith(env.module,source,{loader:'js',charset:o.charset},false,'Build').code
   try {
     for(const node of order) {
       const symbol=loaders.get(node),data=values.get(node)
       let code
       if(data) {
+        if(json.has(node)) {
+          const {init,name,ns}=json.get(node)
+          const tag=jsQuoted(displayPath(node,'code'))
+          const binding='var '+ns+' = {};\n'+register+'('+ns+', {\n  default: () => '+name+'\n});\n'
+          const runtime=env.omitRuntime?'':ns+' = '+view+'('+ns+');\n'
+          const body=print(name+'='+data.value+';').trimEnd().split('\n').map(line=>'    '+line).join('\n')
+          blocks.push(projectComment(node)+binding+runtime+'var '+name+';\nvar '+init+' = '+initialize+
+            '({\n  '+tag+'() {\n'+body+'\n  }\n});\n')
+          continue
+        }
         if(!symbol) {
           blocks.push(projectComment(node)+print('var '+data.name+'='+data.value+';'))
           continue
@@ -5545,12 +5745,32 @@ function projectCommonJS(env,root,modules,graph,out) {
           list.push({local,key:b.key})
           bindings.set(b.edge,list)
         }
+        // Resolution interns equivalent patterns. Reuse their table,
+        // keeping each path expression at its original evaluation site.
+        const tables=new Map()
+        for(const {request,matches} of node.indirect??[]) {
+          let name=tables.get(matches)
+          if(!name) {
+            if(matches.some(e=>!graph.edges.has(e) || !loaders.has(e.dep) && !json.has(e.dep))) return
+            const later=request.kind==='dynamic-import'
+            const pattern=projectGlobPattern(request.segments)
+            const words=pattern.match(/[a-zA-Z0-9]+/g)
+            name=fresh((later?'globImport':'globRequire')+(words?'_'+words.join('_'):''))
+            tables.set(matches,name)
+            const hint='// '+(later?'import':'require')+'('+jsQuoted(pattern)+') in '+projectComment(node).slice(3)
+            const rows=matches.map(e=>'  '+jsQuoted(e.path)+': () => '+(later?deferred(e.dep):loaders.get(e.dep)+'()'))
+            const mode=later && !env.omitRuntime?', true':''
+            blocks.push(hint+'var '+name+' = '+dispatch+'({\n'+rows.join(',\n')+'\n}'+mode+');\n')
+          }
+          edits.push('alias '+request.local+' '+name)
+        }
         for(const edge of node.requests) {
-          if(!graph.edges.has(edge)) continue
+          if(!graph.edges.has(edge) || edge.glob) continue
           const load=loaders.get(edge.dep)
           if(edge.local) {
-            if(!load) return
-            edits.push('call '+edge.local+' '+load+'()')
+            if(!load && !json.has(edge.dep)) return
+            const value=edge.kind==='dynamic-import'?deferred(edge.dep):load+'()'
+            edits.push('call '+edge.local+' '+value)
             continue
           }
           const items=bindings.get(edge)??[]
@@ -5572,7 +5792,8 @@ function projectCommonJS(env,root,modules,graph,out) {
               value=starOnly.get(edge.dep)??fresh('import_'+base)
               if(!starOnly.get(edge.dep)) generated.add(value)
               views.set(edge.dep,value)
-              before.push('var '+value+' = '+bridge+'('+load+'()'+(node.nodeMode?', 1':'')+');')
+              const imported=dynamic.has(edge.dep)?namespace(edge.dep,load):bridge+'('+load+'()'+(node.nodeMode?', 1':'')+')'
+              before.push('var '+value+' = '+imported+';')
               usesBridge=true
             }
             for(const {local,key} of items) {
@@ -5639,9 +5860,14 @@ function projectCommonJS(env,root,modules,graph,out) {
       } else code+=main+'();\n'
     }
     if(!env.omitRuntime) {
-      const runtime=native('runtime '+helper)
-      if(!runtime) return
-      code=runtime+(usesBridge?projectModuleBridge(env,bridge,root.nodeMode):'')+'\n'+code
+      let runtime=loaders.size?native('runtime '+helper):''
+      if(loaders.size && !runtime) return
+      if(usesBridge) runtime+=dynamic.size?native('cached '+(root.nodeMode?'1 ':'0 ')+bridge):
+        projectModuleBridge(env,bridge,root.nodeMode)
+      if(dataView) runtime+=projectNamespaceRuntime(env,view,json.size?register:'')+'\n'
+      if(json.size) runtime+=projectExternalEdit(env,'esm '+initialize+' ')+'\n'
+      if(root.indirect) runtime+=native('dispatch '+dispatch)
+      code=runtime+'\n'+code
     }
     if(format==='iife') return '(() => {\n'+
       code.trimEnd().split('\n').map(line=>line?'  '+line:line).join('\n')+'\n})();\n'
