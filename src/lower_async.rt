@@ -30,7 +30,37 @@ function @run(receiver,args,body){
 // An async generator has a FIFO request queue. Await leaves the current
 // request pending. Yield publishes a value and starts the next request.
 // A rejected yield or return expression resumes the suspended catch/finally.
+// The protocol methods operate on the receiver's [[AsyncGeneratorQueue]],
+// even when borrowed from an unrelated generator. Keep that brand in a
+// weak table so neither an inherited property nor a proxy can forge it.
+// Initialize lazily since generated declarations can follow an early call.
 const GENERATOR: &str = "
+var @makeIterator;
+function @generatorFactory(){
+  const slots=new WeakMap(),O=({}).constructor;
+  const key=Symbol.asyncIterator||Symbol.for('Symbol.asyncIterator');
+  function enqueue(obj,verb,input){
+    return new Promise((resolve,reject)=>{
+      const send=slots.get(obj);
+      if(!send){reject(new TypeError());return}
+      send({verb,input,resolve,reject});
+    });
+  }
+  const methods={
+    next(value){return enqueue(this,'next',value)},
+    return(value){return enqueue(this,'return',value)},
+    throw(value){return enqueue(this,'throw',value)},
+    [key](){'use strict';return this}
+  };
+  function hide(name){O.defineProperty(methods,name,{enumerable:false})}
+  hide('next');hide('return');hide('throw');hide(key);
+  if(Symbol.toStringTag)O.defineProperty(methods,Symbol.toStringTag,{value:'AsyncGenerator',configurable:true});
+  return send=>{
+    const iterator=O.create(methods);
+    slots.set(iterator,send);
+    return iterator;
+  }
+}
 function @gen(receiver,args,body){
   const gen=body.apply(receiver,args),queue=[];
   let delegate,draining=false;
@@ -77,20 +107,11 @@ function @gen(receiver,args,body){
       catch(error){resume('throw',error)}
     }else resume(request.verb,request.input);
   }
-  function enqueue(obj,verb,input){
-    return new Promise((resolve,reject)=>{
-      if(obj!==iterator){reject(new TypeError());return}
-      queue.push({verb,input,resolve,reject});
-      if(queue.length===1)drain();
-    });
-  }
-  const iterator={
-    next(value){return enqueue(this,'next',value)},
-    throw(value){return enqueue(this,'throw',value)},
-    return(value){return enqueue(this,'return',value)},
-    [Symbol.asyncIterator||Symbol.for('Symbol.asyncIterator')](){return this}
-  };
-  return iterator;
+  if(!@makeIterator)@makeIterator=@generatorFactory();
+  return @makeIterator(request=>{
+    queue.push(request);
+    if(queue.length===1)drain();
+  });
 }
 ";
 
@@ -298,22 +319,41 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32) -> Result
     }
     pass.range(0,end,root)?;
     if !pass.run && !pass.generator && !pass.iterator && !pass.compact_iterator { return Ok(None); }
+    let mut check_scope=false;
     for i in 0..end {
         let t = tokens[i];
         if t.with_stmt { return Err("Cannot lower async functions in a dynamic with scope"); }
         if t.atom || t.key || (i > 0 && matches!(pass.text(i-1),"." | "?.")) { continue; }
         let name = pass.text(i);
-        if matches!(name,"Promise" | "TypeError") || (name == "Symbol" && (pass.generator || pass.iterator)) ||
-            (name == "Reflect" && (pass.iterator || pass.reflect)) {
+        // The construction guard remains inside each lowered function.
+        if name=="TypeError" {return Err("Cannot lower asynchronous syntax with a shadowed runtime binding");}
+        if matches!(name,"WeakMap"|"Promise"|"Symbol"|"Reflect") {check_scope=true;}
+    }
+    // Helpers run in program scope. A method parameter or a block binding
+    // of the same name cannot capture one of their runtime references.
+    let mut qualify_map=false;
+    if check_scope {
+        let mut copy=Vec::new();
+        for token in tokens {copy.push(*token);}
+        let graph=crate::requests::Graph::new(false);
+        let (_,bindings,_)=crate::parser::link_program(src,&mut copy,graph,module)?;
+        let bound=|name:&str| bindings.iter().any(|(key,_,_)|key==name);
+        qualify_map=pass.generator && !pass.external_generator && bound("WeakMap");
+        if bound("Promise") || (pass.generator || pass.iterator) && bound("Symbol") ||
+            (pass.iterator || pass.reflect) && bound("Reflect") || qualify_map && bound("globalThis") {
             return Err("Cannot lower asynchronous syntax with a shadowed runtime binding");
         }
     }
     pass.out.push_str(&src[tokens[end-1].end..]);
     // Declarations are hoisted. Appending them preserves the hashbang,
     // directive prologue and evaluation order of the original program.
-    if pass.run && targets & (1<<23)==0 { pass.code(RUN); }
-    if pass.generator && !pass.external_generator { pass.code(GENERATOR); }
-    if pass.iterator { pass.code(ITERATOR); }
+    if pass.run && targets & (1<<23)==0 {pass.code(RUN);}
+    if pass.generator && !pass.external_generator {
+        if qualify_map {pass.code(&GENERATOR.replace("new WeakMap()","new globalThis.WeakMap()"));}
+        else {pass.code(GENERATOR);}
+    }
+    if pass.iterator {pass.code(ITERATOR);}
+    if pass.reflect {pass.code("function @apply(fn,obj,args){return Reflect.apply(fn,obj,args)}");}
     Ok(Some(pass.out))
 }
 
@@ -616,7 +656,7 @@ impl<'a> Lower<'a> {
             if self.super_read {
                 let mut helper = self.fragment("const @get=k=>super[k];");
                 if self.super_bind {
-                    helper.push_str(&self.fragment("const @bind=f=>f===null||f===void 0?f:(...a)=>Reflect.apply(f,this,a);"));
+                    helper.push_str(&self.fragment("const @bind=f=>f===null||f===void 0?f:(...a)=>@apply(f,this,a);"));
                 }
                 if self.super_write {
                     // A getter and setter preserve the assignment reference

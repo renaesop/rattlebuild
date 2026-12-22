@@ -1658,6 +1658,50 @@ fn allocation(src:&str,t:&[Token],fold:&Fold,i:usize,method:&str)->bool {
         (i==0 || raw(src,t[i-1],&fold.pool)!="new")
 }
 
+// An immediate zero-parameter arrow containing only declarations and
+// discarded definitions performs no eager work. Computed keys, class
+// heritage, static initializers and value reads must pass their own
+// side-effect checks; never use the text inside a function as evidence.
+fn definitions(src:&str,t:&[Token],mut i:usize,end:usize)->bool {
+    let w=|j:usize| &src[t[j].start..t[j].end];
+    let mut found=false;
+    while i<end {
+        let next=t[i].statement_end;
+        if next<=i || next>end || !t[i].in_list {return false;}
+        if w(i)==";" {i=next;continue;}
+        if w(i)=="function" && w(next-1)=="}" {found=true;i=next;continue;}
+        let mut a=i;
+        let mut b=if w(next-1)==";" {next-1}else{next};
+        if matches!(w(a),"var"|"let") && b==i+2 && crate::parser::binding_name(w(i+1)) {i=next;continue;}
+        if t[i].expr_stmt {
+            while b>a+2 && t[a].group_end==b {a+=1;b-=1;}
+            if t[a].function_end==b || w(a)=="{" && t[a].inert_end==b {
+                found=true;
+                i=next;
+                continue;
+            }
+        }
+        if w(a)!="class" || t[a].inert_end!=b {return false;}
+        found=true;
+        i=next;
+    }
+    found
+}
+
+fn definition_wrappers(src:&str,t:&mut [Token]) {
+    let w=|x:Token| &src[x.start..x.end];
+    for i in 0..t.len() {
+        let call=t[i].group_end;
+        if !t[i].in_list || !t[i].expr_stmt || t[i].pure || call<i+8 || call-i>1024 || call+2>=t.len() ||
+            t[i+1].function_end!=call-1 || w(t[i+1])!="(" || w(t[i+2])!=")" || w(t[i+3])!="=>" ||
+            w(t[i+4])!="{" || !t[i+4].block || t[i+4].function_end!=call-1 ||
+            t[call].left!=i || t[call].right!=call+2 || w(t[call])!="(" ||
+            t[i].statement_end!=call+2 && !(t[i].statement_end==call+3 && w(t[call+2])==";") ||
+            t[i..call].iter().any(|v|v.hidden || v.jsx || v.escaped || v.resource || v.replacement!=0) {continue;}
+        if definitions(src,t,i+5,call-2) {t[i].pure=true;}
+    }
+}
+
 // ECMA-262 20.1.2.2, 21.4.2, 22.2.5.1 and 24. These annotations
 // describe the operation after its arguments have been evaluated. Under
 // the standard intrinsic assumption, require every occurrence to be a
@@ -1666,6 +1710,7 @@ fn allocation(src:&str,t:&[Token],fold:&Fold,i:usize,method:&str)->bool {
 pub fn mark_pure(src:&str,t:&mut [Token],fold:&Fold,original:&str) {
     if !fold.intrinsics || src.contains("global") || src.contains("window") || src.contains("self") ||
         src.contains("this") || src.contains("Function") || t.iter().any(|x|x.with_stmt) {return;}
+    if src.contains("=>") {definition_wrappers(src,t);}
     for (name,method) in [("Object","create"),("RegExp","escape"),("Map",""),("Set",""),
         ("Date",""),("WeakMap",""),("WeakSet","")] {
         // Only annotate source intrinsics. Re-parsing generated helpers
@@ -2138,8 +2183,13 @@ pub fn unused_expression_names(src:&str,t:&mut [Token],pool:&[String]) {
             (if class {t[i].class_body!=at+1} else {raw(src,t[at+1],pool)!="("}) {continue;}
         // Dynamic code and rewritten token fragments may hide a reference.
         // Even a write to the immutable inner name is observable.
+        // A simple formal parameter with the same name shadows the
+        // immutable function-expression binding, including in a var
+        // redeclaration. Keep it if dynamic code can inspect the name.
+        let shadowed=!class && at+4<end && raw(src,t[at+2],pool)==name &&
+            raw(src,t[at+3],pool)==")" && raw(src,t[at+4],pool)=="{" && !src.contains(".name");
         if t[at+1..end].iter().any(|x|!x.hidden && (x.escaped || x.with_stmt || x.jsx || x.replacement!=0 ||
-            raw(src,*x,pool)==name || raw(src,*x,pool)=="eval")) {continue;}
+            !shadowed && raw(src,*x,pool)==name || raw(src,*x,pool)=="eval")) {continue;}
         t[at].hidden=true;
     }
 }

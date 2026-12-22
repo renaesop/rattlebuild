@@ -11,10 +11,17 @@ fn identifier(s:&str)->bool {
     !s.is_empty() && unicode::identifier(s,0,true)!=0 && unicode::name_end(s,0)==s.len()
 }
 
+// The identifier in a MetaProperty has a fixed spelling. Neither a
+// lexical alias nor property mangling can change it.
+fn meta_property(src:&str,t:&[Token],i:usize)->bool {
+    i>=2 && word(src,t,i-1)=="." && matches!((word(src,t,i-2),word(src,t,i)),("new","target")|("import","meta"))
+}
+
 // 1 is an ordinary property, 2 a shorthand with a separate lexical
 // reference, and 3 a quoted property. Strings elsewhere are data.
 pub(crate) fn kind(src:&str,t:&[Token],i:usize)->u8 {
     let raw=word(src,t,i);
+    if meta_property(src,t,i) {return 0;}
     let quoted=raw.starts_with('"') || raw.starts_with('\'');
     if t[i].property_name!=0 {
         if quoted {return 3;}
@@ -75,6 +82,44 @@ fn histogram(original:&[&str])->Option<[i32;128]> {
         }
     }
     Some(freq)
+}
+
+fn alphabet(freq:&[i32;128])->(Vec<u8>,Vec<u8>) {
+    let mut chars=Vec::new();
+    for (k,&c) in DIGITS.as_bytes().iter().enumerate() {chars.push((-freq[c as usize],k));}
+    chars.sort_unstable();
+    let mut first=Vec::new();
+    let mut more=Vec::new();
+    for (_,k) in chars {
+        let c=DIGITS.as_bytes()[k];
+        if !c.is_ascii_digit() {first.push(c);}
+        more.push(c);
+    }
+    (first,more)
+}
+
+// Private names occupy a separate namespace. Nested classes reserve
+// all ancestor slots, and siblings can reuse each other's short names.
+fn private_names(src:&str,t:&[Token],private:&[(usize,usize,bool)],original:&[&str])->Vec<(usize,String)> {
+    let mut edits=Vec::new();
+    if private.is_empty() {return edits;}
+    let mut freq=histogram(original).or_else(||histogram(&[src])).unwrap_or([0i32;128]);
+    let mut order=Vec::new();
+    for &(i,slot,decl) in private {
+        while slot>=order.len() {order.push((0i32,order.len()));}
+        order[slot].0-=1;
+        if !decl {for c in word(src,t,i).bytes() {if c<128 {freq[c as usize]-=1;}}}
+    }
+    order.sort_unstable();
+    let (first,more)=alphabet(&freq);
+    let mut names=vec![String::new();order.len()];
+    for (id,&(_,slot)) in order.iter().enumerate() {
+        names[slot].push('#');
+        names[slot].push_str(&name(id,&first,&more));
+    }
+    for &(i,slot,_) in private {edits.push((i,names[slot].clone()));}
+    edits.sort_unstable();
+    edits
 }
 
 // Keep a spelling if any use could resolve outside the scopes that
@@ -195,16 +240,7 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
         order.push((-count,position,i+1));
     }
     order.sort_unstable();
-    let mut chars=Vec::new();
-    for (k,&c) in DIGITS.as_bytes().iter().enumerate() {chars.push((-freq[c as usize],k));}
-    chars.sort_unstable();
-    let mut first=Vec::new();
-    let mut more=Vec::new();
-    for (_,k) in chars {
-        let c=DIGITS.as_bytes()[k];
-        if !c.is_ascii_digit() {first.push(c);}
-        more.push(c);
-    }
+    let (first,more)=alphabet(&freq);
     let mut id=0;
     while labels.len()<max_label {
         let alias=name(id,&first,&more);
@@ -222,6 +258,286 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
         }
     }
     replacements
+}
+
+pub(crate) struct Bindings {
+    pub private:Vec<(usize,usize,bool)>,
+    pub top:Vec<usize>,
+}
+
+const PUBLIC:u8=1;
+const IMPORT_SHORT:u8=2;
+const EXPORT_SHORT:u8=3;
+const NAMESPACE_IMPORT:u8=4;
+
+struct Plan {
+    ids:Vec<usize>,
+    aliases:Vec<String>,
+    roles:Vec<u8>,
+}
+
+// Import and export names are not lexical references. Preserve the public
+// spelling in a shorthand clause by emitting an explicit alias.
+fn module_roles(src:&str,t:&[Token],top:&[usize])->Option<Vec<u8>> {
+    let mut roles=vec![0;t.len()];
+    if top.is_empty() {return Some(roles);}
+    let w=|i:usize|word(src,t,i);
+    let mut i=0;
+    let mut decl=0;
+    while i+1<t.len() {
+        let end=t[i].statement_end;
+        if end<=i || end>=t.len() {return None;}
+        let export=w(i)=="export";
+        if export || w(i)=="import" && !matches!(w(i+1),"("|".") {
+            let mut j=i+1;
+            // The external module specifier and its attribute keys
+            // are host metadata, independent of local bindings.
+            if !export || matches!(w(j),"{"|"*") {
+                for k in j+1..end {
+                    if matches!(w(k),"with"|"assert") && w(k+1)=="{" &&
+                        matches!(w(k-1).as_bytes().first(),Some(34|39)) {
+                        for role in &mut roles[k..end] {*role=PUBLIC;}
+                        break;
+                    }
+                }
+            }
+            if export && !matches!(w(j),"{"|"*"|"default") {
+                while decl<top.len() && top[decl]<end {
+                    if top[decl]>i {roles[top[decl]]=PUBLIC;}
+                    decl+=1;
+                }
+            } else if !export || w(j)!="default" {
+                if !export && j<end && parser::binding_name(w(j)) {
+                    j+=1;
+                    if w(j)=="," {j+=1;}
+                }
+                if w(j)=="*" {
+                    if export {
+                        while j<end {roles[j]=PUBLIC;j+=1;}
+                    } else if w(j+1)=="as" && j+2<end {
+                        roles[j+1]=PUBLIC;
+                        roles[j+2]=NAMESPACE_IMPORT;
+                    }
+                } else if w(j)=="{" {
+                    let start=j;
+                    j+=1;
+                    while j<end && w(j)!="}" {
+                        if j+2<end && w(j+1)=="as" {
+                            roles[if export {j+2}else{j}]=PUBLIC;
+                            roles[j+1]=PUBLIC;
+                            j+=3;
+                        } else {
+                            roles[j]=if export {EXPORT_SHORT}else{IMPORT_SHORT};
+                            j+=1;
+                        }
+                        if j<end && w(j)=="," {j+=1;}
+                    }
+                    if j>=end {return None;}
+                    if export && w(j+1)=="from" {
+                        for role in &mut roles[start..end] {*role=PUBLIC;}
+                    }
+                }
+            }
+        }
+        i=end;
+    }
+    Some(roles)
+}
+
+struct Symbol<'a> {
+    name:&'a str,
+    scope:usize,
+    count:i32,
+    fixed:bool,
+    slot:usize,
+}
+
+// Parameter defaults run outside the body var environment. Ordinary
+// functions also introduce an implicit arguments binding, but arrows
+// resolve that name through their outer environment (ECMA-262 10.2.11).
+fn ordinary(src:&str,t:&[Token],scope:&requests::Scope)->bool {
+    scope.mask&16!=0 && t[scope.start].function_end!=scope.end &&
+        !(scope.start>0 && word(src,t,scope.start-1)=="async" && t[scope.start-1].function_end==scope.end)
+}
+
+fn scoped_names(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings)->Option<Plan> {
+    if t.len()>32768 || t.iter().any(|v|v.escaped || v.label_slot!=0 || v.jsx || v.module_alias) {return None;}
+    let scopes=&graph.scopes;
+    let w=|i:usize|word(src,t,i);
+    let roles=module_roles(src,t,&bindings.top)?;
+    let mut classes=vec![false;t.len()];
+    let mut dynamic=vec![false;scopes.len()];
+    let mut owner=vec![0;t.len()];
+    let mut with_body=vec![0;t.len()];
+    let mut budget=524288usize;
+    let mut current=0;
+    let mut next=1;
+    for i in 0..t.len()-1 {
+        if t[i].class_body>i+1 && w(i+1)!="extends" {classes[i+2]=true;}
+        if t[i].with_stmt {
+            let first=t[i].control_body;
+            if first<=i || t[i].statement_end<=first {return None;}
+            budget=budget.checked_sub(t[i].statement_end-first)?;
+            for j in first..t[i].statement_end {with_body[j]=first;}
+        }
+        while current!=0 && scopes[current].end<=i {current=scopes[current].parent;}
+        while next<scopes.len() && scopes[next].start<=i {
+            if scopes[next].parent!=current || scopes[next].end<=i {return None;}
+            current=next;
+            next+=1;
+        }
+        owner[i]=current;
+    }
+    for &i in &graph.eval_calls {
+        let mut j=owner[i];
+        while !dynamic[j] {
+            dynamic[j]=true;
+            if j==0 {break;}
+            j=scopes[j].parent;
+        }
+    }
+    let mut symbols=Vec::new();
+    let mut table=Vec::new();
+    let mut starts=Vec::new();
+    let mut pinned=Vec::new();
+    // A public declaration reserves its spelling even without reads.
+    // Repeated var declarations belong to the same public binding.
+    let mut public=Vec::new();
+    for &i in &bindings.top {if roles[i]==PUBLIC {public.push(w(i));}}
+    public.sort_unstable();
+    for (j,s) in scopes.iter().enumerate() {
+        starts.push(symbols.len());
+        let mut names=Vec::new();
+        if j==0 && !bindings.top.is_empty() {
+            for &i in &bindings.top {
+                if public.binary_search(&w(i)).is_err() {names.push(w(i));}
+            }
+        } else {
+            for &k in &s.declared {names.push(graph.names[k].as_str());}
+        }
+        let mut seen=Vec::new();
+        for name in names {
+            budget=budget.checked_sub(seen.len())?;
+            if seen.contains(&name) {continue;}
+            seen.push(name);
+            let class=classes[s.start] && s.start>0 && w(s.start-1)==name;
+            let fixed=dynamic[j] || !parser::binding_name(name) || matches!(name,"eval"|"async"|"get"|"set"|"using"|"as"|"from"|"of"|"accessor") ||
+                name=="arguments" && (ordinary(src,t,s) || s.var==j && ordinary(src,t,&scopes[s.parent]));
+            // A class declaration has an immutable inner binding whose
+            // spelling must track the binding in its enclosing scope.
+            if !class {table.push((j,name,symbols.len()));}
+            symbols.push(Symbol{name,scope:j,count:if class {1}else{0},fixed,slot:0});
+        }
+    }
+    starts.push(symbols.len());
+    table.sort_unstable();
+    let lookup=|j:usize,name:&str|table.binary_search_by(|v|(v.0,v.1).cmp(&(j,name))).ok().map(|k|table[k].2);
+    let mut ids=vec![0;t.len()];
+    let mut taken=public;
+    let mut positions=vec![t.len();symbols.len()];
+    let mut defaults=vec![false;symbols.len()];
+    let mut freq=histogram(&[src])?;
+    for i in 0..t.len()-1 {
+        let raw=w(i);
+        if roles[i]==PUBLIC || kinds[i]==1 || meta_property(src,t,i) || !identifier(raw) || !parser::binding_name(raw) {continue;}
+        let mut j=owner[i];
+        // Annex B can introduce a second, hoisted binding in sloppy
+        // blocks. Retain both spellings if that binding can be observed.
+        if j!=0 && scopes[j].var!=scopes[j].parent && i>0 && w(i-1)=="function" {pinned.push(raw);}
+        loop {
+            budget=budget.checked_sub(1)?;
+            if let Some(k)=lookup(j,raw) {
+                if i>=2 && matches!(w(i-1),"class"|"function") && w(i-2)=="default" {defaults[k]=true;}
+                positions[k]=positions[k].min(i);
+                let symbol=&mut symbols[k];
+                symbol.count+=1;
+                if with_body[i]>scopes[j].start {symbol.fixed=true;}
+                ids[i]=k+1;
+                break;
+            }
+            if j==0 || raw=="arguments" && ordinary(src,t,&scopes[j]) {
+                taken.push(raw);
+                break;
+            }
+            j=scopes[j].parent;
+        }
+    }
+    // A var redeclaration of a parameter shares its initial value. Keep
+    // both spellings unless the two bindings are known to be independent.
+    for symbol in &symbols {
+        let s=&scopes[symbol.scope];
+        // A simple catch parameter can be redeclared with var. The
+        // declaration hoists outside catch, but its assignment is local.
+        // A named function expression binds its own name before the
+        // parameter environment, including in a generator.
+        if symbol.scope!=0 && (s.var==symbol.scope && lookup(s.parent,symbol.name).is_some() ||
+            s.start>0 && w(s.start-1)=="catch" ||
+            s.mask&16!=0 && s.start>=2 && w(s.start-1)==symbol.name &&
+                (w(s.start-2)=="function" || s.start>=3 && w(s.start-2)=="*" && w(s.start-3)=="function")) {
+            pinned.push(symbol.name);
+        }
+    }
+    pinned.sort_unstable();
+    let mut offsets=vec![0;scopes.len()];
+    let mut counts=Vec::new();
+    // Sibling scopes can share slots. Top-level bindings are assigned
+    // after all nested slots so no outer declaration can be captured.
+    for n in 1..=scopes.len() {
+        let j=if n==scopes.len() {0}else{n};
+        let mut slot=if j==0 {counts.len()}else{offsets[scopes[j].parent]};
+        for k in starts[j]..starts[j+1] {
+            let symbol=&mut symbols[k];
+            if symbol.fixed || symbol.count==0 || j==0 && symbol.count==1 && !defaults[k] ||
+               pinned.binary_search(&symbol.name).is_ok() {
+                taken.push(symbol.name);
+                continue;
+            }
+            for c in symbol.name.bytes() {if c<128 {freq[c as usize]-=symbol.count-1;}}
+            if slot==counts.len() {counts.push((0i32,t.len(),slot));}
+            // Import entries link to the module namespace before its
+            // default and named imports. Siblings reuse the same slot
+            // order even when one of the parameters has an arrow default.
+            let at=if positions[k]==t.len() {scopes[j].start-1}
+                else if j!=0 {scopes[j].start}
+                else if roles[positions[k]]==NAMESPACE_IMPORT {
+                    let mut start=positions[k];
+                    while start>0 && w(start)!="import" {start-=1;}
+                    start
+                } else {positions[k]};
+            counts[slot].1=counts[slot].1.min(at);
+            counts[slot].0-=symbol.count+if defaults[k] {1}else{0};
+            symbol.slot=slot+1;
+            slot+=1;
+        }
+        offsets[j]=slot;
+    }
+    taken.sort_unstable();
+    counts.sort_unstable();
+    let (first,more)=alphabet(&freq);
+    let mut aliases=vec![String::new();counts.len()];
+    let mut id=0;
+    for (_,_,slot) in counts {
+        loop {
+            let alias=name(id,&first,&more);
+            id+=1;
+            if !parser::binding_name(&alias) || taken.binary_search(&alias.as_str()).is_ok() {continue;}
+            aliases[slot]=alias;
+            break;
+        }
+    }
+    // Avoid growing an import with an explicit alias if its existing
+    // short spelling is available and no other binding needs that name.
+    for &i in &bindings.top {
+        if roles[i]!=IMPORT_SHORT || ids[i]==0 {continue;}
+        let symbol=&mut symbols[ids[i]-1];
+        if symbol.slot==0 {continue;}
+        if symbol.name.len()<=aliases[symbol.slot-1].len() {
+            budget=budget.checked_sub(aliases.len())?;
+            if !aliases.iter().any(|s|s==symbol.name) {symbol.slot=0;}
+        }
+    }
+    for id in &mut ids {if *id!=0 {*id=symbols[*id-1].slot;}}
+    Some(Plan{ids,aliases,roles})
 }
 
 // A request starts with '?' for a property inventory, or a numeric
@@ -263,7 +579,8 @@ pub fn run(input:&str)->Result<String,&'static str> {
         lexer::normalize(src,&mut t,&mut normalized)?;
     }
     let src=if ends.is_empty() {printed} else {normalized.as_str()};
-    let graph=parser::rename_bindings(src,&mut t,mode&8!=0,&linked)?;
+    let mut bindings=Bindings{private:Vec::new(),top:Vec::new()};
+    let graph=parser::rename_bindings(src,&mut t,mode&8!=0,&linked,if mode&1!=0 {Some(&mut bindings)}else{None})?;
     let mut kinds=Vec::new();
     let mut out=String::new();
     for i in 0..t.len()-1 {
@@ -288,7 +605,12 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     pairs.sort_unstable();
     let mut labels=Vec::new();
-    let renamed=if mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0,&original,&styles,&linked)}else{Vec::new()};
+    let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && original.is_empty() &&
+        (!bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
+         src.contains("arguments") || src.contains("=>") || t.iter().any(|v|v.with_stmt)) {
+        scoped_names(src,&t,&graph,&kinds,&bindings)
+    } else {None};
+    let renamed=if scoped.is_none() && mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0,&original,&styles,&linked)}else{Vec::new()};
     if !linked.is_empty() {
         // Only return bindings visible at the chunk boundary. The host
         // uses this map for export lists and local import aliases.
@@ -304,13 +626,21 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     let mut next=0;
     let mut visible=vec![0usize;graph.names.len()];
+    let fields=if mode&1!=0 {private_names(src,&t,&bindings.private,&original)}else{Vec::new()};
+    let mut field=0;
     let mut offset=0;
     for i in 0..t.len()-1 {
         let raw=word(src,&t,i);
         let tag=kinds[i];
         let mut local=raw;
         graph.advance(&mut next,i,&mut visible);
-        if t[i].label_slot!=0 && !labels.is_empty() {
+        if meta_property(src,&t,i) {continue;}
+        if field<fields.len() && fields[field].0==i {
+            local=&fields[field].1;
+            field+=1;
+        } else if let Some(plan)=&scoped {
+            if plan.ids[i]!=0 {local=&plan.aliases[plan.ids[i]-1];}
+        } else if t[i].label_slot!=0 && !labels.is_empty() {
             local=&labels[t[i].label_slot-1];
         } else if !renamed.is_empty() && tag!=1 && identifier(raw) {
             if let Ok(slot)=graph.names.binary_search(&String::from(raw)) {
@@ -329,7 +659,13 @@ pub fn run(input:&str)->Result<String,&'static str> {
         let spelling=&printed[start..end];
         if key==raw {key=spelling;}
         if local==raw {local=spelling;}
-        if tag==2 && local!=key {
+        let role=scoped.as_ref().map_or(0,|plan|plan.roles[i]);
+        if role==IMPORT_SHORT || role==EXPORT_SHORT {
+            let (external,internal)=if role==IMPORT_SHORT {(spelling,local)}else{(local,spelling)};
+            out.push_str(external);
+            out.push_str(" as ");
+            out.push_str(internal);
+        } else if tag==2 && local!=key {
             if key=="__proto__" {out.push_str("[\"__proto__\"]");} else {out.push_str(key);}
             out.push_str(if mode&2!=0 {":"}else{": "});
             out.push_str(local);

@@ -2165,7 +2165,7 @@ fn private_helpers(prefix: &str, fixed: &str, targets: u32) -> String {
     }".replace("@call",call).replace("const ",fixed).replace("$",prefix)
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_keys:&[String]) -> ResultOf<Option<String>> {
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_keys:&[String], ts:bool) -> ResultOf<Option<String>> {
     if features & 65543 == 0 || !tokens.iter().any(|t| t.class_body != 0) { return Ok(None); }
     let mut stack = Vec::new();
     let mut pairs = Vec::new();
@@ -2253,8 +2253,22 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_key
         // an inherited setter. Use the intrinsic object constructor so
         // a local binding named Object cannot capture the helper.
         let at=crate::defines::prelude_offset(src,tokens);
-        let helper=join(&["function ",&pass.public_field,
-            "(receiver,key,value){({}).constructor.defineProperty(receiver,key,{value:value,writable:true,enumerable:true,configurable:true});}"]);
+        // Use the TS helper for ordinary fields. A derived constructor
+        // can receive a proxy from super(), so keep DefineProperty alone
+        // on that path. Never introduce links to a local Object or to a
+        // helper name already present in user code.
+        let normal=ts && features & crate::es5::TARGET==0 && targets & crate::es5::OBJECT==0 &&
+            !tokens.iter().any(|t|t.escaped || t.with_stmt || matches!(&src[t.start..t.end],
+                "Object"|"__publicField"|"__defProp"|"__defNormalProp"|"eval"|"extends"|
+                "Proxy"|"Reflect"|"prototype"|"setPrototypeOf"));
+        let helper=if normal {
+            String::from("var __defProp=Object.defineProperty;
+                var __defNormalProp=(obj,key,value)=>key in obj?__defProp(obj,key,{enumerable:true,configurable:true,writable:true,value}):obj[key]=value;
+                var __publicField=(obj,key,value)=>__defNormalProp(obj,typeof key!=='symbol'?key+'':key,value);")
+        }else{
+            join(&["function ",&pass.public_field,
+                "(receiver,key,value){({}).constructor.defineProperty(receiver,key,{value:value,writable:true,enumerable:true,configurable:true});}"])
+        };
         output.insert_str(at,&helper);
     }
     if pass.link_key && targets & BEFORE_LINK==0 {

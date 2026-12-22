@@ -10,13 +10,14 @@ type Check = Result<(), &'static str>;
 pub struct Origins<'a> {
     pub spans:&'a [(usize,usize,usize)],
     pub imports:(usize,usize),
+    pub erased_namespaces:&'a [String],
     pub automatic:Option<usize>,
     pub jsx_dev:&'a str,
     pub html:Option<(usize,usize)>,
 }
 
 impl<'a> Origins<'a> {
-    pub fn empty()->Self {Self {automatic:None,jsx_dev:"",spans:&[],imports:(0,0),html:None}}
+    pub fn empty()->Self {Self {erased_namespaces:&[],automatic:None,jsx_dev:"",spans:&[],imports:(0,0),html:None}}
     pub fn offset(&self,t:Token)->usize {
         let mut point=[t];
         if !self.spans.is_empty() {crate::jsx::positions(self.spans,self.imports,&mut point);}
@@ -208,6 +209,8 @@ struct Parser<'a> {
     imports: Vec<Import>,
     exported: Vec<usize>,
     module_bindings: Vec<&'a str>,
+    ts_types: Vec<&'a str>,
+    ts_ambient: Vec<&'a str>,
     fold: crate::fold::Fold,
     default_name: &'a str,
 }
@@ -343,12 +346,18 @@ pub fn ts_regex_error(src:&str,tokens:&mut [Token],options:u32,slash:usize)->&'s
 
 fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static str> {
     let mut ranges = Vec::new();
+    let mut defaults=Vec::new();
     while p.text(0) != "" {
         let start = p.pos;
         let alias=p.ts && (p.text(2)=="=" || (p.text(1)=="type" && p.text(3)=="="));
         if p.text(0) == "export" || (p.text(0) == "import" && p.text(1) != "(" && !alias) { p.module = true; }
         p.tokens[start].in_list = true;
+        let default=p.ts && p.text(0)=="export" && p.text(1)=="default";
+        let before=p.plan.len();
         p.statement()?;
+        if default {
+            defaults.push((start,p.pos,before,p.plan.len()));
+        }
         if shake { ranges.push((start, p.pos)); }
     }
     p.check_angles()?;
@@ -374,6 +383,7 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
     p.declarations.validate(p.tokens,p.module)?;
     p.properties.validate(p.tokens,p.ts_options & 134217728 != 0)?;
     p.classes.validate(p.src,p.tokens,p.ts_options & 134217728 != 0)?;
+    if !defaults.is_empty() {p.elide_type_defaults(&defaults);}
     if !p.imports.is_empty() { p.elide_imports()?; }
     // Type-only and erased exports must not reserve a runtime name.
     // The bundle linker reports conflicts while assembling the module.
@@ -401,10 +411,10 @@ fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static st
 // Reparse emitted JavaScript to include erased type syntax, generated
 // code and lowered scopes in the same name analysis as ordinary JS.
 pub(crate) fn rename_scope(src:&str,t:&mut [Token],closed:bool)->Result<crate::requests::Graph,&'static str> {
-    rename_bindings(src,t,closed,&[])
+    rename_bindings(src,t,closed,&[],None)
 }
 
-pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str])->Result<crate::requests::Graph,&'static str> {
+pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str],names:Option<&mut crate::rename::Bindings>)->Result<crate::requests::Graph,&'static str> {
     let fold=crate::fold::Fold::new(src,t,false,false);
     let mut graph=crate::requests::Graph::new(false);
     graph.track_imports();
@@ -419,6 +429,13 @@ pub(crate) fn rename_bindings(src:&str,t:&mut [Token],closed:bool,linked:&[&str]
         for (name,_,_) in p.declarations.module_declarations() {p.requests.top_name(name);}
     }
     p.requests.collect_names();
+    if let Some(names)=names {
+        names.private=p.classes.private_names(src,p.tokens,None);
+        if p.module && !closed && linked.is_empty() {
+            for (_,i,_) in p.declarations.module_declarations() {names.top.push(i);}
+            names.top.sort_unstable();
+        }
+    }
     Ok(p.requests)
 }
 
@@ -525,6 +542,14 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     let annotations = p.tokens.iter().any(|t|t.no_side==crate::annotations::RAW);
     let inline=syntax && (src.contains("function") || keep.contains('~'));
     let ranges = program(&mut p,shake || annotations || inline)?;
+    if src.contains('#') && ts_options & 524288==0 {
+        let mut edits=Vec::new();
+        p.classes.private_names(src,p.tokens,Some(&mut edits));
+        for (i,name) in edits {
+            p.fold.pool.push(name);
+            p.tokens[i].replacement=p.fold.pool.len();
+        }
+    }
     if !p.requests.active && ts_options & CHECK_IMPORT!=0 && p.tokens.iter().enumerate().any(|(i,t)|
         t.atom && !t.hidden && !t.key && t.right>i+2 && token_text(src,p.tokens,i)=="import" && token_text(src,p.tokens,i+1)=="(") {
         for (name,i,_) in p.declarations.module_declarations() {
@@ -750,7 +775,7 @@ impl<'a> Parser<'a> {
             angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
             properties:crate::properties::Keys::new(),bundle:false,module:ts_options & FILE_MODULE!=0,default_name:"",
-            plan:String::new(),imports:Vec::new(),exported:Vec::new(),module_bindings:Vec::new(),
+            plan:String::new(),imports:Vec::new(),exported:Vec::new(),module_bindings:Vec::new(),ts_types:Vec::new(),ts_ambient:Vec::new(),
         }
     }
 
@@ -1585,6 +1610,7 @@ impl<'a> Parser<'a> {
         if matches!(self.text(0), "const" | "let" | "var") {
             self.pos += 1;
             loop {
+                if self.depth==1 {self.ts_ambient.push(self.text(0));}
                 self.name()?;
                 self.annotation()?;
                 if self.eat("=") { self.expr(1)?; }
@@ -1592,6 +1618,7 @@ impl<'a> Parser<'a> {
             }
             self.end()
         } else if self.eat("function") {
+            if self.depth==1 {self.ts_ambient.push(self.text(0));}
             self.name()?;
             self.generics()?;
             let mut r = self.reader();
@@ -1609,6 +1636,10 @@ impl<'a> Parser<'a> {
             let global = self.eat("global");
             if !global {
                 let class = self.text(0) == "class";
+                if self.depth==1 {
+                    if module || self.text(0)=="interface" {self.ts_types.push(self.text(1));}
+                    else {self.ts_ambient.push(self.text(1));}
+                }
                 let external=self.text(0)=="module" && module_string(self.text(1));
                 self.pos += 1;
                 if external {
@@ -2270,7 +2301,10 @@ impl<'a> Parser<'a> {
             }
             let end = self.pos;
             let comma = self.eat(",");
-            if erased { self.hide(start); }
+            if erased {
+                if import && self.depth==1 {self.ts_types.push(token_text(self.src,self.tokens,end-1));}
+                self.hide(start);
+            }
             else { items.push(Binding { start, end, keep: true }); }
             if !comma {
                 if self.tokens[self.pos].escaped {
@@ -2353,7 +2387,11 @@ impl<'a> Parser<'a> {
         }
         if !matches!(self.text(0), ";" | "" | "}") && !self.tokens[self.pos].newline { return self.module_need(";"); }
         self.end()?;
-        if erased { self.hide(start); return Ok(()); }
+        if erased {
+            if self.depth==1 {self.ts_types.push(name);}
+            self.hide(start);
+            return Ok(());
+        }
         if export && !self.bundle {self.exported.push(call-2);}
         if self.bundle {
             if require {
@@ -2434,6 +2472,9 @@ impl<'a> Parser<'a> {
         let path = self.pos;
         self.module_path()?;
         if self.bundle || erased { self.hide(start); }
+        if erased && self.depth==1 {
+            for b in &items {self.ts_types.push(token_text(self.src,self.tokens,b.end-1));}
+        }
         if !erased {
             // TypeScript imports may be type-only and elided later.
             if !self.ts {
@@ -2595,6 +2636,70 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    // An export of a bare TS identifier can name an erased type.
+    // Resolve it once the whole module is known, including declarations
+    // after the export. Runtime values win when declarations merge.
+    fn elide_type_defaults(&mut self,defaults:&[(usize,usize,usize,usize)]) {
+        if self.ts_types.is_empty() && self.origins.erased_namespaces.is_empty() {return;}
+        for name in self.origins.erased_namespaces {self.ts_types.push(name.as_str());}
+        self.ts_types.sort_unstable();
+        let mut values=self.ts_ambient.clone();
+        values.extend_from_slice(&self.module_bindings);
+        for (name,_,_) in self.declarations.module_declarations() {values.push(name);}
+        for m in &self.imports {
+            if m.kind=="B" {
+                for item in &m.items {values.push(token_text(self.src,self.tokens,item.end-1));}
+            }
+        }
+        values.sort_unstable();
+        let mut cursor=0;
+        let mut plan=String::new();
+        let mut request=0;
+        for &(start,end,before,after) in defaults {
+            // Only parentheses around a single expression and erased TS
+            // assertions can be ignored. Calls and comma expressions
+            // still evaluate at runtime, even with a type as their tail.
+            let mut a=start+2;
+            let mut b=if token_text(self.src,self.tokens,end-1)==";" {end-1}else{end};
+            loop {
+                while a<b && self.tokens[a].hidden {a+=1;}
+                while b>a && self.tokens[b-1].hidden {b-=1;}
+                if a>=b || self.tokens[a].group_end!=b {break;}
+                a+=1;
+                b-=1;
+            }
+            if b!=a+1 || !self.tokens[a].atom {continue;}
+            let name=token_text(self.src,self.tokens,a);
+            if self.ts_types.binary_search(&name).is_err() || values.binary_search(&name).is_ok() {continue;}
+            for t in &mut self.tokens[start..end] {
+                t.hidden=true;
+                t.semi=false;
+                t.finish=false;
+                t.init=false;
+                t.atom=false;
+            }
+            // Import records are inserted by elide_imports at byte offsets
+            // in the export plan. Move those offsets along with their text.
+            while request<self.imports.len() && self.imports[request].plan<=before {
+                self.imports[request].plan-=cursor-plan.len();
+                request+=1;
+            }
+            plan.push_str(&self.plan[cursor..before]);
+            cursor=after;
+        }
+        if cursor!=0 {
+            for m in &mut self.imports[request..] {m.plan-=cursor-plan.len();}
+            plan.push_str(&self.plan[cursor..]);
+            self.plan=plan;
+        }
+        let mut keep=0;
+        for i in 0..self.exported.len() {
+            let at=self.exported[i];
+            if !self.tokens[at].hidden {self.exported[keep]=at;keep+=1;}
+        }
+        self.exported.truncate(keep);
     }
 
     fn elide_imports(&mut self) -> Check {
@@ -3009,6 +3114,7 @@ impl<'a> Parser<'a> {
             self.imports(start, export)?;
         } else if interface {
             self.pos += 1;
+            if self.depth==1 {self.ts_types.push(self.text(0));}
             self.name()?;
             self.type_parameters(true,false)?;
             if self.eat("extends") {
@@ -3021,6 +3127,7 @@ impl<'a> Parser<'a> {
             self.hide(start);
         } else if self.ts && self.text(0) == "type" && identifier(self.text(1)) && !self.tokens[self.pos+1].newline {
             self.pos += 1;
+            if self.depth==1 {self.ts_types.push(self.text(0));}
             self.name()?;
             self.type_parameters(true,false)?;
             self.need("=")?;

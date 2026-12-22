@@ -693,3 +693,32 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
     if lower { state.copy(output,copied,&source[copied..]); }
     Ok(i)
 }
+
+// ECMA-426 JSExtractSourceMapURL. Only trivia after the final token
+// can supply a link. An apparent annotation inside a literal is data.
+pub fn map_link(src:&str,t:&[Token])->Option<(usize,usize)> {
+    if !src.contains("sourceMappingURL=") {return None;}
+    let mut i=if t.len()>1 {t[t.len()-2].end}else{hashbang(src)};
+    let mut link=None;
+    while i<src.len() {
+        i=src.len()-src[i..].trim_start().len();
+        let text=&src[i..];
+        let start=i+2;
+        let end=if text.starts_with("//") {
+            i=line_end(src.as_bytes(),start);
+            i
+        } else if text.starts_with("/*") {
+            let stop=start+src[start..].find("*/")?;
+            i=stop+2;
+            stop
+        } else {break;};
+        let body=&src[start..end];
+        if !body.starts_with('#') && !body.starts_with('@') {continue;}
+        let Some(value)=body[1..].trim_start().strip_prefix("sourceMappingURL=") else {continue;};
+        let url=value.trim_end();
+        if !url.is_empty() && !url.chars().any(|c|c.is_whitespace()) {
+            link=Some((end-value.len(),url.len()));
+        }
+    }
+    link
+}

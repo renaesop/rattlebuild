@@ -4,13 +4,13 @@ use crate::lexer::Token;
 
 type Check = Result<(), &'static str>;
 
-struct Scope {
-    start: usize,
-    end: usize,
-    parent: usize,
-    var: usize,
-    mask: u8,
-    declared: Vec<usize>,
+pub(crate) struct Scope {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) parent: usize,
+    pub(crate) var: usize,
+    pub(crate) mask: u8,
+    pub(crate) declared: Vec<usize>,
 }
 
 // Keep the parser's scopes in source order. Resolve only once all names
@@ -23,7 +23,7 @@ pub struct Graph {
     // (scope, name, one-based declaration token or zero for a mutable binding)
     bindings: Vec<(usize,String,usize)>,
     assignments: Vec<(usize,usize)>,
-    eval_calls: Vec<usize>,
+    pub(crate) eval_calls: Vec<usize>,
     pub defining: bool,
     pub writes: Vec<usize>,
     pub colons: Vec<usize>,
@@ -31,7 +31,7 @@ pub struct Graph {
     direct_eval: bool,
     locals: Vec<(usize,String)>,
     pub names: Vec<String>,
-    scopes: Vec<Scope>,
+    pub(crate) scopes: Vec<Scope>,
     current: usize,
 }
 
@@ -71,7 +71,7 @@ impl Graph {
         if a+1==b && t[a].atom && raw(src,t,a)=="eval" {
             self.hide_nan(true);
             self.direct_eval=true;
-            if self.active {self.eval_calls.push(a);}
+            self.eval_calls.push(a);
         }
     }
 

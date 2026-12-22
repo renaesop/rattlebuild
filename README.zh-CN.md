@@ -193,7 +193,7 @@ console.log(code)
 - **dev.21 加载器变更**　`json` 和 `text` 的 `transform`、`transformSync` 默认输出 CommonJS。原先使用默认导入的代码请显式传入 `format: 'esm'`。JSON 转 ESM 时，[具名导出](docs/parser-specs.md#json-export-names-and-commonjs-re-exports)与默认对象的对应属性共享同一个值。目标环境支持任意模块名时，可以通过别名导入 `"x-y"` 等键。含孤立代理码的键、`default` 属性以及目标环境不支持的键名可通过默认对象读取。
 - `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。命名空间支持对象和数组的解构导出。顶层 `export = value` 在模块主体执行完毕后赋给 `module.exports`。支持折叠常量成员和字符串值的 UTF-16 长度。动态初始化、成员写入或把枚举对象传给其他代码都可能阻止内联。这些变换后的源码映射仍待实现。
-- 文件构建和虚拟项目打包可以通过 Yarn Plug’n’Play 查找依赖和继承的 TypeScript 配置。解析器能读取 `.pnp.data.json`，也能从常见的 `.pnp.cjs` 和 `.pnp.js` 中提取静态清单数据，无需执行脚本。请使用已解压的依赖。暂不支持 ZIP 归档、`ignorePatternData` 和任意初始化代码。清单也受 256 KiB 输入上限约束，见[相关测试](test/pnp37.test.mjs)。
+- 文件构建和虚拟项目打包可以通过 Yarn Plug’n’Play 查找依赖和继承的 TypeScript 配置。解析器能读取 `.pnp.data.json`，也能从常见的 `.pnp.cjs` 和 `.pnp.js` 中提取静态清单数据，无需执行脚本。Node 构建和 CLI 可在内存中读取[未压缩或使用 Deflate 压缩的 ZIP 成员](test/archive70.test.mjs)。归档和单个解压后的成员各自不能超过 256 KiB。暂不支持加密归档、ZIP64、归档内的符号链接、`ignorePatternData` 和任意初始化代码。清单也受 256 KiB 输入上限约束，见[相关测试](test/pnp37.test.mjs)。
 - 当带条件的 CSS 导入在外部导入之前[声明层叠层顺序](test/import-layers53.test.mjs)时，打包器会把顺序声明写成条件相同的 `data:text/css` 导入。如果页面的内容安全策略禁止加载 `data:` 样式，层叠层顺序可能无法生效。
 - 启用 `bundle: true` 后，[使用 copy 加载器的注入文件](test/inject-copy52.test.mjs)会原样复制，入口文件会导入生成的资源以执行其副作用。
 - [依赖扫描和树摇](docs/parser-specs.md#unreachable-requests-and-declaration-effects)会跳过空 `try` 对应的 `catch` 中的模块请求，以及由字面量条件排除的分支。可达的 `finally`、有副作用的计算属性名和静态初始化会保留。如果未使用的对象或类只在方法体或实例初始化时执行操作，编译器可以移除整个声明。
@@ -244,7 +244,7 @@ console.log(code)
 - 项目打包时，`icons["arrow-left"]` 这类静态访问可删去 JSON 中未使用的键。动态键访问会保留命名空间。`import { item } from "./data.json"` 可以移除未使用的顶层属性。同时导入默认对象时，具名导出与默认对象的同名属性初始值共享引用。带 `with { type: "json" }` 的文件只提供默认导出。内置文件加载器也支持 `type: "text"` 和 `type: "bytes"`，插件可以自行处理其他属性。关闭打包时，JSON 和文本入口默认输出 CommonJS。
 - 在 `node_modules` 中省略扩展名时优先查找 JavaScript，再查找 TypeScript。以斜杠、`.` 或 `..` 结尾的路径按目录解析。重复入口或资源写入同一路径时，只有输出字节完全相同才能共用该文件。
 - 项目打包会读取包内的 `sideEffects: false` 和相对路径数组。JavaScript 导入先校验再删除未读取的绑定，TypeScript 可以在解析模块路径前省略未使用的导入。`file` 导入提供资源 URL，`copy` 导入保留对复制文件的运行时引用。未指定公开路径时，每个入口按自身所在目录引用资源。
-- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。[普通 CSS 源码映射](docs/parser-specs.md#css-source-maps-and-javascript-output)支持本地导入和 URL 改写，能跟踪选择器、声明及属性值。生成的外层规则、提升的外部导入和文件标签可能没有映射。CSS Modules 和 JSX 打包映射仍待实现。若为目标浏览器展开嵌套规则、改写属性值或添加前缀会使已记录的位置失效，构建会明确报错。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
+- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。打包时可读取尾部 `sourceMappingURL` 指向的[非分段输入映射](test/input-maps70.test.mjs)，支持 JSON 数据 URL 和工作目录内的相对路径。链接器不会联网下载映射，也不会逐个打开映射中列出的原始源文件。[普通 CSS 源码映射](docs/parser-specs.md#css-source-maps-and-javascript-output)支持本地导入和 URL 改写，能跟踪选择器、声明及属性值。生成的外层规则、提升的外部导入和文件标签可能没有映射。CSS Modules 和 JSX 打包映射仍待实现。若为目标浏览器展开嵌套规则、改写属性值或添加前缀会使已记录的位置失效，构建会明确报错。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
 - 项目解析器支持 `#/` 开头的包内导入。HTTP、HTTPS 和省略协议的 URL 保留为外部引用。导入 `data:` URL 时可以直接编译 `text/javascript`、`application/json` 和 `text/css`，其他媒体类型保留为外部引用。内置的 `data:` 加载器没有本地目录，不能直接导入磁盘文件。
 - 文件构建支持常见的 `package.json` 导入映射、条件导出、通配符子路径、以斜杠结尾的目录映射、浏览器替换和主入口字段。浏览器映射可重定向或禁用包和文件导入，跨包循环映射会报错。可配置 `alias`、`mainFields`、`conditions`、`platform`、`packages`、`nodePaths` 和 `external`。简单的虚拟项目默认使用相对路径解析器，加上 `bundle: true` 可以显式选择项目解析器。支持字面量 `module.require`、CommonJS 命名空间 getter、再导出和缓存。Node.js 完整解析规则和 ESM 循环初始化仍待补齐。
 - `transform` 的 `banner` 和 `footer` 使用字符串，`build` 使用以 `js` 或 `css` 为键的对象。二进制输入支持 `binary`、`dataurl` 和 `base64`。[二进制加载器](test/bytes67.test.mjs)返回缓冲区长度与输入一致的 `Uint8Array`。所有指定的目标环境都支持时会使用 `Uint8Array.fromBase64`，可以用 `supported: { 'from-base64': true }` 或 `false` 覆盖检测结果。不指定目标或覆盖设置时，可执行构建使用普通字节数组。文件加载器默认按内容生成文件名，可用 `assetNames` 配置 `[name]`、`[hash]`、`[ext]`，用 `publicPath` 设置资源 URL 前缀。
@@ -281,6 +281,8 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 即使不开启代码拆分，常规 ES 模块之间的导入也能读到绑定的最新值。循环依赖可以提前调用已提升的函数。模块求值抛错后，再次导入同一 ES 模块会得到原来的异常。CommonJS 加载失败后允许重试。使用直接 `eval` 的模块仍按快照读取导入值。
 
+[标识符压缩](test/minify70.test.mjs)可以在同级作用域间复用短名称，并区分导入别名、私有成员和直接 `eval` 使用的绑定。打包时，如果局部变量遮蔽了 `BigInt` 构造函数，[大整数字面量降级](test/bigint70.test.mjs)可改用 `globalThis.BigInt`，需要运行环境提供这个接口。
+
 每个源文件上限 256 KiB。标识符采用 Unicode 17.0 字符表，部分转义关键字和模块名尚不支持。部分导出是快照，通用循环依赖、实时绑定、语法降级、插件行为及 esbuild 选项尚未完全兼容。部分语法可能报错或产生语义差异，请勿将编译器用于验证不受信任的输入。
 
 ## 使用本地自举的 Rattle 编译器
@@ -300,10 +302,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.69 的 Wasm 为 2,242,513 字节，gzip 后为 827,019 字节。加上单独压缩的 JavaScript 接口共 946,649 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.70 的 Wasm 为 2,283,441 字节，gzip 后为 841,728 字节。加上单独压缩的 JavaScript 接口共 964,589 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev69-linux-test-run)中 16,327 项通过，193 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev70-linux-test-run)中 16,346 项通过，174 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.69'
+export const version = '0.3.0-dev.70'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -44,7 +44,7 @@ function logPolicy(options, scope, frame) {
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json'].includes(id) ||
+    if (!['assert-to-with','assign-to-constant','empty-glob','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
         !['silent','verbose','debug','info','warning','error'].includes(value)) fail(scope,'Invalid logOverride for ' + id)
   }
   return {scope,overrides,frame}
@@ -1945,6 +1945,63 @@ function projectOutput(path,content) {
 
 const watchInterval=60,emptyReadRetries=4
 
+// PKWARE APPNOTE 4.3.7, 4.3.12 and 4.3.16. Resolve members in memory.
+// Names from the directory are never used for host file-system access.
+function projectArchive(bytes) {
+  const invalid=()=>{throw new Error('Invalid or unsupported ZIP archive')}
+  if(!(bytes instanceof Uint8Array) || bytes.length>maxInput) invalid()
+  const data=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  const u16=i=>data.getUint16(i,true),u32=i=>data.getUint32(i,true)
+  let end=bytes.length-22
+  for(;end>=0 && end>=bytes.length-22-65535;end--){
+    if(u32(end)===0x06054b50 && end+22+u16(end+20)===bytes.length) break
+  }
+  if(end<0 || end<bytes.length-22-65535 || u32(end+4)!==0 || u16(end+8)!==u16(end+10)) invalid()
+  const base=u32(end+16),count=u16(end+10)
+  if(base+u32(end+12)!==end || count*46>end-base) invalid()
+  const names=new Map(),decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
+  const spans=[]
+  let next=base
+  for(let n=0;n<count;n++){
+    const p=next
+    if(p+46>end || u32(p)!==0x02014b50 || u16(p+34)!==0) invalid()
+    const flags=u16(p+8),method=u16(p+10),crc=u32(p+16),packed=u32(p+20),size=u32(p+24)
+    const len=u16(p+28),offset=u32(p+42)
+    next=p+46+len+u16(p+30)+u16(p+32)
+    if(next>end || !len || flags&~0x80e || method!==0 && method!==8 ||
+        method===0 && packed!==size || offset+30>base || u32(offset)!==0x04034b50 ||
+        u16(offset+6)!==flags || u16(offset+8)!==method || u16(offset+26)!==len ||
+        (u16(p+38)&0xf000)===0xa000) invalid()
+    if(!(flags&8) && (u32(offset+14)!==crc || u32(offset+18)!==packed || u32(offset+22)!==size)) invalid()
+    const start=offset+30+len+u16(offset+28)
+    if(start+packed>base) invalid()
+    spans.push([offset,start+packed])
+    for(let i=0;i<len;i++) if(bytes[p+46+i]!==bytes[offset+30+i]) invalid()
+    let name
+    try {name=decoder.decode(bytes.subarray(p+46,p+46+len))} catch {invalid()}
+    if(names.has(name) || /[\\\0]|^[a-zA-Z]:/.test(name) ||
+        name.replace(/\/$/,'').split('/').some(s=>!s || s==='.' || s==='..')) invalid()
+    names.set(name,{start,packed,size,method,crc})
+  }
+  if(next!==end) invalid()
+  spans.sort((a,b)=>a[0]-b[0])
+  for(let i=1;i<spans.length;i++) if(spans[i-1][1]>spans[i][0]) invalid()
+  const zlib=process.getBuiltinModule('node:zlib')
+  return name=>{
+    const item=names.get(name)
+    if(!item) return
+    const {start,packed,size,method,crc}=item
+    if(size>maxInput) throw new Error('ZIP member exceeds 256 KiB')
+    let value=bytes.subarray(start,start+packed)
+    if(method===8) {
+      try {value=zlib.inflateRawSync(value,{maxOutputLength:Math.max(1,size)})}
+      catch {invalid()}
+    }
+    if(value.length!==size || zlib.crc32(value)!==crc) invalid()
+    return value
+  }
+}
+
 function projectSystem(o) {
   const node = typeof process !== 'undefined' && process.versions?.node && process.getBuiltinModule
   const path = node ? process.getBuiltinModule('node:path') : null
@@ -2012,8 +2069,39 @@ function projectSystem(o) {
     }
     return actual
   }
-  function has(file) {
-    file=physical(file)
+  const archives=new Map(),members=new Set()
+  function has(file,linkedMap=false) {
+    const resolved=physical(file)
+    if(linkedMap && resolved!==file) throw new Error('Virtual map redirection')
+    file=resolved
+    if(cache.has(file)) return true
+    if(node && file.includes('.zip'+path.sep)) {
+      const marker='.zip'+path.sep
+      for(let i=file.indexOf(marker);i>=0;i=file.indexOf(marker,i+marker.length)) {
+        const container=file.slice(0,i+marker.length-1)
+        if(outsideVirtualRoot(container) || container===cwd) continue
+        if(!archives.has(container)) {
+          if(linkedMap) continue
+          // The container goes through the same provider, read boundary,
+          // watch registration and output protection as any source file.
+          if(!plain(container)) {
+            archives.set(container,null)
+            continue
+          }
+          archives.set(container,projectArchive(read(container)))
+        }
+        const lookup=archives.get(container)
+        if(!lookup) continue
+        const bytes=lookup(file.slice(i+marker.length).split(path.sep).join('/'))
+        if(!bytes) return false
+        cache.set(file,bytes)
+        members.add(file)
+        return true
+      }
+    }
+    return plain(file)
+  }
+  function plain(file) {
     if (cache.has(file)) return true
     if (!fs) {
       const name = relative(file)
@@ -2028,7 +2116,7 @@ function projectSystem(o) {
   }
   let physicalRoot
   function identity(file) {
-    if(o.preserveSymlinks || physical(file)!==file) return file
+    if(o.preserveSymlinks || members.has(file) || physical(file)!==file) return file
     if(fs) {
       const real=fs.realpathSync(file)
       // Keep the caller's spelling of the working directory in paths
@@ -2051,16 +2139,21 @@ function projectSystem(o) {
     return real
   }
   const freshEmpty=new WeakSet()
-  function read(file,refresh=false) {
+  function read(file,refresh=false,linkedMap=false) {
     file=physical(file)
-    if (!refresh && cache.has(file)) return cache.get(file)
+    if (!refresh && cache.has(file) && (!linkedMap || !fs || members.has(file))) return cache.get(file)
     watch(file)
     if (!fs) throw new Error('Missing module ' + file)
     const real = fs.realpathSync(file)
+    if(linkedMap) {
+      const rel=path.relative(fs.realpathSync(cwd),real)
+      if(rel==='..' || rel.startsWith('..'+path.sep) || path.isAbsolute(rel)) throw new Error('Map escapes root')
+    }
     const fd = fs.openSync(real,fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     try {
       const stat = fs.fstatSync(fd)
       const current = fs.statSync(file)
+      if(linkedMap && (fs.realpathSync(file)!==real || fs.realpathSync(real)!==real)) throw new Error('Map changed during open')
       if (!stat.isFile() || stat.ino !== current.ino || stat.dev !== current.dev) throw new Error('Invalid input file')
       if (stat.size > maxInput) throw new Error('Input exceeds 256 KiB')
       inputs.add(real)
@@ -3731,6 +3824,122 @@ function projectCSS(env,roots,output) {
   return {code:result,map:o.sourcemap?cssSourceMap(result,outputParts,o):undefined,contributions,imports:references}
 }
 
+// Parse a flat ECMA-426 map before using any of its segments. Only map
+// metadata is consumed. Source names never cause another file lookup.
+function projectInputMap(text,dir,sys) {
+  const {version,sources,sourcesContent,sourceRoot='',names=[],mappings}=JSON.parse(text)
+  const invalid=()=>{throw new Error('Invalid input source map')}
+  if(version!==3 || !Array.isArray(sources) || sources.some(x=>typeof x!=='string') ||
+      sourcesContent!=null && (!Array.isArray(sourcesContent) || sourcesContent.some(s=>s!==null && typeof s!=='string')) ||
+      !Array.isArray(names) || names.some(x=>typeof x!=='string') ||
+      typeof sourceRoot!=='string' || typeof mappings!=='string') invalid()
+  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  let file=0,row=0,col=0,name=0
+  if(sourceRoot.length*sources.length>maxInput*4) invalid()
+  const lines=mappings.split(';').map(line=>{
+    if(!line) return []
+    let generated=0
+    return line.split(',').map(segment=>{
+      const fields=[]
+      let scale=1,bits=0
+      for(const ch of segment){
+        const digit=alphabet.indexOf(ch)
+        if(digit<0 || scale>2**30 || fields.length>=5) invalid()
+        bits+=(digit&31)*scale
+        if(bits>0xffffffff) invalid()
+        if(digit>=32) scale*=32
+        else {
+          fields.push(bits&1?-(bits-1)/2:bits/2)
+          scale=1
+          bits=0
+        }
+      }
+      if(scale!==1 || ![1,4,5].includes(fields.length) || fields[0]<0) invalid()
+      generated+=fields[0]
+      if(fields.length===1) return {generated}
+      file+=fields[1]
+      row+=fields[2]
+      col+=fields[3]
+      if(file<0 || file>=sources.length || row<0 || col<0 || row>0x7fffffff || col>0x7fffffff) invalid()
+      const entry={generated,file,row,col}
+      if(fields.length===5) {
+        name+=fields[4]
+        if(name<0 || name>=names.length) invalid()
+        entry.name=name
+      }
+      return entry
+    })
+  })
+  return {
+    sources:sources.map(s=>{
+      const root=sourceRoot?sourceRoot.replace(/\/?$/,'/'):''
+      if(/^[a-z][a-z0-9+.-]*:|^\/\//i.test(s))return {url:s}
+      if(/^[a-z][a-z0-9+.-]*:|^\/\//i.test(root)) return {url:root+s}
+      return {path:sys.absolute(root+s,dir)}
+    }),
+    names,sourcesContent,
+    lookup(row,col){
+      const line=lines[row]
+      let a=0,b=line?.length??0
+      while(a<b){
+        const i=(a+b)>>>1
+        if(line[i].generated<=col) a=i+1
+        else b=i
+      }
+      return a?line[a-1]:undefined
+    }
+  }
+}
+
+function projectReadMap(env,node,record) {
+  const {sys}=env
+  const [,start,len]=record.split(' ').map(Number)
+  const bytes=encoder.encode(node.source)
+  const url=new TextDecoder().decode(bytes.subarray(start,start+len))
+  function warn(id,text) {
+    const level=env.policy?.overrides.get(id)??'warning'
+    if(level!=='warning' && level!=='error')return
+    const m=projectMessage(text)
+    m.id=id
+    m.location=sourceLocations(bytes,displayPath(node,'log'))(start,len)
+    env.result[level==='error'?'errors':'warnings'].push(m)
+  }
+  let dir=sys.dirname(node.path),text
+  try {
+    if(/^data:application\/json[;,]/i.test(url)) text=projectInlineData(url,'json')
+    else {
+      if(node.stdin || node.namespace!=='file') return
+      const name=decodeURIComponent(url.split(/[?#]/,1)[0])
+      if(!name || /^[a-z][a-z0-9+.-]*:|^[/\\]|[\\\0]/i.test(name)) return
+      // Test parent segments before absolute resolution can collapse
+      // excess ".." components at a virtual root.
+      let depth=0
+      for(const part of (sys.relative(dir)+'/'+name).split('/')){
+        if(!part || part==='.') continue
+        if(part==='..') {
+          if(depth===0) return
+          depth--
+        } else depth++
+      }
+      const file=sys.absolute(name,dir),relative=sys.relative(file)
+      if(relative==='..' || relative.startsWith('../') || sys.path?.isAbsolute(relative)) return
+      const label=JSON.stringify(node.absPaths?.includes('log')?file:relative)
+      if(!sys.has(file,true)) {
+        const directory=sys.fs?sys.fs.statSync(file,{throwIfNoEntry:false})?.isDirectory():
+          Object.hasOwn(env.options.readFile??{},'isDirectory') && env.options.readFile.isDirectory?.(relative)
+        if(directory) warn('missing-source-map','Cannot read file '+label+': is a directory')
+        return
+      }
+      dir=sys.dirname(file)
+      text=sys.read(file,false,true)
+      if(typeof text!=='string') text=new TextDecoder('utf-8',{fatal:true}).decode(text)
+      if(encoder.encode(text).length>maxInput) throw new RangeError()
+    }
+  } catch {warn('missing-source-map','Cannot read the referenced source map');return}
+  try {node.inputMap=projectInputMap(text,dir,sys)}
+  catch {warn('invalid-source-mappings','Invalid input source map')}
+}
+
 function projectRecords(env,node,roots='',live=true) {
   const config=node.config
   const features=config?(config.features??=compilerFeatures(env.options,'Build',config.compilerOptions,env.frame)):env.features
@@ -3759,6 +3968,14 @@ function projectRecords(env,node,roots='',live=true) {
     if(next<0) throw new Error('Missing source map')
     node.mappings=node.code.slice(0,next)
     node.code=node.code.slice(next+1)
+    const record=lines.findIndex(line=>line.startsWith('@map '))
+    if(record!==-1) {
+      const [link]=lines.splice(record,1)
+      if(!node.mapChecked) {
+        node.mapChecked=true
+        projectReadMap(env,node,link)
+      }
+    }
   }
   if (lines.includes('M') && env.format!=='esm') throw new Error('import.meta is only supported with ESM output')
   if(!live && env.renamer?.pairs) node.code=renameJS(env.module,env.renamer,node.code,false,true)
@@ -4331,7 +4548,8 @@ function projectLinkModules(env) {
 // columns restart on each line. The three original fields carry over
 // across line and file boundaries, including compact single-line chunks.
 function projectJoin(env,root,out,chunks,nl) {
-  const parts=[],sources=[],sourcesContent=[]
+  const parts=[],sources=[],sourcesContent=[],names=[]
+  let originalName=0
   const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
   let mappings='',line=0,column=0,lastLine=0,lastColumn=0,source=0,originalLine=0,originalColumn=0
   function encode(delta) {mappings+=mapVLQ(delta)}
@@ -4347,8 +4565,17 @@ function projectJoin(env,root,out,chunks,nl) {
     const index=sources.length
     const name=node.namespace==='file' && !node.stdin && out!=='<stdout>' ?
       env.sys.relative(node.path,env.sys.dirname(out)) : node.label
-    sources.push(name)
-    sourcesContent.push(node.source)
+    const input=node.inputMap,base=names.length
+    if(input) {
+      for(const [i,item] of input.sources.entries()){
+        sources.push(item.url??env.sys.relative(item.path,out==='<stdout>'?env.sys.cwd:env.sys.dirname(out)))
+        sourcesContent.push(input.sourcesContent?.[i]??null)
+      }
+      for(const item of input.names) names.push(item)
+    } else {
+      sources.push(name)
+      sourcesContent.push(node.source)
+    }
     let row=0,col=0,generated=line
     for (const segmentLine of node.mappings.split(';')) {
       let offset=generated===line?column:0
@@ -4377,13 +4604,20 @@ function projectJoin(env,root,out,chunks,nl) {
           lastColumn=0
         } else if(mappings) mappings+=','
         encode(offset-lastColumn)
-        encode(index-source)
-        encode(row-originalLine)
-        encode(col-originalColumn)
         lastColumn=offset
-        source=index
-        originalLine=row
-        originalColumn=col
+        const trace=input?.lookup(row,col)
+        if(input && trace?.file===undefined) continue
+        const at=index+(trace?.file??0)
+        encode(at-source)
+        encode((trace?.row??row)-originalLine)
+        encode((trace?.col??col)-originalColumn)
+        source=at
+        originalLine=trace?.row??row
+        originalColumn=trace?.col??col
+        if(trace?.name!==undefined) {
+          encode(base+trace.name-originalName)
+          originalName=base+trace.name
+        }
       }
       generated++
     }
@@ -4401,7 +4635,7 @@ function projectJoin(env,root,out,chunks,nl) {
     }
   }
   if(env.options.sourcemap) root.map=JSON.stringify({version:3,sourceRoot:env.options.sourceRoot,
-    sources,sourcesContent:env.options.sourcesContent===false?undefined:sourcesContent,names:[],
+    sources,sourcesContent:env.options.sourcesContent===false?undefined:sourcesContent,names,
     mappings:mappings+';'.repeat(line-lastLine)})
   return parts.join('')
 }

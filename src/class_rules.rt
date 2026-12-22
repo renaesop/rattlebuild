@@ -233,6 +233,73 @@ impl<'a> Classes<'a> {
         None
     }
 
+    // ECMA-262 ResolvePrivateIdentifier starts in the innermost
+    // PrivateEnvironment. Declarations are collected before references,
+    // including references in a nested class and its heritage expression.
+    pub fn private_names(&self,src:&str,t:&[Token],mut suffix:Option<&mut Vec<(usize,String)>>)
+        -> Vec<(usize,usize,bool)> {
+        let mut plan=Vec::new();
+        if self.scopes.is_empty() || !src.contains('#') || src.contains("eval") ||
+            src.contains(".name") || t.iter().any(|v|v.escaped) {return plan;}
+        let mut symbols=Vec::new();
+        let mut counts=vec![0];
+        let mut aliases=Vec::new();
+        let mut taken=Vec::new();
+        let mut budget=262144usize;
+        for scope in &self.scopes {
+            let mut slots=vec![0;scope.members.len()];
+            let mut next=counts[scope.parent];
+            taken.truncate(next);
+            for &(_,_,i) in &scope.members {
+                let raw=&src[t[i].start..t[i].end];
+                let Ok(k)=scope.names.binary_search_by(|v|v.0.cmp(raw)) else {return Vec::new();};
+                // Getter and setter declarations share the same brand.
+                if slots[k]==0 {
+                    let mut alias=String::from(raw);
+                    if suffix.is_some() {
+                        let mut n=2;
+                        loop {
+                            if budget<taken.len() {return Vec::new();}
+                            budget-=taken.len();
+                            if !taken.contains(&alias) {break;}
+                            alias=String::from(raw);
+                            alias.push_str(&n.to_string());
+                            n+=1;
+                        }
+                        taken.push(alias.clone());
+                    }
+                    aliases.push((next,alias));
+                    slots[k]=aliases.len();
+                    next+=1;
+                }
+                plan.push((i,slots[k]-1,true));
+            }
+            symbols.push(slots);
+            counts.push(next);
+        }
+        for reference in &self.uses {
+            let i=reference.name;
+            let raw=&src[t[i].start..t[i].end];
+            let mut owner=reference.scope;
+            while owner!=0 {
+                let scope=&self.scopes[owner-1];
+                if let Ok(k)=scope.names.binary_search_by(|v|v.0.cmp(raw)) {
+                    plan.push((i,symbols[owner-1][k]-1,false));
+                    break;
+                }
+                owner=scope.parent;
+            }
+        }
+        for (i,symbol,_) in &mut plan {
+            let (slot,name)=&aliases[*symbol];
+            if let Some(edits)=&mut suffix {
+                if name!=&src[t[*i].start..t[*i].end] {edits.push((*i,name.clone()));}
+            }
+            *symbol=*slot;
+        }
+        plan
+    }
+
     pub fn validate(&mut self,src:&str,tokens:&[Token],warn:bool) -> Result<(),&'static str> {
         let word=|i:usize| &src[tokens[i].start..tokens[i].end];
         self.writes.sort_unstable();

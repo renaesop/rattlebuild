@@ -545,7 +545,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     });
     if !simple_default && !pure_prefix && !inert && !isolated_classes && (!script || (0..t.len()-1).any(|i| {
         let raw=word(i);
-        raw.ends_with('=') || matches!(raw,"for"|"{"|"yield"|"await")
+        // A plain object literal creates its own data properties in
+        // either mode. A method body can inherit strictness, and writes
+        // inside a property value are still checked independently.
+        raw.ends_with('=') || matches!(raw,"for"|"yield"|"await") ||
+            raw=="{" && (t[i].block || t[i].function_end!=0)
     })) {out.push('X');}
     out.push('\n');
     // The program's own destination is the intended binding.

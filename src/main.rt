@@ -278,6 +278,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     else if flags & 8==0 {tokens=lexer::scan_with_state(source,&mut jsx)?;}
     else { tokens = lexer::scan(source)?; }
+    let map_link=if bundle && flags & 64!=0 {
+        lexer::map_link(source,&tokens)
+    } else {None};
     if fragments && !tokens.iter().any(|t|t.escaped) {
         for t in &mut tokens {
             if jsx.fragment_reads.binary_search(&t.start).is_ok() {t.generated_fragment=true;}
@@ -342,7 +345,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         tokens = lexer::scan(js)?;
         js.as_str()
     } else { source };
-    let mut origins=parser::Origins {jsx_dev:"",spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
+    let erased_namespaces:&[String]=if let Some(ref result)=runtime {&result.erased_namespaces}else{&[]};
+    let mut origins=parser::Origins {erased_namespaces,jsx_dev:"",spans:&jsx.spans,imports:jsx_imports,html:jsx.last_html,automatic:jsx.automatic_at};
     let original_positions = (flags & 8 == 0 || jsx.preserve) && runtime.is_none() && decorated.is_none();
     let ts_options = if original_positions { ts_options | 134217728 } else { ts_options };
     let mut block_symbols=Vec::new();
@@ -389,6 +393,13 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 80),&mut jsx.log.records,original,origins,&pure,host,symbols);
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
+    if let Some((start,len))=map_link {
+        plan.push_str("@map ");
+        plan.push_str(&start.to_string());
+        plan.push(' ');
+        plan.push_str(&len.to_string());
+        plan.push('\n');
+    }
     if syntax && flags & 128 == 0 {
         flow::bodies(source,&mut tokens,&mut pool,features & 1024 == 0);
         if !keep_names {syntax::unused_expression_names(source,&mut tokens,&pool);}

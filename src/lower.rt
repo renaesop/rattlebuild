@@ -60,8 +60,8 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
         loop {
             pass += 1;
             let result = match pass {
-                1 => basic(&code,&tokens,features,targets,&mut bigint)?,
-                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets,field_keys)?,
+                1 => basic(&code,&tokens,features,targets,flags&4!=0,&mut bigint)?,
+                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets,field_keys,flags & 1!=0)?,
                 4 if features & lower_async::ASYNC != 0 => lower_async::lower(&code,&tokens,features,targets)?,
                 5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features,targets)?,
                 // Destructure parameters before async lowering can move
@@ -279,11 +279,15 @@ fn template_constructors(src:&str,t:&[lexer::Token],all:bool)->Option<String> {
     Some(out)
 }
 
-fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint: &mut bool) -> Result<Option<String>, &'static str> {
+fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bundle:bool, bigint: &mut bool) -> Result<Option<String>, &'static str> {
     let mut out = String::new();
     let mut from = 0;
     let mut binding = String::new();
     let mut key_budget = 16777216;
+    // Generated conversions must use the host constructor even inside a
+    // function with a parameter called BigInt. The linker tracks this new
+    // free reference when deciding if modules can share a lexical scope.
+    let explicit=features & 4096!=0 && tokens.iter().any(|t|raw(src,*t)=="BigInt" && !t.key);
     for i in 0..tokens.len()-1 {
         let token = tokens[i];
         let word = raw(src,token);
@@ -319,7 +323,7 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint:
             // not expressions and never reference the BigInt global.
             if token.atom {
                 *bigint = true;
-                out.push_str("/* @__PURE__ */ BigInt(");
+                out.push_str(if explicit {"/* @__PURE__ */ globalThis.BigInt("}else{"/* @__PURE__ */ BigInt("});
                 // Only pass a Number in the safe integer range. Larger
                 // values and very long radix inputs retain string form.
                 let mut quote = true;
@@ -344,8 +348,9 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bigint:
         from = token.end;
     }
     if from == 0 { return Ok(None); }
-    if *bigint && tokens.iter().any(|t| raw(src,*t) == "BigInt" && !t.key) {
-        return Err("Unsupported BigInt lowering with an explicit BigInt reference");
+    if *bigint && (tokens.iter().any(|t|t.with_stmt) || explicit && (!bundle ||
+        tokens.iter().any(|t|!t.key && matches!(raw(src,*t),"globalThis"|"eval")))) {
+        return Err("Unsupported BigInt lowering with a potentially shadowed constructor");
     }
     out.push_str(&src[from..]);
     Ok(Some(out))
