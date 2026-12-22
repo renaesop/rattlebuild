@@ -59,6 +59,26 @@ impl Layers {
     }
 }
 
+// Only complete, comment-free named declarations can share a data URL.
+// Keep the original spelling for serialization and identity comparisons.
+fn named_prefix(t:&[Token],stop:usize)->bool {
+    if t[..=stop].iter().any(|x|x.comment || x.raw.starts_with("/*")) {return false;}
+    let mut i=0;
+    while i<stop {
+        if !decode(t[i].raw).eq_ignore_ascii_case("@layer") {return false;}
+        i+=1;
+        loop {
+            if i>=stop || !ident_token(t[i].raw) {return false;}
+            i+=1;
+            if i>=stop {return false;}
+            if t[i].raw==";" {i+=1;break;}
+            if !matches!(t[i].raw,","|".") {return false;}
+            i+=1;
+        }
+    }
+    i!=0
+}
+
 // First line of the internal CSS dependency stream. Offsets are original
 // UTF-8 byte offsets, just like the following URL and import records.
 pub fn describe(t:&[Token],local:bool,out:&mut String) {
@@ -66,11 +86,14 @@ pub fn describe(t:&[Token],local:bool,out:&mut String) {
     let mut i=0;
     while i<limit && t[i].raw.starts_with("/*") {i+=1;}
     out.push_str("{\"layers\":[");
+    let mut first=None;
     let mut start=i;
     while start<limit {
         if t[start].raw.starts_with("/*") || t[start].raw==";" {start+=1;continue;}
         let kind=decode(t[start].raw);
-        if !matches!(kind.to_ascii_lowercase().as_str(),"@layer"|"@import"|"@charset"){break;}
+        // A final @import can end at EOF instead of a semicolon.
+        if kind.eq_ignore_ascii_case("@import") {first=Some(start);break;}
+        if !matches!(kind.to_ascii_lowercase().as_str(),"@layer"|"@charset"){break;}
         let j=end(t,start,limit);
         if j>=limit || t[j].raw!=";" {break;}
         start=j+1;
@@ -78,13 +101,13 @@ pub fn describe(t:&[Token],local:bool,out:&mut String) {
     let mut levels=Layers{names:Vec::new(),size:0,anonymous:false,keep:false};
     // The host keeps the prefix before the first import as a separate
     // piece. Later layer statements still belong to the body.
-    let first=t[..start].iter().position(|x|x.raw.starts_with('@') && decode(x.raw).eq_ignore_ascii_case("@import"));
     levels.collect(t,first.unwrap_or(i),limit,"",0);
     for (j,name) in levels.names.iter().enumerate(){
         if j!=0 {out.push(',');}
         crate::data::quote(name,out);
     }
     out.push(']');
+    let mut prefix_start=0;
     if i+2<limit && decode(t[i].raw).eq_ignore_ascii_case("@charset") &&
         t[i+1].space && crate::css::string(t[i+1].raw) && t[i+2].raw==";" && !synthetic(t,i+2) {
         out.push_str(",\"charset\":[");
@@ -92,6 +115,18 @@ pub fn describe(t:&[Token],local:bool,out:&mut String) {
         out.push(',');
         out.push_str(&(t[i+2].offset+1).to_string());
         out.push(']');
+        prefix_start=i+3;
+    }
+    // The host strips the charset separately. Report the first syntactic
+    // import offset so a skipped malformed import cannot extend a marker.
+    if let Some(stop)=first {
+        out.push_str(",\"prefixEnd\":");
+        out.push_str(&t[stop].offset.to_string());
+        if prefix_start<stop && named_prefix(&t[prefix_start..],stop-prefix_start) {
+            out.push_str(",\"prefix\":\"named\"");
+        } else if t[..stop].iter().any(|x|x.raw.starts_with('@') && decode(x.raw).eq_ignore_ascii_case("@layer")) {
+            out.push_str(",\"prefix\":\"other\"");
+        }
     }
     if levels.anonymous {out.push_str(",\"anonymous\":true");}
     if levels.keep || t.iter().any(|x|x.raw.starts_with("/*!")) {out.push_str(",\"keep\":true");}
@@ -128,7 +163,7 @@ pub fn describe(t:&[Token],local:bool,out:&mut String) {
 #[derive(Clone, Copy, PartialEq)]
 struct Frame { layer:usize, supports:usize, media:usize }
 
-struct Entry { file:usize, group:usize, frames:Vec<Frame> }
+struct Entry { prefix:bool, file:usize, group:usize, frames:Vec<Frame> }
 
 fn covers(broad:&[Frame],narrow:&[Frame])->bool {
     if broad.len()>narrow.len() {return false;}
@@ -143,7 +178,8 @@ fn covers(broad:&[Frame],narrow:&[Frame])->bool {
 
 // Each row contains the identity of a file or resolved URL, a group of
 // declared layer names, then triples of interned condition IDs. Zero is
-// absent and layer 1 denotes a fresh anonymous layer.
+// absent and layer 1 denotes a fresh anonymous layer. An L row is a
+// standalone layer order declaration, independent of the imported file.
 pub fn order(source:&str)->Result<String,&'static str>{
     let bad="Invalid CSS import order";
     let count=source.lines().count();
@@ -151,9 +187,12 @@ pub fn order(source:&str)->Result<String,&'static str>{
     let mut rows=Vec::new();
     for line in source.lines(){
         let mut values=line.split_ascii_whitespace();
-        let file=values.next().ok_or(bad)?.parse::<usize>().map_err(|_|bad)?;
+        let head=values.next().ok_or(bad)?;
+        let prefix=head=="L";
+        let file=if prefix {values.next().ok_or(bad)?} else {head};
+        let file=file.parse::<usize>().map_err(|_|bad)?;
         let group=values.next().ok_or(bad)?.parse::<usize>().map_err(|_|bad)?;
-        if file>count || group>count {return Err(bad);}
+        if file>count || group>count || prefix && (file!=0 || group==0) {return Err(bad);}
         let mut frames=Vec::new();
         while let Some(layer)=values.next(){
             let layer=layer.parse::<usize>().map_err(|_|bad)?;
@@ -162,7 +201,7 @@ pub fn order(source:&str)->Result<String,&'static str>{
             frames.push(Frame{layer,supports,media});
             if frames.len()>64 {return Err(bad);}
         }
-        rows.push(Entry{file,group,frames});
+        rows.push(Entry{prefix,file,group,frames});
     }
     let mut actions=vec!['K';count];
     let mut files:Vec<Vec<usize>>=vec![Vec::new();count+1];
@@ -187,7 +226,10 @@ pub fn order(source:&str)->Result<String,&'static str>{
     for (i,row) in rows.iter().enumerate(){
         if actions[i]=='D'{continue;}
         let group=&mut seen[row.group];
-        if actions[i]=='A' && group[group.len().saturating_sub(64)..].iter().any(|&j|covers(&rows[j].frames,&row.frames)){
+        // The first applicable layer registration wins even when a
+        // later import of the same URL wins in the reverse pass.
+        let marker=row.prefix && !row.frames.iter().any(|f|f.layer==1);
+        if (actions[i]=='A' || marker) && group[group.len().saturating_sub(64)..].iter().any(|&j|covers(&rows[j].frames,&row.frames)){
             actions[i]='D';
             continue;
         }

@@ -3618,7 +3618,12 @@ impl<'a> Parser<'a> {
                     }
                     self.check_keyword_name(key)?;
                     self.strict.name(key,token_text(self.src,self.tokens,key),false);
-                    if self.requests.defining || self.requests.live_imports { self.tokens[key].atom = true; }
+                    // Host bindings in shorthand properties still denote
+                    // reads when linking without live import callbacks.
+                    if self.requests.defining || self.requests.live_imports || self.requests.active &&
+                        matches!(token_text(self.src,self.tokens,key),"require"|"module"|"exports") {
+                        self.tokens[key].atom=true;
+                    }
                 }
             } else {
                 element=Some(self.pos);

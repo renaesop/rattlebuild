@@ -591,6 +591,7 @@ impl<'a> Lower<'a> {
                     String::from(raw)
                 } else {quoted(raw)};
                 let code=if e.static_ {&mut statics} else {&mut init};
+                if e.static_ {self.join_static(code);}
                 code.push_str(&join(&[&self.public_field,"(",owner,",",&key]));
                 if self.raw(e.after)=="=" {
                     let end=if self.raw(e.end-1)==";" {e.end-1} else {e.end};
@@ -1225,6 +1226,30 @@ impl<'a> Lower<'a> {
         Some(join(&[",",v]))
     }
 
+    // A bare call with literal arguments has no class receiver or
+    // free references to this, super, or the inner class binding.
+    fn static_call(&self,e:&Element,owner:&str)->bool {
+        if !e.static_ || self.raw(e.after)!="=" {return false;}
+        let first=e.after+1;
+        let end=if self.raw(e.end-1)==";" {e.end-1}else{e.end};
+        if first+3>end || self.raw(first+1)!="(" || self.pairs[first+1]+1!=end {return false;}
+        let callee=self.raw(first);
+        if callee==owner || matches!(callee,"eval"|"arguments") || !crate::parser::binding_name(callee) {return false;}
+        (first+2..end-1).all(|k|{
+            let v=self.raw(k);
+            if (k-first)%2==1 {v==","} else {
+                matches!(v,"true"|"false"|"null") || v.starts_with('"') || v.starts_with('\'') || numeric_key(v)
+            }
+        })
+    }
+
+    fn join_static(&self,code:&mut String) {
+        if self.features & 8388608!=0 && code.ends_with(';') {
+            code.pop();
+            code.push(',');
+        }
+    }
+
     // Only move simple public fields. Never hoist across a heritage
     // expression, private environment, method or static block. Computed
     // names use the outer this and run before any initializer. Keep the
@@ -1268,11 +1293,20 @@ impl<'a> Lower<'a> {
             }
         }
         if !computed && !elements.iter().any(|e|e.static_) {return Ok(None);}
-        if decl && named && !capture && !computed &&
+        let calls=decl && named && elements.iter().any(|e|self.static_call(e,name));
+        if decl && named && !capture && !computed && !calls &&
             !elements.iter().any(|e|e.static_ && matches!(self.raw(e.after+1),"function"|"class")) {
             return Ok(None);
         }
         let before=self.targets & BEFORE_LINK!=0;
+        // A callback can read a live export or call a closure that reads
+        // the outer declaration. Keep that binding uninitialized until
+        // every field succeeds. Only omit the temporary for an unobserved
+        // declaration when printing helper references before linking.
+        if calls && (!before || exported || default || self.t.iter().enumerate().any(|(i,t)|
+            t.escaped || i!=start+1 && (self.raw(i)==name || self.raw(i)=="eval"))) {
+            capture=true;
+        }
         // Defining a computed static property such as "prototype" may
         // throw. Do not initialize the reachable declaration before that.
         if !before && named && decl && elements.iter().any(|e|e.static_ && self.raw(e.key)=="[") {
@@ -1334,9 +1368,13 @@ impl<'a> Lower<'a> {
         let owner=if !decl && elements.iter().any(|e|e.static_) {self.temp(&mut n,&mut temps)}
             else if default && !named {fresh(self.src,self.t,"stdin_default")}
             else if capture {
-                let alias=join(&["_",name]);
-                if alias==self.public_field || alias==self.key_helper ||
-                    self.taken.binary_search(&alias.as_str()).is_ok() {return Ok(None);}
+                // Captured classes and private fields share the module scope.
+                // Publish the reservation only after lowering has succeeded.
+                let mut local=temps.clone();
+                let alias=match self.reserve(&join(&["_",name]),&mut local) {
+                    Some(a)=>a,None=>return Ok(None)
+                };
+                if alias==self.public_field || alias==self.key_helper {return Ok(None);}
                 alias
             } else {String::from(name)};
         let mut init=String::new();
@@ -1345,6 +1383,7 @@ impl<'a> Lower<'a> {
             let key=&fields[index];
             let dest=if e.static_ {owner.as_str()}else{"this"};
             let code=if e.static_ {&mut statics}else{&mut init};
+            if decl && e.static_ {self.join_static(code);}
             code.push_str(&join(&[&self.public_field,"(",dest,",",key]));
             if self.raw(e.after)=="=" {
                 let first=e.after+1;
@@ -1356,6 +1395,9 @@ impl<'a> Lower<'a> {
                     else if last==first+1 && (matches!(raw,"true"|"false"|"null") ||
                         raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw)) {String::from(raw)}
                     else if !e.static_ {return Ok(None);}
+                    else if calls && self.static_call(e,name) {
+                        String::from(&self.src[self.t[first].start..self.t[last-1].end])
+                    }
                     else if named && raw==name && last==first+1 {owner.clone()}
                     else if (raw=="this" || raw==name) && last==first+3 && self.raw(first+1)=="." &&
                         elements[..index].iter().any(|f|f.static_ && self.raw(f.key)==self.raw(first+2)) {
@@ -1444,6 +1486,7 @@ impl<'a> Lower<'a> {
         if alias {output.push_str(&join(&["let ",name,"=",&owner,";"]));}
         if !decl && !statics.is_empty() {output.push_str(&owner);}
         if !decl && !discarded {output.push(')');}
+        if alias {self.aliases.push(owner);}
         self.link_field=true;
         if computed {self.link_key=true;}
         self.serial=n;
@@ -1637,6 +1680,94 @@ impl<'a> Lower<'a> {
         Ok(Some(code))
     }
 
+    // Helper-reference output represents a super property as the home
+    // object, receiver, and key. Preserve the Reference for updates instead
+    // of applying GetValue twice. Leave calls, computed keys, and bindings
+    // to the complete class lowering with a real [[HomeObject]].
+    fn static_expression(&self,first:usize,end:usize,name:&str,owner:&str,assign:bool)->Option<String> {
+        if first>=end {return None;}
+        let mut i=first;
+        let mut copied=self.t[i].start;
+        let mut out=String::new();
+        while i<end {
+            let raw=self.raw(i);
+            if matches!(raw,"this"|"super") || raw==name {
+                if i+2>=end || self.raw(i+1)!="." || self.t[i+2].escaped ||
+                    crate::unicode::name_end(self.raw(i+2),0)!=self.raw(i+2).len() {return None;}
+                out.push_str(&self.src[copied..self.t[i].start]);
+                let key=self.raw(i+2);
+                if raw=="super" {
+                    let args=join(&["(",owner,",",owner,",",&quoted(key)]);
+                    let next=if i+3<end {self.raw(i+3)}else{""};
+                    if next=="=" {
+                        if !assign || i!=first {return None;}
+                        let rhs=self.static_expression(i+4,end,name,owner,false)?;
+                        return Some(join(&["__superSet",&args,",",&rhs,")"]));
+                    }
+                    if matches!(next,"++"|"--"|"+="|"-="|"*="|"/="|"%=") ||
+                        i>first && matches!(self.raw(i-1),"++"|"--") {
+                        out.push_str(&join(&["__superWrapper",&args,")._"]));
+                    } else {
+                        out.push_str(&join(&["__superGet",&args,")"]));
+                    }
+                } else {
+                    out.push_str(&join(&[owner,".",key]));
+                }
+                copied=self.t[i+2].end;
+                i+=3;
+            } else if matches!(raw,"++"|"--"|"="|"+="|"-="|"*="|"/="|"%="|"+"|"-"|"*"|"/"|"%"|"true"|"false"|"null") ||
+                raw.starts_with('"') || raw.starts_with('\'') || numeric_key(raw) && raw!="." {
+                i+=1;
+            } else {return None;}
+        }
+        out.push_str(&self.src[copied..self.t[end-1].end]);
+        Some(out)
+    }
+
+    fn static_receivers(&mut self,start:usize,open:usize,elements:&[Element],decl:bool)->Option<(usize,usize,String)> {
+        let close=self.pairs[open];
+        if self.targets & BEFORE_LINK==0 || !self.top[start] ||
+            !((open+1)..close).any(|i|matches!(self.raw(i),"this"|"super")) ||
+            ["__superSet","__superGet","__superWrapper"].iter().any(|s|self.taken.binary_search(s).is_ok()) {
+            return None;
+        }
+        let name=if decl {
+            if start>0 && matches!(self.raw(start-1),"export"|"default") {return None;}
+            self.raw(start+1)
+        } else {
+            if open!=start+1 || start<3 || !matches!(self.raw(start-3),"let"|"const") ||
+                !self.t[start-3].in_list || !crate::parser::binding_name(self.raw(start-2)) ||
+                self.raw(start-1)!="=" || !matches!(self.raw(close+1),";"|"") {return None;}
+            ""
+        };
+        let mut serial=self.serial;
+        let base=if decl {join(&["_",name])}else{temporary_name(&mut serial,&self.taken)};
+        let mut local=String::new();
+        let owner=self.reserve(&base,&mut local)?;
+        if matches!(owner.as_str(),"__superGet"|"__superSet"|"__superWrapper") {return None;}
+        let mut output=if decl {join(&["var ",&owner,"=class ",&owner,"{};"])}else{
+            let prefix=&self.src[self.t[start-3].start..self.t[start].start];
+            join(&["var ",&owner,";",prefix,"(",&owner,"=class{},"])
+        };
+        for e in elements {
+            let mut i=e.body+1;
+            while i<e.end-1 {
+                if self.raw(i)==";" {i+=1;continue;}
+                let stop=self.t[i].statement_end;
+                if !self.t[i].expr_stmt || stop<=i || stop>e.end-1 {return None;}
+                let end=if self.raw(stop-1)==";" {stop-1}else{stop};
+                output.push_str(&self.static_expression(i,end,name,&owner,true)?);
+                output.push(if decl {';'}else{','});
+                i=stop;
+            }
+        }
+        if decl {output.push_str(&join(&["let ",name,"=",&owner,";"]));}
+        else {output.push_str(&join(&[&owner,")"]));}
+        self.serial=serial;
+        self.aliases.push(owner);
+        Some((if decl {start}else{start-3},close+1,output))
+    }
+
     // Static blocks have a fresh var environment, strict mode and a
     // class-local receiver. A bare read needs none of those capabilities.
     // More complex blocks can use an isolated arrow when they don't
@@ -1648,6 +1779,7 @@ impl<'a> Lower<'a> {
         let decl=open==start+2 && self.t[start].in_list && self.t[start].statement_end!=0;
         let discarded=start>0 && self.t[start-1].expr_stmt && self.t[start-1].group_end==close+2 &&
             matches!(self.raw(close+2),";"|"");
+        if let Some(code)=self.static_receivers(start,open,elements,decl) {return Some(code);}
         if !decl && !discarded || open>start+2 {return None;}
         let name=if open==start+2 {self.raw(start+1)}else{""};
         let before=self.targets & BEFORE_LINK!=0;

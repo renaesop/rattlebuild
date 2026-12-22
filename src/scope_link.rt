@@ -49,13 +49,19 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         return Ok(out);
     }
     let mut declarations=vec![t.len();targets.len()];
-    for (s,index,_) in &bindings {
+    for (s,index,var) in &bindings {
         let i=*index;
         let Ok(slot)=graph.names.binary_search(s) else {continue;};
-        // Only whole top-level declarations can be renamed. The host
-        // disables collision renaming with keepNames. Named functions
-        // have an explicit binding, unlike anonymous initializers.
-        if declarations[slot]!=t.len() || matches!(targets[slot].1,"*"|"@") || i==0 ||
+        // Nested var declarations belong to the program. A single
+        // literal or identifier cannot infer a name from its binding.
+        // Leave anonymous function and class initializers isolated.
+        let simple_var=*var && i>0 && word(i-1)=="var" && (
+            matches!(word(i+1),"of"|"in") ||
+            word(i+1)=="=" && i+3<t.len() && matches!(word(i+3),";"|"}") && {
+                let v=word(i+2);
+                name(v) || v.starts_with('"') || v.starts_with('\'') || v.as_bytes()[0].is_ascii_digit()
+            });
+        if declarations[slot]!=t.len() || matches!(targets[slot].1,"*"|"@") || i==0 || !simple_var &&
             !ranges.iter().any(|&(a,b)| {
                 if i==a+2 && b>=a+8 && matches!(word(a),"const"|"let"|"var") &&
                     word(a+1)=="{" && word(a+3)=="}" && word(a+4)=="=" &&
@@ -160,10 +166,83 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
     Ok(out)
 }
 
+// Collect only var declarations owned by this program. Parameters,
+// catch bindings, class static blocks and function-local declarations
+// are deliberately absent from module_declarations(). A pattern or a
+// declaration list requires its own rewrite and keeps the original scope.
+fn variables(src:&str,t:&[lexer::Token],bindings:&[(String,usize,bool)])->Option<Vec<usize>> {
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut indexes=Vec::new();
+    for (_,at,var) in bindings {
+        let i=*at;
+        if !*var {continue;}
+        if i==0 || word(i-1)!="var" || !name(word(i)) || !matches!(word(i+1),"="|"of"|"in") ||
+            !src[t[i-1].end..t[i].start].trim().is_empty() {return None;}
+        indexes.push(i);
+    }
+    indexes.sort_unstable();
+    Some(indexes)
+}
+
+// The linker visits a loop body before relocating its header. Sort
+// declaration slots by that exit point, innermost loop first on a tie.
+// The corresponding assignments always stay in source order.
+fn relocation_order(src:&str,t:&[lexer::Token],vars:&[usize])->Vec<(usize,usize)> {
+    let mut order=Vec::new();
+    for &i in vars {
+        let end=if i>=3 && &src[t[i-3].start..t[i-3].end]=="for" && t[i-3].statement_end>i {
+            t[i-3].statement_end
+        }else{i};
+        order.push((end,t.len()-i));
+    }
+    order.sort_unstable();
+    order
+}
+
+// Publish a function-scoped declaration after its containing statement,
+// leaving its initializer at the original point of evaluation. The lazy
+// linker emits the same declarations outside its once-only initializer.
+fn hoist(src:&str)->Result<String,&'static str> {
+    let mut t=lexer::scan(src)?;
+    let (_,bindings,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    if (0..t.len()-1).any(|i|t[i].escaped || t[i].with_stmt || word(i)=="eval") {return Ok(String::new());}
+    let Some(vars)=variables(src,&t,&bindings) else {return Ok(String::new());};
+    let mut out=String::from("=");
+    let mut pos=0;
+    let mut offset=0;
+    let mut seen=Vec::new();
+    for (a,b) in ranges {
+        let first=pos;
+        while pos<vars.len() && vars[pos]<b {pos+=1;}
+        if first==pos || word(a)=="var" {continue;}
+        let mut append=String::new();
+        for &i in &vars[first..pos] {
+            out.push_str(&src[offset..t[i-1].start]);
+            offset=t[i].start;
+        }
+        for (_,reverse) in relocation_order(src,&t,&vars[first..pos]) {
+            let key=word(t.len()-reverse);
+            if !seen.contains(&key) {
+                if seen.len()>=512 {return Ok(String::new());}
+                seen.push(key);
+                append.push_str(if append.is_empty() {"\nvar "}else{", "});
+                append.push_str(key);
+            }
+        }
+        out.push_str(&src[offset..t[b-1].end]);
+        offset=t[b-1].end;
+        if !append.is_empty() {out.push_str(&append);out.push(';');}
+    }
+    if offset==0 {return Ok(String::new());}
+    out.push_str(&src[offset..]);
+    Ok(out)
+}
+
 // Scope preparation has already proved which lexical declarations can
 // be widened to var. For a lazy module lift just these bindings, leaving
 // their initializers in the original statement order. A lexical still
-// requiring its TDZ, a destructuring pattern or a nested var is a barrier.
+// requiring its TDZ or a destructuring pattern is a barrier.
 fn initializer(src:&str,lazy:bool,print_var:bool)->Result<String,&'static str> {
     let mut t=lexer::scan(src)?;
     let (graph,bindings,ranges)=parser::link_program(src,&mut t,requests::Graph::new(true),true)?;
@@ -195,6 +274,8 @@ fn initializer(src:&str,lazy:bool,print_var:bool)->Result<String,&'static str> {
         }
     }
     if !lazy && !graph.writes.is_empty() {return Ok(String::new());}
+    let vars=if lazy {variables(src,&t,&bindings)}else{None};
+    let mut cursor=0;
     let mut calls=String::new();
     let mut functions=String::new();
     let mut slots=String::new();
@@ -231,6 +312,21 @@ fn initializer(src:&str,lazy:bool,print_var:bool)->Result<String,&'static str> {
                 slots.push_str(word(a+1));
                 body.push_str(&src[offset..t[a].start]);
                 offset=t[a+1].start;
+            }
+        } else if lazy && matches!(word(a),"if"|"while"|"do"|"for"|"try"|"{"|"switch") {
+            let Some(vars)=&vars else {return Ok(String::new());};
+            while cursor<vars.len() && vars[cursor]<=a {cursor+=1;}
+            let first=cursor;
+            while cursor<vars.len() && vars[cursor]<stop {
+                let i=vars[cursor];
+                cursor+=1;
+                body.push_str(&src[offset..t[i-1].start]);
+                offset=t[i].start;
+                count+=1;
+            }
+            for (_,reverse) in relocation_order(src,&t,&vars[first..cursor]) {
+                if !slots.is_empty() {slots.push(' ');}
+                slots.push_str(word(t.len()-reverse));
             }
         } else if word(a)!="throw" && !t[a].expr_stmt {
             return Ok(String::new());
@@ -285,6 +381,33 @@ fn class_script(src:&str,t:&[lexer::Token],ranges:&[(usize,usize)],classes:&[usi
     true
 }
 
+// In a static block a reference to the surrounding class resolves to
+// the immutable inner binding, even after a later outer reassignment.
+// Limit widening to plain static blocks and direct class member reads.
+// Reject a declaration, shorthand, or write that would need rebinding.
+fn static_self(src:&str,t:&[lexer::Token],start:usize,end:usize)->bool {
+    if t[start].class_body!=start+2 {return false;}
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let class=word(start+1);
+    let mut depth=0usize;
+    let mut found=false;
+    for i in start+3..end-1 {
+        let raw=word(i);
+        if depth==0 && raw!=";" && !(raw=="static" && word(i+1)=="{") &&
+            !(raw=="{" && word(i-1)=="static") {return false;}
+        if raw=="{" {depth+=1;}
+        if raw=="}" {
+            if depth==0 {return false;}
+            depth-=1;
+        }
+        if raw==class && !matches!(word(i-1),"."|"?.") {
+            if t[i+1].left!=i || t[i].key || !matches!(word(i+1),"."|"?.") {return false;}
+            found=true;
+        }
+    }
+    depth==0 && found
+}
+
 // Header lines carry declarations, possible captures and context flags.
 // A blank result means keep this module
 // isolated. Never apply a partial rewrite on a rejected graph.
@@ -296,6 +419,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     if matches!(header,"#enums"|"#enums!") {return crate::ts_runtime::exported_enums(src,header=="#enums!");}
     if let Some(keys)=header.strip_prefix("#enum-sites ") {return enum_sites(keys,src);}
     if header=="#constants" {return constants(src);}
+    if header=="#hoist" {return hoist(src);}
     if let Some(spans)=header.strip_prefix("#linked-syntax ") {return linked_syntax(spans,src);}
     if header=="#directives" {
         let mut out=String::from("[");
@@ -320,8 +444,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut retained=Vec::new();
     let mut reentrant=false;
     let mut join_decls=false;
+    let mut before=false;
     let mut module=true;
     let mut own_url=false;
+    let mut script_target=false;
+    let mut strict_function=false;
     let mut dynamic=Vec::new();
     let mut synthetic="";
     let mut allocated="";
@@ -339,6 +466,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             continue;
         }
         if pair==":self" {own_url=true;continue;}
+        if pair==":script" {script_target=true;continue;}
         if let Some(s)=pair.strip_prefix('+') {
             if !name(s) {return Ok(String::new());}
             bases.push(s);
@@ -350,6 +478,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             continue;
         }
         if pair=="&" {join_decls=true;continue;}
+        if pair==":before" {before=true;continue;}
         if pair=="^" {reentrant=true;continue;}
         if pair=="%" {module=false;continue;}
         if let Some(s)=pair.strip_prefix('!') {
@@ -404,6 +533,23 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         // scope. import.meta still depends on the original module URL.
         if t[i].escaped || t[i].module_marker && raw!="await" || t[i].with_stmt ||
             matches!(raw,"eval"|"import"|"export") {return Ok(String::new());}
+        // An injected module is strict even in a script. A property
+        // write or delete must still throw on failure. Initializing
+        // a plain lexical binding does not perform such a write.
+        if script_target {
+            // Strict ordinary functions have restricted caller and
+            // arguments properties, observable outside their bodies.
+            if raw=="function" || raw=="{" && i>0 && word(i-1)==")" && t[i].function_end>i {
+                strict_function=true;
+            }
+            let init=raw=="=" && i>=2 && name(word(i-1)) && matches!(word(i-2),"let"|"const"|"var");
+            // A top-level arrow resolves arguments lexically. Keeping it
+            // in module scope avoids capturing a loader function's arguments.
+            if matches!(raw,"this"|"super"|"delete"|"++"|"--"|"for") ||
+                raw.ends_with('=') && !init && !matches!(raw,"=="|"==="|"!="|"!=="|"<="|">=") {
+                return Ok(String::new());
+            }
+        }
         if matches!(raw,"this"|"arguments"|"super") {receiver=true;}
         if matches!(raw,"this"|"arguments"|"super"|"function"|"class"|"new"|"return"|"delete"|"throw"|
             "++"|"--"|"="|"require"|"exports"|"module") || raw=="=>" && dynamic.is_empty() {script=false;}
@@ -436,6 +582,8 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut simple_default=false;
     let mut classes=Vec::new();
     let mut class_ends=Vec::new();
+    let mut inner_names=Vec::new();
+    let mut inner_reads=Vec::new();
     let mut unused_classes=Vec::new();
     // A later hoisted function could run before the class initializer.
     // References after the last such declaration cannot be in its body
@@ -471,6 +619,26 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
                 if (pos==0 || used[pos-1].0!=key) &&
                     (pos+1==used.len() || used[pos+1].0!=key || used[pos+1].1>=end.max(hoisted_end)) &&
                     (pure_prefix && end==a+4 || exposed.binary_search(&key).is_err()) {
+                    classes.push(a);
+                    class_ends.push(end-1);
+                } else if (pos==0 || used[pos-1].0!=key) && hoisted_end<=a &&
+                    exposed.binary_search(&key).is_err() && static_self(src,&t,a,end) {
+                    // Executable class names are observable through this.name.
+                    // Before linking, reserve a distinct printed inner name.
+                    let mut inner=String::from(key);
+                    if before {
+                        let mut candidate=String::from("_");
+                        candidate.push_str(key);
+                        if used.binary_search_by_key(&candidate.as_str(),|p|p.0).is_ok() ||
+                            graph.names.binary_search(&candidate).is_ok() {pure_prefix=false;continue;}
+                        inner=candidate;
+                        for i in a+3..end-1 {
+                            if word(i)==key && !matches!(word(i-1),"."|"?.") {
+                                inner_reads.push((i,inner_names.len()));
+                            }
+                        }
+                    }
+                    inner_names.push((a,inner));
                     classes.push(a);
                     class_ends.push(end-1);
                 }
@@ -580,6 +748,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     if !directives.is_empty() {out.push('S');}
     if script {out.push('P');}
     if receiver {out.push('T');}
+    if strict_function {out.push('W');}
     // Every binding in such a producer is a class. No other statement
     // can reassign a binding or run during the module's evaluation.
     if !ranges.is_empty() && ranges.iter().all(|&(a,b)| b==a+4 && word(a)=="class" &&
@@ -665,7 +834,17 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             if joined.binary_search(&i).is_err() {out.push_str("var ");}
             out.push_str(word(i+1));
             out.push_str(" = class");
+            if let Ok(k)=inner_names.binary_search_by_key(&i,|p|p.0) {
+                out.push(' ');
+                out.push_str(&inner_names[k].1);
+            }
             offset=t[i+1].end;
+            continue;
+        }
+        if let Ok(k)=inner_reads.binary_search_by_key(&i,|p|p.0) {
+            out.push_str(&src[offset..t[i].start]);
+            out.push_str(&inner_names[inner_reads[k].1].1);
+            offset=t[i].end;
             continue;
         }
         if class_ends.binary_search(&i).is_ok() {

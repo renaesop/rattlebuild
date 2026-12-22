@@ -187,7 +187,7 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
     // Only rename lexical locals. An unbound read refers to the host.
     if wrappers {
         for (i,s) in graph.names.iter().enumerate() {
-            if !matches!(s.as_str(),"exports"|"module") || !allowed[i] || functions[i] || uses[i]==0 {continue;}
+            if !matches!(s.as_str(),"exports"|"module"|"require") || !allowed[i] || functions[i] || uses[i]==0 {continue;}
             let mut n=2usize;
             loop {
                 let mut fresh=s.clone();

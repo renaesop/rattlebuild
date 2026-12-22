@@ -302,7 +302,7 @@ impl Config {
                 data::quote(&last,&mut prelude);
                 prelude.push(';');
             }
-        }else if !self.initializer.is_empty() {
+        }else if !self.initializer.is_empty() && self.initializer!="@links" {
             namespace=fresh("__inject",&occupied,&generated);
             generated.push(namespace.clone());
             prelude.push_str("var ");
@@ -401,9 +401,14 @@ impl Config {
                         entry.local=fresh(&entry.path[entry.path.len()-1],&occupied,&generated);
                         generated.push(entry.local.clone());
                     }
-                    text.push('(');
-                    text.push_str(&entry.local);
-                    text.push_str("())");
+                    // Scope linking uses the binding itself, including live
+                    // updates. The isolated loader passes a getter instead.
+                    if self.initializer=="@links" {text.push_str(&entry.local);}
+                    else {
+                        text.push('(');
+                        text.push_str(&entry.local);
+                        text.push_str("())");
+                    }
                 } else if entry.shared || entry.inject!=0 {
                     if entry.local.is_empty() {
                         entry.local=if entry.inject!=0 {
