@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.57'
+export const version = '0.3.0-dev.58'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -309,7 +309,11 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     if (/[\r\n\0]/.test(file) || file.length > 4096) throw new TypeError('Invalid JSX sourcefile')
     header += file + '\n'
   }
-  const jsxSettings=!!header
+  // JSON modules use the same flag for a sanitized default binding.
+  // Include the header in sourceOffset so diagnostics point into the JSON.
+  if(loader==='json' && !bundle && (features & 3145728)===3145728)
+    header=sourceDefaultName(file)+'\n'
+  const hasHeader=!!header
   if (definitions && data < 0) {
     header=definitions+header
     features|=1073741824
@@ -332,7 +336,7 @@ function inputFor(source, loader, minify, bundle, treeShaking = false, roots = '
     header=(!compat && extra<16 ? String.fromCharCode(48+extra) :
       tag+extra.toString(16).padStart(extended?8:6,'0'))+header
   }
-  const flags = mode + 64 * Number(jsxSettings) + 2 * Number(minify) + 4 * Number(bundle)
+  const flags = mode + 64 * Number(hasHeader) + 2 * Number(minify) + 4 * Number(bundle)
   if (source.length > maxInput) throw new RangeError('Input exceeds 256 KiB')
   // The optional prefix leaves all eight legacy JS flags available.
   const extended = (syntax || ascii) && data < 0
@@ -1846,6 +1850,8 @@ function projectOutput(path,content) {
   return output
 }
 
+const watchInterval=60,emptyReadRetries=4
+
 function projectSystem(o) {
   const node = typeof process !== 'undefined' && process.versions?.node && process.getBuiltinModule
   const path = node ? process.getBuiltinModule('node:path') : null
@@ -1951,9 +1957,10 @@ function projectSystem(o) {
     if(!cache.has(real)) cache.set(real,cache.get(file))
     return real
   }
-  function read(file) {
+  const freshEmpty=new WeakSet()
+  function read(file,refresh=false) {
     file=physical(file)
-    if (cache.has(file)) return cache.get(file)
+    if (!refresh && cache.has(file)) return cache.get(file)
     watch(file)
     if (!fs) throw new Error('Missing module ' + file)
     const real = fs.realpathSync(file)
@@ -1966,6 +1973,7 @@ function projectSystem(o) {
       inputs.add(real)
       const bytes = new Uint8Array(fs.readFileSync(fd))
       if (bytes.byteLength > maxInput) throw new Error('Input exceeds 256 KiB')
+      if(!bytes.length && (stat.size || Date.now()-stat.ctimeMs<emptyReadRetries*watchInterval)) freshEmpty.add(bytes)
       cache.set(file,bytes)
       return bytes
     } finally {fs.closeSync(fd)}
@@ -2046,7 +2054,7 @@ function projectSystem(o) {
     const name=relative(file)
     return name==='..'||name.startsWith('../')||path?.isAbsolute(name)
   }
-  return {cwd,fs,path,virtual,absolute,relative,dirname,read,has,identity,watch,watchPlugin,watched,inputs,commit,removeStale,outsideVirtualRoot}
+  return {cwd,fs,path,virtual,absolute,relative,dirname,read,freshEmpty,has,identity,watch,watchPlugin,watched,inputs,commit,removeStale,outsideVirtualRoot}
 }
 
 function projectOptions(o) {
@@ -3933,7 +3941,17 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (result.errors.length) return
   let contents=custom?.contents
   const fromFile=contents===undefined && ref.namespace==='file' && !ref.stdin
-  if (fromFile) contents=sys.read(ref.path)
+  if (fromFile) {
+    contents=sys.read(ref.path)
+    // Editors may truncate before writing. Retry recent empty disk inputs
+    // with the usual size, path and descriptor checks. Bound the wait so
+    // intentional empty files still replace the previous output.
+    for(let i=0;state.watching && i<emptyReadRetries && sys.freshEmpty.has(contents);i++) {
+      yield new Promise(resolve=>setTimeout(resolve,watchInterval))
+      projectCheck(state)
+      contents=sys.read(ref.path,true)
+    }
+  }
   if (contents===undefined) throw new Error('No loader is configured for "'+displayPath(node,'log')+'"')
   if (typeof contents!=='string' && !(contents instanceof Uint8Array)) throw new Error('Expected text or bytes for '+displayPath(node,'log'))
   node.loader=custom?.loader ?? (fromFile ? projectLoader(o,ref.path) : 'js')
@@ -3970,7 +3988,7 @@ function* projectVisit(env,ref,depth=0,kind) {
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
     const transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode)
-    node.code=transformed.code
+    node.code=projectReexports(env,node)??transformed.code
     node.map=transformed.map
     if(result.metafile && !node.css && !dataLoaders.includes(loader)) {
       // Keep the input's format separate from conversion of the output.
@@ -4324,9 +4342,13 @@ function projectComment(node) {
 function projectDefaultName(env,node) {
   // Do not put a directory above the output base into an identifier.
   const path=node.namespace==='file'?env.sys.relative(node.path,env.outputBase):node.path
+  return sourceDefaultName(path,node.sheet)
+}
+
+function sourceDefaultName(path,sheet) {
   const parts=path.replaceAll('\\','/').split('/')
   let base=parts.pop().replace(/\.[^.]*$/,'')
-  if(node.sheet) base=base.replace(/\.module$/,'')
+  if(sheet) base=base.replace(/\.module$/,'')
   if(base==='index' && parts.at(-1) && parts.at(-1)!=='..') base=parts.at(-1).replace(/\.[^.]*$/,'')||base
   const words=base.replace(/^[^a-zA-Z]+/,'').match(/[a-zA-Z0-9]+/g)
   return (words?words.join('_'):'_')+'_default'
@@ -4411,6 +4433,38 @@ function projectNamespaceRuntime(env,helper,register='') {
   return run(env.module,encoder.encode('w#namespace\n'+helper+'\n'+register))
 }
 
+// Conversion of a barrel with only static re-exports needs the same
+// live getters and early publication as a CommonJS bundle. Keep every
+// specifier verbatim. No module resolution, loader or plugin runs here.
+function projectReexports(env,node) {
+  const {options:o}=env
+  if(env.format!=='cjs' || node.css || dataLoaders.includes(node.loader) || o.metafile || o.sourcemap ||
+      o.preserveFormatting || o.globalName || o.inject || o.legalComments || !node.source.includes('export') ||
+      node.source.startsWith('#!') || env.renamer?.filter || env.renamer?.identifiers) return
+  const root={...node,requests:[],exports:new Map(),imports:new Map(),origins:new Map()}
+  try {
+    projectBindings(root,projectRecords(env,root,'',false))
+  } catch(error) {
+    if(error instanceof SyntaxError || error instanceof RangeError) return
+    throw error
+  }
+  if(!root.esm || root.code || root.imports.size || !root.requests.length) return
+  const deps=new Map()
+  for(const edge of root.requests) {
+    if(edge.kind!=='import-statement' || !edge.star && !edge.bound || edge.phase ||
+        edge.assert || Object.keys(edge.with??{}).length) return
+    if(!deps.has(edge.path))deps.set(edge.path,{external:true,path:edge.path,namespace:'external'})
+    edge.dep=deps.get(edge.path)
+    if(edge.star)root.dynamicStar=true
+  }
+  for(const [name,binding] of root.exports) {
+    if(!binding.edge || name==='__esModule') return
+    root.origins.set(name,{node:binding.edge.dep,name:binding.key==='*'?null:binding.key})
+  }
+  const graph={edges:new Set(root.requests),needed:new Map([[root,new Set(root.exports.keys())]])}
+  return projectScopeBundle(env,root,[root],graph,'',dep=>jsQuoted(dep.path))
+}
+
 // Link static, acyclic ES modules in dependency order. Other graphs use
 // isolated module scopes. Nothing is committed until every binding checks.
 function projectScopeBundle(env,root,modules,graph,out,spec) {
@@ -4425,7 +4479,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     if(!reserved) {
       // Reserve a superset, including nested parameters and free globals.
       // The native pass separately validates every shared-scope read.
-      reserved=new Set()
+      reserved=new Set(common?['module','exports','require']:[])
       for(const item of modules) if(!item.data) {
         for(const local of item.imports.keys()) reserved.add(local)
         for(const m of item.code.matchAll(/[a-zA-Z_$][\w$]*/g)) reserved.add(m[0])
@@ -4852,7 +4906,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
     function append(node,code) {
       if(!code) return
       if(node===previous) parts[parts.length-1]+=(compact?'':'\n')+code
-      else parts.push((compact?'':projectComment(node))+code)
+      else parts.push((compact || !env.bundle?'':projectComment(node))+code)
       previous=node
     }
     function visit(node) {
@@ -6851,6 +6905,7 @@ export async function context(options={}) {
     if(!active) {
       env=projectEnv(module,settings,hooks)
       const job=env
+      job.state.watching=!!timer
       changedAt=undefined
       active=Promise.resolve().then(()=>execute(job)).finally(()=>{active=undefined})
     }
@@ -6897,7 +6952,7 @@ export async function context(options={}) {
         if(settings.logLevel==='info') process.stderr.write('[watch] build started (change: '+JSON.stringify(trigger)+')\n')
         rebuild().catch(()=>{})
       }
-    },60)
+    },watchInterval)
     rebuild().catch(()=>{})
   }
   async function serve(options={}) {

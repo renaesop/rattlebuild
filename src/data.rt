@@ -314,10 +314,10 @@ impl<'a> Json<'a> {
 }
 
 fn parse(src:&str,define:bool,expression:bool)->Result<String,&'static str> {
-    parse_mode(src,define,expression,0,0)
+    parse_mode(src,define,expression,0,0,"",false)
 }
 
-fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8)->Result<String,&'static str> {
+fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8,default_name:&str,arbitrary:bool)->Result<String,&'static str> {
     let linked=flags&4!=0;
     let module=linked || format!=0;
     let pretty=module && flags&2==0;
@@ -357,7 +357,7 @@ fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8)->Result<
         if !records.is_empty() {crate::write_all(2,records.as_bytes());}
     }
     result?;
-    if format==3145728 {return Ok(esm(&out,&parser.members,pretty));}
+    if format==3145728 {return Ok(esm(&out,&parser.members,pretty,parser.ascii,default_name,arbitrary));}
     Ok(out)
 }
 
@@ -365,21 +365,27 @@ pub fn constant(src:&str)->Result<String,&'static str> {parse(src,true,false)}
 
 pub fn expression(src:&str)->Result<String,&'static str> {parse(src,false,true)}
 
-pub fn emit(src: &str, json: bool, bundle: bool, format: u32, flags: u8) -> Result<String, &'static str> {
+pub fn emit(src: &str, json: bool, bundle: bool, format: u32, flags: u8, arbitrary:bool) -> Result<String, &'static str> {
     // The project linker asks for individual members. Legacy bundles and
     // standard JSON modules only consume the default object.
-    if bundle && json && flags&1!=0 {return parse_mode(src,false,false,0,flags|2);}
+    if bundle && json && flags&1!=0 {return parse_mode(src,false,false,0,flags|2,"",false);}
     if !bundle && (format==1048576 || format==3145728) {
         let pretty=flags&2==0;
         let mut value=String::new();
         if json {
-            value=parse_mode(src,false,false,format,flags)?;
+            let (name,source)=if format==3145728 && flags&64!=0 {
+                let bad="Invalid JSON module name";
+                let (name,tail)=src.split_once('\n').ok_or(bad)?;
+                if !name.ends_with("_default") || crate::unicode::name_end(name,0)!=name.len() {return Err(bad);}
+                (name,tail)
+            } else {("stdin_default",src)};
+            value=parse_mode(source,false,false,format,flags,name,arbitrary)?;
             if format==3145728 {return Ok(value);}
         } else {
             let mut raw=String::new();
             quote(src,&mut raw);
             crate::js_string::literal(&raw,false,false,flags&1==0,&mut value);
-            if format==3145728 {return Ok(esm(&value,&[],pretty));}
+            if format==3145728 {return Ok(esm(&value,&[],pretty,false,"stdin_default",false));}
         }
         let mut result=String::from(if pretty {"module.exports = "} else {"module.exports="});
         result.push_str(&value);
@@ -400,30 +406,87 @@ pub fn emit(src: &str, json: bool, bundle: bool, format: u32, flags: u8) -> Resu
     Ok(out)
 }
 
-// A named export and its property on the default object must refer to
-// the same value. Keep the final occurrence of each binding and leave
-// all other properties, including computed prototype keys, in place.
-fn esm(value:&str, members:&[(usize,usize,usize)], pretty:bool) -> String {
-    let mut keys=Vec::new();
-    for (i,&(start,expr,_)) in members.iter().enumerate() {
-        let end=expr-if pretty {2} else {1};
-        let key=&value[start..end];
-        if crate::parser::binding_name(key) && !matches!(key,"arguments"|"eval") {
-            keys.push((String::from(key),i));
+// JSON keys can differ while mapping to the same identifier. Reserve a
+// slot for each stem and generated suffix. A repeated stem resumes at
+// its previous suffix instead of scanning all earlier aliases again.
+fn slot(names:&[(String,usize)],key:&str)->usize {
+    let mut i=0;
+    for &b in key.as_bytes() {i=(i*131+b as usize)%names.len();}
+    while !names[i].0.is_empty() && names[i].0!=key {i=(i+1)%names.len();}
+    i
+}
+
+fn allocate(names:&mut [(String,usize)],base:&str)->String {
+    let i=slot(names,base);
+    if names[i].0.is_empty() {
+        names[i]=(String::from(base),2);
+        if crate::parser::binding_name(base) && !matches!(base,"arguments"|"eval") {
+            return String::from(base);
         }
     }
-    keys.sort_unstable();
-    let mut chosen=vec![false;members.len()];
-    for i in 0..keys.len() {
-        if i+1==keys.len() || keys[i+1].0!=keys[i].0 {chosen[keys[i].1]=true;}
+    loop {
+        let mut local=String::from(base);
+        local.push_str(&names[i].1.to_string());
+        names[i].1+=1;
+        let j=slot(names,&local);
+        if names[j].0.is_empty() {
+            names[j]=(local.clone(),2);
+            return local;
+        }
     }
-    // Avoid shadowing a named export with the generated default binding.
-    let mut local=String::from("stdin_default");
-    let mut suffix=2;
-    while keys.binary_search_by(|entry|entry.0.cmp(&local)).is_ok() {
-        local=String::from("stdin_default");
-        local.push_str(&suffix.to_string());
-        suffix+=1;
+}
+
+fn symbol(name:&str,ascii:bool)->String {
+    let mut result=String::new();
+    for c in name.chars() {
+        if ascii && !c.is_ascii() {crate::js_string::escape(&mut result,c as u32,false);}
+        else {result.push(c);}
+    }
+    result
+}
+
+// JSON data can contain isolated surrogates. These are legal object keys
+// but not ModuleExportNames. Decode only the canonical printed spelling,
+// keeping the original property in the default object in every case.
+fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_name:&str,arbitrary:bool)->String {
+    let mut keys=Vec::new();
+    let mut locals=vec![String::new();members.len()+1];
+    let colon=if pretty {2} else {1};
+    for (i,&(start,expr,_)) in members.iter().enumerate() {
+        let key=&value[start..expr-colon];
+        let key=if key.starts_with('[') {&key[1..key.len()-1]} else {key};
+        let name=if matches!(key.as_bytes()[0],34|39) {
+            let Some(name)=crate::fold::decode_string(key) else {continue;};
+            name
+        } else {String::from(key)};
+        if name=="default" {continue;}
+        let identifier=!name.is_empty() && crate::unicode::name_end(&name,0)==name.len();
+        if !identifier && !arbitrary {continue;}
+        keys.push((name,i));
+    }
+    keys.push((String::from("default"),members.len()));
+    keys.sort_unstable();
+    // Keep only the last value for a repeated key, then allocate locals
+    // in source order independently of the sorted public export names.
+    for i in 0..keys.len() {
+        let (name,id)=&keys[i];
+        if i+1<keys.len() && keys[i+1].0==keys[i].0 {continue;}
+        if *id==members.len() {locals[*id]=String::from(default_name);continue;}
+        let mut base=String::new();
+        let mut pos=0;
+        for c in name.chars() {
+            if crate::unicode::identifier(name,pos,pos==0)!=0 {base.push(c);}
+            else {base.push('_');}
+            pos+=c.len_utf8();
+        }
+        if base.is_empty() {base.push('_');}
+        locals[*id]=base;
+    }
+    // Each member reserves at most its stem and one allocated name.
+    let mut names=Vec::new();
+    for _ in 0..4*locals.len()+1 {names.push((String::new(),0usize));}
+    for local in &mut locals {
+        if !local.is_empty() {*local=symbol(&allocate(&mut names,local),ascii);}
     }
     let eq=if pretty {" = "} else {"="};
     let tail=if pretty {";\n"} else {";"};
@@ -431,30 +494,42 @@ fn esm(value:&str, members:&[(usize,usize,usize)], pretty:bool) -> String {
     let mut object=String::new();
     let mut pos=0;
     for (i,&(start,expr,end)) in members.iter().enumerate() {
-        if !chosen[i] {continue;}
-        let key=&value[start..expr-if pretty {2} else {1}];
+        let local=&locals[i];
+        if local.is_empty() {continue;}
+        let key=&value[start..expr-colon];
         code.push_str("var ");
-        code.push_str(key);
+        code.push_str(local);
         code.push_str(eq);
         code.push_str(&value[expr..end]);
         code.push_str(tail);
-        object.push_str(&value[pos..start]);
-        object.push_str(key);
+        let stop=if key==local {start} else {expr};
+        object.push_str(&value[pos..stop]);
+        object.push_str(local);
         pos=end;
     }
     object.push_str(&value[pos..]);
     code.push_str("var ");
-    code.push_str(&local);
+    code.push_str(&locals[members.len()]);
     code.push_str(eq);
     code.push_str(&object);
     code.push_str(tail);
     code.push_str(if pretty {"export {\n  "} else {"export{"});
-    code.push_str(&local);
-    code.push_str(" as default");
+    let mut first=true;
     for (key,id) in &keys {
-        if chosen[*id] {
-            code.push_str(if pretty {",\n  "} else {","});
-            code.push_str(key);
+        let local=&locals[*id];
+        if local.is_empty() {continue;}
+        if !first {code.push_str(if pretty {",\n  "} else {","});}
+        first=false;
+        code.push_str(local);
+        let alias=if !key.is_empty() && crate::unicode::name_end(key,0)==key.len() {
+            symbol(key,ascii)
+        } else {
+            let (start,expr,_)=members[*id];
+            String::from(&value[start..expr-colon])
+        };
+        if local!=&alias {
+            code.push_str(" as ");
+            code.push_str(&alias);
         }
     }
     code.push_str(if pretty {"\n};\n"} else {"};\n"});

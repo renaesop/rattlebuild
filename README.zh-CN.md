@@ -73,7 +73,7 @@ try {
 }
 ```
 
-使用文件入口时，可以调用 `await ctx.watch()` 监听修改。通过 EventSource 连接 `/esbuild` 后，`change` 事件会列出新增、删除和更新的输出路径。`copy` 入口保留原始字节与扩展名。生成源文件时，如果先清空再写入，监听器可能在中间读到空文件。可以写好临时文件后原子替换，或用 `await ctx.watch({delay: 100})` 给写入过程预留时间，单位为毫秒。在主线程启动且不含插件的磁盘写入监听会使用独立的 Node 工作线程。插件和内存构建在调用方线程运行。使用这些 Node 接口时请保留包内的 `lib/` 目录。
+使用文件入口时，可以调用 `await ctx.watch()` 监听修改。通过 EventSource 连接 `/esbuild` 后，`change` 事件会列出新增、删除和更新的输出路径。`copy` 入口保留原始字节与扩展名。如果刚改动的磁盘输入为空，监听器每隔 60 毫秒复读一次，最多 4 次。文件持续为空时仍会输出空文件。较慢的原地写入仍可能让监听器读到不完整的内容。建议先写好临时文件再原子替换，或用 `await ctx.watch({delay: 100})` 给写入预留时间，单位为毫秒。macOS 高并发读取时，替换输出的瞬间仍可能遇到 `ENOENT`。需要连续读取的程序可以重试打开文件。在主线程启动且不含插件的磁盘写入监听会使用独立的 Node 工作线程。插件和内存构建在调用方线程运行。使用这些 Node 接口时请保留包内的 `lib/` 目录。
 
 监听模式也会跟踪配置文件和继承的配置。配置解析失败时，监听器会清理上一次生成且之后未被改动的产物，保留已被单独编辑的文件。未开启监听时，手动调用 `ctx.rebuild()` 遇到配置错误会保留旧产物。
 
@@ -180,7 +180,7 @@ console.log(code)
 
 - **旧式装饰器**　方法可以读到装饰器替换后的类，静态初始化期间读到原始类。同时包含计算成员名和静态初始化的类仍会保留原有内部绑定。
 - **TypeScript 模块文件**　对 `.mts` 和 `.cts` 文件，`transform` 传入 `loader: 'default'` 和对应的 `sourcefile` 后，会采用与自动加载文件相同的语法限制。可用 `value as T` 和 `<T,>(v: T) => v` 避免歧义。显式传入 `loader: 'ts'` 则按普通 TypeScript 解析。后续常见的声明、分隔符和表达式错误会保留先前的歧义诊断，其他多错误组合仍可能与上游有差异。
-- **dev.21 加载器变更**　`json` 和 `text` 的 `transform`、`transformSync` 默认输出 CommonJS。原先使用默认导入的代码请显式传入 `format: 'esm'`。JSON 对象的普通标识符键也可以具名导入，和默认导出中对应的属性共享同一个值。无法用作局部变量名的键请通过默认导出读取。
+- **dev.21 加载器变更**　`json` 和 `text` 的 `transform`、`transformSync` 默认输出 CommonJS。原先使用默认导入的代码请显式传入 `format: 'esm'`。JSON 转 ESM 时，[具名导出](docs/parser-specs.md#json-export-names-and-commonjs-re-exports)与默认对象的对应属性共享同一个值。目标环境支持任意模块名时，可以通过别名导入 `"x-y"` 等键。含孤立代理码的键、`default` 属性以及目标环境不支持的键名可通过默认对象读取。
 - `transform` 支持 JS、TS、JSX、TSX、JSON、文本和基础 CSS。支持类和私有字段、生成器、正则、模板插值、解构、泛型及部分条件类型。支持映射类型、模板字面量类型、类型导入、重载声明擦除和构造函数参数属性。派生类中的参数属性支持在直接调用、条件分支或 `return super()` 后初始化。支持擦除仅用于类型的导入导出，遇到局部同名变量和保留的 JSX 时可能多保留部分导入。JS 和 TS 可生成 Source Map。Rattle 编译器支持部分基础值比较、一元表达式和字符串拼接的常量折叠。
 - 在示例页选择 **Enum and namespace**，可以查看数字枚举的反向映射，以及合并到同一个枚举上的命名空间。已支持字符串成员、部分常量与计算表达式。命名空间支持对象和数组的解构导出。顶层 `export = value` 在模块主体执行完毕后赋给 `module.exports`。支持折叠常量成员和字符串值的 UTF-16 长度。动态初始化、成员写入或把枚举对象传给其他代码都可能阻止内联。这些变换后的源码映射仍待实现。
 - 文件构建和虚拟项目打包可以通过 Yarn Plug’n’Play 查找依赖和继承的 TypeScript 配置。解析器能读取 `.pnp.data.json`，也能从常见的 `.pnp.cjs` 和 `.pnp.js` 中提取静态清单数据，无需执行脚本。请使用已解压的依赖。暂不支持 ZIP 归档、`ignorePatternData` 和任意初始化代码。清单也受 256 KiB 输入上限约束，见[相关测试](test/pnp37.test.mjs)。
@@ -285,10 +285,10 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.57 的 Wasm 为 1,922,472 字节，gzip 后为 714,259 字节。加上单独压缩的 JavaScript 接口共 814,902 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.58 的 Wasm 为 1,925,088 字节，gzip 后为 715,470 字节。加上单独压缩的 JavaScript 接口共 817,017 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev57-linux-test-run)中 16,064 项通过，456 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev58-linux-test-run)中 16,069 项通过，451 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

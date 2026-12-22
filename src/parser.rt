@@ -2543,8 +2543,11 @@ impl<'a> Parser<'a> {
                     }
                     let path = token_text(self.src, self.tokens, m.path);
                     let value = &path[1..path.len()-1];
+                    // Preserve URL suffixes and package import specifiers.
+                    // The flat record still excludes separators, quotes and escapes.
                     for &c in value.as_bytes() {
-                        if !word(c) && !matches!(c,b'.' | b'/' | b'-' | b':' | b'@' | b'+') { return Err("Unsupported module path"); }
+                        if !word(c) && !matches!(c,b'.' | b'/' | b'-' | b':' | b'@' | b'+' |
+                            b'?' | b'#' | b'&' | b'=' | b'%') { return Err("Unsupported module path"); }
                     }
                     plan.push_str("I ");
                     plan.push_str(value);

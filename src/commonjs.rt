@@ -30,18 +30,23 @@ fn facade(header:&str)->Result<String,&'static str> {
     if !valid(convert) || !forward.is_empty() && !valid(forward) {return Err(bad);}
     let mut out=String::from("function ");
     out.push_str(convert);
-    out.push_str("(s){var O=({}).constructor,t=typeof module==='undefined'&&typeof exports!=='undefined'?exports:O.create(null);");
+    out.push_str("(s){var O=({}).constructor,t=typeof module==='undefined'&&typeof exports!=='undefined'?exports:{};");
     out.push_str("if(!O.prototype.hasOwnProperty.call(s,'__esModule'))O.defineProperty(t,'__esModule',{value:true});");
     out.push_str("O.keys(s).forEach(function(k){O.defineProperty(t,k,O.getOwnPropertyDescriptor(s,k))});return t}");
-    if !forward.is_empty() {
-        out.push_str("function ");
-        out.push_str(forward);
-        out.push_str("(s,m,t){var O=({}).constructor;if(m!=null)O.getOwnPropertyNames(m).forEach(function(k){");
-        out.push_str("if(k==='default'||k==='__esModule'||O.prototype.hasOwnProperty.call(s,k))return;");
-        out.push_str("var d={enumerable:O.getOwnPropertyDescriptor(m,k).enumerable,get:function(){return m[k]}};");
-        out.push_str("O.defineProperty(s,k,d);if(t)O.defineProperty(t,k,d)})}");
-    }
+    if !forward.is_empty() {forward_exports(forward,&mut out);}
     Ok(out)
+}
+
+// The star is a snapshot of own property names, with live values.
+// A proxy can drop its descriptor after reporting a key. Default to
+// enumerable in that case, without reading the value during setup.
+pub(crate) fn forward_exports(name:&str,out:&mut String) {
+    out.push_str("function ");
+    out.push_str(name);
+    out.push_str("(s,m,t){var O=({}).constructor;if(m!==null&&typeof m==='object'||typeof m==='function')O.getOwnPropertyNames(m).forEach(function(k){");
+    out.push_str("if(k==='default'||k==='__esModule'||O.prototype.hasOwnProperty.call(s,k))return;");
+    out.push_str("var p=O.getOwnPropertyDescriptor(m,k),d={enumerable:!p||p.enumerable,get:function(){return m[k]}};");
+    out.push_str("O.defineProperty(s,k,d);if(t&&!O.prototype.hasOwnProperty.call(t,k))O.defineProperty(t,k,d)})}");
 }
 
 // Node's CommonJS lexer recognizes module.exports object literals and

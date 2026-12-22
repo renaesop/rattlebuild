@@ -185,8 +185,8 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     // The data-loader bank uses bits 3 and 4 for JSON, text and CSS.
     if flags & 32 != 0 {
         return match flags & 24 {
-            0 => data::emit(source, true, bundle, format, flags),
-            8 => data::emit(source, false, bundle, format, flags),
+            0 => data::emit(source, true, bundle, format, flags, features & 16384 == 0),
+            8 => data::emit(source, false, bundle, format, flags, features & 16384 == 0),
             16 if features & 16384 != 0 => css_modules::print_local(source,flags),
             16 => css::emit_for_target(source, flags, features),
             24 => {

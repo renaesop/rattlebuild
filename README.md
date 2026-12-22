@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 
-**814,902 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**817,017 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -147,7 +147,7 @@ try {
 }
 ```
 
-For file entry points, call `await ctx.watch()` to rebuild on edits. An EventSource connected to `/esbuild` receives a `change` event listing added, removed and updated paths. A `copy` entry keeps its original bytes and extension. A writer that truncates a source file before filling it can trigger a build of the empty file. Use an atomic rename when generating inputs, or allow for the write interval with `await ctx.watch({delay: 100})` (milliseconds). Plugin-free disk watches started on the main thread use a Node worker. Plugins and in-memory builds run in the calling thread. Keep the package's `lib/` folder for these Node APIs.
+For file entry points, call `await ctx.watch()` to rebuild on edits. An EventSource connected to `/esbuild` receives a `change` event listing added, removed and updated paths. A `copy` entry keeps its original bytes and extension. When a recently changed disk input is empty, the watcher retries it up to four times at 60 ms intervals. A file that stays empty is published as empty. A slower in-place write can still expose incomplete data. Prefer an atomic rename when generating inputs, or allow for the write interval with `await ctx.watch({delay: 100})` (milliseconds). Under heavy concurrent access on macOS, a reader can occasionally get `ENOENT` during replacement. Readers that need continuous access should retry the open. Plugin-free disk watches started on the main thread use a Node worker. Plugins and in-memory builds run in the calling thread. Keep the package's `lib/` folder for these Node APIs.
 
 Disk watches track configuration files and inherited settings. If configuration parsing fails, a watch can remove unchanged outputs it generated on the previous build. An output edited independently is left in place. A manual `ctx.rebuild()` outside watch mode leaves the previous output in place on a configuration error.
 
@@ -252,12 +252,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.57 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.58 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,922,472 | 13,978,850 |
-| Wasm, gzip | 714,259 | 3,726,180 |
-| Wasm + JS | 2,268,002 | 14,032,885 |
-| Wasm + JS, gzip | 814,902 | 3,741,507 |
+| Wasm | 1,925,088 | 13,978,850 |
+| Wasm, gzip | 715,470 | 3,726,180 |
+| Wasm + JS | 2,273,461 | 14,032,885 |
+| Wasm + JS, gzip | 817,017 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -267,7 +267,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 
 - **Legacy decorators** — Methods can see the class replacement after decoration while static initialization sees the original class. Classes with both computed member names and static initializers still retain their original internal class binding.
 - **TypeScript module files** — For `transform`, set `loader: 'default'` and a `.mts` or `.cts` `sourcefile` to use the same restrictions as automatic file loading. Use `value as T` and `<T,>(v: T) => v` to avoid ambiguous syntax. An explicit `loader: 'ts'` selects ordinary TypeScript syntax. Common declaration, delimiter and expression errors preserve earlier ambiguity diagnostics. Other combinations of syntax errors may still differ.
-- **Data loader migration in dev.21** — `transform` and `transformSync` now return CommonJS by default for `json` and `text`. Pass `format: 'esm'` to keep using a default import. For a JSON object, ordinary binding names are also exported individually. A named member and its property on the default object share the same value. Use the default object for keys that cannot be local bindings.
+- **Data loader migration in dev.21** — `transform` and `transformSync` now return CommonJS by default for `json` and `text`. Pass `format: 'esm'` to keep using a default import. When converting JSON to ESM, [named exports](docs/parser-specs.md#json-export-names-and-commonjs-re-exports) share their values with the default object. Targets that support arbitrary module names can import a key such as `"x-y"` under a local alias. Use the default object for unpaired surrogates, the key `default` or unsupported names.
 - `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. Type annotations are erased without type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Type-only imports and exports are erased. Implicit import elision is conservative around shadowed names and preserved JSX. Derived constructors can initialize parameter properties after a direct, conditional or returned `super()` call. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
 - Choose **Enum and namespace** in the playground for a TypeScript numeric enum with a reverse lookup and a merged namespace. The native transform supports string and computed members, some constant expressions and repeated declarations. Namespace exports can destructure objects and arrays. A top-level `export = value` assigns to `module.exports` after the module body runs. Constant members and the UTF-16 length of string values can be folded. Dynamic initializers, writes or passing an enum object to other code can prevent inlining. Source maps for these expansions remain open.
 - File builds and virtual bundles can resolve dependencies and inherited TypeScript settings using Yarn Plug’n’Play. The resolver reads `.pnp.data.json` and recognizes static registry data in common `.pnp.cjs` and `.pnp.js` files without executing them. Use unpacked packages. Zip archives, `ignorePatternData` and arbitrary initialization code are unsupported. The 256 KiB input limit also applies to manifests. See the [Plug’n’Play tests](test/pnp37.test.mjs).
@@ -348,7 +348,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev57-linux-test-run) records 16,064 passing and 456 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev58-linux-test-run) records 16,069 passing and 451 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

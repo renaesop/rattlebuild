@@ -75,6 +75,7 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,asc
     let mut declarations = String::new();
     let mut getters = String::new();
     let mut stars = String::new();
+    let forward=join(&[&prefix,"reExport"]);
     let mut names = Vec::new();
     let mut imported = Vec::new();
     let mut references = Vec::new();
@@ -107,9 +108,8 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,compact: bool,asc
             }
             references.push(value);
         } else if kind == "A" {
-            stars.push_str(&join(&[&object,".keys(",&dep,").forEach(k=>{if(k!=='default'&&k!=='__esModule'&&!",
-                &object,".prototype.hasOwnProperty.call(",&exports,",k))",&object,".defineProperty(",
-                &exports,",k,{enumerable:true,get:()=>",&dep,"[k]})});"]));
+            if stars.is_empty() {crate::commonjs::forward_exports(&forward,&mut stars);}
+            stars.push_str(&join(&[&forward,"(",&exports,",",&dep,");"]));
         } else if kind == "E" || kind == "X" {
             if names.contains(&alias) { return Err("Duplicate export"); }
             if alias == "__esModule" { return Err("Cannot export __esModule to CommonJS"); }
