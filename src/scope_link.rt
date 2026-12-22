@@ -22,14 +22,49 @@ pub(crate) fn single(src:&str,t:&[lexer::Token])->bool {
     depth==0
 }
 
+// A namespace with literal exported values has one private parameter,
+// used only as a member base. Other initializers may close over this name
+// or shadow it, so leave them to the isolated module path on conflict.
+fn namespace_slots(src:&str,t:&[lexer::Token],ranges:&[(usize,usize)])->Vec<(usize,usize,usize)> {
+    let w=|i:usize| &src[t[i].start..t[i].end];
+    let mut slots=Vec::new();
+    for pair in ranges.windows(2) {
+        let (a,b)=pair[0];
+        let (c,end)=pair[1];
+        if b!=a+3 || b!=c || end<c+19 || w(a)!="var" || !name(w(a+1)) || w(a+2)!=";" ||
+            w(c)!="(" || w(c+1)!="(" || !name(w(c+2)) || w(c+3)!=")" || w(c+4)!="=>" || w(c+5)!="{" ||
+            w(end-13)!="}" || w(end-12)!=")" || w(end-11)!="(" || w(end-10)!=w(a+1) ||
+            w(end-9)!="||" || w(end-8)!="(" || w(end-7)!=w(a+1) || w(end-6)!="=" ||
+            w(end-5)!="{" || w(end-4)!="}" || w(end-3)!=")" || w(end-2)!=")" || w(end-1)!=";" {continue;}
+        let mut i=c+6;
+        while i+6<=end-13 && w(i)==w(c+2) && w(i+1)=="." && w(i+3)=="=" && w(i+5)==";" {
+            let v=w(i+4);
+            if !matches!(v,"null"|"true"|"false") && !v.starts_with('"') && !v.as_bytes()[0].is_ascii_digit() {break;}
+            i+=6;
+        }
+        if i==end-13 && w(c+2)!=w(a+1) {slots.push((a+1,c+2,end-7));}
+    }
+    slots
+}
+
 // Name planning uses actual module declarations, not every identifier in
 // the file. A second call edits only the declarations chosen by the linker.
 // Temporary namespace reads become ordinary import aliases in prepare().
 fn plan(header:&str,src:&str)->Result<String,&'static str> {
     let mut graph=requests::Graph::new(true);
     let mut targets=Vec::new();
+    let mut parameters=Vec::new();
+    let mut before=false;
+    let inventory=header=="?+";
     for pair in header[1..].split_ascii_whitespace() {
+        if inventory {break;}
+        if pair==":before" {before=true;continue;}
         let (key,value)=pair.split_once('=').ok_or("Missing link name")?;
+        let value=if let Some((outer,inner))=value.split_once(':'){
+            if !name(inner) {return Ok(String::new());}
+            parameters.push((key,inner));
+            outer
+        }else{value};
         if !name(key) || !matches!(value,"*"|"@") && !name(value) {return Ok(String::new());}
         targets.push((key,value));
     }
@@ -38,20 +73,91 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
     for &(_,target) in &targets {
         if !matches!(target,"*"|"@") {fresh.push(target);}
     }
+    for &(_,param) in &parameters {fresh.push(param);}
     fresh.sort_unstable();
+    parameters.sort_unstable();
     for &(key,_) in &targets {graph.names.push(String::from(key));}
     let mut t=lexer::scan(src)?;
+    if inventory {
+        let mut names=Vec::new();
+        for token in &t {
+            let s=&src[token.start..token.end];
+            if name(s) {names.push(s);}
+        }
+        names.sort_unstable();
+        for s in names {
+            if graph.names.last().map_or(true,|v|v!=s) {graph.names.push(String::from(s));}
+        }
+    }
     let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
     let word=|i:usize| &src[t[i].start..t[i].end];
-    if header=="?" {
+    let slots=namespace_slots(src,&t,&ranges);
+    if header=="?" || inventory {
         let mut out=String::from("D");
         for (s,_,_) in &bindings {out.push(' ');out.push_str(s);}
+        if inventory {
+            let mut active=vec![0usize;graph.names.len()];
+            let mut next=0;
+            for i in 0..t.len()-1 {
+                graph.advance(&mut next,i,&mut active);
+                if !t[i].atom || t[i].property_name==1 {continue;}
+                if let Ok(slot)=graph.names.binary_search(&String::from(word(i))) {
+                    if i>=active[slot] {
+                        out.push_str(" ?");
+                        out.push_str(word(i));
+                        active[slot]=t.len();
+                    }
+                }
+            }
+            for &(outer,inner,_) in &slots {
+                out.push_str(" +");
+                out.push_str(word(outer));
+                out.push('=');
+                out.push_str(word(inner));
+            }
+        }
         return Ok(out);
     }
+    let mut edits=Vec::new();
     let mut declarations=vec![t.len();targets.len()];
     for (s,index,var) in &bindings {
         let i=*index;
         let Ok(slot)=graph.names.binary_search(s) else {continue;};
+        if declarations[slot]!=t.len() || matches!(targets[slot].1,"*"|"@") || i==0 {return Ok(String::new());}
+        if let Ok(k)=slots.binary_search_by_key(&i,|x|x.0) {
+            let (_,param,write)=slots[k];
+            edits.push((write,String::from(targets[slot].1)));
+            if let Ok(p)=parameters.binary_search_by_key(&s.as_str(),|x|x.0) {
+                let next=parameters[p].1;
+                edits.push((param,String::from(next)));
+                let mut j=param+4;
+                while j<write-6 {edits.push((j,String::from(next)));j+=6;}
+            }
+            declarations[slot]=i;
+            continue;
+        }
+        if word(i-1)=="class" {
+            let end=t[i-1].statement_end;
+            if end<=i+2 || end>=t.len() || !static_self(src,&t,i-1,end) {return Ok(String::new());}
+            // Keep the class's immutable inner binding and observable
+            // name when moving its outer binding to the shared scope.
+            let mut inner=s.clone();
+            if before {
+                inner.insert(0,'_');
+                if fresh.binary_search(&inner.as_str()).is_ok() || (0..t.len()-1).any(|j|word(j)==inner) {return Ok(String::new());}
+            }
+            let mut declaration=String::from(targets[slot].1);
+            declaration.push_str(" = class ");
+            declaration.push_str(&inner);
+            edits.push((i-1,String::from("let")));
+            edits.push((i,declaration));
+            for j in i+2..end-1 {
+                if word(j)==s && !matches!(word(j-1),"."|"?.") {edits.push((j,inner.clone()));}
+            }
+            edits.push((end-1,String::from("};")));
+            declarations[slot]=i;
+            continue;
+        }
         // Nested var declarations belong to the program. A single
         // literal or identifier cannot infer a name from its binding.
         // Leave anonymous function and class initializers isolated.
@@ -61,7 +167,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
                 let v=word(i+2);
                 name(v) || v.starts_with('"') || v.starts_with('\'') || v.as_bytes()[0].is_ascii_digit()
             });
-        if declarations[slot]!=t.len() || matches!(targets[slot].1,"*"|"@") || i==0 || !simple_var &&
+        if !simple_var &&
             !ranges.iter().any(|&(a,b)| {
                 if i==a+2 && b>=a+8 && matches!(word(a),"const"|"let"|"var") &&
                     word(a+1)=="{" && word(a+3)=="}" && word(a+4)=="=" &&
@@ -79,6 +185,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             }) {return Ok(String::new());}
         declarations[slot]=i;
     }
+    edits.sort_unstable();
     let mut out=String::from("Q");
     let mut body=String::new();
     let mut offset=0;
@@ -93,6 +200,12 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         // Reject a destination even if it is hidden by a parameter,
         // block or catch scope. The allocator can miss Unicode names.
         if fresh.binary_search(&raw).is_ok() {return Ok(String::new());}
+        if let Ok(k)=edits.binary_search_by_key(&i,|x|x.0) {
+            body.push_str(&src[offset..t[i].start]);
+            body.push_str(&edits[k].1);
+            offset=t[i].end;
+            continue;
+        }
         if t[i].hidden || t[i].single_param || t[i].start<offset || unicode::identifier(raw,0,true)==0 {continue;}
         let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
         if i<shadow[slot] {continue;}
@@ -383,7 +496,8 @@ fn class_script(src:&str,t:&[lexer::Token],ranges:&[(usize,usize)],classes:&[usi
 
 // In a static block a reference to the surrounding class resolves to
 // the immutable inner binding, even after a later outer reassignment.
-// Limit widening to plain static blocks and direct class member reads.
+// Limit widening to static blocks with direct member reads and static
+// fields whose whole initializer is a call to the default constructor.
 // Reject a declaration, shorthand, or write that would need rebinding.
 fn static_self(src:&str,t:&[lexer::Token],start:usize,end:usize)->bool {
     if t[start].class_body!=start+2 {return false;}
@@ -391,8 +505,17 @@ fn static_self(src:&str,t:&[lexer::Token],start:usize,end:usize)->bool {
     let class=word(start+1);
     let mut depth=0usize;
     let mut found=false;
+    let mut field_end=0;
     for i in start+3..end-1 {
+        if i<field_end {continue;}
         let raw=word(i);
+        if depth==0 && raw=="static" && i+7<end && name(word(i+1)) && word(i+1)!=class &&
+            word(i+2)=="=" && word(i+3)=="new" && word(i+4)==class &&
+            word(i+5)=="(" && word(i+6)==")" && matches!(word(i+7),";"|"}") {
+            field_end=i+7;
+            found=true;
+            continue;
+        }
         if depth==0 && raw!=";" && !(raw=="static" && word(i+1)=="{") &&
             !(raw=="{" && word(i-1)=="static") {return false;}
         if raw=="{" {depth+=1;}
@@ -401,7 +524,8 @@ fn static_self(src:&str,t:&[lexer::Token],start:usize,end:usize)->bool {
             depth-=1;
         }
         if raw==class && !matches!(word(i-1),"."|"?.") {
-            if t[i+1].left!=i || t[i].key || !matches!(word(i+1),"."|"?.") {return false;}
+            let construct=word(i-1)=="new" && word(i+1)=="(" && t[i].atom;
+            if !construct && (t[i+1].left!=i || t[i].key || !matches!(word(i+1),"."|"?.")) {return false;}
             found=true;
         }
     }
@@ -435,7 +559,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if !helper.is_empty() && !name(helper) || !register.is_empty() && !name(register) {return Err("Invalid namespace helper");}
         return Ok(crate::namespace::runtime(helper,register));
     }
-    if header=="?" || header.starts_with('@') {return plan(header,src);}
+    if matches!(header,"?"|"?+") || header.starts_with('@') {return plan(header,src);}
     if src.starts_with("#!") || src.contains("\\u") {return Ok(String::new());}
     let mut graph=requests::Graph::new(true);
     let mut aliases=Vec::new();
@@ -557,7 +681,8 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             if unicode::name_end(raw,0)!=raw.len() {return Ok(String::new());}
             // An explicit property key in a pattern is not a reference
             // or a declaration. Shorthand and computed keys still count.
-            if (t[i].property_name!=1 || word(i+1)!=":") &&
+            let field=i>0 && word(i-1)=="static" && word(i+1)=="=";
+            if (t[i].property_name!=1 || word(i+1)!=":" && !field) &&
                 (i==0 || !matches!(word(i-1),"."|"?.")) {used.push((raw,i));}
         }
     }

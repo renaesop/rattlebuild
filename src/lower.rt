@@ -3,7 +3,8 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
-pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, records:bool, symbols:&[(String,String)],field_keys:&[String]) -> Result<Option<String>, &'static str> {
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, mut plan:Option<&mut String>, symbols:&[(String,String)],field_keys:&[String]) -> Result<Option<String>, &'static str> {
+    let records=plan.is_some();
     let features = if code.contains("accessor") { features | 65536 } else { features };
     let mut bigint = false;
     let mut pass = 0;
@@ -11,6 +12,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
     let mut imported=false;
     let mut check_await=features & 8192 != 0;
     let mut groups = 0;
+    let mut spread_helpers=crate::lower_object::Helpers::new();
     loop {
         if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
         let mut tokens = lexer::scan(&code)?;
@@ -61,18 +63,20 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
             pass += 1;
             let result = match pass {
                 1 => basic(&code,&tokens,features,targets,flags&4!=0,&mut bigint)?,
-                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets,field_keys,flags & 1!=0)?,
+                2 if features & 65543 != 0 => lower_class::lower(&code,&tokens,features,targets,field_keys,flags & 1!=0,plan.as_deref_mut())?,
                 4 if features & lower_async::ASYNC != 0 => lower_async::lower(&code,&tokens,features,targets)?,
                 5 if features & 120 != 0 => lower_expr::lower(&code,&tokens,features,targets)?,
                 // Destructure parameters before async lowering can move
                 // them into a generator. Leave other spreads to pass 6.
                 3 | 6 if features & 512 != 0 => {
-                    let value = crate::lower_object::lower(&code,&tokens,
-                        features & crate::es5::TARGET!=0 || targets & (8 | crate::es5::FOR_OF)!=0,targets & (1<<23)!=0,pass==3)?;
+                    let es5=features & crate::es5::TARGET!=0 || targets & (8 | crate::es5::FOR_OF)!=0;
+                    let mut value=crate::lower_object::lower(&code,&tokens,es5,pass==3,&mut spread_helpers)?;
                     if value.is_some() {
                         groups += 1;
                         if groups > 24 { return Err("Object spread nesting limit exceeded"); }
                         pass -= 1;
+                    } else if pass==6 && targets & (1<<23)==0 {
+                        value=spread_helpers.emit(&code,&tokens,es5);
                     }
                     value
                 }

@@ -36,6 +36,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
     loops.sort_unstable();
     eval_blocks.sort_unstable();
     let mut serial=0;
+    let mut loop_budget=524288usize;
     for &(i,id,arm,_) in &table.blocks {
         if !arm {siblings.push((id,word(i+1),i));}
     }
@@ -90,6 +91,43 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
             edits.push((t[first].start,t[i+1].end,decl));
             edits.push((end,end,String::from(";")));
             continue;
+        }
+        // A closed loop block can hold the lexical function directly.
+        // Moving its legacy copy to block entry is only safe if that
+        // outer binding has no reads, writes or declarations anywhere
+        // in the owning function. In particular, a jump before the
+        // declaration must not publish the inner value to an observer.
+        if syntax && lexical && convert && !arm && !label && key<i && loops.binary_search(&key).is_ok() &&
+            !table.dynamic && eval_at==0 && key>0 && word(key-1)=="{" && t.len()<=loop_budget {
+            loop_budget-=t.len();
+            if let Some((scope,true))=owner {
+                let close=t[key-1].statement_end;
+                let limit=if scope>0 {t[scope-1].function_end}else{0};
+                if scope>0 && scope<key && close>stop && close<=limit && limit<=t.len() &&
+                    !(scope..limit).any(|j|t[j].escaped || t[j].jsx || t[j].with_stmt || word(j).starts_with('`') ||
+                        matches!(word(j),"arguments"|"caller"|"new")) &&
+                    !(key..close).any(|j|j!=i && word(j)=="function") &&
+                    (scope..limit).all(|j|word(j)!=name || j==i+1 ||
+                        j>=key && j<i && t[j].atom && word(j+1)=="(" && t[j+1].left==j) &&
+                    (key..i).any(|j|word(j)==name) {
+                    let local=crate::lower_class::fresh(src,t,name);
+                    let mut decl=String::from("let ");
+                    decl.push_str(&local);
+                    decl.push_str("=function");
+                    decl.push_str(&src[t[i+1].end..end]);
+                    decl.push_str(";var ");
+                    decl.push_str(name);
+                    decl.push('=');
+                    decl.push_str(&local);
+                    decl.push(';');
+                    edits.push((t[key].start,t[key].start,decl));
+                    for j in key..i {
+                        if word(j)==name {edits.push((t[j].start,t[j].end,local.clone()));}
+                    }
+                    edits.push((t[i].start,end,String::new()));
+                    continue;
+                }
+            }
         }
         let binding=(lexical || dump && arm && owner.is_some()) && !eval && (wrap || key==first);
         let raw_copy=dump && binding;

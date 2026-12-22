@@ -394,6 +394,22 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
     let mut standard=bundle && intrinsics && !src.contains("import") && !src.contains("global") &&
         !src.contains("window") && !src.contains("self") && !src.contains("this") &&
         !src.contains("Function") && !src.contains("Reflect") && !tokens.iter().any(|v|v.escaped);
+    // Function and var bindings are initialized during declaration
+    // instantiation. A lexical binding, an import in a cycle or a host
+    // accessor may still throw or have effects even under typeof.
+    let mut hoisted=Vec::new();
+    if bundle && src.contains("typeof") && !tokens.iter().any(|v|v.escaped) {
+        for &(a,b) in ranges {
+            if b<=a+1 || tokens[a].hidden || tokens[a].module_marker {continue;}
+            let word=|i:usize|text(src,tokens[i]);
+            let start=if word(a)=="async" && word(a+1)=="function" {a+1}else{a};
+            if !matches!(word(start),"function"|"var") {continue;}
+            let key=if word(start)=="function" && word(start+1)=="*" {start+2}else{start+1};
+            if key<b && !tokens[key].hidden && crate::parser::binding_name(word(key)) {
+                hoisted.push(word(key));
+            }
+        }
+    }
     let mut ready=Vec::new();
     let mut owned=Vec::new();
     let mut names = Vec::new();
@@ -430,7 +446,9 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
             };
         }
         let removable = tokens[start].expr_stmt && (inert_invocation(src,&tokens[start..end],start,&ready) ||
-            inert_statement(src,tokens,start,stop,&ready));
+            inert_statement(src,tokens,start,stop,&ready) ||
+            stop==start+2 && text(src,tokens[start])=="typeof" &&
+                inert_statement(src,tokens,start,stop,&hoisted));
         // A following string may become a Directive Prologue if all
         // preceding statements are removed. Keep its nearest boundary.
         let mut after=end;

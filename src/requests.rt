@@ -156,6 +156,12 @@ impl Graph {
         self.active && self.scopes[self.current].var==0
     }
 
+    // Non-arrow functions, static blocks and field initializers install
+    // a receiver. Computed keys and class heritage use the outer one.
+    pub fn receiver(&mut self) {
+        if self.active {self.scopes[self.current].mask|=32;}
+    }
+
     pub fn enter_parameters(&mut self,start:usize) {
         self.enter(start,false);
         // Default values run at invocation. The surrounding try protects
@@ -365,6 +371,7 @@ impl Graph {
         let mut serial = 0usize;
         let mut next = 0;
         let mut shadow = [0usize; 3];
+        let mut receiver=0;
         let mut common = false;
         let mut loose=Vec::new();
         let mut log=crate::diagnostics::Log::new();
@@ -433,6 +440,7 @@ impl Graph {
                         handlers.push((scope.end,true));
                     }
                 }
+                if scope.mask & 32!=0 && scope.end>receiver {receiver=scope.end;}
                 for j in 0..3 {
                     if scope.mask & (1 << j) != 0 && scope.end > shadow[j] {
                         shadow[j] = scope.end;
@@ -445,7 +453,8 @@ impl Graph {
             }
             let name = raw(src, t, i);
             let module = name == "module" && i >= shadow[1];
-            if i>=dead && (module || (name == "exports" && i >= shadow[2])) { common = true; }
+            if i>=dead && (module || (name == "exports" && i >= shadow[2]) ||
+                self.active && !esm && name=="this" && i>=receiver) { common = true; }
             // Format conversion needs the CommonJS classification and
             // lexical references but keeps the original host calls.
             if !self.active {

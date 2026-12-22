@@ -52,6 +52,87 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.73 Linux test run
+
+Linux x64 with Node.js 22.22.0 executed 16,520 checks. Of these, 16,405 passed and 115 failed. The pass rate of 99.30% covers executed checks only. The 17 new passes are Unix snapshots. There were no added, missing or regressed checks.
+
+The Unix adapter covers 760 of 1,070 parent functions. The original archive, comparison rules and expected outputs are unchanged.
+
+Only 586 of the 760 snapshots enable bundling. The table below counts mismatches by the first difference found, checking diagnostics, file count, output paths and file contents in that order. For all 33 content mismatches, the output paths and their order agree. Each mismatch still fails the original byte comparison.
+
+| Upstream mode | Passed | Diagnostics | File count | Paths | Contents | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bundle | 563 | 0 | 1 | 1 | 21 | 586 |
+| Pass through | 129 | 0 | 0 | 0 | 12 | 141 |
+| Convert format | 33 | 0 | 0 | 0 | 0 | 33 |
+| **All** | **725** | **0** | **1** | **1** | **33** | **760** |
+
+For example, `TestTopLevelAwaitAllowedImportWithSplitting` expected six files and generated four. The remaining path mismatch in `TestSplittingHybridESMAndCJSIssue617` also has different wrapper code. A matching path alone would still leave the output comparison unresolved.
+
+Ten new passes exercise bundling and seven use pass-through mode. The [linker tests](../link73.test.mjs) check receiver scopes, asynchronous cycles and guarded for-in initializers. The [naming and control flow tests](../dce73.test.mjs) cover user-defined names, frozen replacements, abrupt completions and reads that can throw.
+
+The [class tests](../private73.test.mjs) exercise private brands, optional calls and name collisions. The [TypeScript tests](../ts73.test.mjs) check object rest and spread, parameter scopes and namespace exports. The 61 Go failures include 19 JS or TS cases and 42 CSS cases.
+
+A byte mismatch can reflect a change in behavior, a different helper implementation or a printing difference. These totals classify the first failed check for each snapshot.
+
+| Upstream bundle suite | Output differs | Build failed | Diagnostics differ | Total |
+| --- | ---: | ---: | ---: | ---: |
+| `bundler_lower_test.go` | 14 | 0 | 0 | 14 |
+| `bundler_default_test.go` | 12 | 0 | 0 | 12 |
+| `bundler_ts_test.go` | 4 | 0 | 0 | 4 |
+| `bundler_css_test.go` | 1 | 0 | 0 | 1 |
+| `bundler_dce_test.go` | 1 | 0 | 0 | 1 |
+| `bundler_importstar_test.go` | 1 | 0 | 0 | 1 |
+| `bundler_loader_test.go` | 1 | 0 | 0 | 1 |
+| `bundler_splitting_test.go` | 1 | 0 | 0 | 1 |
+| **Total** | **35** | **0** | **0** | **35** |
+
+There are 42 CSS differences in the raw Go comparisons. The 15 number, time and shorthand cases concern invalid decimals, negative padding and older browser fallbacks. The 13 selector cases include root matching, specificity, cascade order and token boundaries. The other 14 involve channel precision or color conversion. See the [spec references](../../docs/parser-specs.md#css-token-boundaries-selector-matching-and-colors). They all count as failures. Additional browser checks cannot substitute for these comparisons.
+
+The Linux compiler build passed all 2,359 project tests. A second Linux run with the same source and Wasm digest matched the full pass and failure lists. All 12,907 Go literal and 760 Unix snapshot outcomes matched by ID when rerun locally with the same Wasm module.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 76 | 0 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 110 | 0 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 4,036 | 5 |
+| Go JS, TS and JSX syntax minification | 1,803 | 9 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,910 | 1 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 566 | 2 |
+| Go TS assignment semantics | 64 | 2 |
+| Unix bundler snapshots | 725 | 35 |
+| JS API test tables | 1,268 | 5 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 9 | 4 |
+| End-to-end CLI tests | 1,460 | 10 |
+| **Executed** | **16,405** | **115** |
+
+The strict runner exited with status 1. The inventory still tracks 1,400 parent Go functions and 33 Make targets separately. These overlap and may contain assertions outside the scope of the reader. Failures include differences in generated helpers and formatting, unsupported syntax, incomplete module linking and missing APIs. The original archive remains unchanged. The CI summary groups failures by area and lists the largest remaining Go test groups.
+
+### Remaining JavaScript API and CLI differences
+
+These 19 failures are included in the totals above. The [API tests](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/scripts/js-api-tests.js), [command-line tests](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/scripts/end-to-end-tests.js) and [Wasm tests](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/scripts/wasm-tests.js) still use their original assertions.
+
+| Checks | Count | Observed difference |
+| --- | ---: | --- |
+| API version | 1 | The module reports its own package version. The assertion reads the version of the pinned esbuild checkout. |
+| API public path hashing | 1 | The asset name matches. Changing the public path changes the entry hash, but the generated entry names differ from the pinned values. |
+| API dynamic imports | 3 | In the lowered output, [specifier evaluation](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-evaluate-import-call) and conversion to a string occur before control returns to the caller. The expected code reads the variable inside a promise callback. |
+| CLI external functions | 8 | A bare call to a non-strict external CommonJS function sees the global object. An ordinary function defined inside the importing ES module sees undefined. The checks expect equal receivers. |
+| CLI delegated throw | 1 | The delegated array iterator has no throw method. The [async iterator adapter](https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-%25asyncfromsynciteratorprototype%25.throw) rejects with a TypeError. The check expects the original thrown value. |
+| CLI unused imported value | 1 | Reading a getter for the unused local changes the value of the next property. The check expects the read to disappear. |
+| Wasm CLI paths and file size | 4 | The [CLI](../../bin/rattlebuild.mjs) confines reads to the working directory. The inputs are outside it, and the two large-file fixtures also exceed 256 KiB. |
+
 ## v0.3.0-dev.72 Linux test run
 
 Linux x64 with Node.js 22.22.0 executed 16,520 checks. Of these, 16,388 passed and 132 failed. The pass rate of 99.20% covers executed checks only. The 19 new passes are Unix snapshots. There were no added, missing or regressed checks.

@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.72'
+export const version = '0.3.0-dev.73'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -758,8 +758,10 @@ function targetFeatures({target, supported},css=false,frame={}) {
   if (!css && supported) for (const [name,bit] of compatibilityFeatures) {
     if (Object.hasOwn(supported,name)) frame.compat=supported[name] ? frame.compat & ~bit : frame.compat | bit
   }
-  // A static-only override can leave instance slots in native syntax.
-  const instanceStorage=!css && !(mask&2) && supported?.['class-private-static-field']===false &&
+  // Static storage and private brand tests can be lowered independently
+  // when ordinary instance storage is available.
+  const instanceStorage=!css && !(mask&2) &&
+    (supported?.['class-private-static-field']===false || supported?.['class-private-brand-check']===false) &&
     supported['class-field']!==false && supported['class-private-field']!==false
   if(instanceStorage) frame.extra |= 1<<31
   // Class fields and static fields share the lowerer's feature mask,
@@ -1103,6 +1105,17 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     if(renamer.filter) renameProperties(module,renamer,[result])
     const original=loader==='ts' && /\b(?:enum|namespace|module)\b/.test(source)?[source]:[]
     result=renameJS(module,renamer,result,true,true,false,original)
+  }
+  // Type erasure can expose an unbound reference with the same spelling
+  // as a parameter. Allocate readable names after the JS scopes are known.
+  if(!parserOnly && (loader==='ts' || loader==='tsx') && !sourcemap && !preserveFormatting &&
+      !options.keepNames && !renamer.identifiers && !renamer.filter && options.jsx!=='preserve' &&
+      result.includes('(') && encoder.encode(result).length+5<=maxInput) {
+    try {result=renameRun(module,compact?'258':'256',result)}
+    catch(error) {
+      // An optional naming pass must not reject otherwise valid output.
+      if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
+    }
   }
   let legalComments
   if(!parserOnly && !dataModule) {
@@ -3974,6 +3987,13 @@ function projectReadMap(env,node,record) {
 }
 
 function projectRecords(env,node,roots='',live=true) {
+  // Liveness runs on declarations before target lowering has renamed
+  // bindings that shadow constructors needed for private storage.
+  if(roots && node.storageNames) {
+    const end=roots.indexOf('\n')
+    const keep=roots.slice(0,end).split(' ').map(name=>node.storageNames.get(name)??name)
+    roots=keep.join(' ')+roots.slice(end)
+  }
   const config=node.config
   const features=config?(config.features??=compilerFeatures(env.options,'Build',config.compilerOptions,env.frame)):env.features
   const jsx=config?(config.jsx??=jsxHeader(jsxConfig(env.options,config.compilerOptions),'Build')):env.jsx
@@ -4013,7 +4033,15 @@ function projectRecords(env,node,roots='',live=true) {
   }
   if (lines.includes('M') && env.format!=='esm') throw new Error('import.meta is only supported with ESM output')
   if(!live && env.renamer?.pairs) node.code=renameJS(env.module,env.renamer,node.code,false,true)
-  return lines.filter(line=>line!=='M')
+  let storageNames
+  const records=lines.filter(line=>{
+    if(!line.startsWith('@storage '))return line!=='M'
+    const [,alias,local]=line.split(' ')
+    ;(storageNames??=new Map()).set(alias,local)
+    return false
+  })
+  node.storageNames=storageNames
+  return records
 }
 
 function projectBindings(node,lines) {
@@ -4924,6 +4952,13 @@ function projectLazyScope(env,root,modules,graph) {
   const cjs=env.format==='cjs' && (!root.esm || self) && !root.wrapperConflict
   if(env.format!=='esm' && !cjs || env.compact || env.renamer?.pairs || o.keepNames ||
       o.minifyIdentifiers || o.charset==='ascii' || env.features&134217728 || env.frame.extra&4096) return
+  // Static cycles can contain a later asynchronous dependency. The
+  // pre-link helper printer needs the complete set of affected modules
+  // before emitting the first initializer. Use the scheduler's native
+  // graph analysis. Executable cycles still use the scheduler itself.
+  const planned=env.omitRuntime && env.format==='esm' && modules.some(node=>node.topLevelAwait) &&
+    modules.every(node=>node.requests.every(e=>!graph.edges.has(e) || e.kind==='dynamic-import' || e.kind==='import-statement'))
+    ?projectAsyncPlan(env,modules,graph.edges,'__rb0_'):undefined
   const parts=new Map(),reserved=new Set(),lazy=new Set(),dynamic=new Set(),required=new Set()
   function fresh(base) {
     let name=base,i=1
@@ -4942,24 +4977,26 @@ function projectLazyScope(env,root,modules,graph) {
       if(e.phase || e.glob || e.assert || Object.keys(e.with??{}).length) return
       // A dynamic edge to the entry runs after the importing body.
       // Only static edges participate in the dependency order here.
-      if(!parts.has(e.dep) && !self && !(e.kind==='dynamic-import' && e.dep===root)) return
+      if(!parts.has(e.dep) && !self && !(planned && e.kind==='import-statement' && modules.includes(e.dep)) &&
+          !(e.kind==='dynamic-import' && e.dep===root)) return
       if(e.kind==='import-statement') continue
       if(!e.local || !e.dep.esm || !['require-call','dynamic-import'].includes(e.kind)) return
       lazy.add(e.dep)
       ;(e.kind==='require-call'?required:dynamic).add(e.dep)
     }
     const deps=edges.filter(e=>!e.local)
-    const async=node.topLevelAwait || deps.some(e=>parts.get(e.dep).async)
+    const async=planned?planned.active(node):node.topLevelAwait || deps.some(e=>parts.get(e.dep).async)
     // Sibling async dependencies must start independently. Leave those
     // graphs and true static cycles to the asynchronous scheduler.
-    if(async && deps.length>1) return
+    if(async && !planned && deps.length>1) return
     parts.set(node,{edges,refs:new Map(),async})
   }
   if(!lazy.size || root.exports.size && !self && !dynamic.has(root)) return
   const asynchronous=modules.some(node=>node.topLevelAwait)
   if(asynchronous && (required.size || cjs || env.format!=='esm')) return
   if(asynchronous && !lazy.has(root) && parts.get(root).edges.some(e=>!e.local)) return
-  const promise=dynamic.size && reserved.has('Promise')?fresh('__promise'):'Promise'
+  const needsPromise=dynamic.size && (!env.omitRuntime || [...dynamic].some(node=>!parts.get(node).async))
+  const promise=needsPromise && reserved.has('Promise')?fresh('__promise'):'Promise'
   for(const node of lazy) {
     if(!node.esm) return
     for(const e of parts.get(node).edges) {
@@ -5852,10 +5889,12 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
   // Only declarations surviving tree shaking can reserve a name.
   // Allocate them in dependency order before resolving any aliases.
   if((modules.length>1 || forwarded.size) && !options.keepNames && !env.renamer?.pairs) {
-    const claimed=new Set(forwarded.keys())
+    const claimed=new Set(forwarded.keys()),declarations=new Map(),namespaces=new Map()
+    const typed=!compact && !cyclic && modules.some(n=>n.loader==='ts' || n.loader==='tsx')
+    const fixed=new Set()
     for(const [node,part] of schedule) {
       if(part.local || !node.esm || !part.source) continue
-      const input=encoder.encode('w?\n'+part.source)
+      const input=encoder.encode((typed?'w?+\n':'w?\n')+part.source)
       if(input.length>maxInput) return
       let result
       try {result=run(env.module,input)}
@@ -5864,10 +5903,43 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
         throw error
       }
       if(!result.startsWith('D')) return
-      for(const name of new Set(result.split(' ').slice(1))) {
-        if(name===node.generatedDefault || name.startsWith('__rb_ns_')) continue
-        if(!claimed.has(name)) claimed.add(name)
-        else part.renames.set(name,allocate(node,name))
+      const locals=new Set()
+      declarations.set(node,locals)
+      for(const item of result.split(' ').slice(1)) {
+        if(item[0]==='?') {
+          const key=item.slice(1)
+          if(!part.references.has(key)) claimed.add(key)
+        } else if(item[0]==='+') {
+          const [outer,inner]=item.slice(1).split('=')
+          if(!namespaces.has(outer)) namespaces.set(outer,[])
+          namespaces.get(outer).push({node,part,inner})
+        } else {
+          locals.add(item)
+          fixed.add(item)
+        }
+      }
+    }
+    // Reserve unbound reads before allocating declarations. Simple
+    // namespace parameters can yield their spelling to a module binding
+    // since the native pass validates all references to these parameters.
+    const displaced=new Map()
+    for(const [node,locals] of declarations) for(const name of locals) {
+      if(name===node.generatedDefault || name.startsWith('__rb_ns_')) continue
+      if(!claimed.has(name)) {claimed.add(name);continue}
+      const inner=name+'2'
+      const reuse=namespaces.get(name)?.some(x=>x.inner===inner && x.node!==node) &&
+        !claimed.has(inner) && !fixed.has(inner)
+      const next=reuse?inner:allocate(node,name)
+      schedule.get(node).renames.set(name,next)
+      claimed.add(next)
+      if(reuse) displaced.set(name,inner)
+    }
+    for(const [name,inner] of displaced) {
+      const next=allocate(root,name)
+      for(const item of namespaces.get(name)) if(item.inner===inner) {
+        const {part}=item
+        if(!part.renames.has(name)) return
+        ;(part.parameters??=new Map()).set(name,next)
       }
     }
   }
@@ -5904,7 +5976,9 @@ function projectScopeBundle(env,root,modules,graph,out,spec) {
       }
       if(heritage) for(const name of part.keep) aliases.push('-'+emitted(node,name))
       if(part.renames.size) {
-        const edits=Array.from(part.renames,([old,fresh])=>old+'='+fresh)
+        const edits=Array.from(part.renames,([old,fresh])=>old+'='+fresh+
+          (part.parameters?.has(old)?':'+part.parameters.get(old):''))
+        if(env.omitRuntime) edits.push(':before')
         const request=encoder.encode('w@'+edits.join(' ')+'\n'+part.source)
         if(request.length>maxInput) return
         const plan=run(env.module,request)
@@ -7349,7 +7423,9 @@ function projectJS(env,root,out,graph) {
   if (!host && !split && format==='esm' && single.length===1 && !root.code &&
       modules.every(n=>!n.common && !n.indirect && !n.imports.size && !n.exports.size &&
         n.requests.every(e=>!e.local && !e.dep.external))) {
-    const node=single[0]
+    const source=single[0]
+    const lifted=o.sourcemap || o.preserveFormatting?undefined:projectHoist(env,source.code)
+    const node=lifted?{...source,code:lifted}:source
     return projectJoin(env,root,out,[{node,before:compact?'':projectComment(node),after:''}],'')
   }
   const onlyStyles=!split && root.scriptSafe && format==='iife' && !root.common && root.requests.length &&
@@ -8696,6 +8772,19 @@ function* projectBuild(env) {
       const original=graph.styleSlots?graph.queue.filter(n=>!n.css && !n.external && !n.data).map(n=>n.source):
         !env.bundle && node?.loader==='ts' && /\b(?:enum|namespace|module)\b/.test(node.source)?[node.source]:[]
       code=renameJS(env.module,renamer,code,true,false,env.bundle && env.format==='esm' && !o.splitting,original,graph.styleSlots)
+    }
+    // SetFunctionName must run after pruning and local name allocation.
+    // Keep source-position-sensitive output and generated module loaders
+    // on their existing native naming path.
+    if(type==='js' && o.keepNames && node?.loader==='js' && !node.common && !node.injected &&
+        !env.compact && !o.sourcemap && !o.preserveFormatting && !o.splitting &&
+        !(env.features&4) && (!env.bundle || graph.queue.length===1) && !node.requests.length) {
+      const mode=(env.syntax?1:0)|(env.omitRuntime?2:0)
+      const input=encoder.encode('w#names '+mode+'\n'+code)
+      if(input.length<=maxInput) {
+        try {code=run(env.module,input)||code}
+        catch(error) {if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error}
+      }
     }
     if(type==='js' && node?.esm && !node.common && env.format==='cjs' && o.platform==='node') {
       const hint=env.bundle?projectNodeAnnotation(env,node,path,graph):node.nodeHint

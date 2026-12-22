@@ -93,6 +93,8 @@ struct Lower<'a> {
     public_field: String,
     link_field: bool,
     can_link_private: bool,
+    private_exports: usize,
+    export_aliases: Vec<(String,String)>,
     link_private: bool,
     link_methods: bool,
     aliases: Vec<String>,
@@ -661,6 +663,112 @@ impl<'a> Lower<'a> {
         name
     }
 
+    // A direct element of a returned array is a value, never the target
+    // of a destructuring assignment. Nested patterns use the general path.
+    fn returned_item(&self,start:usize,left:usize,field:usize)->bool {
+        if !matches!(self.raw(left-1),"["|",") || !matches!(self.raw(field+1),"]"|",") {return false;}
+        let mut j=left;
+        while j>start && left-j<512 {
+            j-=1;
+            match self.raw(j) {
+                "]"|")"|"}"=>{if self.pairs[j]>=j {return false;}j=self.pairs[j];}
+                "["=>return self.raw(j-1)=="return" && self.pairs[j]>field && self.raw(self.pairs[j]+1)==";",
+                ";"|"("|"{"=>return false,
+                _=>{}
+            }
+        }
+        false
+    }
+
+    // PrivateGet must run before argument evaluation. Keep both the
+    // receiver and the function value alive until EvaluateCall. An
+    // optional base guards the complete remaining chain, including an
+    // ordinary public member between the base and the private access.
+    fn private_chain(&self,e:&Element,field:&Private,left:usize,key:usize,
+        serial:&mut usize,temps:&mut String,allocated:&str)->Option<(String,usize)> {
+        if !crate::parser::binding_name(self.raw(left)) {return None;}
+        let returned=self.raw(left-1)=="return";
+        if !returned && !self.t[left].expr_stmt {return None;}
+        let dot=self.pairs[left+1]+1;
+        let optional=self.raw(dot)=="?.";
+        let property=dot+3==key && self.raw(key-1)=="." &&
+            !self.raw(dot+1).is_empty() && crate::unicode::name_end(self.raw(dot+1),0)==self.raw(dot+1).len();
+        if dot+1!=key && !property || !matches!(self.raw(dot),"."|"?.") {return None;}
+        let maybe_call=self.raw(key+1)=="?.";
+        let open=key+1+if maybe_call {1}else{0};
+        let call=self.raw(open)=="(";
+        if !call && (maybe_call || returned && !field.method.is_empty()) {return None;}
+        let close=if call {self.pairs[open]}else{key};
+        let mut end=close+1;
+        // Keep trailing accesses inside the guard. Other optional
+        // boundaries and non-call contexts use the general lowering.
+        while call && self.raw(end)=="." && !self.raw(end+1).is_empty() &&
+            crate::unicode::name_end(self.raw(end+1),0)==self.raw(end+1).len() {
+            end+=2;
+            if self.raw(end)=="(" {end=self.pairs[end]+1;}
+        }
+        if end>=e.end || self.raw(end)!=";" && end!=e.end-1 ||
+            (left..end).any(|i|i!=key && self.raw(i).starts_with('#')) {return None;}
+        let before=self.targets & BEFORE_LINK!=0;
+        let mut used=join(&[allocated,temps]);
+        let mut temp=||->Option<String>{
+            let value=self.reserve(&temporary_name(serial,&[]),&mut used)?;
+            temps.push(',');
+            temps.push_str(&value);
+            Some(value)
+        };
+        let guard=|value:&str,slot:&str|->String{
+            if before {join(&["(",slot,"=",value,")==null?void 0:"])}
+            else {join(&["(",slot,"=",value,")===null||",slot,"===void 0?void 0:"])}
+        };
+        let base=&self.src[self.t[left].start..self.t[dot-1].end];
+        let mut recv=String::new();
+        let mut prefix=String::new();
+        let mut read=String::from(base);
+        if optional {
+            recv=temp()?;
+            prefix=guard(base,&recv);
+            read=recv.clone();
+        }
+        if property {read.push('.');read.push_str(self.raw(dot+1));}
+        if call && (!optional || property) {
+            recv=temp()?;
+            read=join(&[&recv,"=",&read]);
+        }
+        if field.method.is_empty() {
+            read=join(&["__privateGet(",&read,",",&field.brand,")"]);
+        } else {
+            read=join(&["__privateMethod(",&read,",",&field.brand,",",&field.method,")"]);
+        }
+        if !call {return Some((join(&[&prefix,&read]),end));}
+        let args=&self.src[self.t[open].end..self.t[close].start];
+        let mut out=prefix;
+        if maybe_call {
+            read=join(&[&out,&read]);
+        }
+        // Reference printing can preserve an outer native optional call
+        // on an already guarded read. Executable output must also pass
+        // the original receiver and ignore an own property named "call".
+        if before && optional && maybe_call && self.features & 64==0 {
+            out=join(&["(",&read,")?.(",args,")"]);
+        } else {
+            if maybe_call {
+                let value=temp()?;
+                out=guard(&read,&value);
+                read=value;
+            }
+            if before {
+                out.push_str(&join(&[&read,".call(",&recv]));
+                if open+1<close {out.push(',');out.push_str(args);}
+                out.push(')');
+            } else {
+                out.push_str(&join(&["(function(){}).apply.call(",&read,",",&recv,",[",args,"])"]));
+            }
+        }
+        out.push_str(&self.src[self.t[close].end..self.t[end-1].end]);
+        Some((out,end))
+    }
+
     // PrivateGet and PrivateSet need the original receiver even when
     // evaluating the RHS mutates it. A call receiver is therefore saved
     // before reading, while 'this' is already stable within the method.
@@ -689,9 +797,32 @@ impl<'a> Lower<'a> {
             let key=self.raw(i);
             if i<skip || !key.starts_with('#') {continue;}
             let field=fields.iter().find(|item|item.name==key)?;
+            if field.brand.is_empty() {continue;}
+            if self.raw(i+1)=="in" {
+                // RelationalExpression : PrivateIdentifier in ShiftExpression.
+                // Operands containing more private references are recursive.
+                let stop=self.t[i+1].right;
+                if self.t[i].start<copied || stop<=i+2 || stop>=e.end ||
+                    (i+2..stop).any(|k|self.raw(k).starts_with('#')) {return None;}
+                let operand=&self.src[self.t[i+2].start..self.t[stop-1].end];
+                body.push_str(&self.src[copied..self.t[i].start]);
+                body.push_str(&join(&[" __privateIn(",&field.brand,",",operand,")"]));
+                copied=self.t[stop-1].end;
+                skip=stop;
+                continue;
+            }
             if i<e.body+3 || !matches!(self.raw(i-1),"."|"?.") {return None;}
             let left=self.t[i-1].left;
             if left<e.body+1 || left+2>i || self.t[left].start<copied || self.raw(left-1)=="new" {return None;}
+            if self.raw(left+1)=="(" && field.get.is_empty() && field.set.is_empty() &&
+                matches!(self.raw(i+1),"("|"?."|";"|"}") {
+                let (code,end)=self.private_chain(e,field,left,i,&mut serial,&mut temps,allocated)?;
+                body.push_str(&self.src[copied..self.t[left].start]);
+                body.push_str(&code);
+                copied=self.t[end-1].end;
+                skip=end;
+                continue;
+            }
             let named=left+2==i && self.raw(left)==owner;
             let direct=left+2==i && (self.raw(left)=="this" || named);
             let call=left+4==i && self.raw(left+1)=="(" && self.raw(left+2)==")" &&
@@ -757,7 +888,7 @@ impl<'a> Lower<'a> {
                 copied=self.t[i].end;
                 continue;
             }
-            if (returned || statement) && (op==";" || i+1==e.end-1) {
+            if (returned || statement) && (op==";" || i+1==e.end-1) || self.returned_item(e.body,left,i) {
                 body.push_str(&get);
                 copied=self.t[i].end;
                 continue;
@@ -971,6 +1102,9 @@ impl<'a> Lower<'a> {
             !expression && (!derived && open!=start+2 || !declared) ||
             elements.len()>128 || self.t[start+1..close].iter().any(|t|t.class_body!=0) {return None;}
         let name=if expression {self.raw(start-2)}else{self.raw(start+1)};
+        let rename=self.private_exports!=0 && !expression &&
+            matches!(name,"WeakMap"|"WeakSet"|"TypeError");
+        if rename && (derived || elements.iter().any(|e|e.static_ || e.block)) {return None;}
         let mut storage=String::new();
         let assign=self.features & ASSIGN_FIELDS!=0;
         let mut temps=String::new();
@@ -983,6 +1117,19 @@ impl<'a> Lower<'a> {
         let mut instances=String::new();
         let mut shared=String::new();
         let mut capture=false;
+        // Keep unchecked instance slots native only when early installation
+        // cannot be observed by an initializer, a superclass, or a setter.
+        let selective=self.targets & NATIVE_INSTANCE!=0 && !derived && !expression &&
+            elements.iter().all(|e|!e.static_ && !e.block && e.accessor==0 && if e.body==0 {
+                self.raw(e.key).starts_with('#') && self.literal_argument(e).is_some()
+            } else {!self.raw(e.key).starts_with('#')});
+        let mut checked=Vec::new();
+        if selective {
+            for i in open+1..close {
+                if self.raw(i).starts_with('#') && self.raw(i+1)=="in" {checked.push(self.raw(i));}
+            }
+            checked.sort_unstable();
+        }
         let mut temp_receiver=String::new();
         let mut n=self.serial;
         for e in elements {
@@ -1055,6 +1202,11 @@ impl<'a> Lower<'a> {
                 }
                 key
             } else if key.starts_with('#') && e.accessor==0 {
+                if !checked.is_empty() && checked.binary_search(&key).is_err() {
+                    retained.push(key);
+                    fields.push(Private{name:key,brand:String::new(),method:String::new(),get:String::new(),set:String::new()});
+                    continue;
+                }
                 &key[1..]
             } else {
                 if e.accessor!=0 || key=="constructor" || e.static_ && key=="prototype" ||
@@ -1085,7 +1237,7 @@ impl<'a> Lower<'a> {
         }
         let alias=join(&["_",name]);
         if capture && (derived || assign || name.len()>128 || self.taken.binary_search(&alias.as_str()).is_ok() ||
-            self.temps.split(',').any(|s|s==alias) || temps.split(',').any(|s|s==alias) ||
+            self.aliases.contains(&alias) || self.temps.split(',').any(|s|s==alias) || temps.split(',').any(|s|s==alias) ||
             start>0 && matches!(self.raw(start-1),"export"|"default")) {return None;}
         let owner=if expression {storage.as_str()}else if capture {alias.as_str()}else{name};
         if !instances.is_empty() {init.push_str(&join(&["__privateAdd(this,",&instances,");"]));}
@@ -1102,7 +1254,14 @@ impl<'a> Lower<'a> {
                 code.push_str(gap);
             }
             if key.starts_with('#') || e.accessor==4 {
-                if retained.contains(&key) {continue;}
+                if retained.contains(&key) {
+                    if key.starts_with('#') {
+                        let arg=self.literal_argument(e)?;
+                        let value=if arg.is_empty() {"void 0"}else{&arg[1..]};
+                        code.push_str(&join(&["this.",key,"=",value,";"]));
+                    }
+                    continue;
+                }
                 let field=fields.iter().find(|item|item.name==key)?;
                 let statement=join(&["__privateAdd(",receiver,",",&field.brand,&self.literal_argument(e)?,");"]);
                 if expression && e.static_ {self.class_assignment(code,true,&statement);}
@@ -1137,7 +1296,16 @@ impl<'a> Lower<'a> {
             }
         }
         let named=expression && self.targets & BEFORE_LINK==0;
-        let mut out=if expression {
+        // A local class binding must not capture new WeakMap/WeakSet or
+        // new TypeError in the helpers. Preserve its public spelling and
+        // use a named class expression for the observable function name.
+        let local=if rename {fresh(self.src,self.t,name)}else{String::new()};
+        let mut out=if rename {
+            if temps.is_empty() {return None;}
+            if self.targets & BEFORE_LINK!=0 {
+                join(&["var ",&temps[1..],";class ",&local,"{"])
+            } else {join(&["let ",&temps[1..],";let ",&local,"=class ",name,"{"])}
+        } else if expression {
             let prefix=if named {join(&["({[",&quoted(name),"]:"])}else{String::new()};
             join(&["(",owner,"=",&prefix,"class{"])
         } else if capture {
@@ -1152,6 +1320,8 @@ impl<'a> Lower<'a> {
                 if self.raw(e.key).starts_with('#') {continue;}
                 out.push_str(&self.field_method(e,&fields,if ctor==e.start {&init} else {""},name,
                     if expression {name}else{owner},derived,&temps)?);
+            } else if retained.contains(&self.raw(e.key)) && self.raw(e.key).starts_with('#') {
+                out.push_str(&join(&[self.raw(e.key),";"]));
             } else if e.accessor==4 {
                 let key=self.raw(e.key);
                 if !e.static_ && self.targets & NATIVE_INSTANCE!=0 {
@@ -1174,11 +1344,17 @@ impl<'a> Lower<'a> {
             maps.push(',');
             statics.pop();
             statics.push_str(&join(&[",",owner,")"]));
-        } else if capture {out.push(';');}
+        } else if capture || rename && self.targets & BEFORE_LINK==0 {out.push(';');}
         out.push_str(&maps);
         out.push_str(&statics);
         if capture {out.push_str(&join(&["let ",name,"=",owner,";"]));}
-        self.temps.push_str(&temps);
+        if rename {
+            if start>0 && self.raw(start-1)=="export" {
+                out.push_str(&join(&["export{",&local," as ",name,"};"]));
+            } else {self.export_aliases.push((String::from(name),local));}
+            for key in temps[1..].split(',') {self.aliases.push(String::from(key));}
+            self.private_exports-=1;
+        } else {self.temps.push_str(&temps);}
         self.serial=n;
         if capture {self.aliases.push(alias);}
         self.link_private=true;
@@ -2106,12 +2282,14 @@ impl<'a> Lower<'a> {
                         copied=self.t[i-1].end;
                         continue;
                     }
+                    let pending=self.private_exports;
                     let native=self.native_accessors(i,open,&elements)
                         .or_else(||self.mapped_accessors(i,open,&elements))
                         .or_else(||self.native_assignments(i,open,&elements))
                         .or_else(||self.private_fields(i,open,&elements));
                     if let Some(native)=native {
-                        out.push_str(&self.src[copied..self.t[i].start]);
+                        let first=if self.private_exports<pending && i>0 && self.raw(i-1)=="export" {i-1}else{i};
+                        out.push_str(&self.src[copied..self.t[first].start]);
                         out.push_str(&native);
                         i=self.pairs[open]+1;
                         copied=self.t[i-1].end;
@@ -2543,7 +2721,13 @@ fn private_helpers(prefix: &str, fixed: &str, targets: u32) -> String {
     }".replace("@call",call).replace("const ",fixed).replace("$",prefix)
 }
 
-pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_keys:&[String], ts:bool) -> ResultOf<Option<String>> {
+pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_keys:&[String], ts:bool,
+    plan:Option<&mut String>) -> ResultOf<Option<String>> {
+    lower_names(src,tokens,features,targets,field_keys,ts,plan,true)
+}
+
+fn lower_names(src:&str,tokens:&[Token],features:u32,targets:u32,field_keys:&[String],ts:bool,
+    plan:Option<&mut String>,rename:bool)->ResultOf<Option<String>> {
     if features & 65543 == 0 || !tokens.iter().any(|t| t.class_body != 0) { return Ok(None); }
     let mut stack = Vec::new();
     let mut pairs = Vec::new();
@@ -2552,11 +2736,25 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_key
     let mut shadow_global=false;
     let mut taken=Vec::new();
     let mut top=Vec::new();
+    let mut private_exports=0usize;
     let mut can_link_private=(features & 2!=0 || features & ASSIGN_FIELDS!=0 && features & 65536!=0) && targets & 8==0;
     for (i,t) in tokens.iter().enumerate() {
         let raw = &src[t.start..t.end];
         if raw.starts_with('_') || raw.contains("_fn") || raw.contains("_get") || raw.contains("_set") || i>0 && tokens[i-1].class_body!=0 {taken.push(raw);}
-        if t.escaped || t.with_stmt || matches!(raw,"eval"|"TypeError"|"WeakMap"|"WeakSet"|"__privateWrapper"|"__pow"|"__privateMethod"|"__privateAdd"|"__privateGet"|"__privateSet") {
+        // Only rename a directly exported class with no lexical uses.
+        // Other references (including a shadow in a nested scope) keep
+        // the general lowering, which obtains constructors via globalThis.
+        if can_link_private && matches!(raw,"WeakMap"|"WeakSet"|"TypeError") {
+            let declared=i>=1 && stack.is_empty() && tokens[i-1].class_body==i+1;
+            let exported=i>=2 && &src[tokens[i-2].start..tokens[i-2].end]=="export";
+            if rename && declared && (exported || plan.as_ref().is_some_and(|p|{
+                let prefix=join(&["E ",raw," "]);
+                p.lines().any(|line|line.starts_with(prefix.as_str()))
+            })) {
+                private_exports+=1;
+            } else {can_link_private=false;}
+        }
+        if t.escaped || t.with_stmt || matches!(raw,"eval"|"__privateIn"|"__privateWrapper"|"__pow"|"__privateMethod"|"__privateAdd"|"__privateGet"|"__privateSet") {
             can_link_private=false;
         }
         if features & 2!=0 {
@@ -2597,9 +2795,33 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_key
     taken.sort_unstable();
     let key_helper=fresh(src,tokens,"__classKey");
     let mut pass = Lower { src,t:tokens,field_keys,pairs,dots,prefix,features,shadow_global,targets,public_field,link_field:false,
-        can_link_private,link_private:false,link_methods:false,aliases:Vec::new(),taken,top,serial:0,temps:String::new(),key_helper,link_key:false };
+        can_link_private,private_exports:if can_link_private {private_exports}else{0},export_aliases:Vec::new(),link_private:false,link_methods:false,aliases:Vec::new(),taken,top,serial:0,temps:String::new(),key_helper,link_key:false };
     let end = tokens.len()-1;
     let result = pass.emit(0,end,&[],"",0)?;
+    // Class lowering may decline a complex declaration. If a constructor
+    // would still be shadowed, discard all speculative names and helpers.
+    if pass.private_exports!=0 {return lower_names(src,tokens,features,targets,field_keys,ts,plan,false);}
+    if let Some(records)=plan {
+        if !pass.export_aliases.is_empty() {
+            let mut updated=String::new();
+            for record in records.lines() {
+                if let Some((local,public))=record.strip_prefix("E ").and_then(|r|r.split_once(' ')) {
+                    if let Some((_,alias))=pass.export_aliases.iter().find(|p|p.0==local) {
+                        updated.push_str(&join(&["E ",alias," ",public,"\n"]));
+                        continue;
+                    }
+                }
+                updated.push_str(record);
+                updated.push('\n');
+            }
+            if records.lines().any(|s|s=="S") {
+                for (local,alias) in &pass.export_aliases {
+                    updated.push_str(&join(&["@storage ",alias," ",local,"\n"]));
+                }
+            }
+            *records=updated;
+        }
+    }
     let original = &src[tokens[0].start..tokens[end-1].end];
     if result == original { return Ok(None); }
     if targets & 8 != 0 && tokens.iter().any(|t| t.with_stmt) {
@@ -2624,7 +2846,10 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, field_key
         let wrapper=if result.contains("__privateWrapper(") {
             "function __privateWrapper(obj,state,setter,getter){return {get _(){return __privateGet(obj,state,getter);},set _(value){__privateSet(obj,state,value,setter);}};}"
         } else {""};
-        output.insert_str(at,&join(&[helper,setter,wrapper]));
+        let check=if result.contains("__privateIn(") {
+            "function __privateIn(state,obj){if(({}).constructor(obj)!==obj)throw new TypeError(\"Expected an object\");return state.has(obj);}"
+        } else {""};
+        output.insert_str(at,&join(&[helper,setter,wrapper,check]));
     }
     if pass.link_field && targets & BEFORE_LINK==0 {
         // DefineField creates an own data property even for __proto__ or

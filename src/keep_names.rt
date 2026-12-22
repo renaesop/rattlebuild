@@ -1,0 +1,251 @@
+// Function and class names are attached to declarations that survived
+// tree shaking. Reparse the final JS so removed bindings, TypeScript
+// syntax and generated temporaries do not affect scope classification.
+use crate::{data,fold,lexer,parser,requests};
+use crate::lexer::Token;
+
+fn join(parts:&[&str])->String {
+    let mut text=String::new();
+    for s in parts {text.push_str(s);}
+    text
+}
+
+fn word<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
+    if i<t.len() {&src[t[i].start..t[i].end]}else{""}
+}
+
+fn quoted(name:&str)->String {
+    let mut text=String::new();
+    data::quote(name,&mut text);
+    text
+}
+
+fn indent(src:&str,at:usize)->&str {
+    let b=src.as_bytes();
+    let mut start=at;
+    while start>0 && b[start-1]!=10 {start-=1;}
+    let mut end=start;
+    while end<at && matches!(b[end],9|32) {end+=1;}
+    &src[start..end]
+}
+
+// Assignment to a member is not NamedEvaluation. A literal property key
+// and a field name (including a private name) are statically available.
+// Computed keys must retain their original ToPropertyKey operation.
+fn inferred(src:&str,t:&[Token],i:usize)->Option<String> {
+    if i<2 {return None;}
+    let key=word(src,t,i-2);
+    let op=word(src,t,i-1);
+    if op==":" {
+        if !t[i-2].key || t[i-2].property_name!=1 || key=="__proto__" ||
+            matches!(key.as_bytes().first(),Some(34|39)) &&
+                fold::decode_string(key).as_deref()==Some("__proto__") {return None;}
+    } else if !matches!(op,"="|"||="|"&&="|"??=") ||
+        i>2 && matches!(word(src,t,i-3),"."|"?.") {return None;}
+    if t[i-2].property_name==1 && matches!(key.as_bytes().first(),Some(34|39)) {
+        return fold::decode_string(key);
+    }
+    if parser::binding_name(key) || key.starts_with('#') {Some(String::from(key))}else{None}
+}
+
+// Do not overwrite a user-supplied static name, even for a getter or
+// accessor. A computed static key can produce "name" at run time.
+fn overridden(src:&str,t:&[Token],open:usize,end:usize)->(bool,bool) {
+    let mut known=false;
+    let mut computed=false;
+    for i in open+1..end {
+        if word(src,t,i)!="static" {continue;}
+        let mut k=i+1;
+        while k<end && matches!(word(src,t,k),"get"|"set"|"*"|"async"|"accessor") {k+=1;}
+        let key=word(src,t,k);
+        if key=="[" {
+            if word(src,t,k+2)=="]" && matches!(word(src,t,k+1).as_bytes().first(),Some(34|39)) &&
+                fold::decode_string(word(src,t,k+1)).as_deref()==Some("name") {
+                known=true;
+            } else {computed=true;}
+        }
+        if key=="name" || matches!(key.as_bytes().first(),Some(34|39)) &&
+            fold::decode_string(key).as_deref()==Some("name") {known=true;}
+    }
+    (known,computed)
+}
+
+// An unused parameter with a default can reuse the same local spelling
+// as an unrelated sibling. Preserve the source key in object patterns.
+// A later parameter, a read in the initializer, or an observable body
+// must retain the original binding and its name.
+fn unused_parameter(src:&str,t:&[Token],i:usize,end:usize)->bool {
+    if i<5 {return false;}
+    let w=|j:usize|word(src,t,j);
+    let mut start=i-3;
+    let mut close=end;
+    if matches!(w(start),"["|"{") {
+        if !matches!((w(start),w(close)),("[","]")|("{","}")) {return false;}
+        start-=1;
+        close+=1;
+    }
+    start>=2 && w(start-2)=="function" && w(start)=="(" && w(close)==")" &&
+        w(close+1)=="{" && w(close+2)=="}" && !(i..end).any(|j|w(j)==w(i-2))
+}
+
+fn after(src:&str,t:&[Token],start:usize,end:usize,name:&str,helper:&str,syntax:bool)->(usize,usize,String) {
+    let pos=t[end-1].end;
+    let gap=&src[pos..t[end].start];
+    let next=t[end];
+    let merge=syntax && next.in_list && next.expr_stmt && next.statement_end>end &&
+        gap.trim().is_empty() && parser::binding_name(word(src,t,end)) && word(src,t,end+1)=="(";
+    let suffix=if merge {", "}else{";"};
+    let call=join(&["\n",indent(src,t[start].start),helper,"(",name,", ",&quoted(name),")",suffix]);
+    (pos,if merge {next.start}else{pos},call)
+}
+
+// The binding is local to an immediately invoked arrow. Inline only the
+// complete zero-argument call in a value position. Preserve the enclosing
+// call and every intervening debugger boundary.
+fn unused_result(src:&str,t:&[Token],a:usize,end:usize)->Option<(usize,usize,String)> {
+    let w=|i:usize| word(src,t,i);
+    if a<2 || w(a-2)!="=>" || w(a-1)!="{" || end!=a+6 ||
+        w(a+2)!="(" || w(a+3)!=")" || w(a+4)!="{" || w(a+5)!="}" {return None;}
+    let close=t[a-1].function_end;
+    if close<=end+6 || close>end+256 {return None;}
+    let mut i=end;
+    while i+1<close && w(i)=="debugger" && w(i+1)==";" {i+=2;}
+    if i+8!=close || !t[i].in_list || !t[i].expr_stmt || !parser::binding_name(w(i)) ||
+        w(i+1)!="(" || t[i+1].left!=i || t[i+1].right!=i+6 || w(i+2)!=w(a+1) ||
+        w(i+3)!="(" || w(i+4)!=")" || w(i+5)!=")" || w(i+6)!=";" {return None;}
+    Some((t[i+2].start,t[i+4].end,String::from("void 0")))
+}
+
+pub fn emit(input:&str)->Result<String,&'static str> {
+    let (mode,src)=input.split_once('\n').ok_or("Missing name preservation mode")?;
+    let mode=mode.parse::<usize>().map_err(|_|"Invalid name preservation mode")?;
+    let syntax=mode&1!=0;
+    if src.contains('`') || src.contains("__rb") || src.contains("__name(") || src.len()>262144 {
+        return Ok(String::new());
+    }
+    let mut tokens=lexer::scan(src)?;
+    if tokens.len()>16384 {return Ok(String::new());}
+    let (graph,bindings,ranges)=parser::link_program(src,&mut tokens,requests::Graph::new(true),false)?;
+    let t=&tokens;
+    let w=|i:usize| word(src,t,i);
+    let mut pairs=vec![0usize;t.len()];
+    let mut stack=Vec::new();
+    let mut count=0;
+    for i in 0..t.len()-1 {
+        if t[i].with_stmt || t[i].escaped || w(i)=="eval" {return Ok(String::new());}
+        if matches!(w(i),"function"|"class") {count+=1;}
+        if w(i)=="{" {stack.push(i);}
+        if w(i)=="}" {
+            let Some(open)=stack.pop() else {return Ok(String::new());};
+            pairs[open]=i;
+        }
+    }
+    if !stack.is_empty() || count==0 || count>1048576/t.len() {return Ok(String::new());}
+    let helper=crate::lower_class::fresh(src,t,"__name");
+    let mut edits=Vec::new();
+    for i in 0..t.len()-1 {
+        if w(i)=="class" && t[i].class_body>i {
+            let open=t[i].class_body;
+            let close=pairs[open];
+            if close<=open || open>i+2 {continue;}
+            let explicit=open==i+2;
+            let assigned=inferred(src,t,i);
+            let label=if explicit {String::from(w(i+1))} else if let Some(key)=&assigned {
+                key.clone()
+            } else {continue;};
+            let (custom,computed)=overridden(src,t,open,close);
+            if computed {continue;}
+            if explicit && assigned.is_some() && !(open+1..close).any(|j|w(j)==label || custom && w(j)=="this") {
+                if syntax && !custom {
+                    edits.push((t[i].end,t[i+1].end,String::new()));
+                } else if assigned.as_deref()==Some(label.as_str()) {
+                    let local=crate::lower_class::fresh(src,t,&label);
+                    edits.push((t[i+1].start,t[i+1].end,local));
+                }
+            }
+            if custom {continue;}
+            let pad=indent(src,t[i].start);
+            let block=join(&["\n",pad,"  static {\n",pad,"    ",&helper,"(this, ",&quoted(&label),");\n",pad,"  }"]);
+            edits.push((t[open].end,t[open].end,block));
+            continue;
+        }
+        if w(i)!="function" {continue;}
+        if t[i].function_end==0 {
+            let a=if i>0 && w(i-1)=="export" {i-1}else{i};
+            let end=t[a].statement_end;
+            if !t[a].in_list || end<i+6 || !parser::binding_name(w(i+1)) ||
+                w(i+2)!="(" || w(end-1)!="}" {continue;}
+            let name=w(i+1);
+            // A hoisted declaration can already be frozen or replaced.
+            if (0..a).any(|j|w(j)==name && (t[j].atom || graph.writes.binary_search(&j).is_ok())) {continue;}
+            // A call before the declaration can enter another hoisted
+            // function whose body reads or replaces this binding, even
+            // when that function appears later in source order.
+            let mut cursor=0;
+            for j in 0..a {
+                if pairs[j]>a {cursor=j+1;}
+            }
+            while cursor<a && w(cursor)=="function" && t[cursor].statement_end>cursor {
+                cursor=t[cursor].statement_end;
+            }
+            if cursor<a && (i+2..t.len()).any(|j|w(j)==name && t[j].atom) {continue;}
+            edits.push(after(src,t,a,end,name,&helper,syntax));
+            if syntax {
+                if let Some(edit)=unused_result(src,t,i,end) {edits.push(edit);}
+            }
+            continue;
+        }
+        let end=t[i].function_end;
+        if end<=i+3 || w(end-1)!="}" || !matches!(w(end),";"|","|"}"|"]"|")"|"") {continue;}
+        let Some(inferred)=inferred(src,t,i) else {continue;};
+        let named=w(i+1)!="(";
+        if named && (!syntax || w(i+2)!="(" || !parser::binding_name(w(i+1)) ||
+            (i+2..end).any(|j|w(j)==w(i+1))) {continue;}
+        let label=if named {w(i+1)}else{inferred.as_str()};
+        if !named && unused_parameter(src,t,i,end) && bindings.iter().any(|v|v.0==label) {
+            let local=crate::lower_class::fresh(src,t,label);
+            let replacement=if t[i-2].property_name==2 {join(&[label,": ",&local])}else{local};
+            edits.push((t[i-2].start,t[i-2].end,replacement));
+            if w(i-3)=="(" {continue;}
+        }
+        // A strict block function becomes a lexical declaration at the
+        // beginning of the block. Keep its initialization before all uses.
+        if !named && i>=4 && w(i-4)=="{" && t[i-4].block && t[i-4].function_end==0 &&
+            w(i-3)=="let" && t[i-3].statement_end==end+1 && w(end)==";" {
+            edits.push(after(src,t,i-3,end+1,label,&helper,false));
+            continue;
+        }
+        if named {edits.push((t[i].end,t[i+1].end,String::new()));}
+        let start=t[i].start;
+        edits.push((start,start,join(&["/* @__PURE__ */ ",&helper,"("])));
+        let pos=t[end-1].end;
+        edits.push((pos,pos,join(&[", ",&quoted(label),")"])));
+    }
+    if edits.is_empty() {return Ok(String::new());}
+    if syntax {
+        for pair in ranges.windows(2) {
+            let (a,b)=pair[0];
+            let (c,d)=pair[1];
+            if c!=b || b<=a+5 || d<=c+5 || !t[a].expr_stmt || !t[c].expr_stmt ||
+                w(a)!="(" || w(c)!="(" || w(b-1)!=";" || t[a].group_end!=b-3 ||
+                t[c].group_end!=d-3 || w(b-3)!="(" || w(c+1)!="(" || w(d-3)!="(" ||
+                !src[t[b-1].end..t[c].start].trim().is_empty() {continue;}
+            edits.push((t[b-1].start,t[c].start,String::from(", ")));
+        }
+    }
+    let mut offset=0;
+    let mut result=String::new();
+    edits.sort_unstable_by_key(|e|e.0);
+    for (start,end,value) in edits {
+        if start<offset {return Ok(String::new());}
+        result.push_str(&src[offset..start]);
+        result.push_str(&value);
+        offset=end;
+    }
+    result.push_str(&src[offset..]);
+    if mode&2==0 {
+        result.push_str(&join(&["\nfunction ",&helper,
+            "(target,name){return typeof target!=='function'||target.name===name?target:({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}\n"]));
+    }
+    Ok(result)
+}

@@ -837,18 +837,88 @@ impl<'a> Flow<'a> {
         self.unreachable_siblings(start,head.statement_end);
     }
 
+    // A single uninitialized var can move across an ordinary block or
+    // an unreachable label without changing declaration instantiation.
+    fn bare_var(&self,open:usize,end:usize)->Option<usize> {
+        if open+4>end || !self.tokens[open].block || self.text(open)!="{" || self.text(end-1)!="}" ||
+            self.text(open+1)!="var" || self.tokens[open+1].statement_end!=end-1 ||
+            !crate::parser::binding_name(self.text(open+2)) || self.tokens[open..end].iter().any(|t|t.hidden || t.escaped ||
+                t.module_marker || t.jsx || t.resource) {return None;}
+        if end==open+4 || end==open+5 && self.text(open+3)==";" {Some(open+2)}else{None}
+    }
+
+    fn dead_control(&mut self,i:usize,end:usize) {
+        let head=self.tokens[i];
+        let open=head.if_body.max(head.control_body);
+        if open<=i || open>=end {return;}
+        if self.text(i)=="if" {
+            if self.bare_var(open,end).is_some() {self.single_body(i,open,end,true);}
+            else if open==i+4 && self.text(open)==";" && self.text(open+1)=="else" &&
+                self.tokens[i+2].atom && !self.tokens[i+2].hidden {
+                if let Some(name)=self.bare_var(open+2,end) {
+                    self.out.clear();
+                    self.put(i,"if");
+                    self.put(i+1,"(");
+                    self.put(i+2,"!");
+                    self.out.push(self.tokens[i+2]);
+                    self.put(i+3,")");
+                    self.put(name-1,"var");
+                    self.out.push(self.tokens[name]);
+                    self.commit(i,end,false);
+                }
+            }
+        } else if self.text(i)=="do" {
+            let stop=self.tokens[open].statement_end;
+            if stop>open && stop<end && self.bare_var(open,stop).is_some() && self.single_body(i,open,stop,true) {
+                self.tokens[stop].newline=true;
+            }
+        }
+    }
+
     fn unreachable_siblings(&mut self,start:usize,mut i:usize)->usize {
+        let mut kept=None;
+        let mut vars=None;
         while i<self.tokens.len() {
             let t=self.tokens[i];
             let end=t.statement_end;
-            if t.hidden || !t.in_list || end<=i || end-start>1024 ||
-                !(t.expr_stmt || matches!(self.text(i),"try"|"return"|"throw"|"break"|"continue"|"debugger")) {break;}
-            if (i..end).any(|j|self.tokens[j].jsx || self.tokens[j].module_marker || self.tokens[j].resource ||
-                matches!(self.text(j),"var"|"function"|"import"|"export")) {break;}
-            hide(&mut self.tokens[i..end]);
+            if t.hidden || !t.in_list || end<=i || end-start>1024 {break;}
+            let decl=matches!(self.text(i),"var"|"function"|"let"|"const"|"class");
+            if !(decl || t.expr_stmt || t.label_slot!=0 || matches!(self.text(i),"{"|"try"|"if"|"for"|"while"|"do"|
+                "switch"|"return"|"throw"|"break"|"continue"|"debugger"|";")) {break;}
+            // An unreachable branch's lexical bindings cannot escape its
+            // scope. A var, an Annex B function or a sibling declaration
+            // can. Keep scanning after these barriers without treating a
+            // retained declaration as the end of the enclosing function.
+            if decl || (i..end).any(|j|self.tokens[j].jsx || self.tokens[j].module_marker || self.tokens[j].resource ||
+                matches!(self.text(j),"var"|"function"|"import"|"export") ||
+                self.text(j)=="await" && !(start.saturating_sub(1024)..start).any(|k|self.tokens[k].function_end>end)) {
+                if kept.is_none() {kept=Some(i);}
+                let open=if t.label_slot!=0 && i+2<end && self.text(i+1)==":" {i+2}else{i};
+                if let Some(name)=self.bare_var(open,end) {
+                    let first=vars.unwrap_or(i);
+                    self.out.clear();
+                    if first==i {self.put(i,"var");}
+                    else {
+                        for j in first..i {
+                            if self.tokens[j].hidden {continue;}
+                            let mut v=self.tokens[j];
+                            v.semi=false;
+                            v.finish=false;
+                            self.out.push(v);
+                        }
+                        self.put(i,",");
+                    }
+                    self.out.push(self.tokens[name]);
+                    self.commit(first,end,false);
+                    vars=Some(first);
+                } else {
+                    vars=None;
+                    self.dead_control(i,end);
+                }
+            } else {hide(&mut self.tokens[i..end]);}
             i=end;
         }
-        i
+        kept.unwrap_or(i)
     }
 
     // Only a single abrupt statement can be unwrapped. Retain any
@@ -889,7 +959,21 @@ impl<'a> Flow<'a> {
                 !(selected.start..selected.end).any(|i| self.text(i)=="function") &&
                 self.text(selected.start)=="{" && self.text(selected.end-1)=="}" {
                 let close=selected.end-1;
-                let mut i=self.next(selected.start+1,close);
+                let first=self.next(selected.start+1,close);
+                let mut i=first;
+                while i<close {
+                    let t=self.tokens[i];
+                    if t.statement_end<=i || t.statement_end>close {break;}
+                    if matches!(self.text(i),"break"|"continue"|"throw"|"return") &&
+                        self.next(t.statement_end,close)==close {
+                        self.unbrace(selected.start,first,close,false);
+                        self.unreachable_siblings(start,end);
+                        return;
+                    }
+                    if !t.expr_stmt || self.text(i).starts_with('"') || self.text(i).starts_with('\'') {break;}
+                    i=self.next(t.statement_end,close);
+                }
+                i=first;
                 while i<close {
                     let t=self.tokens[i];
                     if t.if_body==0 || t.statement_end<=i || t.statement_end>close {return;}

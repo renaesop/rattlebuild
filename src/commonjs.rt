@@ -202,8 +202,24 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     let mut shadow=vec![0usize;2];
     let mut parameters=0;
     let mut used=Vec::new();
+    // In a factory the initial exports parameter and this start equal.
+    // A local binding or an assignment can separate them. In that case
+    // keep the actual receiver supplied by init.call instead.
+    let alias_receiver=factory && args.0=="exports" && !src.contains("exports") && !src.contains("arguments");
+    let mut receivers=Vec::new();
+    let mut until=0;
     for i in 0..t.len()-1 {
+        let start=next;
         graph.advance(&mut next,i,&mut shadow);
+        if alias_receiver {
+            for s in &graph.scopes[start..next] {
+                if s.mask & 32!=0 && s.end>until {until=s.end;}
+            }
+            if i>=until && t[i].atom && !t[i].hidden && word(i)=="this" {
+                receivers.push(i);
+                if parameters==0 {parameters=1;}
+            }
+        }
         let raw=word(i);
         // A multiline template or a continued string cannot be indented
         // line by line. Keep the isolated module path for these bodies.
@@ -256,7 +272,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     let mut offset=0;
     // A function declaration after a binding may be called before its
     // initialization, even if the first textual reference comes later.
-    let hoisted=ranges.iter().any(|&(a,_)|word(a)=="function" ||
+    let hoisted=!receivers.is_empty() || ranges.iter().any(|&(a,_)|word(a)=="function" ||
         word(a)=="async" && word(a+1)=="function");
     for &(a,b) in &ranges {
         let class=word(a)=="class" && b==a+4 && word(a+2)=="{";
@@ -293,6 +309,11 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             body.push_str("var");
             offset=t[a].end;
         }
+    }
+    for i in receivers {
+        body.push_str(&src[offset..t[i].start]);
+        body.push_str("exports");
+        offset=t[i].end;
     }
     body.push_str(&src[offset..]);
     if factory {

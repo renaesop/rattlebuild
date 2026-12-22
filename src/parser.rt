@@ -715,10 +715,12 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         if annotations {crate::annotations::join(src,p.tokens,&ranges,&mut p.fold.pool);}
     } else if optimize {
         crate::syntax::normal(src,p.tokens,&mut p.fold);
+    }
+    if optimize && (!syntax || p.requests.active) {
         // Annex B.3.5 evaluates the initializer once before the RHS.
-        // Emit that assignment immediately before a standalone loop. Keep
-        // labels and single-statement bodies intact, and retain the original
-        // token ranges for all expressions (including nested function bodies).
+        // A single-statement arm needs a block around both statements so
+        // the initializer runs under the original guard. An intervening
+        // label must still target the loop itself for labelled continue.
         for &(head,separator) in &p.legacy_loops {
             let binding=head+3;
             if p.tokens[head].hidden || p.tokens[binding].hidden || p.tokens[separator].hidden {continue;}
@@ -728,6 +730,10 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
             prefix.push_str(" in");
             p.fold.pool.push(prefix);
             p.tokens[separator].replacement=p.fold.pool.len();
+            if !p.tokens[head].in_list {
+                p.tokens[binding].guard_else=true;
+                p.tokens[binding].statement_end=p.tokens[head].statement_end;
+            }
             for t in &mut p.tokens[head..binding] { t.hidden=true; }
             p.tokens[separator-1].semi=true;
             p.tokens[separator-1].finish=true;
@@ -1290,6 +1296,7 @@ impl<'a> Parser<'a> {
                 let head=self.classes.static_head;
                 self.classes.static_head=Some(self.fn_head);
                 self.requests.enter(self.pos,true);
+                self.requests.receiver();
                 self.isolated_block()?;
                 self.requests.leave(self.pos);
                 self.classes.static_head=head;
@@ -1409,7 +1416,12 @@ impl<'a> Parser<'a> {
                 if self.eat("=") {
                     field_value=self.pos;
                     let saved=self.begin_body(field_value,false,false);
+                    if self.requests.active {
+                        self.requests.enter(field_value,false);
+                        self.requests.receiver();
+                    }
                     self.expr(1)?;
+                    if self.requests.active {self.requests.leave(self.pos);}
                     if self.binding_ranges && !is_static {
                         // The implicit field initializer runs during construction.
                         self.tokens[field_value-1].function_end=self.pos;
@@ -2111,6 +2123,7 @@ impl<'a> Parser<'a> {
                                  mut annotations:Option<&mut Vec<(usize,usize)>>,async_param:bool,
                                  outer:(u8,bool,Position)) -> Check {
         self.requests.enter_parameters(self.pos);
+        if !arrow {self.requests.receiver();}
         if !arrow && (self.requests.defining || !self.requests.names.is_empty()) {
             self.requests.bind("this",false);
             self.requests.bind("arguments",false);
@@ -3284,7 +3297,8 @@ impl<'a> Parser<'a> {
                 self.resources(true,for_await)?;
             } else if let_decl || matches!(self.text(0),"const"|"var") {
                 self.variables(false,true)?;
-                if site==StatementSite::List && !for_await && self.text(0)=="in" && self.pos>start+5 &&
+                if !matches!(site,StatementSite::Label|StatementSite::RestrictedLabel) &&
+                    !for_await && self.text(0)=="in" && self.pos>start+5 &&
                     token_text(self.src,self.tokens,start+2)=="var" && token_text(self.src,self.tokens,start+4)=="=" {
                     self.legacy_loops.push((start,self.pos));
                 }
@@ -3625,6 +3639,7 @@ impl<'a> Parser<'a> {
                         self.tokens[key].atom=true;
                     }
                 }
+                self.tokens[method].property_end=self.pos;
             } else {
                 element=Some(self.pos);
                 self.expr(1)?;

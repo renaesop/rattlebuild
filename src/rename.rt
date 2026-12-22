@@ -134,7 +134,7 @@ fn linked_default(name:&str)->bool {
 // Keep a spelling if any use could resolve outside the scopes that
 // bind it. This also protects top-level exports and references in
 // default parameters that precede the function's var environment.
-fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,wrappers:bool,original:&[&str],styles:&[(&str,&str)],linked:&[&str])->Vec<String> {
+fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec<String>,compact_only:bool,reserve:usize,original:&[&str],styles:&[(&str,&str)],linked:&[&str])->Vec<String> {
     let mut replacements=vec![String::new();graph.names.len()];
     let observed=compact_only && src.contains(".name");
     if src.contains("eval") || t.iter().any(|v|v.with_stmt || v.escaped) {
@@ -142,6 +142,15 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
     }
     let mut visible=vec![0usize;graph.names.len()];
     let mut allowed=vec![true;graph.names.len()];
+    // A name-bearing default or assignment can infer a function name.
+    // Restrict readable disambiguation to unambiguous parameter slots.
+    if reserve==256 {
+        for scope in &graph.scopes {
+            if scope.mask&16==0 {
+                for &slot in &scope.declared {allowed[slot]=false;}
+            }
+        }
+    }
     let mut uses=vec![0usize;graph.names.len()];
     let mut free=vec![false;graph.names.len()];
     let mut functions=vec![false;graph.names.len()];
@@ -174,6 +183,9 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
                 free[slot]=true;
                 continue;
             }
+            if reserve==256 && matches!(word(src,t,i+1),"="|"||="|"&&="|"??=") {
+                allowed[slot]=false;
+            }
             if visible[slot]<=i || t[i].module_marker || t[i].module_alias ||
                matches!(raw,"arguments"|"eval"|"async"|"of"|"get"|"set"|"as"|"from"|"using"|"accessor") ||
                !parser::binding_name(raw) {allowed[slot]=false;}
@@ -185,14 +197,18 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
     // The Node loader recognizes exports.x and module.exports even
     // inside a function that binds a different object to those names.
     // Only rename lexical locals. An unbound read refers to the host.
-    if wrappers {
+    if reserve!=0 {
+        let mut budget=524288usize;
         for (i,s) in graph.names.iter().enumerate() {
-            if !matches!(s.as_str(),"exports"|"module"|"require") || !allowed[i] || functions[i] || uses[i]==0 {continue;}
+            let conflict=if reserve==256 {free[i]}else{matches!(s.as_str(),"exports"|"module"|"require")};
+            if !conflict || !allowed[i] || functions[i] || uses[i]==0 {continue;}
             let mut n=2usize;
             loop {
                 let mut fresh=s.clone();
                 fresh.push_str(&n.to_string());
-                if taken.binary_search(&fresh.as_str()).is_err() {
+                if i>budget {return replacements;}
+                budget-=i;
+                if taken.binary_search(&fresh.as_str()).is_err() && !replacements[..i].contains(&fresh) {
                     replacements[i]=fresh;
                     break;
                 }
@@ -635,7 +651,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
          src.contains("arguments") || src.contains("=>") || t.iter().any(|v|v.with_stmt)) {
         scoped_names(src,&t,&graph,&kinds,&bindings,mode&8!=0)
     } else {None};
-    let renamed=if scoped.is_none() && mode&33!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&32!=0,&original,&styles,&linked)}else{Vec::new()};
+    let renamed=if scoped.is_none() && mode&289!=0 {locals(src,&t,&graph,&kinds,&mut labels,mode&16!=0,mode&288,&original,&styles,&linked)}else{Vec::new()};
     if !linked.is_empty() {
         // Only return bindings visible at the chunk boundary. The host
         // uses this map for export lists and local import aliases.

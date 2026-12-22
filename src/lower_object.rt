@@ -3,22 +3,63 @@ use crate::lexer::Token;
 // CopyDataProperties takes a single snapshot of the own keys, then tests
 // enumerability just before reading each value. Define a data property
 // even when the destination inherits a setter or the key is __proto__.
-const COPY: &str = "((d,s,x)=>{if(s!==null&&s!==void 0){let o=Object(s);for(let k of Reflect.ownKeys(o)){if(x&&x.indexOf(k)>=0)continue;let p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d})(";
+const COPY: &str = "(d,s,x){if(s!==null&&s!==void 0){let o=Object(s);for(let k of Reflect.ownKeys(o)){if(x&&x.indexOf(k)>=0)continue;let p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d}";
 
 // A group of ordinary definitions after a spread is different from
 // another spread. Transfer descriptors without invoking the getters.
-const DEFINE: &str = "((d,s)=>{for(let k of Reflect.ownKeys(s)){let p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){let old=Object.getOwnPropertyDescriptor(d,k);if(old){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d})(";
+// A literal prototype setter changes the temporary object's prototype,
+// never its own properties. Computed "__proto__" remains ordinary data.
+const DEFINE: &str = "(d,s){let proto=Object.getPrototypeOf(s);if(proto!==Object.prototype)Object.setPrototypeOf(d,proto);for(let k of Reflect.ownKeys(s)){let p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){let old=Object.getOwnPropertyDescriptor(d,k);if(old&&!('value' in old)){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d}";
 
 // ES5 has Object.getOwnPropertyNames but no Reflect or for-of.
 // Engines that add Symbols expose those own keys in a separate list.
-const COPY5:&str="(function(d,s,x){if(s!==null&&s!==void 0){var o=Object(s),a;if(typeof Reflect!==\"undefined\"&&Reflect.ownKeys)a=Reflect.ownKeys(o);else{a=Object.getOwnPropertyNames(o);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(o))}for(var i=0;i<a.length;i++){var k=a[i];if(x&&x.indexOf(k)>=0)continue;var p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d})(";
-const DEFINE5:&str="(function(d,s){var a=Object.getOwnPropertyNames(s);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(s));for(var i=0;i<a.length;i++){var k=a[i],p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){var old=Object.getOwnPropertyDescriptor(d,k);if(old){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d})(";
+const COPY5:&str="(d,s,x){if(s!==null&&s!==void 0){var o=Object(s),a;if(typeof Reflect!==\"undefined\"&&Reflect.ownKeys)a=Reflect.ownKeys(o);else{a=Object.getOwnPropertyNames(o);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(o))}for(var i=0;i<a.length;i++){var k=a[i];if(x&&x.indexOf(k)>=0)continue;var p=Object.getOwnPropertyDescriptor(o,k);if(p&&p.enumerable)Object.defineProperty(d,k,{value:o[k],enumerable:true,writable:true,configurable:true})}}return d}";
+const DEFINE5:&str="(d,s){var proto=Object.getPrototypeOf(s);if(proto!==Object.prototype){if(Object.setPrototypeOf)Object.setPrototypeOf(d,proto);else Object.getOwnPropertyDescriptor(Object.prototype,'__proto__').set.call(d,proto)}var a=Object.getOwnPropertyNames(s);if(Object.getOwnPropertySymbols)a=a.concat(Object.getOwnPropertySymbols(s));for(var i=0;i<a.length;i++){var k=a[i],p=Object.getOwnPropertyDescriptor(s,k);if(!('value' in p)){var old=Object.getOwnPropertyDescriptor(d,k);if(old&&!('value' in old)){if(!p.get)p.get=old.get;if(!p.set)p.set=old.set}}Object.defineProperty(d,k,p)}return d}";
+
+// Allocate helpers from the original lexical names once. Emit function
+// declarations so a cyclic importer may call a hoisted function before
+// this module reaches its first initializer.
+pub struct Helpers { names:[String;3], used:[bool;3] }
+
+impl Helpers {
+    pub fn new()->Self {
+        Self{names:[String::new(),String::new(),String::new()],used:[false;3]}
+    }
+    fn reserve(&mut self,src:&str,t:&[Token]) {
+        if self.names[0].is_empty() {
+            self.names[0]=crate::lower_class::fresh(src,t,"__spreadValues");
+            self.names[1]=crate::lower_class::fresh(src,t,"__spreadProps");
+            self.names[2]=crate::lower_class::fresh(src,t,"__objRest");
+        }
+    }
+    pub fn emit(&self,src:&str,t:&[Token],es5:bool)->Option<String> {
+        let mut runtime=String::new();
+        for k in 0..3 {
+            if !self.used[k] && !(k==0 && self.used[2]) {continue;}
+            runtime.push_str("function ");
+            runtime.push_str(&self.names[k]);
+            if k==0 {runtime.push_str(if es5 {COPY5}else{COPY});}
+            else if k==1 {runtime.push_str(if es5 {DEFINE5}else{DEFINE});}
+            else {
+                // Rest bindings require an object-coercible source.
+                // Object spread, in contrast, skips null and undefined.
+                runtime.push_str("(source,exclude){if(source===null||source===void 0)({}).constructor.keys(source);return ");
+                runtime.push_str(&self.names[0]);
+                runtime.push_str("({},source,exclude);}");
+            }
+        }
+        if runtime.is_empty() {return None;}
+        let mut code=String::from(src);
+        code.insert_str(crate::defines::prelude_offset(src,t),&runtime);
+        Some(code)
+    }
+}
 
 fn raw<'a>(src: &'a str,tokens: &[Token],i: usize) -> &'a str {
     &src[tokens[i].start..tokens[i].end]
 }
 
-fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String,es5:bool) -> Result<usize,&'static str> {
+fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String,helper:&str) -> Result<usize,&'static str> {
     let equals = tokens[open].object_end;
     if equals != dots+3 || tokens[equals].right <= equals || raw(src,tokens,equals) != "=" ||
         open == 0 || !matches!(raw(src,tokens,open-1),"var" | "let" | "const" | ",") ||
@@ -26,6 +67,16 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
         return Err("Unsupported object rest binding context for target lowering");
     }
     let end = tokens[equals].right;
+    if dots==open+1 {
+        out.push(' ');
+        out.push_str(raw(src,tokens,dots+1));
+        out.push('=');
+        out.push_str(helper);
+        out.push('(');
+        out.push_str(&src[tokens[equals+1].start..tokens[end-1].end]);
+        out.push_str(",[])");
+        return Ok(end);
+    }
     let mut exclusions=String::from("[");
     let mut pattern=String::new();
     let mut offset=tokens[open].start;
@@ -107,8 +158,8 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
     out.push(',');
     out.push_str(raw(src,tokens,dots+1));
     out.push('=');
-    out.push_str(if es5 {COPY5}else{COPY});
-    out.push_str("{},");
+    out.push_str(helper);
+    out.push('(');
     out.push_str(name);
     out.push(',');
     out.push_str(&exclusions);
@@ -119,7 +170,7 @@ fn rest(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut 
 // A nested assignment pattern must remain an assignment target. An
 // accessor target lets the containing loop/array retain iterator closing,
 // default evaluation and the value of the overall assignment.
-fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String,es5:bool) -> Result<usize,&'static str> {
+fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out: &mut String,helper:&str) -> Result<usize,&'static str> {
     let end = tokens[open].object_end;
     if tokens[dots].right != end-1 || dots+1 >= end-1 {
         return Err("Invalid object rest assignment");
@@ -155,8 +206,8 @@ fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out:
     out.push_str(");");
     out.push_str(&src[tokens[dots+1].start..tokens[end-2].end]);
     out.push('=');
-    out.push_str(if es5 {COPY5}else{COPY});
-    out.push_str("{},");
+    out.push_str(helper);
+    out.push('(');
     out.push_str(name);
     out.push(',');
     out.push_str(&excluded);
@@ -164,7 +215,7 @@ fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out:
     Ok(end)
 }
 
-fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut String,es5:bool) -> Result<usize,&'static str> {
+fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut String,helpers:&mut Helpers) -> Result<usize,&'static str> {
     let end = tokens[open].object_end;
     if end == 0 || tokens[open].rest_assignment || raw(src,tokens,end) == "of" {
         return Err("Unsupported object rest assignment for target lowering");
@@ -178,21 +229,34 @@ fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut Strin
     while cur != 0 {
         let after = tokens[cur].right;
         if after <= cur || after >= end { return Err("Invalid object spread"); }
-        if reverse.len() >= 48 { return Err("Object spread nesting limit exceeded"); }
+        if reverse.len() >= 96 { return Err("Object spread nesting limit exceeded"); }
         tail.push_str(",(");
         tail.push_str(&src[tokens[cur+1].start..tokens[after-1].end]);
         tail.push_str("))");
         let next = links[cur];
         let stop = if next == 0 { end-1 } else { next };
-        reverse.push(after+1 < stop);
-        if after+1 < stop {
-            for j in after+1..stop {
-                if raw(src,tokens,j) == "super" { return Err("Unsupported super in object spread method"); }
-                if matches!(raw(src,tokens,j),"__proto__" | "\"__proto__\"" | "'__proto__'") &&
-                    raw(src,tokens,j+1) == ":" { return Err("Unsupported prototype setter after object spread"); }
+        reverse.push(false);
+        let mut j=after+1;
+        while j<stop {
+            // An intervening data property resets both accessor slots.
+            // Keep accessors separate so a computed key that overwrites
+            // a data property cannot inherit an earlier getter or setter.
+            let start=j;
+            while j<stop {
+                let accessor=matches!(raw(src,tokens,j),"get"|"set") && !tokens[j].key;
+                if accessor && j>start {break;}
+                let last=tokens[j].property_end;
+                if last<=j || last>stop {return Err("Invalid object property after spread");}
+                for k in j..last {
+                    if raw(src,tokens,k)=="super" {return Err("Unsupported super in object spread method");}
+                }
+                j=if last==stop {last}else{last+1};
+                if accessor {break;}
             }
+            if reverse.len()>=96 {return Err("Object spread nesting limit exceeded");}
+            reverse.push(true);
             tail.push_str(",{");
-            tail.push_str(&src[tokens[after+1].start..tokens[stop].start]);
+            tail.push_str(&src[tokens[start].start..tokens[j].start]);
             tail.push_str("})");
         }
         cur = next;
@@ -200,8 +264,10 @@ fn spread(src: &str,tokens: &[Token],open: usize,links: &[usize],out: &mut Strin
     // Prefix the calls in reverse evaluation order. User expressions
     // remain in the original lexical scope, including yield and await.
     while let Some(group) = reverse.pop() {
-        if group { out.push_str(if es5 {DEFINE5}else{DEFINE}); }
-        out.push_str(if es5 {COPY5}else{COPY});
+        let k=if group {1}else{0};
+        helpers.used[k]=true;
+        out.push_str(&helpers.names[k]);
+        out.push('(');
     }
     out.push_str(&tail);
     Ok(end)
@@ -390,10 +456,9 @@ fn default_head(src:&str,t:&[Token],open:usize,end:usize,links:&[usize],helper:&
 }
 
 // Keep the original argument slots and visit patterns left to right.
-fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> Result<Option<String>,&'static str> {
+fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,helper:&str) -> Result<Option<String>,&'static str> {
     let mut from=0;
     let mut out=String::new();
-    let helper=crate::lower_class::fresh(src,t,"__objRest");
     let ignored=crate::lower_class::fresh(src,t,"__unusedBinding");
     let mut temporaries:Vec<String>=Vec::new();
     let mut i=0;
@@ -412,7 +477,7 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> R
         if !(i..end-1).any(|k|links[k]!=0 && t[links[k]].key) {continue;}
         if (i..end-1).any(|k|raw(src,t,k)=="="){
             if es5{return Err("Unsupported object rest defaults for this target");}
-            let (head,params)=default_head(src,t,open,end,links,&helper)?;
+            let (head,params)=default_head(src,t,open,end,links,helper)?;
             out.push_str(&src[from..t[open].end]);
             out.push_str(&head);
             out.push_str(&src[t[end-1].start..t[body].start]);
@@ -522,7 +587,7 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> R
                 let binding=raw(src,t,dots+1);
                 init.push_str(if functions.contains(&binding) {ignored.as_str()}else{binding});
                 init.push('=');
-                init.push_str(&helper);
+                init.push_str(helper);
                 init.push('(');
                 init.push_str(name);
                 init.push(',');
@@ -565,18 +630,10 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,before_link:bool) -> R
     }
     if from==0 {return Ok(None);}
     out.push_str(&src[from..]);
-    if !before_link {
-        let mut runtime=String::from("function ");
-        runtime.push_str(&helper);
-        runtime.push_str("(source,exclude){if(source===null||source===void 0)({}).constructor.keys(source);return ");
-        runtime.push_str(if es5 {COPY5}else{COPY});
-        runtime.push_str("{},source,exclude);}");
-        out.insert_str(crate::defines::prelude_offset(src,t),&runtime);
-    }
     Ok(Some(out))
 }
 
-pub fn lower(src: &str,tokens: &[Token],es5:bool,before_link:bool,params:bool) -> Result<Option<String>,&'static str> {
+pub fn lower(src: &str,tokens: &[Token],es5:bool,params:bool,helpers:&mut Helpers) -> Result<Option<String>,&'static str> {
     if !src.contains("...") { return Ok(None); }
     let mut links = Vec::new();
     for _ in tokens { links.push(0usize); }
@@ -601,9 +658,12 @@ pub fn lower(src: &str,tokens: &[Token],es5:bool,before_link:bool,params:bool) -
             while prefix.len() <= word.len() { prefix.push('_'); }
         }
     }
+    helpers.reserve(src,tokens);
     if params {
         if let Some(code)=control(src,tokens,&links)?{return Ok(Some(code));}
-        return parameters(src,tokens,&links,es5,before_link);
+        let code=parameters(src,tokens,&links,es5,&helpers.names[2])?;
+        if code.is_some() {helpers.used[2]=true;}
+        return Ok(code);
     }
     let mut out = String::new();
     let mut from = 0;
@@ -613,11 +673,12 @@ pub fn lower(src: &str,tokens: &[Token],es5:bool,before_link:bool,params:bool) -
         if dots == 0 || raw(src,tokens,i) != "{" { i += 1; continue; }
         out.push_str(&src[from..tokens[i].start]);
         i = if tokens[dots].key || tokens[i].rest_assignment {
+            helpers.used[2]=true;
             let mut name = prefix.clone();
             name.push_str(&i.to_string());
-            if tokens[dots].key { rest(src,tokens,i,dots,&name,&mut out,es5)? }
-            else { assignment(src,tokens,i,dots,&name,&mut out,es5)? }
-        } else { spread(src,tokens,i,&links,&mut out,es5)? };
+            if tokens[dots].key { rest(src,tokens,i,dots,&name,&mut out,&helpers.names[2])? }
+            else { assignment(src,tokens,i,dots,&name,&mut out,&helpers.names[2])? }
+        } else { spread(src,tokens,i,&links,&mut out,helpers)? };
         from = tokens[i-1].end;
         if out.len() > 4194304 { return Err("Object spread output limit exceeded"); }
     }
