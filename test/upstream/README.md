@@ -52,6 +52,65 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.81 Linux test run
+
+Linux x64 on Node.js 22.22.2 passed 16,710 of 16,809 executed checks (99.41%). The strict command exited with status 1 with 99 differences. The pinned archive, upstream assertions and expected outputs are unchanged.
+
+The same 16,809 checks ran as in dev.80. Six Unix bundler checks now pass and none regressed. They cover [source maps and empty modules](../maps83.test.mjs), [external and ambiguous re-exports](../reexport83.test.mjs), [injection without bundling](../inject83.test.mjs) and [metafiles during format conversion](../format83.test.mjs). The 23 remaining Unix differences include the bundled injection snapshot, split output, CSS, JSX and target lowering.
+
+| Mode | Output only | Expected errors | Warnings and output | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Bundle | 655/669 | 102/102 | 54/56 | 811/827 |
+| Pass through | 165/172 | 9/9 | 2/2 | 176/183 |
+| Convert format | 35/35 | 2/2 | 2/2 | 39/39 |
+| **All Unix checks** | **855/876** | **113/113** | **58/60** | **1,026/1,049** |
+
+Linux passed 2,785 project tests and skipped two requiring a case-insensitive volume. All 2,787 passed on macOS. The macOS upstream run executed four extra CLI checks and failed `serveHostCheckIPv6`. The table uses the Linux results only.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 76 | 0 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 110 | 0 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 4,037 | 4 |
+| Go JS, TS and JSX syntax minification | 1,804 | 8 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,910 | 1 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 566 | 2 |
+| Go TS assignment semantics | 65 | 1 |
+| Unix bundler checks | 1,026 | 23 |
+| JS API test tables | 1,269 | 4 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 9 | 4 |
+| End-to-end CLI tests | 1,460 | 10 |
+| **Executed** | **16,710** | **99** |
+
+The pending inventory includes 1,400 parent Go functions and 33 Make targets. These overlap with each other and with the checks above.
+
+### Remaining Unix bundler comparisons in dev.81
+
+All 23 failed comparisons reached the output check. The categories describe the inputs. A differing byte can come from a file path, printed code, a source map or metadata. The test names below identify the [original fixtures](https://github.com/evanw/esbuild/tree/v0.28.2/internal/bundler_tests).
+
+| Area | Cases | Upstream test names |
+| --- | ---: | --- |
+| CSS nesting and layer order | 2 | `TestCSSNestingOldBrowser`, `TestCSSAtLayerMergingWithImportConditions` |
+| JSX runtime and preserved syntax | 3 | `TestJSXAutomaticImportsCommonJS`, `TestMinifiedJSXPreserveWithObjectSpread`, `TestJSXDevSelfEdgeCases` |
+| Tree shaking and property mangling | 4 | `TestDCETypeOf`, `TestManglePropsImportExportBundled`, `TestManglePropsTypeScriptFeatures`, `TestMangleQuotedPropsMinifySyntax` |
+| Module linking, injection and split output | 4 | `TestThisWithES6Syntax`, `TestTopLevelAwaitAllowedImportWithSplitting`, `TestInject`, `TestNonDeterminismIssue2537` |
+| Metadata and JSON loading | 3 | `TestMetafileVariousCases`, `TestMetafileImportWithTypeJSON`, `TestLoaderJSONPrototypeES5` |
+| Syntax lowering | 5 | `TestLowerStaticAsyncSuperES2021NoBundle`, `TestLowerStaticSuperES2021NoBundle`, `TestTSLowerObjectRest2017NoBundle`, `TestLowerUsingHoisting`, `TestLowerAsyncGeneratorNoAwait` |
+| TypeScript decorators and enums | 2 | `TestTSExperimentalDecorators`, `TestTSEnumCrossModuleInliningDefinitions` |
+
+Another 21 bundler functions are still outside this comparison. Eight use unsupported fixture setup or file expressions. Ten require additional JSX, plugin, define, stdin or line limit options. Two construct inline source map fixtures in multiple statements. One uses a Windows-only helper. The original Go declarations remain in the pending inventory.
+
 ## v0.3.0-dev.80 Linux test run
 
 Linux x64 on Node.js 22.22.2 passed 16,704 of 16,809 executed checks (99.38%). The strict command exited with status 1 with 105 differences. The pinned archive, upstream assertions and expected outputs are unchanged.

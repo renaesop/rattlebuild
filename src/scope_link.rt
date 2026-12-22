@@ -55,9 +55,11 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
     let mut targets=Vec::new();
     let mut parameters=Vec::new();
     let mut before=false;
+    let mut inject=false;
     let inventory=header=="?+";
     for pair in header[1..].split_ascii_whitespace() {
         if inventory {break;}
+        if pair==":inject" {inject=true;continue;}
         if pair==":before" {before=true;continue;}
         let (key,value)=pair.split_once('=').ok_or("Missing link name")?;
         let value=if let Some((outer,inner))=value.split_once(':'){
@@ -193,6 +195,10 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
                 if !matches!(word(a),"let"|"const"|"var") || word(i+1)!="=" {return false;}
                 let end=if word(b-1)==";" {b-1}else{b};
                 let v=word(i+2);
+                // Moving a provider's local cannot affect the inferred
+                // name of an object literal or of a call's return value.
+                if inject && end>a+4 && (v=="{" && word(end-1)=="}" && single(src,&t[a+3..end]) ||
+                    (a+3..end).any(|j|word(j)=="(" && t[j].left==a+3 && t[j].right==end)) {return true;}
                 if end==a+6 && name(v) && word(a+4)=="(" && word(a+5)==")" {return true;}
                 end==a+4 && (name(v) || matches!(v,"true"|"false"|"null") || v.starts_with('"') ||
                     v.starts_with('\'') || v.as_bytes()[0].is_ascii_digit())
@@ -648,6 +654,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     let mut module=true;
     let mut own_url=false;
     let mut script_target=false;
+    let mut unbundled=false;
     let mut strict_function=false;
     let mut dynamic=Vec::new();
     let mut synthetic="";
@@ -667,6 +674,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         if pair==":self" {own_url=true;continue;}
         if pair==":shared" {shared=true;continue;}
+        if pair==":unbundled" {unbundled=true;continue;}
         if pair==":script" {script_target=true;continue;}
         if let Some(s)=pair.strip_prefix('+') {
             if !name(s) {return Ok(String::new());}
@@ -809,7 +817,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     for &(a,end) in &ranges {
         if word(a)=="function" || word(a)=="async" && word(a+1)=="function" {hoisted_end=end;}
     }
+    // Unbundled entries sharing scope with injected declarations
+    // only need binding substitutions. Keep lexical initialization,
+    // declaration kind, class names, and TDZ rules intact.
     for &(a,stop) in &ranges {
+        if unbundled {break;}
         let kind=word(a);
         let end=if word(stop-1)==";" {stop-1}else{stop};
         if prologue && end==a+1 && (kind.starts_with('"') || kind.starts_with('\'')) {

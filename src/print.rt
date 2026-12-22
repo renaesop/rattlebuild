@@ -1056,7 +1056,8 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 matches!(text.as_bytes()[0],34|39|96) {out.push_str(key_comment(src,t.start));}
             if pretty && t.pure { out.push_str("/* @__PURE__ */ "); }
             let first = text.as_bytes()[0];
-            if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35) || text==")" && call_ends[index]) {
+            if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35) || text==")" && call_ends[index] ||
+                flags & 4 != 0 && t.block && matches!(text,"{"|"}")) {
                 map.mark(original, t.original, &out);
             }
             if pretty && t.single_param { out.push('('); }

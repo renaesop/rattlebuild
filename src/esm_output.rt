@@ -25,7 +25,9 @@ fn allocate(base:&str,taken:&[&str],used:&mut Vec<String>)->String {
     s
 }
 
-pub fn convert(src:&str,compact:bool)->Option<String> {
+// Format conversion always materializes declarations and named imports.
+// Only explicit ESM output needs the final list of exported aliases.
+pub fn convert(src:&str,compact:bool,strip:bool)->Option<String> {
     let mut t=lexer::scan(src).ok()?;
     let (_,decls,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(false)).ok()?;
     let word=|i:usize| &src[t[i].start..t[i].end];
@@ -55,7 +57,27 @@ pub fn convert(src:&str,compact:bool)->Option<String> {
     for &(a,end) in &ranges {
         if word(a)!="export" {continue;}
         let op=word(a+1);
-        if op=="default" || op=="*" && word(a+2)!="as" {continue;}
+        if op=="default" {
+            if !strip {continue;}
+            let mut i=a+2;
+            if word(i)=="async" && word(i+1)=="function" {i+=1;}
+            let declaration=matches!(word(i),"class"|"function");
+            let name=i+if word(i+1)=="*" {2}else{1};
+            out.push_str(&src[offset..t[a].start]);
+            offset=t[a+2].start;
+            if declaration && name<end && local_name(word(name)) {continue;}
+            if src.contains("eval") || t.iter().any(|v|v.escaped) {return None;}
+            let binding=allocate("__rb_default",&taken,&mut generated);
+            out.push_str("var ");
+            out.push_str(&binding);
+            out.push_str(if compact {"="}else{" = "});
+            let stop=t[end-1].end;
+            out.push_str(&src[offset..stop]);
+            if word(end-1)!=";" {out.push(';');}
+            offset=stop;
+            continue;
+        }
+        if op=="*" && word(a+2)!="as" {continue;}
         let namespace=op=="*";
         if !namespace && op!="{" {
             // Use BoundNames instead of looking for commas in a binding
@@ -124,9 +146,9 @@ pub fn convert(src:&str,compact:bool)->Option<String> {
             if src[offset..].starts_with('\n') {offset+=1;}
         }
     }
-    if offset==0 {return None;}
+    if offset==0 && !strip {return None;}
     out.push_str(&src[offset..]);
-    if !exports.is_empty() {
+    if !strip && !exports.is_empty() {
         exports.sort_unstable();
         if !compact && !out.is_empty() && !out.ends_with('\n') {out.push('\n');}
         out.push_str(if compact {"export{"} else {"export {\n  "});

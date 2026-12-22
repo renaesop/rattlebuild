@@ -656,7 +656,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     if !jsx.log.records.is_empty() {write_all(2,jsx.log.records.as_bytes());}
     if to_esm && !bundle && flags & 192==0 && !jsx.preserve && code.contains("export") {
-        if let Some(result)=esm_output::convert(&code,flags & 2!=0) {return Ok(js_output::frame(notices,result));}
+        if let Some(result)=esm_output::convert(&code,flags & 2!=0,false) {return Ok(js_output::frame(notices,result));}
     }
     if !bundle && compat&4!=0 && !jsx.preserve && code.contains("export") {
         if flags & 192!=0 {

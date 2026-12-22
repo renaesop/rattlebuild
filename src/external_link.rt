@@ -5,6 +5,11 @@ use crate::{lexer,parser,requests,lower_import,unicode};
 
 pub fn emit(input:&str)->Result<String,&'static str> {
     let bad="Invalid external module binding";
+    if let Some(data)=input.strip_prefix("strip ") {
+        let compact=data.starts_with('1');
+        if !compact && !data.starts_with('0') {return Err(bad);}
+        return crate::esm_output::convert(&data[1..],compact,true).ok_or("Unsupported preserved format conversion");
+    }
     if let Some(data)=input.strip_prefix("entry ") {return crate::async_link::bindings(data,true);}
     if let Some(data)=input.strip_prefix("forward ") {return crate::async_link::bindings(data,false);}
     if let Some(data)=input.strip_prefix("async ") {return crate::async_link::emit(data);}

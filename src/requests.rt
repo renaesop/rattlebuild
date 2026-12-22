@@ -1499,7 +1499,7 @@ fn attribute_text(src:&str,t:&[Token],open:usize,end:usize,pool:&[String])->Stri
     code
 }
 
-pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, positions:bool, runtime:bool, pool:&[String],plan: &mut String) -> Check {
+pub fn statement(src: &str, t: &[Token], start: usize, path: usize, end: usize, phase:&str, positions:bool, runtime:bool, pool:&[String],plan: &mut String) -> Check {
     let mut attrs = String::new();
     let mut layout=String::new();
     let mut sites=String::new();
@@ -1511,6 +1511,12 @@ pub fn statement(src: &str, t: &[Token], path: usize, end: usize, phase:&str, po
         if (path+1..after).any(|i|t[i-1].end<t[i].start && src[t[i-1].end..t[i].start].contains('/')) {
             layout=attribute_text(src,t,path+2,after,pool);
         }
+    }
+    // A generated CommonJS bridge maps both the import declaration
+    // and the quoted module specifier, including multi-line clauses.
+    if positions && !runtime {
+        sites.push_str(",\"statementOffset\":");
+        sites.push_str(&t[start].original.to_string());
     }
     // Empty binding lists and erased TS imports are not bare imports.
     let bare=path>0 && raw(src,t,path-1)=="import";

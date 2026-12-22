@@ -355,7 +355,10 @@ function logText(errors,warnings,cwd,debug) {
 export function compareBundle(row,buildSync) {
   const options=snapshotOptions(row)
   let result,threw=false
-  try { result=buildSync(options,row.Options.ExternalSettings,row.Options.OriginalTargetEnv) } catch(error) {
+  // The internal conversion mode can preserve import syntax without
+  // appending a new ESM export clause. The public API has no such format.
+  const convert=row.Options.Mode==='config.ModeConvertFormat' && options.format===undefined
+  try { result=buildSync(options,row.Options.ExternalSettings,row.Options.OriginalTargetEnv,convert) } catch(error) {
     if(!error?.errors?.length) return 'Build failed'
     result=error
     threw=true

@@ -381,6 +381,55 @@ fn mark_imports(imports: &str, plan: &mut String) {
     }
 }
 
+// A star export can lose a single name to ambiguity while the other
+// bindings from its declaration remain visible. For a list of primitive
+// initializers there are no accesses, throws or observable effects between
+// bindings. Keep every name that occurs elsewhere, even in a nested scope.
+fn prune_literals(src:&str,t:&mut [Token],ranges:&[(usize,usize)],keep:&str) {
+    let mut budget=8_000_000usize;
+    let mut live=Vec::new();
+    for &(start,end) in ranges {
+        let mut a=start;
+        if a<end && t[a].hidden && text(src,t[a])=="export" {a+=1;}
+        let b=if end>a && text(src,t[end-1])==";" {end-1}else{end};
+        if b<a+8 || (b-a)%4!=0 || !matches!(text(src,t[a]),"let"|"const") ||
+            t[a..b].iter().any(|v|v.hidden || v.replacement!=0 || v.init) {continue;}
+        live.clear();
+        let mut i=a+1;
+        while i<b {
+            let name=text(src,t[i]);
+            if !crate::parser::binding_name(name) || text(src,t[i+1])!="=" ||
+                !scalar(src,t,i+2,false) || i+3<b && text(src,t[i+3])!="," {break;}
+            let cost=t.len()+keep.len();
+            if cost>budget {return;}
+            budget-=cost;
+            if keep.split_ascii_whitespace().any(|key|key==name) ||
+                t.iter().enumerate().any(|(j,v)|i!=j && !v.hidden && text(src,*v)==name) {
+                live.push(i);
+            }
+            i+=4;
+        }
+        // Leave whole-statement removal (including directive boundaries)
+        // to the ordinary dependency walk.
+        if i!=b+1 || live.is_empty() || live.len()==(b-a)/4 {continue;}
+        let mut next=a+1;
+        for &index in &live {
+            for item in &mut t[next..index] {item.hidden=true;}
+            next=index+4;
+        }
+        if next<=b {
+            // Transfer an implicit statement terminator from a removed tail.
+            t[next-2].semi=t[b-1].semi;
+            t[next-2].finish=t[b-1].finish;
+            for item in &mut t[next-1..b] {
+                item.hidden=true;
+                item.semi=false;
+                item.finish=false;
+            }
+        }
+    }
+}
+
 pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
              keep: &str, imports: &str, default_name:&str, plan: &mut String,bundle:bool,intrinsics:bool) {
     // Bail out instead of doing unbounded name lookup on large modules.
@@ -491,6 +540,10 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
                 t.finish = false;
             }
         }
+    }
+    // Chunk plans index the original declarators, including dead ones.
+    if bundle && !keep.starts_with('#') && !tokens.iter().any(|v|v.escaped) {
+        prune_literals(src,tokens,ranges,keep);
     }
     for name in imports.split_ascii_whitespace() {
         if keep.split_ascii_whitespace().any(|s| s == name) ||

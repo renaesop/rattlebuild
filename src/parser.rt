@@ -2952,7 +2952,7 @@ impl<'a> Parser<'a> {
                     let (start,len)=self.origins.imports;
                     let at=self.tokens[m.path].original;
                     let runtime=at>=start && at<start+len;
-                    crate::requests::statement(self.src,self.tokens,m.path,m.end,phase,self.ts_options & 134217728!=0,runtime,&self.fold.pool,&mut plan)?;
+                    crate::requests::statement(self.src,self.tokens,m.start,m.path,m.end,phase,self.ts_options & 134217728!=0,runtime,&self.fold.pool,&mut plan)?;
                 } else if m.path != 0 {
                     if m.path + 1 < m.end && matches!(token_text(self.src, self.tokens, m.path+1), "with" | "assert") {
                         return Err("Import attributes are unsupported in bundles");
