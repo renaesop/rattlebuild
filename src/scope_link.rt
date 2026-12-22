@@ -84,8 +84,12 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             // chains, tags, deletes and writes need their Reference Record.
             // Keep the original identifier for a namespace value. The
             // alias pass handles shorthand properties and shadowing later.
-            if i+3>=t.len() || t[i].key || word(i+1)!="." || !name(word(i+2)) ||
-                !matches!(word(i+3),","|")"|"]"|";") {
+            // MemberAccess uses IdentifierName (including "default").
+            // A second dot reads the member as a value before the next
+            // property lookup, preserving the receiver of a later call.
+            if i+3>=t.len() || t[i].key || word(i+1)!="." ||
+                unicode::name_end(word(i+2),0)!=word(i+2).len() ||
+                !matches!(word(i+3),","|")"|"]"|";"|".") {
                 out.push(' ');
                 out.push_str(raw);
                 out.push_str(".*=0");

@@ -20,7 +20,7 @@ async function cssBundle(contents,files={},rewrites={},loader='css') {
 test('media and supports guard imported layer creation and its contents',async()=>{
   const source='@import "theme" layer(core) supports(display:grid) screen, print;.a{color:blue}'
   assert.equal(await cssBundle(source,{theme:'@charset "UTF-8";.b{color:red}'}),
-    '@media screen,print{@supports (display:grid){@layer core{.b{color:red}}}}.a{color:blue}')
+    '@charset "UTF-8";@media screen,print{@supports (display:grid){@layer core{.b{color:red}}}}.a{color:blue}')
   assert.equal(await cssBundle('@import "empty" layer(base) print;@import "empty" layer;',{empty:''}),
     '@media print{@layer base;}')
 })

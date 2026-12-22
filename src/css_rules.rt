@@ -816,8 +816,32 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
     Some(out)
 }
 
+// CSS Nesting §3. Outside a style rule, & has zero specificity.
+// "& S" here can only match elements already matched by S. Limit this
+// to one simple selector and identical, adjacent top-level media blocks.
+fn covered_media(first:&Rule, next:&Rule)->bool {
+    let a=&first.body;
+    let b=&next.body;
+    if first.head[0].raw!="@media" || !same(&first.head,&next.head) ||
+        a.len()<3 || b.len()!=a.len()+1 || b[0].raw!="&" || !b[1].space ||
+        !same(a,&b[1..]) {return false;}
+    let open=if a[0].raw=="." && !a[1].space && plain_ident(a[1].raw) {2}
+        else if plain_ident(a[0].raw) || a[0].raw.starts_with('#') {1}
+        else {return false;};
+    a[open].raw=="{" && a.last().unwrap().raw=="}" &&
+        !a[open+1..a.len()-1].iter().any(|t|matches!(t.raw,"{"|"}"|"&") ||
+            t.raw.starts_with('@') || t.raw.starts_with("/*"))
+}
+
 pub fn reduce<'a>(t: &[Token<'a>]) -> Option<Vec<Token<'a>>> {
-    let mut result = flatten(rules(t,0,t.len()-1,false,false,false,&mut Vec::new())?);
+    let mut top = Vec::new();
+    for rule in rules(t,0,t.len()-1,false,false,false,&mut Vec::new())? {
+        if let Some(last)=top.last() {
+            if covered_media(last,&rule) {continue;}
+        }
+        top.push(rule);
+    }
+    let mut result = flatten(top);
     result.push(t[t.len()-1]);
     if same(&result,t) { return None; }
     let mut stack = Vec::new();

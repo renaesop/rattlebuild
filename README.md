@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source mappings and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, invokes plugins and handles file I/O.
 
-**794,022 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**804,723 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -222,6 +222,10 @@ console.log(outputFiles.map(file => file.path))
 
 The `local-css` and `global-css` loaders set the default selector scope. Files ending in `.module.css` use local scope automatically. A local class can compose other local classes or names declared with `from global`. The same mapping links local `@keyframes` to `animation-name` and `animation` declarations. Names in `var()` or `env()` stay unchanged. Local container names remain incomplete.
 
+The [CSS linker](docs/parser-specs.md#css-import-order-and-module-names) reserves global names before it allocates local names across stylesheets. If two files named `card.module.css` both declare `.title`, only the conflicting name needs a suffix. Read generated class names from JS exports, especially with `minifyIdentifiers`. Changes to the default object leave named exports unchanged. To re-export a class through JavaScript, use `export { title } from "./card.module.css"`. A bare `export *` skips the CSS class names.
+
+Repeated imports preserve the first declaration of a named layer and the order of the surviving rules. The linker rejects a mix of external and inline rules that would split a single anonymous layer. Some conditional layer combinations and minified JS binding names still differ from esbuild.
+
 For cross-file composition, add `'base.module.css': '.base { display: grid }'` to the files above and replace the card stylesheet with `.title { composes: base from "./base.module.css"; color: red }`. The exported `name` becomes `"base_base card_title"`. Bundling includes both rules. The [composition tests](test/composition35.test.mjs) cover repeated dependencies, cycles, missing classes and plugin rebuilds.
 
 ### Set build constants
@@ -248,12 +252,12 @@ Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.54 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.55 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 1,885,677 | 13,978,850 |
-| Wasm, gzip | 701,531 | 3,726,180 |
-| Wasm + JS | 2,204,486 | 14,032,885 |
-| Wasm + JS, gzip | 794,022 | 3,741,507 |
+| Wasm | 1,907,275 | 13,978,850 |
+| Wasm, gzip | 709,371 | 3,726,180 |
+| Wasm + JS | 2,235,771 | 14,032,885 |
+| Wasm + JS, gzip | 804,723 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -340,7 +344,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev54-linux-test-run) records 16,003 passing and 517 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 760 Unix bundle snapshots. The latest [Linux baseline](test/upstream/README.md#v030-dev55-linux-test-run) records 16,013 passing and 507 failing checks. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 
@@ -367,6 +371,8 @@ git diff --exit-code -- dist/rattlebuild.wasm
 ```
 
 If you already have these checkouts and a finished bootstrap, start at `npm ci`. Keep `build/stage5` alongside `build/rattle`. [The local build](scripts/build-local.sh) checks the two revisions and compares the compiler with the stage 5 executable. It uses the local stage files, extracts the backend sources from the pinned Git commit, builds the backend and regenerates library and project MIR in a fresh temporary directory. A missing or mismatched input stops the build. There is no fallback to downloaded compilers. You must trust your own bootstrap and its stage files. Revision checks cannot establish their provenance.
+
+The [local build tests](test/local-build.test.mjs) simulate missing inputs, revision mismatches, modified sources and a failed optimization. To verify an actual bootstrap, run the commands above and check the final Git diff. Development CI uses the prebuilt tools below.
 
 Both routes use the Binaryen npm package for optimization. The Wasm backend is a separate community project and its output is unverified.
 

@@ -102,6 +102,10 @@ console.log(outputFiles.map(file => file.path))
 
 `local-css` 和 `global-css` 分别指定默认作用域。文件名以 `.module.css` 结尾时自动采用局部作用域。同文件的局部类可以互相组合，也可以通过 `from global` 引用全局类名。局部 `@keyframes` 的名称会与 `animation-name` 和 `animation` 中的引用一起改写。`var()` 和 `env()` 内的名称保持原样。局部容器名仍待实现。
 
+[CSS 链接器](docs/parser-specs.md#css-import-order-and-module-names)先预留全局名称，再为各个样式表分配局部名称。两份同名的 `card.module.css` 都定义了 `.title` 时，只有重名项需要加后缀。启用 `minifyIdentifiers` 时也可以从 JS 导出读取最终类名。修改默认导出对象不会改变具名导出的值。要在 JS 中转导出类名，请使用 `export { title } from "./card.module.css"`。单独使用 `export *` 不会转出这些类名。
+
+重复导入时会保留具名层第一次声明的位置和生效规则的顺序。如果外部导入与内联规则需要拆分同一个匿名层，构建会报错。部分条件层组合和压缩后的 JS 变量名仍与 esbuild 有差异。
+
 要试用跨文件组合，可以在上例的文件列表中加入 `'base.module.css': '.base { display: grid }'`，并将卡片样式表换成 `.title { composes: base from "./base.module.css"; color: red }`。导出的 `name` 变为 `"base_base card_title"`，样式包包含两个规则。[组合测试](test/composition35.test.mjs)覆盖共享依赖、循环、缺失类名和插件重建。
 
 ## 拆分 ES 模块
@@ -273,14 +277,14 @@ npm test
 git diff --exit-code -- dist/rattlebuild.wasm
 ```
 
-此流程跳过 `npm run setup`，用本地编译器构建社区 Wasm 后端，并重新生成标准库和项目的中间代码。缺少输入或版本不匹配时会退出，不会自动改用预编译工具。使用者需要自行确认自举产物的来源。开发版 CI 仍通过 `npm run setup` 下载校验过的社区二进制工具。两种方式都用 npm 中的 Binaryen 优化产物。
+此流程跳过 `npm run setup`，用本地编译器构建社区 Wasm 后端，并重新生成标准库和项目的中间代码。缺少输入或版本不匹配时会退出，不会自动改用预编译工具。使用者需要自行确认自举产物的来源。开发版 CI 仍通过 `npm run setup` 下载校验过的社区二进制工具。两种方式都用 npm 中的 Binaryen 优化产物。[构建测试](test/local-build.test.mjs)模拟缺少输入、版本不符、源码有改动和优化失败的情况。验证实际自举产物时，还需要执行以上命令并检查最后的 Git 对比结果。
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.54 的 Wasm 为 1,885,677 字节，gzip 后为 701,531 字节。加上单独压缩的 JavaScript 接口共 794,022 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.55 的 Wasm 为 1,907,275 字节，gzip 后为 709,371 字节。加上单独压缩的 JavaScript 接口共 804,723 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
-[Linux 测试记录](test/upstream/README.md#v030-dev54-linux-test-run)中 16,003 项通过，517 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[Linux 测试记录](test/upstream/README.md#v030-dev55-linux-test-run)中 16,013 项通过，507 项失败，其中含 760 条 Unix 打包快照对照。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

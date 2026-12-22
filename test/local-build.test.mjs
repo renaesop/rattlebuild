@@ -45,3 +45,38 @@ test('an optimizer error preserves the last successful Wasm even after a partial
   assert.equal(run('optimize','local.wasm').status,19)
   unchanged()
 })
+
+test('local builds check both revisions, stage 5 and tracked sources before compiling',shell,t=>{
+  const {dir,command,run,unchanged}=workspace(t)
+  const file=name=>join(dir,'compiler tree',name)
+  mkdirSync(file('library'))
+  mkdirSync(file('build/stage5'),{recursive:true})
+  command('compiler tree/build/rattle','touch invoked; exit 1')
+  // Model Git's responses without fetching either project or executing a compiler.
+  command('node_modules/.bin/git',[
+    'test "$GIT_NO_LAZY_FETCH" = 1 && test "$GIT_NO_REPLACE_OBJECTS" = 1 || exit 1',
+    'case "$3" in',
+    '  rev-parse) cat "$2/revision";;',
+    '  diff) test ! -f "$2/modified";;',
+    '  *) touch invoked; exit 1;;',
+    'esac'
+  ].join('\n'))
+  const reject=pattern=>{
+    const r=run('build-local','compiler tree','backend')
+    assert.equal(r.status,1)
+    assert.match(r.stderr,pattern)
+    assert.equal(existsSync(join(dir,'invoked')),false)
+    unchanged()
+  }
+  writeFileSync(file('revision'),'other')
+  reject(/expected anthropics\/rattle at 3237c1496bb7566637d2bacf51c67d8c984d4e56/)
+  writeFileSync(file('revision'),'3237c1496bb7566637d2bacf51c67d8c984d4e56')
+  writeFileSync(join(dir,'backend/revision'),'other')
+  reject(/expected mikamika06\/rattle-wasm at f96a367f10e12a466566d5af5021a575fe243e32/)
+  writeFileSync(join(dir,'backend/revision'),'f96a367f10e12a466566d5af5021a575fe243e32')
+  writeFileSync(file('build/stage5/rattle'),'other')
+  reject(/build\/rattle does not match build\/stage5\/rattle/)
+  copyFileSync(file('build/rattle'),file('build/stage5/rattle'))
+  writeFileSync(file('modified'),'')
+  reject(/expected clean library and compiler sources/)
+})

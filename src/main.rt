@@ -50,6 +50,7 @@ mod module_features;
 mod feature_checks;
 mod css_nesting;
 mod css_rules;
+mod css_link;
 mod css_min;
 mod css_color;
 mod css_gradient;
@@ -76,6 +77,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if flags == 250 { return external_link::emit(source); }
     if flags == 249 { return js_output::finish(source); }
     if flags == 248 { return rename::run(source); }
+    if flags == 247 { return css_link::order(source); }
+    if flags == 246 { return css_link::ranges(source); }
+    if flags == 245 { return css_link::names(source); }
     if flags == 118 { return css_modules::order(source); }
     if flags == 119 { return scope_link::prepare(source); }
     if flags == 126 { return chunks::partition(source); }

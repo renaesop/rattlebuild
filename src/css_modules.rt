@@ -22,6 +22,7 @@ struct Sheet<'a> {
     names: Vec<Name>,
     buckets: Vec<Vec<usize>>,
     references: usize,
+    uses: Vec<(usize,usize)>,
     // Token ranges and owner indices refer to the original stylesheet.
     imports: Vec<(usize,usize,Vec<usize>)>,
     properties: Vec<(usize,Vec<usize>)>,
@@ -236,12 +237,13 @@ impl<'a> Sheet<'a> {
         // Preserve quotes around that name when removing the scope.
         let quote_name = explicit && !name.local && shorthand && !quoted &&
             css::animation_slot(&value.to_ascii_lowercase()) != 0;
-        self.symbol(value,name.local,token.offset,token.raw.len());
+        let symbol=self.symbol(value,name.local,token.offset,token.raw.len());
         if explicit {
             let before = if quote_name { "\"" } else if t[name.start].space { "" } else { " " };
             self.edits.push((t[name.start].offset,token.offset,Some(before)));
         }
         if name.local {
+            self.uses.push((symbol,token.raw.len()-if quoted {2}else{0}));
             let at = token.offset + if quoted { 1 } else { 0 };
             self.edits.push((at,at,None));
         }
@@ -317,6 +319,7 @@ impl<'a> Sheet<'a> {
                 let (at,spelling) = if class { (t[i+1].offset,t[i+1].raw) } else { (t[i].offset+1,&raw[1..]) };
                 let index = self.symbol(decode(spelling),mode,at,spelling.len());
                 if mode {
+                    self.uses.push((index,spelling.len()));
                     owners.push(index);
                     self.edits.push((at,at,None));
                 }
@@ -493,6 +496,27 @@ impl<'a> Sheet<'a> {
             indices(out,&name.composed);
             out.push(']');
         }
+        // Preserve all bound name spans in the rewritten byte stream.
+        // Graph-wide naming runs after every global selector is known.
+        out.push_str("],\"uses\":[");
+        let mut added=0;
+        let mut removed=bom;
+        let mut slot=0;
+        for &(a,b,replacement) in &self.edits {
+            if let Some(text)=replacement {
+                added+=text.len();
+                removed+=b-a;
+            } else {
+                let &(index,len)=self.uses.get(slot).ok_or("Missing CSS symbol")?;
+                if slot!=0 {out.push(',');}
+                out.push('[');
+                out.push_str(&index.to_string());
+                position(out,a-removed+added,prefix.len()+len);
+                out.push(']');
+                added+=prefix.len();
+                slot+=1;
+            }
+        }
         out.push_str("],\"properties\":[");
         for (i,(start,owners)) in self.properties.iter().enumerate() {
             if i != 0 { out.push(','); }
@@ -629,7 +653,7 @@ fn rewrite(source: &str, local: bool, prefix: &str, linking: bool) -> Result<Str
     let mut t = css::scan(&source[bom..],&mut crate::css_warn::Log::new())?;
     if bom != 0 { for token in &mut t { token.offset += bom; } }
     let mut sheet = Sheet { source,linking,log:crate::css_warn::Log::new(),
-        names:Vec::new(),buckets:Vec::new(),references:0,edits:Vec::new(),
+        names:Vec::new(),buckets:Vec::new(),references:0,edits:Vec::new(),uses:Vec::new(),
         imports:Vec::new(),properties:Vec::new() };
     for _ in 0..t.len()/4+1 { sheet.buckets.push(Vec::new()); }
     sheet.rules(&t,0,t.len()-1,local,ModuleScope::Rules,&[],None)?;

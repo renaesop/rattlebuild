@@ -397,6 +397,7 @@ pub fn requests(source: &str, local: bool) -> Result<String,&'static str> {
     let mut t = scan(&source[bom..],&mut log)?;
     if bom != 0 { for token in &mut t { token.offset += bom; } }
     let mut out = String::new();
+    crate::css_link::describe(&t,local,&mut out);
     let scope = if local { ModuleScope::Rules } else { ModuleScope::Plain };
     rule_requests(source,&t,0,t.len()-1,true,scope,&mut out);
     Ok(out)

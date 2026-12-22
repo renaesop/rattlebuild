@@ -38,7 +38,7 @@ fn property(raw:&str,kind:u8)->Option<String> {
 
 const DIGITS:&str="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
 
-fn name(mut id:usize,first:&[u8],more:&[u8])->String {
+pub fn name(mut id:usize,first:&[u8],more:&[u8])->String {
     let mut result=String::new();
     result.push(first[id%first.len()] as char);
     id/=first.len();
