@@ -319,12 +319,12 @@ git diff --exit-code -- dist/rattlebuild.wasm
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 macOS 上使用 Node.js 22.22.0 测量，v0.3.0-dev.83 的 Wasm 为 2,682,863 字节，gzip 后为 973,750 字节。加上单独压缩的 JavaScript 接口共 1,143,036 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22 测量，v0.3.0-dev.83 的 Wasm 为 2,682,863 字节，gzip 后为 980,024 字节。加上单独压缩的 JavaScript 接口共 1,149,638 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 [测试归档](test/upstream/)完整保留了 esbuild v0.28.2 提交中的源码、测试、预期结果及快照。运行 `npm test` 检查本项目，运行 `npm run test:upstream` 检查上游兼容性。后者会执行受信任的上游测试代码，需要隔离环境，详见[验证说明](test/upstream/README.md)。
 
 可用 `lineLimit: 80` 或 `--line-limit=80` 为 JS 和 CSS 输出设置建议行长。设为 0 可关闭换行。为避免改变程序行为，部分长标记可能保留原长。保留 JSX 语法时暂不换行。
 
-[dev.82 Linux 测试记录](test/upstream/README.md#v030-dev82-linux-test-run)中 16,727 项通过，101 项失败，已执行用例的通过率为 99.40%。其中 Unix 打包检查通过 1,043/1,068。相对 dev.81，新接入 19 项，其中 15 项通过，4 项输出不同。原有 2 项 JSX 失败已修复，无回退或缺失。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
+[dev.83 Linux 测试记录](test/upstream/README.md#v030-dev83-linux-test-run)中 16,730 项通过，98 项失败，已执行用例的通过率为 99.42%。其中 Unix 打包检查通过 1,046/1,068。与 dev.82 相比，异步分块、JSON 导入和长资源路径共 3 项由失败转为通过，没有回退或缺失。仍有尚未接入的测试。[上游兼容检查](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)会逐项比对并报告缺失的用例和新增回归。只要还有失败项或待接入的测试，严格检查就会失败。从仓库发布时，`prepublishOnly` 依次执行严格体积检查、项目测试、上游全量检查和 Linux 基线比对。其中任何一步失败都会中止常规 npm 发布流程。源码重建需要支持 AVX2 的 x86-64 Linux，详见[构建说明](README.md#build-from-source)。本项目使用社区 Wasm 后端，未做形式化证明。
 
 原创代码采用 [MIT 许可证](LICENSE)。上游组件见 [NOTICE](NOTICE)。

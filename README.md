@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 
-**1,143,036 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+**1,149,638 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## Try it
 
@@ -267,11 +267,11 @@ The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI
 | Payload in bytes | Rattlebuild 0.3.0-dev.83 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
 | Wasm | 2,682,863 | 13,978,850 |
-| Wasm, gzip | 973,750 | 3,726,180 |
+| Wasm, gzip | 980,024 | 3,726,180 |
 | Wasm + JS | 3,277,397 | 14,032,885 |
-| Wasm + JS, gzip | 1,143,036 | 3,741,507 |
+| Wasm + JS, gzip | 1,149,638 | 3,741,507 |
 
-This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on macOS to reproduce this measurement of the files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
+This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22 on Linux x64 to measure the current files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
 ## Scope
 
@@ -385,7 +385,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 1,068 Unix bundler cases, including failures and warnings. The last verified [dev.82 Linux baseline](test/upstream/README.md#v030-dev82-linux-test-run) records 16,727 passing and 101 failing checks (99.40% of executed checks passed). The runner added 19 Unix bundler checks. Fifteen passed and four reached the output comparison with different bytes. Two previously failing JSX checks now pass. No check regressed or disappeared. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 1,068 Unix bundler cases, including failures and warnings. The [dev.83 Linux baseline](test/upstream/README.md#v030-dev83-linux-test-run) records 16,730 passing and 98 failing checks (99.42% of executed checks passed). The three Unix bundler checks that now pass cover asynchronous chunks, JSON imports and long asset paths. No check regressed or disappeared. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 

@@ -52,6 +52,63 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## v0.3.0-dev.83 Linux test run
+
+On Ubuntu 24.04, the [strict comparison](https://github.com/renaesop/rattlebuild/actions/runs/51235658373) passed 16,730 of 16,828 executed checks (99.42%) and exited with status 1. The [project tests and rebuild](https://github.com/renaesop/rattlebuild/actions/runs/51235658374) passed. The upstream archive and original assertions are unchanged.
+
+Three Unix bundler checks changed from failing to passing, with no added, missing or regressed checks. [Dynamic imports of an asynchronous dependency](../split85.test.mjs) keep their own module namespaces and share the awaited body. [JSON attributes and long asset paths](../metafile85.test.mjs) retain their identity, byte counts and output references. The [mixed script](../mixed85.test.mjs) and [injection](../inject85.test.mjs) tests also exercise initialization order, early throws, external bindings and unused pure calls. `TestWarningsInsideNodeModules` and `TestInject` still differ in emitted code.
+
+| Mode | Output only | Expected errors | Warnings and output | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Bundle | 669/680 | 104/104 | 56/59 | 829/843 |
+| Pass through | 167/174 | 9/9 | 2/2 | 178/185 |
+| Convert format | 35/36 | 2/2 | 2/2 | 39/40 |
+| **All Unix checks** | **871/890** | **115/115** | **60/63** | **1,046/1,068** |
+
+Linux passed 2,842 project tests and skipped two requiring a case-insensitive volume. All 2,844 passed on macOS. The macOS upstream run passed 16,733 of 16,832 checks. It ran four extra end-to-end checks and failed `serveHostCheckIPv6`. The table uses the Ubuntu totals.
+
+| Adapter | Passed | Failed |
+| --- | ---: | ---: |
+| Go virtual filesystem paths | 33 | 0 |
+| Go directory prefix comparisons | 19 | 0 |
+| Go CSS printer and parser comparisons | 1,344 | 1 |
+| Go CSS syntax minification | 899 | 40 |
+| Go CSS target lowering | 778 | 1 |
+| Go local CSS compositions | 17 | 0 |
+| Go JS and TypeScript feature overrides | 76 | 0 |
+| Go JSON expression and diagnostic comparisons | 122 | 0 |
+| Go TypeScript experimental decorators | 110 | 0 |
+| Go JS lexer comparisons | 290 | 0 |
+| Go JS, TS and TSX output comparisons including paired normal and ASCII outputs | 4,037 | 4 |
+| Go JS, TS and JSX syntax minification | 1,804 | 8 |
+| Go JSX output comparisons | 674 | 0 |
+| Go JS, JSX, TS and TSX diagnostic comparisons | 1,910 | 1 |
+| Go automatic JSX output and diagnostic comparisons | 105 | 0 |
+| Go JS and TS target output and diagnostic comparisons | 566 | 2 |
+| Go TS assignment semantics | 65 | 1 |
+| Unix bundler checks | 1,046 | 22 |
+| JS API test tables | 1,269 | 4 |
+| Plugin test tables | 97 | 0 |
+| Wasm CLI tests | 9 | 4 |
+| End-to-end CLI tests | 1,460 | 10 |
+| **Executed** | **16,730** | **98** |
+
+The pending inventory includes 1,400 parent Go functions and 33 Make targets. These overlap with each other and with executed checks.
+
+### Remaining Unix bundler comparisons in dev.83
+
+All 22 reached the output check. The two Windows-only fixtures remain outside the Unix comparison.
+
+| Area | Cases | Upstream test names |
+| --- | ---: | --- |
+| CSS nesting and layer order | 2 | `TestCSSNestingOldBrowser`, `TestCSSAtLayerMergingWithImportConditions` |
+| JSX development runtime | 1 | `TestJSXDevSelfEdgeCases` |
+| Tree shaking and property mangling | 4 | `TestDCETypeOf`, `TestManglePropsImportExportBundled`, `TestManglePropsTypeScriptFeatures`, `TestMangleQuotedPropsMinifySyntax` |
+| Module linking, injection and split output | 4 | `TestWarningsInsideNodeModules`, `TestThisWithES6Syntax`, `TestInject`, `TestNonDeterminismIssue2537` |
+| Metadata and JSON loading | 2 | `TestMetafileVariousCases`, `TestLoaderJSONPrototypeES5` |
+| Syntax lowering | 7 | `TestVarRelocatingBundle`, `TestVarRelocatingNoBundle`, `TestLowerStaticAsyncSuperES2021NoBundle`, `TestLowerStaticSuperES2021NoBundle`, `TestTSLowerObjectRest2017NoBundle`, `TestLowerUsingHoisting`, `TestLowerAsyncGeneratorNoAwait` |
+| TypeScript decorators and enums | 2 | `TestTSExperimentalDecorators`, `TestTSEnumCrossModuleInliningDefinitions` |
+
 ## v0.3.0-dev.82 Linux test run
 
 Linux x64 on Node.js 22.22.2 passed 16,727 of 16,828 executed checks (99.40%). The strict command exited with status 1. The pinned source archive, assertions and expected output bytes are unchanged.
