@@ -44,7 +44,8 @@ test('standalone CSS splitting tracks shared URLs once and still rejects duplica
   for(const name of ['one','two']){
     const output=result.metafile.outputs['out/'+name+'.style']
     assert.ok(output.inputs['base.css'].bytesInOutput>0)
-    assert.deepEqual(output.imports,[{kind:'url-token',path:'./media/cover.img'}])
+    assert.deepEqual(output.imports,[{kind:'url-token',path:'out/media/cover.img'}])
+    assert.ok(result.outputFiles.find(f=>f.path==='/out/'+name+'.style').text.includes('url("./media/cover.img")'))
   }
   assert.throws(()=>buildSync({...opts,entryPoints:['one.css','one.css']}),/Duplicate splitting entry point/)
 })

@@ -1,4 +1,4 @@
-export const version = '0.3.0-dev.82'
+export const version = '0.3.0-dev.83'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 let pending, cached
@@ -4354,7 +4354,7 @@ function projectData(env,item,contents) {
 function projectCSS(env,roots,output) {
   const {sys,options:o}=env
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
-  const files=new Set(),copies=new Map(),inlineURLs=new Set(),origins=new Map(),notices=new Map()
+  const files=new Set(),assetPaths=new Map(),inlineURLs=new Set(),origins=new Map(),notices=new Map()
   function origin(node) {
     if(!origins.has(node)) origins.set(node,{
       inputMap:node.inputMap,
@@ -4422,7 +4422,7 @@ function projectCSS(env,roots,output) {
         const rel=sys.relative(dep.assetOutput,output==='<stdout>'?sys.cwd:sys.dirname(output))
         target=rel.startsWith('../')?rel:'./'+rel
       }
-      if(dep.loader==='copy') copies.set(target+suffix,metaPath(env,dep.assetOutput))
+      if(o.metafile) assetPaths.set(target+suffix,metaPath(env,dep.assetOutput)+suffix)
       files.add(target+suffix)
       return target+suffix
     }
@@ -4800,7 +4800,7 @@ function projectCSS(env,roots,output) {
     if(o.metafile) {
       if(node)contributions.set(node,(contributions.get(node)??0)+size)
       if(text)for(const {kind,path} of projectCSSRequests(env.module,text,false)) {
-        const item={path:copies.get(path)??path,kind}
+        const item={path:assetPaths.get(path)??path,kind}
         if(!inlineURLs.has(path))item.external=true
         references.push(item)
       }
@@ -5367,6 +5367,25 @@ function projectInjectBindings({edges,items},node) {
     const {key,dep}=items[slot]
     node.imports.set(name,{edge:edges.get(dep),key,injected:true})
   }
+}
+
+// Isolated factories still need entry-specific tree shaking. Resolve the
+// used public names to actual declarations before asking the native parser
+// to prune a leaf. Never replace the shared provider's original body.
+function projectInjectedBody(env,node,keys) {
+  const o=env.options
+  if(!env.injected?.edges.has(node) || o.treeShaking===false || o.sourcemap || o.metafile ||
+      o.preserveFormatting || !node.esm || node.common || node.data || node.css ||
+      node.indirect || node.importValues || node.requests.length || node.topLevelAwait) return node
+  const keep=new Set()
+  for(const name of keys) {
+    const local=node.exports.get(name)?.local
+    if(!local) return node
+    keep.add(local)
+  }
+  const copy={...node}
+  projectRecords(env,copy,[...keep].join(' ')+'\n\n')
+  return copy
 }
 
 // Keys are decoded for matching, but diagnostics need the original
@@ -6116,7 +6135,7 @@ function projectMappedBundle(env,root,graph,out,output,units,prefix='') {
   const chunks=[],sizes=new Map()
   for(const unit of units) {
     const {node,body}=unit
-    const linkedLines=projectRelocateMap(unit)
+    const linkedLines=env.options.sourcemap?projectRelocateMap(unit):[]
     if(!linkedLines) return
     const before=(chunks.length?'':prefix)+projectComment(node)
     chunks.push({node:{...node,code:body,linkedLines},before,after:''})
@@ -6129,7 +6148,7 @@ function projectMappedBundle(env,root,graph,out,output,units,prefix='') {
   if(output!==code) return
   graph.sizes=sizes
   graph.emittedInputs=[...sizes.keys()]
-  root.map=mapped.map
+  if(env.options.sourcemap) root.map=mapped.map
   return code
 }
 
@@ -6900,7 +6919,13 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
   const {format,compact,options}=env
   const named=format==='iife' && !!options.globalName
   const common=(format==='cjs' || named) && root.esm && (root.exports.size || root.dynamicStar)
-  if((!mapped && (options.sourcemap || options.metafile)) || options.globalName && !(named && common) || options.preserveFormatting ||
+  // Static data modules need only per-file byte counts for a metafile.
+  // Keep the same scope-aware binding rewrites as a build without metadata.
+  const countBytes=options.metafile && !options.sourcemap && format==='esm' && !compact &&
+    !options.lineLimit && !env.renamer?.pairs && !env.renamer?.identifiers && !options.keepNames && !root.exports.size &&
+    modules.some(n=>n.data) && modules.every(n=>!n.common && !n.css && !n.injected && !n.topLevelAwait &&
+      n.requests.every(e=>e.kind==='import-statement' && !e.dep.external && !e.star && !e.phase))
+  if((!mapped && (options.sourcemap || options.metafile && !countBytes)) || options.globalName && !(named && common) || options.preserveFormatting ||
       named && (env.features&134217728)) return
   if(modules.some(node=>node.requests.some(e=>e.local && e.dep.esm && graph.edges.has(e)))) {
     const lazy=projectLazyScope(env,root,modules,graph)
@@ -7859,7 +7884,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
     if(names.length) text+=compact?'export{'+names.join(',')+'};':
       (text?'\n':'')+'export {\n  '+names.join(',\n  ')+'\n};'
     const output=prologue+(text && !compact?(prologue?nl:'')+text+nl:text)
-    if(mapped) {
+    if(mapped || countBytes) {
       const units=[]
       for(const [node,part] of schedule) if(part.code) {
         const aliases=new Map()
@@ -8564,13 +8589,26 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
   // A bare ES dependency can itself consume a script. Hoisting all
   // of the importer's factory calls above or below that dependency changes
   // the order of effects. Record each call at its original edge instead.
-  const ordered=scripts.size && order.some(node=>node!==root && !loaders.has(node))
-    ?new Map():null
-  if(ordered && nativeImports.size) return
-  if(ordered && (format!=='esm' || forwards.size || order.some(node=>
+  const interleaved=order.some(node=>node!==root && !loaders.has(node) && (scripts.size || !node.data))
+  const mixed=interleaved && !scripts.size && order.some(node=>!loaders.has(node) &&
+    node.requests.some(e=>graph.edges.has(e) && e.kind==='import-statement' && loaders.has(e.dep)))
+  const ordered=interleaved && (scripts.size || mixed)?new Map():null
+  if(ordered && (nativeImports.size || format!=='esm' || forwards.size)) return
+  if(mixed) {
+    // Bare scripts execute at the first visit. A require call stays in
+    // the body and can only refer to a separately declared factory.
+    if(mapped || lazy || values.size) return
+    for(const node of order) if(!loaders.has(node)) for(const edge of node.requests) {
+      if(!graph.edges.has(edge)) continue
+      if(edge.dep.external) return
+      if(edge.kind==='import-statement' && !edge.local) continue
+      if(edge.kind==='require-call' && edge.local && loaders.has(edge.dep)) continue
+      return
+    }
+  } else if(ordered && order.some(node=>
       !scripts.has(node) && (!node.esm || !node.scriptSafe || node.exports.size ||
         node.requests.some(e=>graph.edges.has(e) && (e.kind!=='import-statement' ||
-          !closed.has(e.dep) && !!e.bound!==scripts.has(e.dep))))))) return
+          !closed.has(e.dep) && !!e.bound!==scripts.has(e.dep)))))) return
   const assigned=new Set()
   function viewName(node,dep,items,base) {
     if(!ordered || items.length!==1 || items[0].key!==null)
@@ -8640,7 +8678,11 @@ function projectCommonJS(env,root,modules,graph,out,spec,mapped=false) {
         code=print('module.exports='+value+';')
       } else {
         const flat={...node}
-        projectRecords(forwards.size?{...env,definitions:env.injected.direct}:env,flat,'',false)
+        // A bare script leaf in the eager schedule has no reachable
+        // exports. Let the native liveness pass retain its side effects.
+        const bare=mixed && !symbol && node!==root && !node.esm && !node.requests.length
+        const roots=bare && o.treeShaking!==false?'\n\n':''
+        projectRecords(forwards.size?{...env,definitions:env.injected.direct}:env,flat,roots,false)
         if(unit) unit.record=flat
         const edits=[],before=[],bindings=new Map(),views=new Map(),projections=new Map()
         for(const [local,b] of node.imports) {
@@ -9658,7 +9700,10 @@ function projectJS(env,root,out,graph) {
     } else if(node.loader==='file') {
       const code=declare+'__rb_data='+JSON.stringify(projectAssetURL(env,node,out))+';'
       chunks.push({node:{...node,code},before,after})
-    } else chunks.push({node,before,after})
+    } else {
+      const body=!split && node!==root?projectInjectedBody(env,node,needed.get(node)):node
+      chunks.push({node:body,before,after})
+    }
   }
   helpers()
   if(host) chunks.unshift(host)
@@ -10206,6 +10251,32 @@ function projectBindingChunks(env,parts,owner,roots) {
   const {options:o}=env
   if(env.hostRequire || o.sourcemap || o.preserveFormatting || o.treeShaking===false ||
       env.renamer.filter) return
+  // A private entry with only asset imports does not need a shared
+  // loader. Keep its real output path until asset names are finalized.
+  // Other components still use the normal binding and hash passes.
+  const referenced=new Set()
+  for(const part of parts) for(const target of part.links??[]) referenced.add(target)
+  const independent=new Map()
+  for(const part of parts) {
+    const root=part.root
+    if(!root?.esm || root.common || !part.links || part.links.size || referenced.has(part) ||
+        part.pattern.includes('[hash]') || !root.requests.length ||
+        !root.requests.every(e=>e.kind==='import-statement' && e.dep.asset) ||
+        !part.queue.every(n=>n===root || n.asset)) continue
+    const path=projectPath(env,part.pattern,part.name,o.outExtension?.['.js']??'.js','')
+    independent.set(root,{...part,path,owner:undefined})
+  }
+  if(independent.size) {
+    const remaining=parts.filter(part=>!independent.has(part.root))
+    const otherRoots=new Map([...roots].filter(([node])=>!independent.has(node)))
+    const linked=remaining.length?projectBindingChunks(env,remaining,owner,otherRoots):[]
+    if(!linked) return
+    const combined=[...independent.values(),...linked]
+    const byRoot=new Map(combined.map(part=>[part.root,part]))
+    // Restore the original entry bit positions, including dynamic roots.
+    return projectSortChunks(new Map(combined.map(p=>[p,p])),
+      new Map([...roots.keys()].map(node=>[node,byRoot.get(node)])))
+  }
   const names=new Map()
   for(const part of parts) for(const node of part.queue) {
     if(node.css || node.data || node.common || !node.origins || node.importValues ||
@@ -10764,6 +10835,105 @@ function projectSharedESM(env,entry,owner) {
   }
 }
 
+// A side-effect-only relay has no bindings or body. Its dynamic entry
+// still needs its own namespace, but an awaited leaf can be shared by all
+// the entry facades that reach it. Leave cycles and observable intermediate
+// modules to the one-file-per-module linker below.
+function projectAsyncFacades(env,nodes,groups,roots,entryRoots,chunk,edges) {
+  const {options:o}=env
+  if(o.sourcemap || o.metafile || o.preserveFormatting || o.treeShaking===false || o.banner?.js || o.footer?.js ||
+      env.syntax || env.compact || env.renamer.identifiers || env.renamer.filter ||
+      o.chunkNames!==undefined && !o.chunkNames.includes('[hash]')) return
+  const partition=groups.map(row=>row.split(' ').map(Number))
+  if(partition.every(([,root])=>root)) return
+  const next=new Map()
+  for(const node of nodes) {
+    if(!node.esm || node.exports.size || node.imports.size || node.dynamicStar || node.hashbang ||
+        node.code.includes('\0') || node.label.includes('\0') || node.requests.some(edge=>edge.dep.external ||
+          edge.phase || edge.assert || Object.keys(edge.with??{}).length || !edges.has(edge))) return
+    if(node.topLevelAwait) {
+      if(node.requests.some(edge=>edge.kind!=='dynamic-import' || !edge.local)) return
+    } else {
+      const [edge]=node.requests
+      if(node.code.trim() || node.requests.length!==1 || edge.kind!=='import-statement' || !edge.bare) return
+      next.set(node,edge.dep)
+    }
+  }
+  if(!next.size) return
+  const order=projectSourceOrder(roots,edges)
+  const lazy=[...roots.keys()].filter(n=>!entryRoots.has(n)).sort((a,b)=>order.get(a)-order.get(b))
+  const entries=new Map(),owner=new Map(),shared=new Map(),plans=new Map()
+  function create(root,name,pattern) {
+    const p={...chunk(root,name,pattern),owner,roots:entries,records:[],targets:[],expose:[],body:''}
+    plans.set(p,p)
+    return p
+  }
+  for(const node of [...entryRoots,...lazy]) {
+    const {name,pattern}=roots.get(node)
+    entries.set(node,create(node,name,pattern))
+  }
+  for(const [i,node] of nodes.entries()) {
+    const [id,root]=partition[i]
+    if(!root && !shared.has(id)) shared.set(id,create(null,'chunk',o.chunkNames??'[name]-[hash]'))
+    const part=root?entries.get(nodes[root-1]):shared.get(id)
+    part.queue.push(node)
+    owner.set(node,part)
+  }
+  for(const [node,part] of entries) {
+    const seen=new Set()
+    for(let current=node;current;current=next.get(current)) {
+      if(seen.has(current)) return
+      seen.add(current)
+      const dep=owner.get(current)
+      if(dep!==part) part.imports.set(dep,new Set())
+    }
+  }
+  // All static dependencies are pure relays except the terminal leaf.
+  // Each facade directly imports the chunks in its reachability bit set.
+  const rank=new Map(projectSortChunks(plans,entries).map((p,i)=>[p,i]))
+  for(const part of plans.values()) {
+    part.imports=new Map([...part.imports].sort(([a],[b])=>rank.get(a)-rank.get(b)))
+    for(const node of part.queue.slice().sort((a,b)=>order.get(a)-order.get(b))) {
+      const copy={...node}
+      const header=entries.has(node)?'#entry \n\n':'#chunk \n\n'
+      const range=projectRecords(env,copy,header,false).find(x=>x==='K' || x.startsWith('K '))
+      if(!range) return
+      part.records.push({node,ranges:range.split(' ').slice(1).map(Number)})
+      if(next.has(node)) {
+        if(copy.code.trim()) return
+        continue
+      }
+      if(part.node || !copy.code.trim()) return
+      part.node=node
+      if(node.requests.length) {
+        // Only the native scope pass can mark a request call. User strings
+        // and template contents may spell a synthetic local verbatim.
+        if(copy.code.includes('\0') || node.requests.some(e=>!entries.has(e.dep))) return
+        const edits=node.requests.map((e,i)=>'call '+e.local+' \0'+i+'\0')
+        const input=edits.join('\n')+'\n\n'+copy.code
+        if(encoder.encode(input).length>maxInput) return
+        const linked=projectExternalEdit(env,input)
+        if(!linked) return
+        const loader='require_'+projectDefaultName(env,node).slice(0,-8)
+        const wrapper=env.omitRuntime && !copy.code.includes(loader)
+        copy.code=linked.slice(1).replace(/\0(\d+)\0/g,(slot,i,at,code)=>{
+          const dep=node.requests[i].dep
+          // Only the pre-link printer emits the async wrapper for an
+          // unused self import. Executable chunks await the real module job.
+          if(wrapper && dep===node && (!at || code[at-1]==='\n') &&
+              code.startsWith(';\n',at+slot.length)) return loader+'()'
+          const other=entries.get(dep)
+          part.dynamic.add(other)
+          const index=part.targets.push({other})-1
+          return 'import("\0'+index+'\0")'
+        })
+      }
+      part.body=copy.code.trim()
+    }
+  }
+  return projectFinishChunks(env,plans,entries,o.outExtension?.['.js']??'.js')
+}
+
 function projectSplit(env,entries,base) {
   const {options:o}=env
   const roots=new Map(),owner=new Map(),shared=new Map()
@@ -10830,6 +11000,12 @@ function projectSplit(env,entries,base) {
     }
   }
   if(groups.length!==nodes.length) throw new Error('Invalid split graph')
+  if(asyncChunks && !styleImports.size) try {
+    const linked=projectAsyncFacades(env,nodes,groups,roots,entryRoots,chunk,graph.edges)
+    if(linked) return linked
+  } catch(error) {
+    if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
+  }
   const used=new Set()
   for(const node of nodes) {
     for(const match of (node.source??node.code).matchAll(/__rb\d+_/g)) used.add(match[0])
@@ -10944,7 +11120,7 @@ function projectMetadata(env,root,graph,file,css) {
     for(const dep of graph.imports.keys()) imports.push({path:outputName(dep),kind:'import-statement'})
     for(const dep of graph.dynamic) imports.push({path:outputName(dep),kind:'dynamic-import'})
   }
-  const reachable=new Set(graph.emittedInputs??graph.queue)
+  const reachable=new Set(graph.emittedInputs??graph.queue),reportedFiles=new Set()
   // A pruned module still contributed an input to the build. Exclude
   // its bytes and external imports from this output only.
   const scanned=new Set(graph.emittedInputs?[...graph.emittedInputs,...graph.queue]:graph.queue)
@@ -10959,17 +11135,21 @@ function projectMetadata(env,root,graph,file,css) {
       } else {
         item.original=edge.path
         if(graph.edges && !graph.edges.has(edge)) scanned.add(edge.dep)
-        else if(!css && reachable.has(node) && edge.dep.loader==='copy' && edge.dep.assetOutput) {
-          imports.push({path:metaPath(env,edge.dep.assetOutput),kind:edge.kind})
+        else if(!css && !node.css && reachable.has(node) && edge.dep.assetOutput) {
+          if(edge.dep.loader==='copy') imports.push({path:metaPath(env,edge.dep.assetOutput)+(edge.dep.suffix??''),kind:edge.kind})
+          else if(edge.dep.loader==='file' && reachable.has(edge.dep) && !reportedFiles.has(edge.dep)) {
+            imports.push({path:metaPath(env,edge.dep.assetOutput),kind:'file-loader'})
+            reportedFiles.add(edge.dep)
+          }
         }
       }
       if(edge.with && Object.keys(edge.with).length) item.with=edge.with
       dependencies.push(item)
     }
     const info={bytes:node.bytes,imports:dependencies}
-    if(Object.keys(node.with??{}).length) info.with={...node.with}
     if(node.common) info.format='cjs'
-    else if(!node.data && !node.css && (node.esm||node.exports.size||node.imports.size)) info.format='esm'
+    else if(node.standardJSON || !node.data && !node.css && (node.esm||node.exports.size||node.imports.size)) info.format='esm'
+    if(Object.keys(node.with??{}).length) info.with={...node.with}
     const label=displayPath(node,'metafile')
     Object.defineProperty(meta.inputs,label,{value:info,enumerable:true,configurable:true})
     if(css) {
