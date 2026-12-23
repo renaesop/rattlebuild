@@ -4354,7 +4354,29 @@ function projectData(env,item,contents) {
 function projectCSS(env,roots,output) {
   const {sys,options:o}=env
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
-  const files=new Set(),assetPaths=new Map(),inlineURLs=new Set(),origins=new Map(),notices=new Map()
+  const files=new Map(),assetKeys=new Map(),inlineURLs=new Set(),origins=new Map(),notices=new Map()
+  let reserved,nextKey=0
+  // Keep an emitted file distinct from an external URL until after rule
+  // merging. Reserve decoded external paths across all imported sheets.
+  function assetKey(dep,target) {
+    if(!reserved) {
+      reserved=new Set()
+      const seen=new Set(roots)
+      for(const sheet of seen) for(const edge of sheet.requests) {
+        if(edge.dep.external) reserved.add(projectExternalPath(env,edge.dep,output))
+        else if(edge.dep.css) seen.add(edge.dep)
+      }
+    }
+    let key=assetKeys.get(dep)
+    if(!key) {
+      do {key='f:'+nextKey++} while(reserved.has(key))
+      assetKeys.set(dep,key)
+      const text='url('+quote(target)+')'
+      files.set(key,{text,bytes:encoder.encode(text).length,
+        path:o.metafile?metaPath(env,dep.assetOutput)+(dep.suffix??''):undefined})
+    }
+    return key
+  }
   function origin(node) {
     if(!origins.has(node)) origins.set(node,{
       inputMap:node.inputMap,
@@ -4380,21 +4402,36 @@ function projectCSS(env,roots,output) {
     // pass can see the same input inside multiple conditional wrappers.
     for(const warning of result.warnings)
       if(!(env.cssNesting&1) || warning.id!=='unsupported-css-nesting') env.result.warnings.push(warning)
-    // Resolve byte ranges again after syntax lowering. Do not replace
-    // URL-looking text in a quoted string, a comment or a selector.
-    if (!files.size || env.compact) return result.code
-    const bytes=encoder.encode(result.code)
+    return result.code
+  }
+
+  // Only substitute URL tokens found by the native parser. Use the same
+  // surviving edges for metadata and for shifts in the generated map.
+  function finish(part) {
+    const {text}=part
+    if(!text || !files.size && !o.metafile) return text
+    const bytes=files.size?encoder.encode(text):undefined
     let pos=0,code=''
     const edits=[]
-    for(const edge of projectCSSRequests(env.module,result.code,false)) {
-      if (edge.kind==='url-token' && files.has(edge.path)) {
-        const replacement='url('+quote(edge.path)+')'
-        code+=decoder.decode(bytes.subarray(pos,edge.start))+replacement
-        edits.push([edge.start,edge.end,encoder.encode(replacement).length])
-        pos=edge.end
+    for(const {kind,path,start,end} of projectCSSRequests(env.module,text,false)) {
+      const asset=kind==='url-token' && files.get(path)
+      if(asset) {
+        // Lowering can duplicate a token. Bound the actual substitutions
+        // before joining them, even if a single short key occurs many times.
+        renderedAssetBytes+=asset.bytes
+        if(renderedAssetBytes>maxInput) throw new Error('Expanded CSS exceeds 256 KiB')
+        code+=decoder.decode(bytes.subarray(pos,start))+asset.text
+        edits.push([start,end,asset.bytes])
+        pos=end
+      }
+      if(o.metafile) {
+        const item={path:asset?asset.path:path,kind}
+        if(!asset && (kind!=='url-token' || !inlineURLs.has(path))) item.external=true
+        references.push(item)
       }
     }
-    if(part?.points) shiftPoints(part,edits)
+    if(!pos) return text
+    if(part.points) shiftPoints(part,edits)
     return code+decoder.decode(bytes.subarray(pos))
   }
 
@@ -4422,9 +4459,7 @@ function projectCSS(env,roots,output) {
         const rel=sys.relative(dep.assetOutput,output==='<stdout>'?sys.cwd:sys.dirname(output))
         target=rel.startsWith('../')?rel:'./'+rel
       }
-      if(o.metafile) assetPaths.set(target+suffix,metaPath(env,dep.assetOutput)+suffix)
-      files.add(target+suffix)
-      return target+suffix
+      return assetKey(dep,target+suffix)
     }
     if(dep.loader==='dataurl') return (/[\0-\x1f\x7f]/.test(dep.dataURL)?dep.value:dep.dataURL)+suffix
     if(dep.loader==='text') return 'data:text/plain;base64,'+inlineBase64(dep.source)+suffix
@@ -4610,8 +4645,11 @@ function projectCSS(env,roots,output) {
       } else if (kind==='url-token') {
         if(dep.empty) {append('url()',start,true);continue}
         const target=url(dep,path)
-        if(!dep.external)inlineURLs.add(target)
-        append('url('+quote(target)+')',start,true)
+        if(o.metafile && !dep.external && !dep.asset)inlineURLs.add(target)
+        const token='url('+quote(target)+')'
+        // Charge the expanded URL even while the printer holds a short key.
+        if(dep.asset) size+=Math.max(0,files.get(target).bytes-token.length)
+        append(token,start,true)
       } else if (kind!=='import-rule' && kind!=='composes-from') {
         throw new Error('Unknown CSS dependency kind')
       } else if (dep.external) {
@@ -4784,10 +4822,12 @@ function projectCSS(env,roots,output) {
       if(part.points && edits.length)shiftPoints(part,edits.reverse())
     }
   }
-  let result='',hasRules=false,pos=0
+  let result='',hasRules=false,pos=0,renderedAssetBytes=0
   const contributions=new Map(),references=[]
   for(const part of outputParts) {
-    const {label,text,node}=part
+    const {label,node}=part
+    const text=finish(part)
+    part.text=text
     if(label) {
       const comment=(hasRules?'\n':'')+label
       result+=comment
@@ -4797,14 +4837,7 @@ function projectCSS(env,roots,output) {
     if(text) {result+=text;hasRules=true}
     const size=o.sourcemap || o.metafile?encoder.encode(text).length:0
     pos+=size
-    if(o.metafile) {
-      if(node)contributions.set(node,(contributions.get(node)??0)+size)
-      if(text)for(const {kind,path} of projectCSSRequests(env.module,text,false)) {
-        const item={path:assetPaths.get(path)??path,kind}
-        if(!inlineURLs.has(path))item.external=true
-        references.push(item)
-      }
-    }
+    if(o.metafile && node)contributions.set(node,(contributions.get(node)??0)+size)
   }
   return {notices,code:result,map:o.sourcemap?cssSourceMap(result,outputParts,o):undefined,contributions,imports:references}
 }
