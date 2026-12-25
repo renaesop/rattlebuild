@@ -3,10 +3,18 @@
   "version": "0.3.0-dev.83",
   "description": "Small native Rattle and WebAssembly compiler for JS, TS, JSX and CSS",
   "type": "module",
-  "exports": "./index.mjs",
+  "types": "./index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist/rattlebuild.wasm",
     "index.mjs",
+    "index.d.mts",
     "lib/",
     "NOTICE",
     "licenses"
@@ -19,6 +27,10 @@
   "scripts": {
     "setup": "bash scripts/toolchain.sh",
     "build": "bash scripts/compile.sh && npm run optimize",
+    "build:browser": "node scripts/browser.mjs",
+    "build:transform": "npm run build:browser && bash scripts/compile.sh script && bash scripts/compile.sh css && node scripts/browser.mjs --split",
+    "test:transform": "npm run build:transform && node --experimental-vm-modules --test scripts/transform-entry.test.mjs",
+    "test:browser": "npm run build:browser && node --test scripts/browser.test.mjs",
     "build:local": "bash scripts/build-local.sh",
     "optimize": "bash scripts/optimize.sh",
     "test": "node --test test/*.test.mjs",
@@ -29,7 +41,8 @@
     "test:upstream": "node --test scripts/upstream-reader.test.mjs scripts/upstream-bundles.test.mjs scripts/bundle-snapshots.test.mjs scripts/debug82.test.mjs scripts/names82.test.mjs scripts/jsx84.test.mjs scripts/lines84.test.mjs scripts/define84.test.mjs && node scripts/upstream.mjs"
   },
   "devDependencies": {
-    "binaryen": "132.0.0"
+    "binaryen": "132.0.0",
+    "terser": "5.51.4"
   },
   "bin": {
     "rattlebuild": "bin/rattlebuild.mjs"

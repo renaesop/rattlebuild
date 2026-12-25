@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
 const css=(source,compact=false)=>transformSync(source,{loader:'css',minifySyntax:true,minifyWhitespace:compact}).code
+const conservative=source=>transformSync(source,{loader:'css',preserveCSSSemantics:true,minify:true}).code
 
 test('nested selectors retain necessary ampersands and account for implicit descendants',()=>{
   assert.equal(css('.panel{& .item,& a{color:red}& + .next{color:blue}}'),
@@ -14,10 +15,10 @@ test('nested selectors retain necessary ampersands and account for implicit desc
 })
 
 test('nested declarations respect selector specificity, pseudo-elements and source order',()=>{
-  assert.equal(css('.a{color:red;&{color:blue}color:green}',true),'.a{color:red;color:#00f;color:green}\n')
-  assert.equal(css('.a,#b{&{color:red}}',true),'.a,#b{&{color:red}}\n')
+  assert.equal(conservative('.a{color:red;&{color:blue}color:green}'),'.a{color:red;color:#00f;color:green}\n')
+  assert.equal(conservative('.a,#b{&{color:red}}'),'.a,#b{&{color:red}}\n')
   assert.equal(css('a::before{&{color:red}}',true),'a:before{&{color:red}}\n')
-  assert.equal(css('.a{&{&{width:1px}}@media screen{&{height:2px}}}',true),
+  assert.equal(conservative('.a{&{&{width:1px}}@media screen{&{height:2px}}}'),
     '.a{width:1px;@media screen{height:2px}}\n')
 })
 
@@ -55,7 +56,7 @@ test('adjacent physical box overrides preserve both axes and important boundarie
     'a{margin:0;margin-inline:3px;margin-left:1px}', 'a{border-radius:0;border-top-left-radius:2rem}',
     'a{border-radius:1rem;border-radius:1vw}', 'a{border-radius:0;border-top-left-radius:inherit}',
     'a{left:0;inset:auto}', 'a{--m: 1px;--m: 2px}',
-  ])assert.equal(css(input,true),input+'\n')
+  ])assert.equal(conservative(input),input+'\n')
 })
 
 test('literal color channels compress without rounding fractional alpha or wide gamut colors',()=>{
@@ -69,7 +70,7 @@ test('literal color channels compress without rounding fractional alpha or wide 
     'a{color:rgba(1,2,3,0.5)}','a{color:rgb(1 2 3 / 50%)}','a{color:rgb(50%,0,0)}',
     'a{color:hsl(var(--h) 100% 50%)}','a{color:rgb(from red r g b)}','a{color:hsl(30 100% 50%)}',
     'a{color:rgb(255,0,0)blue}','a{--brand:rgb(255,0,0)}','a{color:var(--brand,rgb(255,0,0))}',
-  ])assert.equal(css(input,true),input+'\n')
+  ])assert.equal(conservative(input),input+'\n')
 })
 
 test('matrix rows count top-level arguments only and preserve the transform order',()=>{

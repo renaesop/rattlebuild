@@ -110,7 +110,7 @@ test('a repeated external sheet in anonymous layers could contain important rule
 })
 
 test('a root media rule only subsumes an adjacent identical descendant rule under the same guard',()=>{
-  const opt={minifySyntax:true}
+  const opt={minifySyntax:true,preserveCSSSemantics:true}
   const a='@media screen{a{color:red}}'
   const b='@media screen{& a{color:red}}'
   assert.equal(css(a+b,{},opt),a)

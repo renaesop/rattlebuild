@@ -1,6 +1,7 @@
 // TypeScript legacy decorators are applied after class evaluation. Keep
 // ranges until every member and parameter has been parsed so that removing
 // types cannot change the argument index or computed property name.
+use crate::emit::{append_parts, join};
 use crate::lexer::Token;
 
 pub struct Member {
@@ -35,12 +36,6 @@ pub struct Class {
 
 type Edit=(usize,usize,String);
 
-fn join(parts:&[&str]) -> String {
-    let mut out=String::new();
-    for item in parts {out.push_str(item);}
-    out
-}
-
 struct Pass<'a> {
     src:&'a str,
     t:&'a [Token],
@@ -55,6 +50,8 @@ struct Pass<'a> {
     before_link:bool,
     key_helper:bool,
     field_keys:Vec<(usize,String)>,
+    reserved:Vec<&'a str>,
+    serial:usize,
     parameter_helper:bool,
     member_helper:bool,
     plan:crate::decorator_plan::Plan<'a>,
@@ -102,7 +99,7 @@ impl<'a> Pass<'a> {
         expr
     }
 
-    fn list(&mut self,items:&[usize],params:&[(usize,usize)],erase:bool)->String {
+    fn list(&mut self,items:&[usize],params:&[(usize,usize)],erase:bool,erase_params:bool)->String {
         let mut out=String::from("[");
         for at in items {
             if out.len()!=1 {out.push(',');}
@@ -113,8 +110,8 @@ impl<'a> Pass<'a> {
             self.parameter_helper=true;
             if out.len()!=1 {out.push(',');}
             if self.legacy {out.push('\n');}
-            let value=self.decorator(*at,true);
-            out.push_str(&join(&[&self.param,"(",&index.to_string(),",",&value,")"]));
+            let value=self.decorator(*at,erase_params);
+            append_parts(&mut out,&[&self.param,"(",&index.to_string(),",",&value,")"]);
         }
         if self.legacy && out.len()>1 {out.push('\n');}
         out.push(']');
@@ -138,7 +135,7 @@ impl<'a> Pass<'a> {
                 // Evaluate it in the lexical context and order of computed
                 // names, without ever installing the declared field.
                 let name=join(&[&self.prefix,"key",&m.key.to_string()]);
-                head.push_str(&join(&["let ",&name,";"]));
+                append_parts(head,&["let ",&name,";"]);
                 self.key_helper=true;
                 let first=self.t[m.decorators[m.decorators.len()-1]].right;
                 let replacement=join(&["static [(",&name,"=",&self.prefix,"key((",
@@ -155,7 +152,7 @@ impl<'a> Pass<'a> {
                 name
             } else {
                 let name=join(&[&self.prefix,"key",&m.key.to_string()]);
-                head.push_str(&join(&["let ",&name,";"]));
+                append_parts(head,&["let ",&name,";"]);
                 name
             };
             self.key_helper=true;
@@ -182,13 +179,13 @@ impl<'a> Pass<'a> {
         for &(_,at) in &m.params {
             let binding=self.t[at].right;
             let key=self.raw(binding);
-            if key.len()>128 || !crate::parser::binding_name(key) ||
+            if key.len()>128 || !crate::names::binding_name(key) ||
                 !matches!(self.raw(binding+1),","|")"|"=") ||
                 !(at+1..binding).any(|i|self.raw(i)==key && !self.t[i].key) {continue;}
             if (m.after..m.end).any(|i|self.t[i].escaped || self.raw(i)=="eval" ||
                 self.raw(i)==key && (i<at || i>binding)) {continue;}
             if self.raw(binding+1)=="=" && !matches!(self.raw(binding+3),","|")") {continue;}
-            let alias=crate::lower_class::fresh(self.src,&self.t[m.after..m.end],key);
+            let alias=crate::names::fresh(self.src,&self.t[m.after..m.end],key);
             self.edits.push((self.t[binding].start,self.t[binding].end,alias));
         }
     }
@@ -199,7 +196,7 @@ impl<'a> Pass<'a> {
     // the same method must follow the decorated, mutable outer binding.
     fn deferred_reads(&mut self,c:&Class,head:&mut String,tail:&mut String) {
         let name=self.raw(c.class+1);
-        if !crate::parser::binding_name(name) || name.len()>128 {return;}
+        if !crate::names::binding_name(name) || name.len()>128 {return;}
         let open=self.t[c.class].class_body;
         let mut reads=Vec::new();
         for i in open+1..c.end {
@@ -223,16 +220,123 @@ impl<'a> Pass<'a> {
         let index=c.class.to_string();
         let read=join(&[&self.prefix,"read",&index]);
         let current=join(&[&self.prefix,"current",&index]);
-        head.push_str(&join(&["let ",&current,";const ",&read,"=()=>", &current,"||",name,";"]));
+        append_parts(head,&["let ",&current,";const ",&read,"=()=>", &current,"||",name,";"]);
         let here=self.t[open].end;
         self.edits.push((here,here,join(&["static{",&current,"=this;}"])));
         for i in reads {
             self.edits.push((self.t[i].start,self.t[i].end,join(&["(",&read,"())"])));
         }
-        tail.push_str(&join(&[&current,"=void 0;"]));
+        append_parts(tail,&[&current,"=void 0;"]);
+    }
+
+    // Legacy assignment semantics in a linked module. The constructor
+    // initializes instance fields and the outer binding is visible to
+    // static fields before decorators can replace it. Method bodies must
+    // continue to read that same (mutable) binding after decoration.
+    fn assignment_class(&mut self,c:&Class)->Result<(),&'static str> {
+        let anonymous=self.raw(c.class+1)=="{";
+        let name=if anonymous {self.default_name.clone()}else{String::from(self.raw(c.class+1))};
+        let mut decls=String::new();
+        let mut keys=vec![String::new();c.members.len()];
+        let mut last_method=c.members.len();
+        // Allocate from the end, then evaluate from the beginning. A
+        // discarded computed field still evaluates its key at this point.
+        for (i,m) in c.members.iter().enumerate().rev() {
+            if self.raw(m.key)!="[" {continue;}
+            if m.method && last_method==c.members.len() {last_method=i;}
+            if m.field_value==0 && m.decorators.is_empty() && m.params.is_empty() && !m.method {continue;}
+            let temp=crate::names::temporary_name(&mut self.serial,&self.reserved);
+            if !decls.is_empty() {decls.push(',');}
+            decls.push_str(&temp);
+            keys[i]=temp;
+        }
+        let mut pending=String::new();
+        let mut computed=vec![String::new();c.members.len()];
+        for (i,m) in c.members.iter().enumerate() {
+            if self.raw(m.key)!="[" {continue;}
+            let expr=&self.src[self.t[m.key].end..self.t[m.after-1].start];
+            if !pending.is_empty() {pending.push(',');}
+            if !keys[i].is_empty() {pending.push_str(&keys[i]);pending.push('=');}
+            pending.push_str(expr);
+            if m.method {
+                computed[i]=pending;
+                pending=String::new();
+            }
+        }
+        if !pending.is_empty() && last_method<c.members.len() {
+            append_parts(&mut computed[last_method],&[",",&pending,",",&keys[last_method]]);
+            pending.clear();
+        }
+        let mut instance=String::new();
+        let mut statics=String::new();
+        let mut methods=String::new();
+        let mut decorations=[String::new(),String::new()];
+        let mut constructor=String::new();
+        let mut params:&[(usize,usize)]=&[];
+        for (i,m) in c.members.iter().enumerate() {
+            let raw=self.raw(m.key);
+            let index=if m.static_ {1}else{0};
+            let key=if raw=="[" {keys[i].clone()}else{
+                self.key(m,&mut String::new(),"")
+            };
+            if m.constructor {params=&m.params;}
+            else if !m.decorators.is_empty() || !m.params.is_empty() {
+                let list=self.list(&m.decorators,&m.params,false,false);
+                append_parts(&mut decorations[index],&[&self.apply,"(",&list,",",&name,
+                    if m.static_ {","}else{".prototype,"},&key,if m.method {",1);"}else{",2);"}]);
+            }
+            if !m.method {
+                if m.field_value!=0 && !self.t[m.key].hidden {
+                    let value=&self.src[self.t[m.field_value].start..self.t[m.field_end-1].end];
+                    let access=if raw=="[" || !crate::names::binding_name(raw) {join(&["[",&key,"]"])}else{join(&[".",raw])};
+                    let line=join(&[if m.static_ {&name}else{"this"},&access,"=",value,";"]);
+                    if m.static_ {statics.push_str(&line);}else{instance.push_str(&line);}
+                }
+                continue;
+            }
+            let mut method=String::new();
+            if m.static_ {method.push_str("static ");}
+            if raw=="[" {
+                let value=&computed[i];
+                if value.contains(',') {append_parts(&mut method,&["[(",value,")]"]);}
+                else {append_parts(&mut method,&["[",value,"]"]);}
+            } else {method.push_str(raw);}
+            let mut pos=self.t[m.after-1].end;
+            for &(_,at) in &m.params {
+                method.push_str(&self.src[pos..self.t[at].start]);
+                pos=self.t[self.t[at].right-1].end;
+                method.push(' ');
+            }
+            method.push_str(&self.src[pos..self.t[m.end-1].end]);
+            if m.constructor {constructor=method;}else{methods.push_str(&method);}
+        }
+        if !instance.is_empty() {
+            if constructor.is_empty() {constructor=String::from("constructor(){}");}
+            let at=constructor.find('{').ok_or("Expected constructor body")?;
+            constructor.insert_str(at+1,&instance);
+        }
+        let mut out=String::new();
+        if !decls.is_empty() {append_parts(&mut out,&["var ",&decls,";"]);}
+        if c.export && !c.default {out.push_str("export ");}
+        if c.top {append_parts(&mut out,&["var ",&name,"=class"]);}
+        else {append_parts(&mut out,&["class ",&name]);}
+        append_parts(&mut out,&["{",&constructor,&methods,"}"]);
+        if c.top {out.push(';');}
+        if !pending.is_empty() {out.push_str(&pending);out.push(';');}
+        out.push_str(&statics);
+        out.push_str(&decorations[0]);
+        out.push_str(&decorations[1]);
+        if !params.is_empty() || !c.decorators.is_empty() {
+            let list=self.list(&c.decorators,params,false,false);
+            append_parts(&mut out,&[&name,"=",&self.apply,"(",&list,",",&name,");"]);
+        }
+        if c.default {append_parts(&mut out,&["export{",&name," as default};"]);}
+        self.edits.push((self.t[c.start].start,self.t[c.end-1].end,out));
+        Ok(())
     }
 
     fn class(&mut self,c:&Class)->Result<(),&'static str> {
+        if self.legacy && c.direct {return self.assignment_class(c);}
         // Removing @dec before a computed name can turn [key] into a
         // continuation of the previous field initializer. Materialize
         // the class element boundary before erasing any decorators.
@@ -275,7 +379,7 @@ impl<'a> Pass<'a> {
                 let base=join(&[&self.prefix,"base",&index]);
                 let lo=self.t[from].start;
                 let hi=self.t[to-1].end;
-                head.push_str(&join(&["const ",&base,"=(",&self.src[lo..hi],");"]));
+                append_parts(&mut head,&["const ",&base,"=(",&self.src[lo..hi],");"]);
                 self.edits.push((lo,hi,base));
             }
             if mutable {tail.push(';');}
@@ -287,7 +391,7 @@ impl<'a> Pass<'a> {
                 self.named=true;
                 let mut label=String::new();
                 crate::data::quote(if anonymous {"default"}else{raw},&mut label);
-                tail.push_str(&join(&[&self.name_helper,"(",&name,",",&label,");"]));
+                append_parts(&mut tail,&[&self.name_helper,"(",&name,",",&label,");"]);
             }
             let mut slot=String::new();
             if c.members.iter().any(|m|self.t[m.key].hidden && !m.method && !m.decorators.is_empty() &&
@@ -298,8 +402,8 @@ impl<'a> Pass<'a> {
                 // Array.prototype owns @@iterator in ES2015. Obtain
                 // the intrinsic symbol constructor without capturing a
                 // user's local Symbol or globalThis binding.
-                head.push_str(&join(&["const ",&slot,
-                    "=({}).constructor.getOwnPropertySymbols([].constructor.prototype)[0].constructor();"]));
+                append_parts(&mut head,&["const ",&slot,
+                    "=({}).constructor.getOwnPropertySymbols([].constructor.prototype)[0].constructor();"]);
                 let open=self.t[self.t[c.class].class_body].end;
                 self.edits.push((open,open,join(&["static{delete this[",&slot,"];}"])));
             }
@@ -311,21 +415,21 @@ impl<'a> Pass<'a> {
                     if m.constructor {params=&m.params;continue;}
                     if self.before_link {self.parameter_names(m);}
                     let key=self.key(m,&mut head,&slot);
-                    let list=self.list(&m.decorators,&m.params,true);
+                    let list=self.list(&m.decorators,&m.params,true,true);
                     let target=if static_ {""} else {".prototype"};
-                    tail.push_str(&join(&[&self.apply,"(",&list,",",&name,target,",",&key,
-                        if m.method {",1);"} else {",2);"}]));
+                    append_parts(&mut tail,&[&self.apply,"(",&list,",",&name,target,",",&key,
+                        if m.method {",1);"} else {",2);"}]);
                 }
             }
             if !params.is_empty() || !c.decorators.is_empty() {
-                let list=self.list(&c.decorators,params,false);
-                tail.push_str(&join(&[&name,"=",&self.apply,"(",&list,",",&name,");"]));
+                let list=self.list(&c.decorators,params,false,true);
+                append_parts(&mut tail,&[&name,"=",&self.apply,"(",&list,",",&name,");"]);
             }
             if !self.captures.is_empty() {
                 let mut block=String::from(";static{");
                 for (name,value) in &self.captures {
-                    head.push_str(&join(&["let ",name,";"]));
-                    block.push_str(&join(&[name,"=()=>",value,";"]));
+                    append_parts(&mut head,&["let ",name,";"]);
+                    append_parts(&mut block,&[name,"=()=>",value,";"]);
                 }
                 block.push('}');
                 let before=self.t[c.end-1].start;
@@ -334,19 +438,19 @@ impl<'a> Pass<'a> {
             }
         } else {
             tail.push(';');
-            let list=self.list(&c.decorators,&[],false);
+            let list=self.list(&c.decorators,&[],false,true);
             let values=join(&[&self.prefix,"values",&index]);
             let state=join(&[&self.prefix,"state",&index]);
             let mut label=String::new();
             let inferred=if !anonymous {raw} else if c.default {"default"}
                 else if c.start>=2 && self.raw(c.start-1)=="=" &&
                     (c.start<3 || !matches!(self.raw(c.start-3),"." | "?.")) &&
-                    crate::parser::binding_name(self.raw(c.start-2)) {self.raw(c.start-2)}
+                    crate::names::binding_name(self.raw(c.start-2)) {self.raw(c.start-2)}
                 else {""};
             crate::data::quote(inferred,&mut label);
             if c.expression {head.push_str("(()=>{");}
             let items=join(&[&self.prefix,"items",&index]);
-            head.push_str(&join(&["let ",&values,"=", &list,",",&state,"={},",&items,"=[];"]));
+            append_parts(&mut head,&["let ",&values,"=", &list,",",&state,"={},",&items,"=[];"]);
             let mut instance=false;
             for (n,m) in c.members.iter().enumerate() {
                 self.member_helper=true;
@@ -358,7 +462,7 @@ impl<'a> Pass<'a> {
                 } else if raw.starts_with('"') || raw.starts_with('\'') ||
                     raw.as_bytes()[0].is_ascii_digit() || raw.starts_with('.') {key.push_str(raw);}
                 else {key.push_str(self.plan.key_prefix);crate::data::quote(raw,&mut key);}
-                let list=self.list(&m.decorators,&[],true);
+                let list=self.list(&m.decorators,&[],true,true);
                 let is_static=if m.static_ {"true"} else {"false"};
                 self.edits.push((self.t[m.key].start,self.t[m.after-1].end,join(&["[",&self.prefix,"member(",
                     &items,",'",m.kind,"',",is_static,",",&list,",(",&key,"))]"])));
@@ -372,10 +476,10 @@ impl<'a> Pass<'a> {
                         let begin=self.t[m.field_value].start;
                         self.edits.push((begin,begin,invoke));
                         tail.push(')');
-                    } else {tail.push_str(&join(&["=",&invoke,"void 0)"]));}
+                    } else {append_parts(&mut tail,&["=",&invoke,"void 0)"]);}
                     let extra=join(&[&state,".after(",&num,",this);"]);
-                    if m.static_ {tail.push_str(&join(&[";static{",&extra,"}"]));}
-                    else {tail.push_str(&join(&[";#",&self.prefix,"after",&num,"=",&extra]));}
+                    if m.static_ {append_parts(&mut tail,&[";static{",&extra,"}"]);}
+                    else {append_parts(&mut tail,&[";#",&self.prefix,"after",&num,"=",&extra]);}
                     let end=self.t[m.field_end-1].end;
                     self.edits.push((end,end,tail));
                 }
@@ -385,17 +489,17 @@ impl<'a> Pass<'a> {
             // initializers run with the final class after all static fields.
             let mut init=String::from("static{");
             if anonymous {
-                init.push_str(&join(&["({}).constructor.defineProperty(this,'name',{value:",&label,",configurable:true});"]));
+                append_parts(&mut init,&["({}).constructor.defineProperty(this,'name',{value:",&label,",configurable:true});"]);
             }
-            init.push_str(&join(&[&self.prefix,"apply(",&values,",this,",&label,",",&items,",",&state,");}"]));
-            if instance {init.push_str(&join(&["#",&self.prefix,"init=",&state,".instance(this);"]));}
+            append_parts(&mut init,&[&self.prefix,"apply(",&values,",this,",&label,",",&items,",",&state,");}"]);
+            if instance {append_parts(&mut init,&["#",&self.prefix,"init=",&state,".instance(this);"]);}
             self.edits.push((here,here,init));
-            tail.push_str(&join(&[&name,"=",&state,".value;",&state,".finish();"]));
+            append_parts(&mut tail,&[&name,"=",&state,".value;",&state,".finish();"]);
         }
         if c.export && !c.default {head.push_str("export ");}
         if c.expression {
-            head.push_str(&join(&["let ",&name,"="]));
-            tail.push_str(&join(&["return ",&name,";})()"]));
+            append_parts(&mut head,&["let ",&name,"="]);
+            append_parts(&mut tail,&["return ",&name,";})()"]);
         }
         if mutable {
             head.push_str("let ");
@@ -413,7 +517,7 @@ impl<'a> Pass<'a> {
         }
         head.push_str("class");
         if anonymous && !c.expression && !mutable {head.push(' ');head.push_str(&name);head.push(' ');}
-        if c.default {tail.push_str(&join(&["export{\n",&name," as default\n};"]));}
+        if c.default {append_parts(&mut tail,&["export{\n",&name," as default\n};"]);}
         self.edits.push((self.t[c.start].start,stop,head));
         let end=self.t[c.end-1].end;
         self.edits.push((end,end,tail));
@@ -425,30 +529,30 @@ impl<'a> Pass<'a> {
         self.plan.helpers(out,self.before_link);
         if !self.legacy && !self.plan.scoped {return;}
         if self.named && !self.before_link {
-            out.push_str(&join(&["\nfunction ",&self.name_helper,
-                "(target,name){return ({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}"]));
+            append_parts(out,&["\nfunction ",&self.name_helper,
+                "(target,name){return ({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}"]);
         }
         if self.parameter_helper && !self.before_link {
-            out.push_str(&join(&["\nfunction ",&self.param,"(i,d){return (target,key)=>{d(target,key,i)}}"]));
+            append_parts(out,&["\nfunction ",&self.param,"(i,d){return (target,key)=>{d(target,key,i)}}"]);
         }
         if self.key_helper {
-            out.push_str(&join(&["\nfunction ",p,"key(k){
+            append_parts(out,&["\nfunction ",p,"key(k){
                 const o={[k]:0}, O=({}).constructor;
                 return O.getOwnPropertyNames(o)[0] ?? O.getOwnPropertySymbols(o)[0]
-            }"]));
+            }"]);
         }
         if self.member_helper {
             // A computed name evaluates in source order, even when the
             // element itself receives decorators in a later phase.
-            out.push_str(&join(&["\nfunction ",p,"member(items,kind,isStatic,list,key){
+            append_parts(out,&["\nfunction ",p,"member(items,kind,isStatic,list,key){
                 const O=({}).constructor,o={[key]:0};
                 key=O.getOwnPropertyNames(o)[0] ?? O.getOwnPropertySymbols(o)[0];
                 items.push({kind,isStatic,list,key});
                 return key
-            }"]));
+            }"]);
         }
         if self.legacy && self.before_link {return;}
-        out.push_str(&join(&["\nfunction ",&self.apply]));
+        append_parts(out,&["\nfunction ",&self.apply]);
         if self.legacy {
             out.push_str("(list,target,key,kind){
                 const O=({}).constructor;
@@ -518,11 +622,11 @@ fn retained(src:&str,t:&[Token],classes:&[Class])->Option<String> {
     let mut cursor=0;
     let mut occupied=Vec::new();
     for i in 0..t.len() {if word(i).starts_with('_') {occupied.push(word(i));}}
-    occupied.sort_unstable();
+    crate::order::sort(&mut occupied);
     for c in classes {
         if !c.top || c.expression || c.decorators.is_empty() || t[c.start].start<cursor {continue;}
         let name=word(c.class+1);
-        if !crate::parser::binding_name(name) || name.len()>128 ||
+        if !crate::names::binding_name(name) || name.len()>128 ||
             src[t[c.start].start..t[c.class+1].end].contains("/*") ||
             src[t[c.start].start..t[c.class+1].end].contains("//") {continue;}
         let Some(refs)=class_reads(src,t,c,false) else {continue;};
@@ -537,7 +641,7 @@ fn retained(src:&str,t:&[Token],classes:&[Class])->Option<String> {
         }
         out.push_str(&src[cursor..t[c.start].start]);
         if c.export && !c.default {out.push_str("export ");}
-        out.push_str(&join(&["let ",name,"="]));
+        append_parts(&mut out,&["let ",name,"="]);
         for &at in &c.decorators {
             out.push_str(&src[t[at].start..t[t[at].right-1].end]);
             out.push(' ');
@@ -552,7 +656,7 @@ fn retained(src:&str,t:&[Token],classes:&[Class])->Option<String> {
         }
         out.push_str(&src[cursor..t[c.end-1].end]);
         out.push(';');
-        if c.default {out.push_str(&join(&["export{",name," as default};"]));}
+        if c.default {append_parts(&mut out,&["export{",name," as default};"]);}
         cursor=t[c.end-1].end;
     }
     if cursor==0 {return None;}
@@ -560,13 +664,14 @@ fn retained(src:&str,t:&[Token],classes:&[Class])->Option<String> {
     Some(out)
 }
 
-pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_names:bool,bundle:bool,mangle_keys:bool,keys:&mut Vec<String>)->Result<Option<String>,&'static str>{
+pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_names:bool,bundle:bool,mangle_keys:bool,keys:&mut Vec<String>,file_default:&str)->Result<Option<String>,&'static str>{
     let native=options & (536870912 | 2147483648u32)==0;
     if native && (!bundle || keep_names) || !tokens.iter().any(|t| &src[t.start..t.end]=="@") {return Ok(None);}
     let mut t=Vec::new();
     for token in tokens {t.push(*token);}
     let collect=if native {options|2147483648u32}else{options};
-    let classes=crate::parser::decorated_classes(src,&mut t,collect,ts)?;
+    let assignments=ts && bundle && before_link && options & 16777216!=0 && !mangle_keys && !keep_names;
+    let mut classes=crate::parser::decorated_classes(src,&mut t,collect,ts,assignments)?;
     if native {return Ok(retained(src,&t,&classes));}
     if classes.is_empty(){return Ok(None);}
     let mut taken=Vec::new();
@@ -579,34 +684,49 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_
             }
         }
     }
-    taken.sort_unstable();
+    crate::order::sort(&mut taken);
     let mut serial=0usize;
     for index in taken {if index==serial {serial+=1;}}
     let prefix=join(&["__rbD",&serial.to_string(),"_"]);
     let legacy=options & 536870912!=0;
-    let apply=if legacy {crate::lower_class::fresh(src,&t,"__decorateClass")} else {join(&[&prefix,"apply"])};
-    let param=if legacy {crate::lower_class::fresh(src,&t,"__decorateParam")} else {String::new()};
-    let default_name=if legacy {crate::lower_class::fresh(src,&t,"stdin_default")} else {String::new()};
-    let name_helper=if legacy && keep_names && !t.iter().any(|tok|tok.escaped || tok.with_stmt) {crate::lower_class::fresh(src,&t,"__name")}else{String::new()};
+    let apply=if legacy {crate::names::fresh(src,&t,"__decorateClass")} else {join(&[&prefix,"apply"])};
+    let param=if legacy {crate::names::fresh(src,&t,"__decorateParam")} else {String::new()};
+    let default_name=if legacy {crate::names::fresh(src,&t,if file_default.is_empty() {"stdin_default"}else{file_default})} else {String::new()};
+    let name_helper=if legacy && keep_names && !t.iter().any(|tok|tok.escaped || tok.with_stmt) {crate::names::fresh(src,&t,"__name")}else{String::new()};
     let plan=crate::decorator_plan::new(src,&t,&prefix,ts && options & 16777216!=0,bundle && !keep_names,mangle_keys);
     // A top-level class runs once. Reserve storage for its decorated
     // fields before the class pass, which may reuse those exact bindings.
     // Nested classes need fresh lexical storage on every evaluation.
+    for c in &mut classes {
+        if !legacy || !c.direct {continue;}
+        // Nested classes, lexical static expressions and parameter properties
+        // need the scoped class transform with its original home object.
+        let unsafe_body=(c.class+1..c.end).any(|j|t[j].escaped || matches!(&src[t[j].start..t[j].end],"eval"|"super"|"class"|"with"));
+        if unsafe_body || c.members.iter().any(|m|
+            m.constructor && (m.end<m.after+4 || &src[t[m.end-2].start..t[m.end-2].end]!="{" ||
+                (m.after..m.end-2).any(|j|t[j].replacement!=0 ||
+                    matches!(&src[t[j].start..t[j].end],"{"|"="|"public"|"private"|"protected"|"readonly"))) ||
+            m.static_ && m.field_value!=0 && (m.field_value..m.field_end).any(|j|
+                matches!(&src[t[j].start..t[j].end],"this"|"arguments"|"await"|"yield"))) {
+            c.direct=false;
+            c.members.retain(|m|!m.decorators.is_empty() || !m.params.is_empty());
+        }
+    }
     let mut field_keys=Vec::new();
     let mut prelude=String::new();
+    let mut reserved=Vec::new();
+    let mut serial=0;
     if legacy && !t.iter().any(|tok|tok.with_stmt || &src[tok.start..tok.end]=="eval") {
-        let mut reserved=Vec::new();
         for tok in &t {
             let raw=&src[tok.start..tok.end];
             if raw.starts_with('_') {reserved.push(raw);}
         }
-        reserved.sort_unstable();
-        let mut serial=0;
+        crate::order::sort(&mut reserved);
         for c in &classes {
-            if !c.top || c.expression {continue;}
+            if c.direct || !c.top || c.expression {continue;}
             for m in c.members.iter().rev() {
                 if m.method || m.static_ || t[m.key].hidden || &src[t[m.key].start..t[m.key].end]!="[" || literal_key(src,&t,m).is_some() {continue;}
-                let name=crate::lower_class::temporary_name(&mut serial,&reserved);
+                let name=crate::names::temporary_name(&mut serial,&reserved);
                 if keys.is_empty() {prelude.push_str(if before_link {"var "}else{"let "});}
                 else {prelude.push(',');}
                 prelude.push_str(&name);
@@ -614,9 +734,9 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_
                 keys.push(name);
             }
         }
-        field_keys.sort_unstable();
+        crate::order::sort(&mut field_keys);
     }
-    let mut pass=Pass{src,t:&t,plan,edits:Vec::new(),prefix,legacy,apply,param,default_name,name_helper,named:false,before_link,field_keys,
+    let mut pass=Pass{src,t:&t,plan,edits:Vec::new(),prefix,legacy,apply,param,default_name,name_helper,named:false,before_link,field_keys,reserved,serial,
         parameter_helper:false,key_helper:false,member_helper:false,captures:Vec::new()};
     if !prelude.is_empty() {
         prelude.push(';');
@@ -624,16 +744,7 @@ pub fn lower(src:&str,tokens:&[Token],options:u32,ts:bool,before_link:bool,keep_
         pass.edits.push((start,start,prelude));
     }
     for c in &classes {pass.class(c)?;}
-    pass.edits.sort_unstable();
-    let mut out=String::new();
-    let mut pos=0;
-    for (from,to,text) in &pass.edits {
-        if *from<pos {return Err("Nested decorator expressions are unsupported");}
-        out.push_str(&src[pos..*from]);
-        out.push_str(text);
-        pos=*to;
-    }
-    out.push_str(&src[pos..]);
+    let mut out=crate::edits::apply(src,&mut pass.edits).ok_or("Nested decorator expressions are unsupported")?;
     pass.helpers(&mut out);
     Ok(Some(out))
 }

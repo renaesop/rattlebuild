@@ -93,10 +93,10 @@ fn parse_color(t: &[Token], item: &GradientItem, modern: &mut bool) -> Option<Co
         values::color_text(&name,true)?
     } else if matches!(name.as_str(),"color"|"lab"|"lch"|"oklab"|"oklch") {
         *modern = true;
-        let (rgb,a) = color::parse(&name,t,first+2,item.color_end-1)?;
+        let (rgb,a) = color::parse(&name,t,first+2,item.color_end-1,true)?;
         return Some(Color {rgb,alpha:a.parse::<f64>().ok()?});
     } else {
-        let reduced = values::literal_color(t,first+1,item.color_end-1,false)?;
+        let reduced = values::literal_color(t,first+1,item.color_end-1,false,true)?;
         values::color_text(&reduced,true)?
     };
     let mut channels = [1.0f64;4];

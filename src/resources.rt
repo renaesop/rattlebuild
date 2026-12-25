@@ -85,7 +85,7 @@ fn slots(regions:&mut [Region],functions:&[usize],parents:&[usize],limit:usize) 
     for (index,r) in regions.iter().enumerate() {
         order.push((functions[r.owner],r.end,limit-r.start,index));
     }
-    order.sort_unstable();
+    crate::order::sort(&mut order);
     let mut counts=vec![(0usize,0usize);parents.len()];
     for (scope,_,_,index) in order {
         let r=&mut regions[index];
@@ -195,7 +195,7 @@ fn loop_declaration(src:&str,t:&[Token],first:usize)->bool {
         first>=3 && text(first-2)=="await" && text(first-3)=="for")
 }
 
-pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Result<String,&'static str> {
+pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool,default_name:&str) -> Result<String,&'static str> {
     let text=|i:usize| &src[t[i].start..t[i].end];
     // Reserve a short prefix for the whole family of generated names.
     // A very long user identifier must not grow every generated call.
@@ -345,30 +345,35 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
             if text(t[i+2].right)=="," {top.clear();break;}
             top.push(text(i+1));
         }
-        top.sort_unstable();
+        crate::order::sort(&mut top);
         prefix=regions[region_at[0]-1].start;
         moves=movable(src,t,prefix,&top);
     }
     // If the linker already extracted module records a getter may
     // still refer to a binding outside the generated lifetime.
     if !moves.is_empty() {module=false;}
-    let public_names=safe_names && !module;
+    // In the pre-link representation, exported bindings inside the
+    // try are function-scoped and a trailing clause publishes them.
+    // Executable modules retain the lexical initialization barriers.
+    let hoist_exports=unlinked && !default_name.is_empty() && module && !records && safe_names &&
+        regions.len()==1 && region_at[0]!=0;
+    let public_names=safe_names && (!module || hoist_exports);
     // Reusing a resource name for a loop variable introduces a child
     // lexical binding. Give an unused child its own display name. A
     // reference in the body or a capture in the RHS needs a full scope
     // rewrite, so preserve the lexical spelling in those cases.
     let mut loop_names=Vec::new();
     if public_names && !outer_names.is_empty() {
-        outer_names.sort_unstable();
+        crate::order::sort(&mut outer_names);
         for (i,head) in t.iter().enumerate() {
             let body=head.right;
             if head.left<=i+3 || body>=t.len() || body+2!=head.statement_end ||
                 text(i)!="for" || text(i+1)!="await" || text(body)!="{" || text(body+1)!="}" {continue;}
             let k=if text(i+3)=="await" {i+4}else{i+3};
             if k+5!=body || !matches!(text(k),"let"|"const"|"using") ||
-                !crate::parser::binding_name(text(k+3)) || text(k+1)==text(k+3) ||
+                !crate::names::binding_name(text(k+3)) || text(k+1)==text(k+3) ||
                 outer_names.binary_search(&(functions[k+1],text(k+1))).is_err() {continue;}
-            let alias=crate::lower_class::fresh(src,t,text(k+1));
+            let alias=crate::names::fresh(src,t,text(k+1));
             if t[k].resource_targets & features==0 {
                 edits.push((t[k+1].start,2*limit+2,t[k+1].end,alias));
             } else {loop_names.push((k,alias));}
@@ -376,7 +381,7 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
     }
     let imported=unlinked && public_names;
     if public_names {slots(&mut regions,&functions,&enclosing,limit);}
-    let register=crate::lower_class::fresh(src,t,"__using");
+    let register=crate::names::fresh(src,t,"__using");
     for (i,first,owner,iteration,asynchronous) in declarations {
         let region=&mut regions[region_at[owner]-1];
         let mode=if asynchronous {",true)"} else {")"};
@@ -391,7 +396,7 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
             // An early reference, closure or direct eval keeps the original
             // lexical head instead of a function-scoped temporary.
             if public_names && (imported || functions[owner]!=0) && i+4<t.len() &&
-                text(i+4)==")" && text(i+3)!=name && crate::parser::binding_name(text(i+3)) &&
+                text(i+4)==")" && text(i+3)!=name && crate::names::binding_name(text(i+3)) &&
                 !name.starts_with("stack") && !name.starts_with("promise") &&
                 !name.starts_with("hasError") && !name.starts_with("error") {
                 let mut head=String::from("var _");
@@ -414,7 +419,7 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
             let wide=imported && owner==0 && !moves.is_empty();
             edits.push((t[first].start,2*limit+2,t[i].end,String::from(if wide {"var"} else {"const"})));
             if !moves.is_empty() && functions[owner]!=0 && top.binary_search(&text(i+1)).is_ok() {
-                let name=crate::lower_class::fresh(src,t,text(i+1));
+                let name=crate::names::fresh(src,t,text(i+1));
                 edits.push((t[i+1].start,2*limit+2,t[i+1].end,name));
             }
             // The parser records a range per initializer, including nested
@@ -455,10 +460,11 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
         }
     }
     for region in &regions {
+        if hoist_exports {continue;}
         if imported {external(region,&mut edits,limit);}
         else if region.owner!=0 || !module {wrap(region,&helper,&mut edits,limit);}
     }
-    edits.sort_unstable();
+    crate::order::sort(&mut edits);
     let mut output=String::new();
     let mut from=0;
     let mut marker=0;
@@ -479,11 +485,101 @@ pub fn lower(src:&str,t:&[Token],features:u32,records:bool,unlinked:bool) -> Res
         if marker!=moves.len() {return Err("Missing resource scope boundary");}
         output=hoist(&output,prefix,&moves);
     }
+    if hoist_exports {return prelink_module(&output,&regions[0],default_name);}
     if module {
         output=module_scope(&output,&regions[region_at[0]-1],&helper)?;
     }
     if !imported {output.push_str(&HELPER.replace("@",&helper).replace("#",&register));}
     Ok(output)
+}
+
+// The pre-link module printer uses one disposal region. Preserve
+// static request order and function hoisting, then collect local export
+// names in declaration order, including names inside binding patterns.
+fn prelink_module(src:&str,region:&Region,default_name:&str)->Result<String,&'static str> {
+    let mut t=crate::lexer::scan(src)?;
+    let (_,_,ranges)=crate::parser::link_scope(src,&mut t,crate::requests::Graph::new(false))?;
+    let word=|i:usize|&src[t[i].start..t[i].end];
+    let span=|a:usize,b:usize|&src[t[a].start..t[b-1].end];
+    let mut work=Vec::new();
+    work.extend_from_slice(&t);
+    let mut wrapper=Edits::new();
+    external(region,&mut wrapper,src.len());
+    let mut out=String::new();
+    let mut body=String::new();
+    let mut exports=Vec::new();
+    for (a,b) in ranges {
+        let export=word(a)=="export";
+        let default=export && word(a+1)=="default";
+        let first=a+if default {2}else if export {1}else{0};
+        let end=if word(b-1)==";" {b-1}else{b};
+        let keyword=word(first);
+        if t[a].start<region.start || !t[a].expr_stmt && (matches!(keyword,"import"|"function") ||
+            keyword=="async" && word(first+1)=="function" ||
+            export && !default && (keyword=="*" || keyword=="{" && word(end-1)!="}")) {
+            out.push_str(span(a,b));
+            out.push('\n');
+        } else if export && !default && keyword=="{" {
+            let stop=if word(end-2)=="," {end-2}else{end-1};
+            if stop>first+1 {exports.push(String::from(span(first+1,stop)));}
+        } else if !default && matches!(keyword,"let"|"const"|"var") {
+            if export {
+                let (_,items)=crate::parser::declaration_parts(src,&mut work,first,false,0,true)?;
+                for item in items {
+                    for j in item.names {exports.push(String::from(word(j)));}
+                }
+            }
+            body.push_str("var ");
+            body.push_str(span(first+1,b));
+        } else if keyword=="class" || default {
+            let named=keyword=="class" && !matches!(word(first+1),"{"|"extends");
+            let name=if named {String::from(word(first+1))}else{crate::names::fresh(src,&t,default_name)};
+            body.push_str("var ");
+            body.push_str(&name);
+            body.push('=');
+            if named {
+                body.push_str("class ");
+                // The class-private binding is immutable. Keep it
+                // distinct from the outer variable when a field reads it.
+                let uses:Vec<usize>=(first+2..end).filter(|&i|word(i)==name.as_str() &&
+                    !matches!(word(i-1),"."|"?.")).collect();
+                let mut cursor=t[first+1].end;
+                if !uses.is_empty() {
+                    if uses.iter().any(|&i|!t[i].atom || t[i].key) {
+                        body.push_str(&name);
+                    } else {
+                        let mut inner=String::from("_");
+                        inner.push_str(&name);
+                        body.push_str(&inner);
+                        for i in uses {
+                            body.push_str(&src[cursor..t[i].start]);
+                            body.push_str(&inner);
+                            cursor=t[i].end;
+                        }
+                    }
+                }
+                body.push_str(&src[cursor..t[end-1].end]);
+            } else {body.push_str(span(first,end));}
+            body.push(';');
+            if export {
+                let mut entry=name;
+                if default {entry.push_str(" as default");}
+                exports.push(entry);
+            }
+        } else {body.push_str(span(a,b));}
+    }
+    out.push_str(&wrapper[0].3);
+    out.push_str(&body);
+    out.push_str(&wrapper[1].3);
+    if !exports.is_empty() {
+        out.push_str("export{\n");
+        for (i,entry) in exports.iter().enumerate() {
+            if i!=0 {out.push_str(",\n");}
+            out.push_str(entry);
+        }
+        out.push_str("\n};");
+    }
+    Ok(out)
 }
 
 // In an assignment pattern the exported let bindings already exist.
@@ -495,7 +591,7 @@ fn mutable_pattern(out:&mut String,src:&str,t:&[Token],work:&[Token],item:&crate
     let word=|i:usize| &src[t[i].start..t[i].end];
     let mut names=Vec::new();
     for &j in &item.names {names.push((word(j),j));}
-    names.sort_unstable();
+    crate::order::sort(&mut names);
     let mut offset=t[item.start].start;
     let mut used=false;
     let mut i=item.start;

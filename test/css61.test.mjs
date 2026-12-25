@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const min=source=>transformSync(source,{loader:'css',minify:true}).code
+const min=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
 const old=(source,syntax=true)=>transformSync(source,{loader:'css',minifyWhitespace:true,
   minifySyntax:syntax,supported:{'inset-property':false}}).code
 
@@ -31,7 +31,7 @@ test('physical sides combine only when they require the same set of units',()=>{
     'a{margin-top:2svh;margin-bottom:2svh;margin-left:2svh;margin-right:2svh!important}',
     'a{left:5px;inset:1px 2px 3px 4px}',
     'a{padding:1px 2px 3px 4px;padding-left:-4px;padding-right:-2px}',
-  ]) assert.equal(min(input),input+'\n')
+  ]) assert.equal(min(input,{preserveCSSSemantics:true}),input+'\n')
 })
 
 test('old inset targets cannot apply only the supported parts of a shorthand',()=>{

@@ -71,14 +71,14 @@ test('compound enum expressions resolve each unbound alias while keeping nested 
   }
 })
 
-test('a dynamic reverse mapping or callback can replace an earlier enum member before a later read',()=>{
+test('bare enum initializers permit constant folding while callbacks may mutate previous members',()=>{
   for(const reference of ['FROM','Seed','Values.Seed']){
     for(const initializer of ['key','mutate(Values)']){
       const source='enum Values {Seed=3,Write='+initializer+',Read='+reference+'} return Values.Read'
       const {code}=transformSync(source,{loader:'ts',define:reference==='FROM'?{FROM:'Seed'}:{}})
       let calls=0
       const value=Function('Seed','key','mutate',code)(91,'Seed',table=>{calls++;table.Seed=7;return 1})
-      assert.equal(value,initializer==='key'?'Write':7)
+      assert.equal(value,initializer==='key'?3:7)
       assert.equal(calls,initializer==='key'?0:1)
     }
   }

@@ -19,6 +19,7 @@ const PARAMETER:u8 = 1;
 const BLOCK_FUNCTION:u8 = 2;
 const TOP_FUNCTION:u8 = 3;
 const CONSTANT:u8 = 4;
+const CATCH_PATTERN:u8 = 5;
 
 impl<'a> Table<'a> {
     pub fn new() -> Self {
@@ -47,7 +48,7 @@ impl<'a> Table<'a> {
     // Annex B permits a var redeclaration of a simple catch parameter.
     // A destructuring catch parameter excludes both lexical and var names.
     pub fn parameter(&mut self,open:usize,name:&'a str,i:usize,pattern_catch:bool) {
-        self.lexical.push((open+1,name,i,if pattern_catch { LEXICAL } else { PARAMETER }));
+        self.lexical.push((open+1,name,i,if pattern_catch { CATCH_PATTERN } else { PARAMETER }));
     }
 
     // In a parser dump a free identifier denotes an unresolved symbol.
@@ -59,11 +60,11 @@ impl<'a> Table<'a> {
         let mut declared=Vec::new();
         for &(_,s,_,_) in &self.lexical {declared.push(s);}
         for &(_,s,_) in &self.variables {declared.push(s);}
-        declared.sort_unstable();
+        crate::order::sort(&mut declared);
         for tok in t {
             if !tok.atom || tok.hidden || tok.replacement!=0 || tok.key {continue;}
             let s=&src[tok.start..tok.end];
-            if crate::parser::binding_name(s) && declared.binary_search(&s).is_err() {
+            if crate::names::binding_name(s) && declared.binary_search(&s).is_err() {
                 tok.unlinked=true;
             }
         }
@@ -80,7 +81,7 @@ impl<'a> Table<'a> {
     // Annex B.3.2 asks whether replacing the declaration by a var of
     // the same name would be valid. A simple catch parameter permits it,
     // but a function parameter must never be overwritten by this copy.
-    pub fn copy_scope(&self,mut id:usize,name:&str)->Option<(usize,bool)> {
+    pub fn copy_scope(&self,mut id:usize,name:&str,dump:bool)->Option<(usize,bool)> {
         loop {
             let (key,parent,isolated)=self.scopes[id];
             if let Ok(i)=self.lexical.binary_search_by_key(&(key,name),|d| (d.0,d.1)) {
@@ -88,7 +89,9 @@ impl<'a> Table<'a> {
                 // Redeclaring an existing script function with var is a
                 // syntax error if the result is parsed as a module.
                 if kind==TOP_FUNCTION {return Some((key,false));}
-                if kind!=PARAMETER || isolated {return None;}
+                // The parser dump shows the legacy copy even for a
+                // destructured catch. Emitted code must still suppress it.
+                if isolated || kind!=PARAMETER && !(dump && kind==CATCH_PATTERN) {return None;}
             }
             if isolated {
                 if key!=0 && name=="arguments" {return None;}
@@ -124,20 +127,20 @@ impl<'a> Table<'a> {
             while scope!=0 && !self.scopes[scope].2 { scope=self.scopes[scope].1; }
             if scope==0 {names.push((name,index,true));}
         }
-        names.sort_unstable();
+        crate::order::sort(&mut names);
         names
     }
 
     pub fn validate(&mut self,tokens:&[Token],module:bool) -> Result<(),&'static str> {
         if self.lexical.is_empty() { return Ok(()); }
-        self.lexical.sort_unstable();
+        crate::order::sort(&mut self.lexical);
         let mut issue=(tokens.len(),tokens.len(),"");
         for i in 1..self.lexical.len() {
             let (scope,name,at,kind)=self.lexical[i];
             let (other,key,first,prev)=self.lexical[i-1];
             // strict.rt handles duplicate ordinary block functions and
             // module-level function pairs with the strictness source note.
-            if scope==other && name==key && (kind!=prev || kind==LEXICAL || kind==CONSTANT) && at<issue.0 {
+            if scope==other && name==key && (kind!=prev || kind==LEXICAL || kind==CONSTANT || kind==CATCH_PATTERN) && at<issue.0 {
                 issue=(at,first,name);
             }
         }
@@ -178,7 +181,7 @@ impl<'a> Table<'a> {
 // Import keys instead use code units, so keep the normalized JSON spelling
 // through comparison (including unpaired surrogates in attribute keys).
 pub fn unique_names(tokens:&[Token],entries:&mut [(String,usize)],kind:&str) -> Result<(),&'static str> {
-    entries.sort_unstable();
+    crate::order::sort(entries);
     let mut duplicate=None;
     let mut at=tokens.len();
     for i in 1..entries.len() {

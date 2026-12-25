@@ -1,0 +1,38 @@
+#![dialect(Rust)]
+
+// The standalone stylesheet compiler has no JS parser or project graph.
+// Both compilers read the same frames and emit the same diagnostics.
+use crate::stream::write_all;
+
+mod stream;
+mod text;
+mod order;
+mod line_limit;
+mod css;
+mod css_modules;
+mod css_prefix;
+mod css_nesting;
+mod css_rules;
+mod css_link;
+mod css_min;
+mod css_color;
+mod css_gradient;
+mod css_calc;
+mod css_text;
+mod css_warn;
+
+mod js_lines {
+    pub fn wrap(_writer:&mut crate::line_limit::Writer<'_>)->Result<(),&'static str> {
+        Err("Invalid line limit")
+    }
+}
+
+fn run(flags:u8, source:&str, _syntax:bool, _print_syntax:bool, _ascii:bool, features:u32) -> Result<String,&'static str> {
+    if flags==244 {return line_limit::emit(source,true);}
+    if flags==124 || flags==125 || flags & 60==48 {
+        return css::transform(source,flags,features);
+    }
+    Err("Expected CSS input")
+}
+
+fn main() -> u8 { stream::execute() }

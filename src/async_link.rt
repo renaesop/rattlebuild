@@ -155,7 +155,7 @@ pub fn bindings(input:&str,entry:bool)->Result<String,&'static str>{
         }
         edits.push((String::from(name),target,imported));
     }
-    edits.sort_unstable();
+    crate::order::sort(&mut edits);
     let mut graph=crate::requests::Graph::new(true);
     for (name,_,_) in &edits{graph.names.push(name.clone());}
     let mut t=crate::lexer::scan(src)?;

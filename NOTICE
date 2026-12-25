@@ -13,6 +13,7 @@ The compiler and backend executables are not included.
 
 The repository includes a separate MIT-licensed archive of esbuild v0.28.2
 for compatibility testing. Copyright (c) 2020 Evan Wallace.
+The TypeScript declarations in index.d.mts are adapted from its lib/shared/types.ts.
 The JavaScript target thresholds and CommonJS filename hash metadata in
 index.mjs use version data and printed helper text from this release. See
 licenses/esbuild-MIT. The test archive is excluded from the runtime package

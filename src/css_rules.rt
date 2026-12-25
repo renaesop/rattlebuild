@@ -215,7 +215,7 @@ struct Selectors<'a> {
 // CSS Nesting 1 §§2,3. A descendant can omit the leading & only
 // when it will be supplied implicitly. Keep the explicit form on the
 // first type selector for parsers that treat it as a declaration.
-fn selectors<'a>(t: &[Token<'a>], start: usize, end: usize, nested: bool) -> Option<Selectors<'a>> {
+fn selectors<'a>(t: &[Token<'a>], start: usize, end: usize, nested: bool, preserve:bool, scoped:bool) -> Option<Selectors<'a>> {
     let mut items: Vec<(usize,usize)> = Vec::new();
     let mut a = start;
     let mut safe = true;
@@ -243,15 +243,14 @@ fn selectors<'a>(t: &[Token<'a>], start: usize, end: usize, nested: bool) -> Opt
         }
         if !dead {
             let mut first = a;
-            if nested && t[a].raw == "&" && a+1 < b {
+            if (nested || !preserve && !scoped) && t[a].raw == "&" && a+1 < b {
                 let comb = matches!(t[a+1].raw,"+" | ">" | "~");
                 if comb || (t[a+1].space && !t[a+1..b].iter().any(|v| v.raw == "&")) { first += 1; }
             }
             if items.len() >= 64 || !items.iter().any(|&(lo,hi)| same(&t[lo..hi],&t[first..b])) {
                 if swap == 0 && !plain_ident(t[first].raw) { swap = items.len(); }
-                // '&' inherits the maximum specificity of its parent
-                // list. Unwrapping it is safe only if every branch has
-                // that same specificity (CSS Nesting §3).
+                // Keep complex and forgiving selector lists intact when
+                // their specificity cannot be determined reliably.
                 let current = inline_weight(t,first,b);
                 if current.is_none() || (!items.is_empty() && current!=weight) { uniform=false; }
                 weight=current;
@@ -276,7 +275,7 @@ fn selectors<'a>(t: &[Token<'a>], start: usize, end: usize, nested: bool) -> Opt
             } else { head.push(t[i]); i += 1; }
         }
     }
-    Some(Selectors { head,compatible:safe,unwrap:unwrap && (items.len()==1 || uniform) })
+    Some(Selectors { head,compatible:safe,unwrap:unwrap && (!preserve || items.len()==1 || uniform) })
 }
 
 struct Rule<'a> {
@@ -331,7 +330,7 @@ fn discard_earlier(out: &mut Vec<Rule>, r: &Rule) {
     }
 }
 
-fn append<'a>(out: &mut Vec<Rule<'a>>, mut r: Rule<'a>) {
+fn append<'a>(out: &mut Vec<Rule<'a>>, mut r: Rule<'a>,preserve:bool) {
     discard_earlier(out,&r);
     if r.declaration && out.len() >= 3 {
         let at = out.len()-3;
@@ -349,7 +348,7 @@ fn append<'a>(out: &mut Vec<Rule<'a>>, mut r: Rule<'a>) {
     if prior > 0 {
         let last = &mut out[prior-1];
         if r.declaration && last.declaration {
-            if let Some(head) = merge_box(&last.head,&r.head) {
+            if let Some(head) = merge_box(&last.head,&r.head,preserve) {
                 last.head = head;
                 return;
             }
@@ -433,7 +432,7 @@ struct BoxParts {
     values: [(usize,usize);8],
 }
 
-fn expand(t: &[Token], group: u8, slot: usize) -> Option<BoxParts> {
+fn expand(t: &[Token], group: u8, slot: usize,preserve:bool) -> Option<BoxParts> {
     if t.len() < 4 || t[1].raw != ":" { return None; }
     let mut end = t.len()-1;
     let important = t[end-2].raw == "!" && t[end-1].raw.eq_ignore_ascii_case("important");
@@ -451,7 +450,7 @@ fn expand(t: &[Token], group: u8, slot: usize) -> Option<BoxParts> {
             else {
                 let n = crate::css_min::compact_scalar(t,i,end)?;
                 // Preserve fallbacks using newer units (e.g. rem or vw).
-                if (!auto && n.number.starts_with('-')) ||
+                if ((group == 3 || preserve && !auto) && n.number.starts_with('-')) ||
                     !crate::css_min::box_support(&n)?.is_empty() { return None; }
                 i = n.end;
             }
@@ -477,12 +476,12 @@ fn expand(t: &[Token], group: u8, slot: usize) -> Option<BoxParts> {
     Some(BoxParts {important,values})
 }
 
-fn merge_box<'a>(a: &[Token<'a>], b: &[Token<'a>]) -> Option<Vec<Token<'a>>> {
+fn merge_box<'a>(a: &[Token<'a>], b: &[Token<'a>],preserve:bool) -> Option<Vec<Token<'a>>> {
     let (group,old) = position(a[0].raw)?;
     let (other,new) = position(b[0].raw)?;
-    if group != other || (old != 4 && new != old && (new != 4 || group == 2)) { return None; }
-    let first = expand(a,group,old)?;
-    let second = expand(b,group,new)?;
+    if group != other || (old != 4 && new != old && (new != 4 || preserve && group == 2)) { return None; }
+    let first = expand(a,group,old,preserve)?;
+    let second = expand(b,group,new,preserve)?;
     if first.important != second.important { return None; }
     if old == new || new == 4 { return Some(part(b)); }
     let mut out = part(&a[..2]);
@@ -684,15 +683,16 @@ fn longhand(name: &str) -> u32 {
 
 fn flush<'a>(out: &mut Vec<Rule<'a>>, delayed: &mut Vec<Rule<'a>>, fields: &mut u32) {
     if *fields != 0 {
-        for rule in std::mem::take(delayed) { append(out,rule); }
+        for rule in std::mem::take(delayed) { append(out,rule,true); }
         *fields = 0;
     }
 }
 
 fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap: bool,
-             steps: bool, guards: &mut Vec<(usize,usize)>) -> Option<Vec<Rule<'a>>> {
+             steps: bool, guards: &mut Vec<(usize,usize)>,preserve:bool,scoped:bool) -> Option<Vec<Rule<'a>>> {
     let mut out = Vec::new();
     let mut delayed = Vec::new();
+    let mut trailing = Vec::new();
     let mut fields = 0;
     while start < end {
         let first = t[start].raw;
@@ -717,7 +717,7 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             if !comment { tail.raw = ";"; }
             if !custom && !comment { tail.space = false; tail.comment = false; }
             head.push(tail);
-            append(&mut out,Rule {head,body:Vec::new(),open:None,declaration:!at && !comment,merge:false});
+            append(&mut out,Rule {head,body:Vec::new(),open:None,declaration:!at && !comment,merge:false},preserve);
             start = i+1;
             continue;
         }
@@ -735,7 +735,7 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             let mut child_unwrap = unwrap;
             let mut safe = false;
             if style {
-                let sel = selectors(t,start,i,nested)?;
+                let sel = selectors(t,start,i,nested,preserve,scoped)?;
                 head = sel.head;
                 if head.is_empty() {
                     // Non-matching selectors still contain legal comments
@@ -756,10 +756,17 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             // A scoped selector containing :scope is not implicitly
             // relative. Preserve an explicit & at this boundary.
             let child_nested = (nested || style) && first != "@scope";
-            let mut children = rules(t,i+1,close,child_nested,child_unwrap,keyframes(first),guards)?;
+            let mut children = rules(t,i+1,close,child_nested,child_unwrap,keyframes(first),guards,preserve,first=="@scope" || scoped && !style)?;
             if media { guards.pop(); }
             let flat = children.iter().all(|c| c.declaration);
             if redundant || (nested && unwrap && style && flat && head.len() == 1 && head[0].raw == "&") {
+                // esbuild appends declarations from bare '&' blocks after
+                // the other members of this rule, preserving block order.
+                if !preserve && !redundant {
+                    trailing.extend(children);
+                    start=close+1;
+                    continue;
+                }
                 // Adjacent '&' rules share a pending list. Empty rules
                 // and stray semicolons cannot discard a preceding run.
                 let mut movable = !redundant && close+1 < end;
@@ -776,7 +783,7 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
                     for child in children { delayed.push(child); }
                 } else {
                     flush(&mut out,&mut delayed,&mut fields);
-                    for child in children { append(&mut out,child); }
+                    for child in children { append(&mut out,child,preserve); }
                 }
                 start = close+1;
                 continue;
@@ -803,10 +810,11 @@ fn rules<'a>(t: &[Token<'a>], mut start: usize, end: usize, nested: bool, unwrap
             if media { head = media_header(t,start,i); }
         } else { body.extend_from_slice(&t[i+1..close]); }
         flush(&mut out,&mut delayed,&mut fields);
-        append(&mut out,Rule {head,body,open,declaration:false,merge});
+        append(&mut out,Rule {head,body,open,declaration:false,merge},preserve);
         start = close+1;
     }
     flush(&mut out,&mut delayed,&mut fields);
+    for child in trailing {append(&mut out,child,preserve);}
     Some(out)
 }
 
@@ -827,9 +835,9 @@ fn covered_media(first:&Rule, next:&Rule)->bool {
             t.raw.starts_with('@') || t.raw.starts_with("/*"))
 }
 
-pub fn reduce<'a>(t: &[Token<'a>]) -> Option<Vec<Token<'a>>> {
+pub fn reduce<'a>(t: &[Token<'a>],preserve:bool) -> Option<Vec<Token<'a>>> {
     let mut top = Vec::new();
-    for rule in rules(t,0,t.len()-1,false,false,false,&mut Vec::new())? {
+    for rule in rules(t,0,t.len()-1,false,false,false,&mut Vec::new(),preserve,false)? {
         if let Some(last)=top.last() {
             if covered_media(last,&rule) {continue;}
         }

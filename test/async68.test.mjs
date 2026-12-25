@@ -116,6 +116,19 @@ test('static module requests stay ordered outside the resource lifetime',async()
   } finally {delete globalThis.resourceTest68}
 })
 
+test('pre-link resource exports refer to the bindings initialized inside the disposal region',async()=>{
+  const file='some-path.js'
+  const src='using res=null;export class Box { value=[res,Box] } export default [res]'
+  const opts={...settings(src,{using:false}),files:{[file]:src},entryPoints:[file]}
+  const text=printBundle(opts).outputFiles[0].text
+  assert.match(text,/try \{\s+var res = __using\(_stack, null\);\s+var Box = class _Box/)
+  assert.match(text,/export \{\n  Box,\n  some_path_default as default\n\};/)
+  const helpers='function __using(stack,value){return value} function __callDispose(stack,e,failed){if(failed)throw e}'
+  const {Box,default:values}=await import('data:text/javascript,'+encodeURIComponent(helpers+text))
+  assert.deepEqual(values,[null])
+  assert.deepEqual(new Box().value,[null,Box])
+})
+
 test('an early read of an exported resource still throws before its registration',async()=>{
   const src='using first=null;export default later;using later=null'
   const code=lower(src,{using:false})

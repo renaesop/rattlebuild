@@ -89,10 +89,10 @@ test('discarded expressions still evaluate computed keys, statics and shadowed l
       ;{ ({ k:value });let value=0 }
     }
   `,{minifySyntax:true}).code
-  const calls=[],key={[Symbol.toPrimitive](hint){calls.push(hint);return Symbol()}}
+  const calls=[],key={[Symbol.toPrimitive](hint){calls.push(hint);return 'computed'}}
   const {run}=await load(code)
   assert.throws(()=>run(name=>calls.push(name),key),ReferenceError)
-  assert.deepEqual(calls,['string','string','static'])
+  assert.deepEqual(calls,['default','string','static'])
 })
 
 test('a script-level var may read through a global accessor',()=>{

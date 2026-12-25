@@ -1,13 +1,8 @@
 // Non-bundled transforms consume the same native module records as the
 // linker. No module is opened during transformation. Only the resulting
 // JavaScript can invoke require, once per distinct specifier.
+use crate::emit::{append_parts, join};
 use crate::{data,lexer,parser,print};
-
-fn join(parts: &[&str]) -> String {
-    let mut out = String::new();
-    for part in parts { out.push_str(part); }
-    out
-}
 
 fn quoted(name: &str) -> String {
     let mut out = String::new();
@@ -51,10 +46,10 @@ pub fn direct_imports(plan:&str,src:&str,t:&mut [lexer::Token],pool:&mut [String
             matches!(raw,"function"|"class"|"=>"|"this"|"arguments"|"eval"|"require"|"module"|"exports"|
                 "__dirname"|"__filename"|"delete"|"++"|"--"|"import"|"await"|"yield"|"super") {return None;}
         if raw=="=" {
-            if i<2 || !matches!(word(i-2),"let"|"const"|"var") || !parser::binding_name(word(i-1)) {return None;}
+            if i<2 || !matches!(word(i-2),"let"|"const"|"var") || !crate::names::binding_name(word(i-1)) {return None;}
         } else if raw.ends_with('=') && !matches!(raw,"=="|"==="|"!="|"!=="|"<="|">=") {return None;}
     }
-    taken.sort_unstable();
+    crate::order::sort(&mut taken);
     let mut paths=Vec::new();
     let mut names=Vec::new();
     let mut allocated=Vec::new();
@@ -77,18 +72,18 @@ pub fn direct_imports(plan:&str,src:&str,t:&mut [lexer::Token],pool:&mut [String
                 name=join(&[&base,&n.to_string()]);
                 n+=1;
             }
-            prefix.push_str(&join(&["var ",&name," = require(",&quoted(path),");\n"]));
+            append_parts(&mut prefix,&["var ",&name," = require(",&quoted(path),");\n"]);
             slot=paths.len();
             paths.push(path);
             names.push(name);
         } else if let Some(item)=line.strip_prefix("B ") {
             let (key,alias)=item.split_once(' ')?;
-            if !parser::binding_name(key) || !key.is_ascii() {return None;}
+            if !crate::names::binding_name(key) || !key.is_ascii() {return None;}
             bindings.push((alias,slot,key));
         } else {return None;}
     }
     if bindings.is_empty() {return None;}
-    bindings.sort_unstable();
+    crate::order::sort(&mut bindings);
     if bindings.windows(2).any(|w|w[0].0==w[1].0) {return None;}
     let mut edits=Vec::new();
     for i in 0..t.len()-1 {
@@ -144,9 +139,9 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: 
         let mut result=String::from(&code[..hash]);
         if hash>0 && !result.ends_with('\n') {result.push('\n');}
         if !iife {result.push_str("export default ");}
-        result.push_str(&join(&["(function(",&module,"){var module=",&module,
+        append_parts(&mut result,&["(function(",&module,"){var module=",&module,
             ",exports=module.exports;(function(){\n",&code[hash..],"\n}).call(exports);return ",
-            &module,".exports;})({exports:{}});"]));
+            &module,".exports;})({exports:{}});"]);
         return print_js(&result,flags,ascii,syntax);
     }
     // A direct eval can access imports by name. Keep those variables
@@ -186,15 +181,15 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: 
             let value = read(&dep,key);
             if !alias.is_ascii() || code.contains("eval") || code.contains(alias) {
                 if eval_values {
-                    declarations.push_str(&join(&[binding,alias,"=",&value,";"]));
+                    append_parts(&mut declarations,&[binding,alias,"=",&value,";"]);
                 } else {
-                    declarations.push_str(&join(&["function ",alias,"(){return ",&value,";}"]));
+                    append_parts(&mut declarations,&["function ",alias,"(){return ",&value,";}"]);
                 }
             }
             references.push(value);
         } else if kind == "A" {
             if stars.is_empty() {crate::commonjs::forward_exports(&forward,&mut stars);}
-            stars.push_str(&join(&[&forward,"(",&exports,",",&dep,");"]));
+            append_parts(&mut stars,&[&forward,"(",&exports,",",&dep,");"]);
         } else if kind == "E" || kind == "X" {
             if names.contains(&alias) { return Err("Duplicate export"); }
             if alias == "__esModule" { return Err("Cannot export __esModule to CommonJS"); }
@@ -206,7 +201,7 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: 
     // Build one namespace per dependency. Capture its own keys once and
     // forward subsequent reads to the original object, including getters.
     if !spaces.is_empty() {
-        dependencies.push_str(&join(&["function ",&namespace,"(v){
+        append_parts(&mut dependencies,&["function ",&namespace,"(v){
             var O=({}).constructor, obj=v!==null&&(typeof v==='object'||typeof v==='function'),
                 ns=obj?O.create(O.getPrototypeOf(v)):{};
             ",if node_mode {""} else {"if(!v||!v.__esModule)"},
@@ -216,13 +211,13 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: 
                     O.defineProperty(ns,k,{enumerable:O.prototype.propertyIsEnumerable.call(v,k),get:function(){return v[k]}});
             });
             return ns;
-        }"]));
+        }"]);
     }
     for (index,path) in paths.iter().enumerate() {
         let name=join(&[&prefix,"dep",&index.to_string()]);
-        dependencies.push_str(&join(&[binding,&name,"=",&require,"(",&quoted(path),");"]));
+        append_parts(&mut dependencies,&[binding,&name,"=",&require,"(",&quoted(path),");"]);
         if spaces.contains(&name) {
-            dependencies.push_str(&join(&[binding,&name,"ns=",&namespace,"(",&name,");"]));
+            append_parts(&mut dependencies,&[binding,&name,"ns=",&namespace,"(",&name,");"]);
         }
     }
     // Resolve local re-exports after collecting every import. The getter
@@ -234,8 +229,8 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: 
                 if imported[i] == key { value = references[i].as_str(); break; }
             }
         }
-        getters.push_str(&join(&[&object,".defineProperty(",&exports,",",&property(alias),
-            ",{enumerable:true,get:()=>",value,"});"]));
+        append_parts(&mut getters,&[&object,".defineProperty(",&exports,",",&property(alias),
+            ",{enumerable:true,get:()=>",value,"});"]);
     }
     let exposes = !getters.is_empty() || !stars.is_empty();
     let hash = lexer::hashbang(code);
@@ -271,15 +266,15 @@ pub fn convert(plan: &str,code: &str,format:u32,node_mode:bool,flags: u8,ascii: 
         result.push_str(if arrow { ")=>{\"use strict\";" } else { "){\"use strict\";" });
     } else if iife { result.push_str("(()=>{"); }
     if exposes {
-        result.push_str(&join(&[binding,&object,"=({}).constructor,", &exports,"={};",
-            &object,".defineProperty(",&exports,",\"__esModule\",{value:true});",&getters]));
-        if !iife { result.push_str(&join(&[&module,".exports=",&exports,";"])); }
+        append_parts(&mut result,&[binding,&object,"=({}).constructor,", &exports,"={};",
+            &object,".defineProperty(",&exports,",\"__esModule\",{value:true});",&getters]);
+        if !iife { append_parts(&mut result,&[&module,".exports=",&exports,";"]); }
     }
     result.push_str(&dependencies);
     result.push_str(&declarations);
     result.push_str(&stars);
     result.push_str(body);
-    if iife && exposes { result.push_str(&join(&["\n;return ",&exports,";"])); }
-    if esm || iife { result.push_str(&join(&["\n})(",&args,");"])); }
+    if iife && exposes { append_parts(&mut result,&["\n;return ",&exports,";"]); }
+    if esm || iife { append_parts(&mut result,&["\n})(",&args,");"]); }
     print_js(&result,flags,ascii,syntax)
 }

@@ -9,9 +9,9 @@ test('linear RGB and D50 Lab convert to sRGB with independent alpha',()=>{
     'a{color:#bcbcbc;background:rgba(119,119,119,.25)}\n')
   assert.equal(legacy('a{color:oklab(50% 0 0);border-color:lch(100 0 45deg)}'),
     'a{color:#636363;border-color:#ffffff}\n')
-  // CSS Color 4 §9.3 assigns C a 0–150 percentage reference range.
+  // esbuild 0.28.2 treats 100% as 125 for both Lab and LCH chroma.
   assert.equal(legacy('a{color:lch(95.38 19% 130.22);background:lch(95.38 28.5 130.22)}'),
-    'a{color:#dafcc6;background:#dafcc6}\n')
+    'a{color:#deface;background:#dafcc6}\n')
 })
 
 test('out-of-gamut colors get an adjacent fallback and keep the original declaration',()=>{

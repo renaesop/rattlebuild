@@ -180,6 +180,7 @@ struct Context<'a,'b> {
     src: &'a str,
     t: &'b [Token<'a>],
     use_is: bool,
+    preserve: bool,
     warned: Vec<usize>,
     origins: Vec<(usize,usize,usize)>,
     shadow: usize,
@@ -387,7 +388,7 @@ impl<'a,'b> Context<'a,'b> {
         let mut wrapped = Vec::new();
         let parent_weight = if let Some(p) = parent { p.weight }
             else if scoped { Some((0,0,0)) } else { None };
-        if bases.len() > 1 && parent.map(|p| p.unequal).unwrap_or(false) {
+        if self.preserve && bases.len() > 1 && parent.map(|p| p.unequal).unwrap_or(false) {
             // Expanding would change the cascade. Keep :is() and use
             // the same diagnostic as other unrepresentable nesting.
             let at = (start..end).find(|&i| t[i].raw == "&").unwrap_or(start);
@@ -674,15 +675,15 @@ impl<'a,'b> Context<'a,'b> {
     }
 }
 
-pub fn lower(src: &str, use_is: bool) -> ResultOf<(String,Vec<(usize,usize,usize)>)> {
+pub fn lower(src: &str, features:u32) -> ResultOf<(String,Vec<(usize,usize,usize)>)> {
     let mut log = Log::new();
     let t = css::scan(src,&mut log)?;
-    lower_tokens(src,&t,use_is,log)
+    lower_tokens(src,&t,features,log)
 }
 
-pub fn lower_tokens(src:&str,t:&[Token],use_is:bool,log:Log)->ResultOf<(String,Vec<(usize,usize,usize)>)> {
+pub fn lower_tokens(src:&str,t:&[Token],features:u32,log:Log)->ResultOf<(String,Vec<(usize,usize,usize)>)> {
     if log.count != 0 || (t.len() > 1 && css::synthetic(t,t.len()-2)) { return Ok((String::from(src),Vec::new())); }
-    let mut ctx = Context { src,t,use_is,shadow:0,warned:Vec::new(),origins:Vec::new(),log };
+    let mut ctx = Context { src,t,use_is:features&2==0,preserve:features&css::PRESERVE!=0,shadow:0,warned:Vec::new(),origins:Vec::new(),log };
     let mut out = String::new();
     match ctx.rules(&mut out,0,t.len()-1,None,false) {
         Err(INVALID) => return Ok((String::from(src),Vec::new())),

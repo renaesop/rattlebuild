@@ -4,7 +4,7 @@
 use crate::{lexer,parser,requests,unicode};
 
 fn valid(name:&str)->bool {
-    parser::binding_name(name) && unicode::name_end(name,0)==name.len()
+    crate::names::binding_name(name) && unicode::name_end(name,0)==name.len()
 }
 
 // A dispatch table has no entries inherited from Object.prototype.
@@ -108,7 +108,7 @@ fn annotate(input:&str)->Result<String,&'static str> {
             out.push(')');
         } else if kind=="n" {
             out.push_str(key);
-            if quoted || flags.contains('l') || !parser::binding_name(key) {
+            if quoted || flags.contains('l') || !crate::names::binding_name(key) {
                 out.push_str(if compact {":null"}else{": null"});
             }
         } else {return Err(bad);}
@@ -191,7 +191,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     if inspect {
         let mut stars=Vec::new();
         for key in header[6..].split_ascii_whitespace() {stars.push(key);}
-        stars.sort_unstable();
+        crate::order::sort(&mut stars);
         for (key,_,_) in &bindings {
             out.push_str(key);
             out.push(' ');
@@ -224,7 +224,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     // In a factory the initial exports parameter and this start equal.
     // A local binding or an assignment can separate them. In that case
     // keep the actual receiver supplied by init.call instead.
-    let alias_receiver=factory && args.0=="exports" && !src.contains("exports") && !src.contains("arguments");
+    let alias_receiver=factory && args.0=="exports" && !src.contains("arguments") &&
+        !(0..t.len()-1).any(|i|word(i)=="exports" && (i==0 || !matches!(word(i-1),"."|"?.")));
     let mut receivers=Vec::new();
     let mut function_end=0;
     let mut until=0;
@@ -294,21 +295,25 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     // Widen single top-level declarations only when the declaration
     // precedes every read and nobody can observe a write to a constant.
     // A nested declaration or a read inside the initializer is a barrier.
-    used.sort_unstable();
+    crate::order::sort(&mut used);
     let mut body=String::new();
     let mut offset=0;
     // A function declaration after a binding may be called before its
     // initialization, even if the first textual reference comes later.
-    let hoisted=!receivers.is_empty() || ranges.iter().any(|&(a,_)|word(a)=="function" ||
+    let hoisted=ranges.iter().any(|&(a,_)|word(a)=="function" ||
         word(a)=="async" && word(a+1)=="function");
     for &(a,b) in &ranges {
-        let class=word(a)=="class" && b==a+4 && word(a+2)=="{";
-        // A single shorthand property introduces exactly one binding.
-        // Defaults, computed properties and nested patterns need their
-        // own initialization order and stay lexical.
+        let class=word(a)=="class" && (b==a+4 && word(a+2)=="{" ||
+            !factory && ranges.len()==1 && b>=a+6 && word(a+2)=="extends" && t[a].class_body==a+4);
+        // Alias the receiver independently of an earlier declaration.
+        // Rewrites below consume the input in monotonically increasing order.
+        if !receivers.is_empty() && receivers[0]<b {break;}
+        // A single static property introduces exactly one binding even
+        // after property renaming. Defaults and nested patterns stay lexical.
         let object=b>a+5 && word(a+1)=="{" && word(a+3)=="}";
-        let binding=if object {a+2}else{a+1};
-        let init=if object {a+4}else{a+2};
+        let alias=b>a+7 && word(a+1)=="{" && valid(word(a+2)) && word(a+3)==":" && word(a+5)=="}";
+        let binding=if alias {a+4}else if object {a+2}else{a+1};
+        let init=if object || alias {binding+2}else{a+2};
         if hoisted || b<=init || !valid(word(binding)) || !class &&
             (!matches!(word(a),"const"|"let") || word(init)!="=" ||
             !crate::scope_link::single(src,&t[init+1..b])) {continue;}

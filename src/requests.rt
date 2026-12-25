@@ -1,5 +1,6 @@
 // ModuleRequests, EvaluateImportCall, and host CommonJS references. The
 // line protocol is JSON even for escaped newlines and lone UTF-16 surrogates.
+use crate::lexer::text_at as raw;
 use crate::lexer::Token;
 
 type Check = Result<(), &'static str>;
@@ -139,7 +140,7 @@ fn inline_prefix(src:&str,t:&[Token],mut i:usize,constants:&mut Vec<usize>) {
         i+=1;
         while i<stop {
             let binding=i;
-            if !crate::parser::binding_name(raw(src,t,i)) {return;}
+            if !crate::names::binding_name(raw(src,t,i)) {return;}
             i+=1;
             if raw(src,t,i)==":" {while i<stop && t[i].hidden {i+=1;}}
             if i+1>=stop || raw(src,t,i)!="=" {return;}
@@ -257,7 +258,7 @@ impl Graph {
             }
         }
         if names.is_empty() {return;}
-        names.sort_unstable();
+        crate::order::sort(&mut names);
         let lookup=|name:&str|names.binary_search_by(|item|item.0.cmp(name));
         // Resolve references after hoisting and type erasure. A shadow
         // interval also covers the binding's temporal dead zone.
@@ -269,7 +270,7 @@ impl Graph {
                 intervals.push((scope.start,scope.end,slot));
             }
         }
-        intervals.sort_unstable();
+        crate::order::sort(&mut intervals);
         let mut next=0;
         let mut until=vec![0usize;names.len()];
         let mut seen=vec![0u8;names.len()];
@@ -318,9 +319,9 @@ impl Graph {
     // for hoisted vars, catch bindings, concise arrows and parameter defaults.
     pub fn check_writes(&mut self,src:&str,t:&[Token],syntax:bool,warnings:&mut String)->Check {
         if self.assignments.is_empty() || !self.bindings.iter().any(|b|b.2!=0) {return Ok(());}
-        self.bindings.sort_unstable();
-        self.imported.sort_unstable();
-        self.members.sort_unstable();
+        crate::order::sort(&mut self.bindings);
+        crate::order::sort(&mut self.imported);
+        crate::order::sort(&mut self.members);
         let mut constants=Vec::new();
         if syntax && !self.active {
             inline_prefix(src,t,0,&mut constants);
@@ -329,11 +330,11 @@ impl Graph {
                     inline_prefix(src,t,scope.start+1,&mut constants);
                 }
             }
-            constants.sort_unstable();
+            crate::order::sort(&mut constants);
         }
         // A target with a default may be seen both as an AssignmentExpression
         // and during the subsequent assignment-pattern validation.
-        self.assignments.sort_unstable();
+        crate::order::sort(&mut self.assignments);
         let mut last=None;
         let mut log=crate::diagnostics::Log::new();
         for &(i,mut scope) in &self.assignments {
@@ -473,7 +474,7 @@ impl Graph {
     pub fn collect_names(&mut self) {
         let mut ordered=Vec::new();
         for (_,name) in &self.locals {ordered.push(name.as_str());}
-        ordered.sort_unstable();
+        crate::order::sort(&mut ordered);
         let mut previous="";
         for name in ordered {
             if name!=previous { self.names.push(String::from(name));previous=name; }
@@ -490,7 +491,7 @@ impl Graph {
     // before import tracking populates it with module-local names.
     pub fn track_calls(&mut self,paths:&[Vec<String>]) {
         for path in paths {self.names.push(path[0].clone());}
-        self.names.sort_unstable();
+        crate::order::sort(&mut self.names);
         if self.scopes.is_empty() {self.enter(0,true);}
     }
 
@@ -546,7 +547,7 @@ impl Graph {
             }
         }
         if self.names.is_empty() { return; }
-        self.names.sort_unstable();
+        crate::order::sort(&mut self.names);
         for (owner,name) in &self.locals {
             if let Ok(slot)=self.names.binary_search(name) {
                 self.scopes[*owner].declared.push(slot);
@@ -554,8 +555,8 @@ impl Graph {
         }
         let mut next=0;
         let mut shadow=vec![0usize;self.names.len()];
-        namespaces.sort_unstable();
-        asserted.sort_unstable();
+        crate::order::sort(&mut namespaces);
+        crate::order::sort(&mut asserted);
         let mut read=vec![false;self.names.len()];
         for i in 0..t.len()-1 {
             self.advance(&mut next,i,&mut shadow);
@@ -663,7 +664,7 @@ impl Graph {
                 occupied.push(name);
             }
         }
-        occupied.sort_unstable();
+        crate::order::sort(&mut occupied);
         let mut serial = 0usize;
         let mut next = 0;
         let mut shadow = [0usize; 3];
@@ -690,7 +691,7 @@ impl Graph {
             }
         }
         let mut handlers:Vec<(usize,bool)>=Vec::new();
-        self.dead_cases.sort_unstable();
+        crate::order::sort(&mut self.dead_cases);
         let mut clause=0;
         let mut dead=0;
         let mut deferred:Vec<(usize,usize)>=Vec::new();
@@ -854,7 +855,7 @@ impl Graph {
             } else {0};
             if i>=dead && method!=0 {methods.push((i,method));}
             if i>=dead && (module && method==0 || exports ||
-                self.active && !esm && name=="this" && i>=receiver) { common = true; }
+                self.active && !esm_exports && name=="this" && i>=receiver) { common = true; }
             // Format conversion needs the CommonJS classification and
             // lexical references but keeps the original host calls.
             if !self.active {
@@ -1191,13 +1192,6 @@ fn handles_rejection(src:&str,t:&[Token],start:usize,mut end:usize,guarded:bool)
         end=t[end+2].right;
     }
     false
-}
-
-fn raw<'a>(src: &'a str, t: &[Token], i: usize) -> &'a str {
-    if i >= t.len() {
-        return "";
-    }
-    &src[t[i].start..t[i].end]
 }
 
 // A glob consists of literal segments separated by unknown substitutions.

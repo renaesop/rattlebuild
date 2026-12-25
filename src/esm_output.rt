@@ -9,7 +9,7 @@ fn key(s:&str)->Option<String> {
 }
 
 fn local_name(s:&str)->bool {
-    parser::binding_name(s) && s!="arguments" && s!="eval" && unicode::name_end(s,0)==s.len()
+    crate::names::valid_binding(s) && s!="arguments" && s!="eval"
 }
 
 fn allocate(base:&str,taken:&[&str],used:&mut Vec<String>)->String {
@@ -50,7 +50,7 @@ pub fn convert(src:&str,compact:bool,strip:bool)->Option<String> {
     // An added import binding could capture a direct eval or a reference
     // with an escaped spelling. Leave the native form intact in that case.
     if indirect && (src.contains("eval") || t.iter().any(|v|v.escaped)) {return None;}
-    taken.sort_unstable();
+    crate::order::sort(&mut taken);
     let mut out=String::new();
     let mut offset=0;
     let sep=if compact {","} else {", "};
@@ -149,7 +149,7 @@ pub fn convert(src:&str,compact:bool,strip:bool)->Option<String> {
     if offset==0 && !strip {return None;}
     out.push_str(&src[offset..]);
     if !strip && !exports.is_empty() {
-        exports.sort_unstable();
+        crate::order::sort(&mut exports);
         if !compact && !out.is_empty() && !out.ends_with('\n') {out.push('\n');}
         out.push_str(if compact {"export{"} else {"export {\n  "});
         for (i,(_,local,alias)) in exports.iter().enumerate() {
@@ -209,8 +209,8 @@ pub fn lower_stars(src:&str,compact:bool)->Option<String> {
         }
     }
     if stars.is_empty() {return None;}
-    taken.sort_unstable();
-    locals.sort_unstable();
+    crate::order::sort(&mut taken);
+    crate::order::sort(&mut locals);
     let mut generated=Vec::new();
     let mut edits=Vec::new();
     let eval=taken.binary_search(&"eval").is_ok();
@@ -252,14 +252,5 @@ pub fn lower_stars(src:&str,compact:bool)->Option<String> {
         value.push_str(if compact {"};"}else{" };"});
         edits.push((spans[a].0,spans[end-1].1,value));
     }
-    edits.sort_unstable();
-    let mut out=String::new();
-    let mut cursor=0;
-    for (start,end,value) in edits {
-        out.push_str(&src[cursor..start]);
-        out.push_str(&value);
-        cursor=end;
-    }
-    out.push_str(&src[cursor..]);
-    Some(out)
+    crate::edits::apply(src,&mut edits)
 }

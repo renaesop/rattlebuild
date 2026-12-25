@@ -1,14 +1,9 @@
 // Standard decorators on named class declarations. Keep evaluation of the
 // expressions in source order, application in element order, and execution
 // of field initializers in source order. These are three different walks.
+use crate::emit::{append_parts, join};
 use crate::decorators::{Class,Member};
 use crate::lexer::Token;
-
-fn join(parts:&[&str])->String {
-    let mut out=String::new();
-    for part in parts {out.push_str(part);}
-    out
-}
 
 pub struct Plan<'a> {
     src:&'a str,
@@ -44,7 +39,7 @@ pub fn new<'a>(src:&'a str,t:&'a [Token],prefix:&str,assign:bool,bundle:bool,man
         if name=="WeakMap" {shadow_map=true;}
         if name=="eval" || token.with_stmt || token.escaped {dynamic=true;}
     }
-    occupied.sort_unstable();
+    crate::order::sort(&mut occupied);
     let key_prefix=if mangle_keys {crate::print::KEY_COMMENT}else{""};
     Plan{src,t,key_prefix,occupied,prefix:String::from(prefix),names:Vec::new(),helper,direct:false,scoped:false,fields:false,assign,bundle,dynamic,accessors:false,shadow_map}
 }
@@ -112,7 +107,7 @@ impl<'a> Plan<'a>{
         // path. Moving a static self-read must never expose the mutable
         // outer binding in the interval before decoration completes.
         let capture=!reads.is_empty();
-        if derived && (!capture || to!=from+1 || !crate::parser::binding_name(self.raw(from))) ||
+        if derived && (!capture || to!=from+1 || !crate::names::binding_name(self.raw(from))) ||
             !capture && c.members.iter().any(|m|m.static_ && m.field_value!=0 && self.raw(m.field_value)==outer) {
             self.scoped=true;
             return false;
@@ -151,7 +146,7 @@ impl<'a> Plan<'a>{
             if m.kind=="accessor" {
                 self.accessors=true;
                 storage[i]=self.temp(&join(&["_",self.raw(m.key)]),&mut decls);
-                tail.push_str(&join(&[&storage[i],"=new WeakMap();"]));
+                append_parts(&mut tail,&[&storage[i],"=new WeakMap();"]);
             }
         }
         let mut head=join(&[if c.top {"var "} else {"let "},&decls,";"]);
@@ -173,7 +168,7 @@ impl<'a> Plan<'a>{
         if capture {
             let linked=self.bundle && c.top;
             let binding=if linked {name}else{outer};
-            head.push_str(&join(&[if linked {"var "}else{"const "},name,"=class ",binding," "]));
+            append_parts(&mut head,&[if linked {"var "}else{"const "},name,"=class ",binding," "]);
             edits.push((self.t[c.start].start,self.t[c.class+1].end,head));
             if linked {
                 let mut member=0;
@@ -201,42 +196,42 @@ impl<'a> Plan<'a>{
                 for (i,m) in c.members.iter().enumerate(){
                     if (m.kind=="field")!=field || m.static_!=static_ {continue;}
                     let key=self.raw(m.key);
-                    tail.push_str(&join(&[&apply,&kind(m).to_string(),",",self.key_prefix,"\"",key,"\",",&lists[i],",",name]));
+                    append_parts(&mut tail,&[&apply,&kind(m).to_string(),",",self.key_prefix,"\"",key,"\",",&lists[i],",",name]);
                     if !storage[i].is_empty(){tail.push(',');tail.push_str(&storage[i]);}
                     tail.push_str(");");
                     if m.field_end!=0 {slots[i]=next;next+=4;} else {methods=true;}
                 }
                 if methods {
-                    if static_ {statics.push_str(&join(&[&run,"3,",name,");"]));}
-                    else {ctor.push_str(&join(&[&run,"5,this);"]));}
+                    if static_ {append_parts(&mut statics,&[&run,"3,",name,");"]);}
+                    else {append_parts(&mut ctor,&[&run,"5,this);"]);}
                 }
             }
         }
         if class_list.is_empty(){
-            tail.push_str(&join(&[&p,"decoratorMetadata(",&state,",",name,");"]));
+            append_parts(&mut tail,&[&p,"decoratorMetadata(",&state,",",name,");"]);
         }else{
-            tail.push_str(&join(&[name,"=",&apply,"0,\"",name,"\",",&class_list,",",name,");"]));
+            append_parts(&mut tail,&[name,"=",&apply,"0,\"",name,"\",",&class_list,",",name,");"]);
         }
         for (i,m) in c.members.iter().enumerate(){
             if m.field_end==0 {continue;}
             let receiver=if m.static_ {name} else {"this"};
             let dest=if m.static_ {&mut statics} else {&mut ctor};
             if m.kind=="accessor" {
-                dest.push_str(&join(&[&p,"privateAdd(",receiver,",",&storage[i],","]));
+                append_parts(dest,&[&p,"privateAdd(",receiver,",",&storage[i],","]);
             } else if self.assign {
-                dest.push_str(&join(&[receiver,".",self.raw(m.key),"="]));
+                append_parts(dest,&[receiver,".",self.raw(m.key),"="]);
             } else {
                 self.fields=true;
-                dest.push_str(&join(&[&p,"publicField(",receiver,",",self.key_prefix,"\"",self.raw(m.key),"\","]));
+                append_parts(dest,&[&p,"publicField(",receiver,",",self.key_prefix,"\"",self.raw(m.key),"\","]);
             }
-            dest.push_str(&join(&[&run,&slots[i].to_string(),",",receiver]));
+            append_parts(dest,&[&run,&slots[i].to_string(),",",receiver]);
             if m.field_value!=0 {
                 dest.push(',');
                 if capture && self.raw(m.field_value)==outer {dest.push_str(name);}
                 else {dest.push_str(&self.src[self.t[m.field_value].start..self.t[m.field_end-1].end]);}
             }
             if !self.assign || m.kind=="accessor" {dest.push(')');}
-            dest.push_str(&join(&["),",&run,&(slots[i]+3).to_string(),",",receiver,");"]));
+            append_parts(dest,&["),",&run,&(slots[i]+3).to_string(),",",receiver,");"]);
         }
         if !ctor.is_empty(){
             let here=self.t[self.t[c.class].class_body].end;
@@ -247,14 +242,14 @@ impl<'a> Plan<'a>{
         // assignment to an inherited getter must throw before the next
         // initializer, just as it would inside a static block.
         if self.assign && c.members.iter().any(|m|m.static_ && m.kind=="field") {
-            tail.push_str(&join(&["(function(){'use strict';",&statics,"})();"]));
+            append_parts(&mut tail,&["(function(){'use strict';",&statics,"})();"]);
         }else{tail.push_str(&statics);}
-        if !class_list.is_empty(){tail.push_str(&join(&[&run,"1,",name,");"]));}
+        if !class_list.is_empty(){append_parts(&mut tail,&[&run,"1,",name,");"]);}
         if capture {
             if c.export && !c.default {tail.push_str("export ");}
-            tail.push_str(&join(&["let ",outer,"=",name,";"]));
+            append_parts(&mut tail,&["let ",outer,"=",name,";"]);
         }
-        if c.default {tail.push_str(&join(&["export{",outer," as default};"]));}
+        if c.default {append_parts(&mut tail,&["export{",outer," as default};"]);}
         let end=self.t[c.end-1].end;
         edits.push((end,end,tail));
         true

@@ -1,3 +1,4 @@
+use crate::names::{binding_name, identifier, module_name};
 use crate::async_rules::Position;
 use crate::strict::{Rules, Issue};
 use crate::lexer::{word, Token};
@@ -111,20 +112,6 @@ fn module_string(name: &str) -> bool {
     name.starts_with("'") || name.starts_with("\"")
 }
 
-fn module_name(name: &str) -> bool {
-    identifier(name) && !name.starts_with("#")
-}
-
-pub fn binding_name(name: &str) -> bool {
-    module_name(name) && !matches!(name,
-        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" |
-        "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" |
-        "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null" |
-        "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" |
-        "var" | "void" | "while" | "with" | "await" | "yield" | "implements" | "interface" |
-        "let" | "package" | "private" | "protected" | "public" | "static")
-}
-
 // Token ranges allow the same decision to drive both printing and linking.
 // end is exclusive and does not include the optional trailing comma.
 struct Binding {
@@ -207,6 +194,7 @@ struct Parser<'a> {
     angles: crate::diagnostics::Log,
     casts: crate::diagnostics::Log,
     decorated: Vec<crate::decorators::Class>,
+    collect_fields:bool,
     position: Position,
     generator: bool,
     fn_head: usize,
@@ -316,9 +304,10 @@ pub fn export_assignment(src:&str,tokens:&mut [Token],start:usize,options:u32) -
     Ok((end,p.pos))
 }
 
-pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool) -> Result<Vec<crate::decorators::Class>,&'static str> {
+pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool,fields:bool) -> Result<Vec<crate::decorators::Class>,&'static str> {
     let fold=crate::fold::Fold::new(src,tokens,false,false);
     let mut p=Parser::new(src,tokens,fold,ts,ts_options,crate::requests::Graph::new(false));
+    p.collect_fields=fields;
     program(&mut p,false)?;
     Ok(p.decorated)
 }
@@ -336,7 +325,7 @@ pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Orig
     let mut p=Parser::new(src,&mut copy,fold,ts,options,crate::requests::Graph::new(false));
     p.origins=origins;
     program(&mut p,false)?;
-    crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,prelink,syntax,symbols)
+    crate::block_functions::lower(src,p.tokens,&p.declarations,&p.strict.ranges,convert,lexical,dump,prelink,syntax,options&33554432!=0,symbols)
 }
 
 // Bit 0 is shared with the target's unsupported class-field flag.
@@ -466,7 +455,7 @@ pub(crate) fn rename_with_markup(src:&str,t:&mut [Token],closed:bool,linked:&[&s
         names.private=p.classes.private_names(src,p.tokens,None);
         if (p.module || names.bundle) && linked.is_empty() {
             for (_,i,_) in p.declarations.module_declarations() {names.top.push(i);}
-            names.top.sort_unstable();
+            crate::order::sort(&mut names.top);
         }
     }
     Ok(p.requests)
@@ -528,7 +517,7 @@ pub(crate) fn link_markup(src:&str,t:&mut [Token],mut graph:crate::requests::Gra
     p.module=module;
     let ranges=program(&mut p,true)?;
     p.requests.leave(p.tokens.len());
-    p.requests.writes.sort_unstable();
+    crate::order::sort(&mut p.requests.writes);
     let mut names=Vec::new();
     for (name,index,var) in p.declarations.module_declarations() {names.push((String::from(name),index,var));}
     Ok((p.requests,names,ranges))
@@ -560,7 +549,7 @@ pub(crate) fn define_scopes(src:&str,tokens:&mut [Token],ts:bool,ts_options:u32,
         p.requests.bind("exports",false);
     }
     p.requests.leave(p.tokens.len());
-    p.requests.writes.sort_unstable();
+    crate::order::sort(&mut p.requests.writes);
     Ok((p.requests,p.module))
 }
 
@@ -763,7 +752,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         // FunctionDeclarationInstantiation and GlobalDeclarationInstantiation
         // use the last function for a name. Earlier bodies still need full
         // validation. Annex B block declarations can assign at run time.
-        p.functions.sort_unstable();
+        crate::order::sort(&mut p.functions);
         for k in 1..p.functions.len() {
             let (scope,name,start)=p.functions[k-1];
             let next=p.functions[k];
@@ -799,7 +788,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         // An executable script global could instead be an accessor.
         let vars=if hoisted && (p.module || prelink) && !p.declarations.dynamic &&
             !p.tokens.iter().any(|t|t.escaped) {p.declarations.module_declarations()}else{Vec::new()};
-        crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options,&ranges,&vars);
+        crate::flow::optimize(src,p.tokens,&mut p.fold.pool,ts_options,&ranges,&vars,mangle_keys);
         p.classes.prune_blocks(src,p.tokens);
         crate::syntax::literals(src,p.tokens,&mut p.fold,print_syntax,compact);
         if inline {crate::inline::finish(src,p.tokens,&ranges,&mut p.fold.pool,p.requests.active);}
@@ -839,10 +828,6 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     Ok((p.plan, p.fold.pool))
 }
 
-fn identifier(s: &str) -> bool {
-    s.starts_with('#') || crate::unicode::identifier(s,0,true) != 0
-}
-
 fn literal(s: &str) -> bool {
     if s.is_empty() { return false; }
     let b = s.as_bytes()[0];
@@ -875,7 +860,7 @@ impl<'a> Parser<'a> {
         Self {
             src,original:src,origins:Origins::empty(),file_returns:Vec::new(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,binding_ranges:false,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
-            angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),strict:Rules::new(),
+            angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),collect_fields:false,strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
             properties:crate::properties::Keys::new(),bundle:false,module:ts_options & FILE_MODULE!=0,default_name:"",
             plan:String::new(),imports:Vec::new(),exported:Vec::new(),module_bindings:Vec::new(),ts_types:Vec::new(),ts_ambient:Vec::new(),
@@ -1341,6 +1326,7 @@ impl<'a> Parser<'a> {
         let assign = self.ts && self.ts_options & 16777216 != 0;
         self.type_parameters(true,true)?;
         let derived = self.eat("extends");
+        let mut collect=legacy && self.collect_fields && !derived && !expression;
         let mut inert=!derived && decorators.is_empty();
         let heritage_start=self.pos;
         if derived {
@@ -1393,6 +1379,7 @@ impl<'a> Parser<'a> {
             if !legacy && erased && !annotations.is_empty() {return Err("Decorators are not valid here");}
             if self.text(0) == "static" && self.text(1) == "{" {
                 direct=false;
+                collect=false;
                 static_init=true;
                 self.pos += 1;
                 if !annotations.is_empty() {return self.module_need(";");}
@@ -1591,7 +1578,9 @@ impl<'a> Parser<'a> {
                     direct=false;
                 }
             }
-            if !annotations.is_empty() || !decorated_params.is_empty() {
+            if key.starts_with('#') || auto || generator || async_method || !kind.is_empty() ||
+                is_method && erased || constructor && self.tokens[key_at].properties!=0 {collect=false;}
+            if collect || !annotations.is_empty() || !decorated_params.is_empty() {
                 if legacy && expression {
                     let at=if annotations.is_empty(){decorated_params[0].1}else{annotations[0]};
                     return self.decorator_error(at,"TypeScript experimental decorators can only be used with class declarations",
@@ -1612,7 +1601,11 @@ impl<'a> Parser<'a> {
         self.tokens[self.pos - 1].block = true;
         if self.requests.defining || !self.requests.names.is_empty() { self.requests.leave(self.pos); }
         if inert {self.tokens[class].inert_end=self.pos;}
-        if (legacy || lowering) && (!members.is_empty() || !decorators.is_empty()) {
+        if self.collect_fields && legacy && !collect {
+            members.retain(|m|!m.decorators.is_empty() || !m.params.is_empty());
+        }
+        if (legacy || lowering) && (members.iter().any(|m|!m.decorators.is_empty() || !m.params.is_empty()) || !decorators.is_empty()) {
+            if legacy {direct=collect;}
             self.decorated.push(crate::decorators::Class{start:start_stmt,class,end:self.pos,export,default,decorators,members,expression,static_init,computed,direct,top:self.depth==1,heritage:(heritage_start,heritage_end)});
         }
         self.classes.leave(self.tokens);
@@ -1994,6 +1987,11 @@ impl<'a> Parser<'a> {
                 return Err("");
             }
             self.pattern(module,var,init,exported)?;
+            if self.requests.defining && var && in_loop && binding==first_binding {
+                // Linker scratch tokens retain the entire binding range.
+                // Only the parser knows which keys are declarations.
+                self.tokens[binding-1].property_end=self.pos;
+            }
             if self.ts && self.pos==binding+1 && !self.tokens[self.pos].newline && self.eat("!") {
                 self.tokens[self.pos-1].hidden=true;
                 if self.text(0)!=":" { return self.module_need(":"); }
@@ -2202,7 +2200,7 @@ impl<'a> Parser<'a> {
             if !initialized { return module_error("The declaration ",name," must be initialized"); }
             if !self.eat(",") { break; }
         }
-        names.sort_unstable();
+        crate::order::sort(&mut names);
         for i in 1..names.len() {
             if names[i-1] == names[i] { return module_error("The symbol ",names[i]," has already been declared"); }
         }
@@ -2770,9 +2768,9 @@ impl<'a> Parser<'a> {
         // Use sorted reference sets. Conservatively retain unusually large
         // alias graphs instead of allowing quadratic work on untrusted input.
         if aliases.len() > 2048 { return; }
-        values.sort_unstable();
-        dead_values.sort_unstable();
-        types.sort_unstable();
+        crate::order::sort(&mut values);
+        crate::order::sort(&mut dead_values);
+        crate::order::sort(&mut types);
         let mut live = Vec::new();
         for &(name, _) in &aliases {
             if values.binary_search(&name).is_ok() || dead_values.binary_search(&name).is_ok() { live.push(name); }
@@ -2785,7 +2783,7 @@ impl<'a> Parser<'a> {
                 if name == current && !live.contains(&base) { live.push(base); }
             }
         }
-        live.sort_unstable();
+        crate::order::sort(&mut live);
         for m in &mut self.imports {
             if m.kind == "alias" {
                 let name = token_text(self.src, self.tokens, m.start+1);
@@ -2820,7 +2818,7 @@ impl<'a> Parser<'a> {
     fn elide_type_defaults(&mut self,defaults:&[(usize,usize,usize,usize)]) {
         if self.ts_types.is_empty() && self.origins.erased_namespaces.is_empty() {return;}
         for name in self.origins.erased_namespaces {self.ts_types.push(name.as_str());}
-        self.ts_types.sort_unstable();
+        crate::order::sort(&mut self.ts_types);
         let mut values=self.ts_ambient.clone();
         values.extend_from_slice(&self.module_bindings);
         for (name,_,_) in self.declarations.module_declarations() {values.push(name);}
@@ -2829,7 +2827,7 @@ impl<'a> Parser<'a> {
                 for item in &m.items {values.push(token_text(self.src,self.tokens,item.end-1));}
             }
         }
-        values.sort_unstable();
+        crate::order::sort(&mut values);
         let mut cursor=0;
         let mut plan=String::new();
         let mut request=0;
@@ -2892,7 +2890,7 @@ impl<'a> Parser<'a> {
             // A TS import sharing a name with a local value can only
             // supply a type. Check module declarations before adding the
             // imported bindings themselves to the export lookup below.
-            self.module_bindings.sort_unstable();
+            crate::order::sort(&mut self.module_bindings);
             for m in &mut self.imports {
                 if m.kind!="B" {continue;}
                 for b in &mut m.items {
@@ -2917,7 +2915,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            self.module_bindings.sort_unstable();
+            crate::order::sort(&mut self.module_bindings);
             for m in &mut self.imports {
                 if m.kind == "E" {
                     for b in &mut m.items {
@@ -3139,7 +3137,7 @@ impl<'a> Parser<'a> {
             }
             // Avoid a scan of all preceding names per label. Retain
             // the first offending source position for the diagnostic.
-            active.sort_unstable();
+            crate::order::sort(&mut active);
             let mut duplicate=self.pos;
             let mut first=0usize;
             for j in 1..active.len() {

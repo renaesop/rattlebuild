@@ -1,19 +1,19 @@
 // Apply the soft limit to printed tokens. Bundles must do this after
 // linking, since the final names and helper code affect the line length.
-struct Writer<'a> {
-    source:&'a str,
-    limit:usize,
+pub(crate) struct Writer<'a> {
+    pub(crate) source:&'a str,
+    pub(crate) limit:usize,
     compact:bool,
     mapped:bool,
-    protected:Vec<&'a str>,
+    pub(crate) protected:Vec<&'a str>,
     output:String,
     edits:String,
-    cursor:usize,
-    column:usize,
+    pub(crate) cursor:usize,
+    pub(crate) column:usize,
 }
 
 impl<'a> Writer<'a> {
-    fn copy(&mut self,end:usize) {
+    pub(crate) fn copy(&mut self,end:usize) {
         let text=&self.source[self.cursor..end];
         for &c in text.as_bytes() {
             if matches!(c,10|13) {self.column=0;} else {self.column+=1;}
@@ -33,7 +33,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn newline(&mut self,end:usize,indent:usize) {
+    pub(crate) fn newline(&mut self,end:usize,indent:usize) {
         self.cursor=end;
         self.output.push('\n');
         self.column=if self.compact {0}else{indent.min(self.limit/2*2)};
@@ -49,7 +49,7 @@ impl<'a> Writer<'a> {
 
     // ECMAScript LineContinuation and CSS Syntax §4.3.5. Never cut a
     // scalar, a hexadecimal escape or the terminator of a CSS escape.
-    fn string(&mut self,start:usize,end:usize,css:bool) {
+    pub(crate) fn string(&mut self,start:usize,end:usize,css:bool) {
         self.copy(start);
         let source=self.source;
         let bytes=source.as_bytes();
@@ -98,46 +98,6 @@ impl<'a> Writer<'a> {
             used+=if css {i-at}else{width};
         }
         self.copy(end);
-    }
-
-    fn js(&mut self)->Result<(),&'static str> {
-        let source=self.source;
-        let tokens=crate::lexer::scan(source)?;
-        let mut previous="";
-        let mut indent=0;
-        for t in &tokens {
-            if t.start==t.end {break;}
-            let token=&source[t.start..t.end];
-            let gap=&source[self.cursor..t.start];
-            // ECMA-262 §12.10: introduce trivia only after punctuation
-            // where a line terminator cannot trigger restricted ASI.
-            if gap.contains('\n') || gap.contains('\r') {
-                indent=0;
-                for &c in gap.as_bytes().iter().rev() {
-                    if c!=32 {break;}
-                    indent+=1;
-                }
-            } else if self.column>=self.limit && !matches!(token,")"|"]"|"}"|";"|",") &&
-                matches!(previous,"("|"["|"{"|","|";"|"."|"?."|"?"|"+"|"-"|"*"|"/"|"%"|"**"|"&&"|"||"|"??"|
-                    "==="|"!=="|"=="|"!="|"<="|">="|"&"|"|"|"^"|"<<"|">>"|">>>"|"&&="|"||="|"??=") {
-                let mut space=0;
-                for &c in gap.as_bytes() {
-                    if !matches!(c,9|32) {break;}
-                    space+=1;
-                }
-                self.newline(self.cursor+space,indent);
-            }
-            self.copy(t.start);
-            // Preserve strict directives, tagged template raw strings,
-            // regular expressions and linker-owned path substitutions.
-            if token.len()>2 && matches!(token.as_bytes()[0],34|39) &&
-                !matches!(token,"\"use strict\""|"'use strict'") && self.protected.binary_search(&token).is_err() {
-                self.string(t.start+1,t.end-1,false);
-            }
-            self.copy(t.end);
-            previous=token;
-        }
-        Ok(())
     }
 
     fn css(&mut self)->Result<(),&'static str> {
@@ -193,7 +153,7 @@ impl<'a> Writer<'a> {
     }
 }
 
-pub fn emit(input:&str)->Result<String,&'static str> {
+pub fn emit(input:&str,allow_css:bool)->Result<String,&'static str> {
     let bad="Invalid line limit";
     let (header,mut source)=input.split_once('\n').ok_or(bad)?;
     let mut settings=header.split(' ');
@@ -207,10 +167,15 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         protected.push(name);
         source=rest;
     }
-    protected.sort_unstable();
+    crate::order::sort(&mut protected);
     let mut w=Writer {source,limit,compact:mode&1!=0,mapped:mode&4!=0,protected,
         output:String::new(),edits:String::new(),cursor:0,column:0};
-    if mode&2!=0 {w.css()?;}else{w.js()?;}
+    if mode&2!=0 {
+        if !allow_css {return Err(bad);}
+        w.css()?;
+    } else {
+        crate::js_lines::wrap(&mut w)?;
+    }
     w.copy(source.len());
     if w.mapped {
         w.edits.push('\n');

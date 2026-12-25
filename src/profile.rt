@@ -1,0 +1,2 @@
+// Only the optional browser script module builds without the graph linker.
+pub const PROJECT: bool = true;

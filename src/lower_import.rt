@@ -46,10 +46,9 @@ pub fn runtime(out:&mut String,getter:&str,helper:&str,legacy:bool,loader:&str) 
     out.push_str("}\n");
 }
 
-// ECMA-262 EvaluateImportCall first evaluates GetValue in the caller,
-// before creating a promise. A failing ToString instead rejects it.
-// String.prototype.concat has the correct string hint and rejects symbols.
-// Only loading the module and creating its namespace run in a microtask.
+// Like esbuild, use a deferred require for literals and simple identifiers.
+// Keep compound expressions and lexical receivers in the caller so that
+// nested imports, await, yield, this and arguments retain their context.
 pub fn lower(src:&str,t:&[Token],legacy:bool,targets:u32)->Result<Option<String>,&'static str> {
     let text=|i:usize| &src[t[i].start..t[i].end];
     let dynamic=|i:usize| t[i].atom && !t[i].key && t[i].right>i+2 && text(i)=="import" && text(i+1)=="(";
@@ -64,7 +63,7 @@ pub fn lower(src:&str,t:&[Token],legacy:bool,targets:u32)->Result<Option<String>
         if t[i].with_stmt && t[i].statement_end>with_end {with_end=t[i].statement_end;}
         if i<with_end && dynamic(i) {return Err("Cannot lower dynamic import inside a with scope");}
     }
-    names.sort_unstable();
+    crate::order::sort(&mut names);
     let helper=free(&names,"__toESM");
     let getter=free(&names,"__rbImport");
     let mut i=0;
@@ -83,7 +82,8 @@ pub fn lower(src:&str,t:&[Token],legacy:bool,targets:u32)->Result<Option<String>
         let arg=text(i+2);
         body.push_str(&src[from..t[i].start]);
         if !indirect && (close==i+3 || close==i+4 && text(i+3)==",") &&
-            (arg.starts_with('"') || arg.starts_with('\'')) {
+            (arg.starts_with('"') || arg.starts_with('\'') ||
+                t[i+2].atom && arg!="arguments" && crate::names::binding_name(arg)) {
             load(&mut body,&helper,arg,legacy,"require");
             from=t[close].end;
         } else {

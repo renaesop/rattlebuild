@@ -6,7 +6,30 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 
-**1,143,036 bytes gzipped** for the Wasm module and its JavaScript host. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+The [compact browser build](#compact-browser-build) transfers **806,076 bytes with Brotli** or **1,010,231 bytes with gzip** for the Wasm module and JavaScript host together. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+
+## esbuild compatibility
+
+The JavaScript API's `version` and the CLI's `--version` report the pinned esbuild target, `0.28.2`. Use `rattlebuildVersion` for the installed Rattlebuild release. The target version does not imply complete compatibility. See [the upstream checks](test/upstream/README.md) for coverage.
+
+Minified CSS follows esbuild's byte rounding, shorthand merging and nesting rules by default. Set `preserveCSSSemantics: true` in `transform` or `build` to keep Rattlebuild's more conservative color precision, fallback order, selector specificity and conditional import ordering. This affects CSS only.
+
+When lowering `import(name)` to `require`, a simple identifier is read inside the promise callback. Reassigning it immediately can change which module loads. Syntax minification can also change coercion order, and tree shaking can skip unused imported getters. The CLI still confines reads to the working directory, the 256 KiB source limit applies, and ES5 output preserves own `__proto__` data properties.
+
+## npm preview
+
+Install with `npm install rattlebuild@next`. The package includes the full compiler, TypeScript declarations and the `rattlebuild` CLI. The preview exceeds the 200 KB release budget. Known differences include ES5 prototype handling, static `super` and async generator output, and CLI access outside the working directory. The CLI limits each input to 256 KiB.
+
+```js
+import { initialize, transform, stop } from 'rattlebuild'
+
+await initialize()
+const result = await transform('const answer: number = 42', { loader: 'ts' })
+console.log(result.code)
+await stop()
+```
+
+Initialization is optional in Node.js. The full browser entry can preload a trusted Rattlebuild binary with `initialize({ wasmURL, worker: false })` or `initialize({ wasmModule })`. Compilation runs on the calling thread. Call `stop()` before initializing again.
 
 ## Try it
 
@@ -260,18 +283,59 @@ With `absPaths: ['log']`, compiler diagnostics show absolute input paths. Add `'
 
 Use `formatMessages(messages, { kind: 'warning' })` for source excerpts or add `logStyle: 'visualstudio'` for file and line diagnostics. Pass the result of a build with `metafile: true` to `analyzeMetafile(result.metafile, { verbose: true })` for byte counts and import paths. Both helpers have synchronous versions ending in `Sync`. Byte contributions are estimates. Terminal formatting and diagnostic codes still differ for some messages.
 
+## Compact browser build
+
+Run these commands from the repository root. The browser build uses the checked-in Wasm, so it needs no Rattle toolchain.
+
+```sh
+npm ci --ignore-scripts
+npm run build:browser
+```
+
+Serve `dist/browser/` as your static root, or copy its contents to a subdirectory. Import `./index.mjs` as usual. Keep `dist/rattlebuild.wasm` at its relative path and include the license files. Terser removes formatting and shortens local names at build time. The public API and the Node entry point are unchanged.
+
+For a bundled application that only transforms single files, import the named `transform` or `transformSync` export from the package entry. A tree-shaking bundler can drop unused build and plugin code. Keep the full Wasm file next to the output at `./dist/rattlebuild.wasm`. The table below measures direct browser imports of the full API.
+
+| Browser asset | Uncompressed | gzip | Brotli |
+| --- | ---: | ---: | ---: |
+| `index.mjs` | 352,798 | 116,791 | 99,749 |
+| `dist/rattlebuild.wasm` | 2,409,778 | 893,440 | 706,327 |
+| Total bytes | 2,762,576 | 1,010,231 | 806,076 |
+
+Each asset has a plain file, a `.gz` copy and a `.br` copy. A server that supports precompressed files can select one per request using `Accept-Encoding`, set the corresponding `Content-Encoding` and send `Vary: Accept-Encoding`. Keep the original URLs and MIME types (`text/javascript` and `application/wasm`). On a host that handles compression itself, deploy only the plain files and licenses. Run `npm run test:browser` to rebuild and check both encodings and the compact API.
+
+### Loading the compiler on demand
+
+With development dependencies installed on Linux x64, run `npm run setup` to prepare the toolchain, then `npm run build:transform`. Run `npm run test:transform` to rebuild and test both entries. Choose one entry from `dist/transform/`.
+
+| Entry and workload | gzip bytes | Brotli bytes |
+| --- | ---: | ---: |
+| `index.mjs`, scripts or data only | 786,631 | 618,795 |
+| `index.mjs`, CSS only | 205,377 | 166,661 |
+| `index.mjs`, both | 970,424 | 766,008 |
+| `lazy.mjs`, scripts or data first | 789,872 | 621,433 |
+| `lazy.mjs`, CSS first | 208,618 | 169,299 |
+
+`index.mjs` exports `transform`, `transformSync`, `stop` and both version strings. Deploy it with `dist/script.wasm`, `dist/css.wasm` and the licenses. The loader selects the module, including when `default` infers a loader from the file name. A CSS transform with `globalName` also needs the script module to validate the name.
+
+`lazy.mjs` also supports builds, contexts, message formatting and metafile analysis. Include the `full/` directory with this entry. The first `build` or `context` downloads the complete browser host and Wasm, an additional 806,076 bytes with Brotli. Subsequent transforms reuse the full compiler after a successful build or context creation. Prefer `dist/browser/index.mjs` if most sessions need bundling.
+
+In browsers, warm each language with an async `transform` before using `transformSync`. The mixed entry requires a successful async `build` or `context` before `buildSync`. Concurrent requests share compilation and `stop()` clears the caches. All entries retain the input size and path limits.
+
 ## Size
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
 | Payload in bytes | Rattlebuild 0.3.0-dev.83 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 2,682,863 | 13,978,850 |
-| Wasm, gzip | 973,750 | 3,726,180 |
-| Wasm + JS | 3,277,397 | 14,032,885 |
-| Wasm + JS, gzip | 1,143,036 | 3,741,507 |
+| Wasm | 2,409,778 | 13,978,850 |
+| Wasm, gzip | 893,440 | 3,726,180 |
+| Wasm + JS | 3,034,279 | 14,032,885 |
+| Wasm + JS, gzip | 1,071,118 | 3,741,507 |
 
-This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on macOS to reproduce this measurement of the files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
+This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to reproduce this measurement of the files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
+
+The full build runs [a final Wasm code generation step](scripts/wasm-codegen.mjs) after Binaryen. It shares repeated stack guards, diagnostic locations and paired stores, and simplifies branch conditions in iterator specializations. The most frequently referenced functions retain their original instruction sequences. Extra calls can slow some workloads. The generated module has the same four host imports and requires no runtime package. Run `node --test test/wasm-codegen.test.mjs` to check memory traps, stack guards and diagnostics.
 
 ## Scope
 
@@ -285,7 +349,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - **Script and class receivers** — [CommonJS scripts](test/link73.test.mjs) retain the initial exports object as top-level `this` in arrows and computed class keys. Fields, methods and static blocks have their own receivers. [Private calls](test/private73.test.mjs) preserve the receiver when a chain short-circuits or reads a getter.
 - **Object spread and names** — [Object rest and spread](test/ts73.test.mjs) share generated helpers for copying enumerable properties. [Name preservation](test/dce73.test.mjs) also handles supported single-file JS builds without source maps or code splitting. Computed names and custom static names limit this optimization.
 - **Injection and aliases** — [Injected bindings](test/inject72.test.mjs) can replace dotted names in JS, JSX and TypeScript. A provider can still read the original global while it initializes. [Named imports and namespace re-exports](test/link72.test.mjs) can share a host module in CommonJS and IIFE output. The linker keeps nested `var` initializers in their original branches and loops.
-- **CSS import order** — When combining stylesheets, [layer declarations](test/css72.test.mjs) that would interrupt external imports use a CSS data URL. A page that restricts stylesheet sources must allow those URLs to load.
+- **CSS import order** — By default, a [conditional layer declaration](test/esbuild-parity.test.mjs) can place an `@supports` or `@media` block before an external `@import`, as in esbuild 0.28.2. Browsers may ignore the subsequent imports.
 - **Module bindings** — Named imports in supported static ESM cycles share one live binding. An early read of an uninitialized lexical still throws. Namespace constructor calls and class heritage can use direct bindings. A method call through the namespace keeps its receiver. The CommonJS linker also shares one facade when an ESM entry requires itself.
 - **Class accessors and comments** — The compiler lowers more auto-accessor declarations, including computed symbol names. The printer keeps comments in JSX expressions, return values and import attributes. When several imports become one namespace import, only the first commented attribute clause survives.
 - **Legacy decorators** — Methods can see the class replacement after decoration while static initialization sees the original class. Classes with both computed member names and static initializers still retain their original internal class binding.
@@ -294,7 +358,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - `transform(source, options)` accepts UTF-8 text or a Uint8Array. Loaders include `js`, `ts`, `jsx`, `tsx`, `css`, `json` and `text`. The native parser covers common expressions, functions, classes, loops, regex literals, template substitutions, destructuring, generics and several kinds of TypeScript annotations. Type annotations are erased without type checking. TypeScript supports common conditional, mapped, template and import types, instantiation expressions, overload erasure and constructor parameter properties. Type-only imports and exports are erased. Implicit import elision is conservative around shadowed names and preserved JSX. Derived constructors can initialize parameter properties after a direct, conditional or returned `super()` call. The Rattle compiler folds selected primitive comparisons, unary expressions and concatenations. It keeps the evaluation order of template substitutions.
 - Choose **Enum and namespace** in the playground for a TypeScript numeric enum with a reverse lookup and a merged namespace. The native transform supports string and computed members, some constant expressions and repeated declarations. Namespace exports can destructure objects and arrays. A top-level `export = value` assigns to `module.exports` after the module body runs. Constant members and the UTF-16 length of string values can be folded. Dynamic initializers, writes or passing an enum object to other code can prevent inlining. Source maps for these expansions remain open.
 - File builds and virtual bundles can resolve dependencies and inherited TypeScript settings using Yarn Plug’n’Play. The resolver reads `.pnp.data.json` and recognizes static registry data in common `.pnp.cjs` and `.pnp.js` files without executing them. Node builds and the CLI can read [stored and deflated ZIP entries](test/archive70.test.mjs) in memory. The archive and each requested member must each fit in 256 KiB. Encrypted archives, ZIP64, archive links, `ignorePatternData` and arbitrary initialization code are unsupported. The 256 KiB input limit also applies to manifests. See the [Plug’n’Play tests](test/pnp37.test.mjs).
-- When a conditional CSS import introduces a [layer order before an external import](test/import-layers53.test.mjs), the bundler emits the order as a `data:text/css` import with the same conditions. A content security policy that blocks `data:` styles can prevent the layer order from taking effect.
+- With `preserveCSSSemantics: true`, the bundler can preserve [layer order before an external import](test/import-layers53.test.mjs) with a `data:text/css` import under the same conditions. A content security policy that blocks `data:` styles can prevent the layer order from taking effect.
 - When bundling, an [injected file with the copy loader](test/inject-copy52.test.mjs) keeps its original bytes. Entries import the emitted asset for its side effects. This requires `bundle: true`.
 - [Dependency scanning and tree shaking](docs/parser-specs.md#unreachable-requests-and-declaration-effects) skip module requests in the catch clause of an empty try block and in branches excluded by a literal condition. The compiler retains reachable finally blocks, computed keys with side effects and static field initialization. It can drop unused object or class declarations whose only work is inside methods or instance initializers.
 - [Standard decorators](docs/parser-specs.md#public-decorators-and-async-tasks) on named classes with public members can use a separate initialization queue for each field and auto-accessor. A replacement class receives static values before its class initializers run. Private decorators and some combinations of computed names, inheritance and static initialization remain unsupported.
@@ -385,7 +449,7 @@ The CLI reads stdin or one or more entry files. Use `--outdir` for multiple entr
 
 ## Compatibility tests
 
-[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 1,068 Unix bundler cases, including failures and warnings. The last verified [dev.82 Linux baseline](test/upstream/README.md#v030-dev82-linux-test-run) records 16,727 passing and 101 failing checks (99.40% of executed checks passed). The runner added 19 Unix bundler checks. Fifteen passed and four reached the output comparison with different bytes. Two previously failing JSX checks now pass. No check regressed or disappeared. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
+[Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) runs separately from the project smoke tests. The [pinned esbuild corpus](test/upstream/) contains the entire v0.28.2 source tree, including every tracked test and snapshot. The runner executes the original JS API, plugin and CLI assertions and compares extracted Go literals and 1,068 Unix bundler cases, including failures and warnings. The latest [Linux results](test/upstream/README.md#esbuild-0282-compatibility-update) cover one full run of 16,828 checks with 16,819 passes and 9 failures. All six previously failing linking, property mangling and TypeScript cases passed. The [dev.82 baseline](test/upstream/README.md#v030-dev82-linux-test-run) remains unchanged. Other suites are pending. **Full compatibility remains open.** The strict job fails until both lists are empty. Before publishing from the repository, `npm run prepublishOnly` runs the strict size check, project tests, full upstream command and Linux baseline comparison. A failure stops the normal npm publish lifecycle. See the [runner instructions](test/upstream/README.md) for the coverage boundaries.
 
 ## Build from source
 
@@ -431,7 +495,7 @@ npm run size
 
 [Setup](scripts/toolchain.sh) checks out the standard library at [3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle), downloads the [community bootstrap](https://github.com/CS21B043/rattle-bench/releases/tag/rattle-3237c1496) and [rattle-wasm v0.1.0](https://github.com/mikamika06/rattle-wasm/releases/tag/v0.1.0), and checks pinned SHA-256 digests. Review the sources before running these third-party tools. Use an isolated build environment.
 
-[Compilation](scripts/compile.sh) uses `rattle mir` on the Rust dialect of Rattle, lowers MIR with the community backend, then runs Binaryen's `wasm-opt -Oz`. The pre-generated identifier table can be refreshed separately with `node scripts/unicode.mjs` on a Node build using Unicode 17.0. The Wasm backend is unverified. The build has no esbuild-wasm dependency.
+[Compilation](scripts/compile.sh) uses `rattle mir` on the Rust dialect of Rattle, lowers MIR with the community backend, then runs [Binaryen](scripts/optimize.mjs) with size optimization, bounded inlining and constant hoisting. The most frequently referenced functions retain one-byte indices while remaining definitions are grouped by name for compression. The build validates the resulting Wasm before replacing the previous module. The pre-generated identifier table can be refreshed separately with `node scripts/unicode.mjs` on a Node build using Unicode 17.0. The Wasm backend is unverified. The build has no esbuild-wasm dependency.
 
 ## License
 

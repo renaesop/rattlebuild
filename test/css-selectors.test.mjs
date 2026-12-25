@@ -49,5 +49,5 @@ test('minifySyntax shortens literal decimal dimensions and preserves token bound
   assert.equal(css('a{width:+0.10px;height:-.00%;opacity:.0300;max-width:0.120000000000000000001px}',min).code,
     'a{width:+.1px;height:-0%;opacity:.03;max-width:.120000000000000000001px}\n')
   const input='a{width:10px;width:0.;height:0.%;opacity:var(--x,0.10);--token:+0.00px;z-index:1.0}'
-  assert.equal(css(input,min).code,input+'\n')
+  assert.equal(css(input,{...min,preserveCSSSemantics:true}).code,input+'\n')
 })

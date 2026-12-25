@@ -33,18 +33,21 @@ test('a failing CommonJS dependency stops later side effects',()=>{
   assert.deepEqual(order,['before','stop'])
 })
 
-test('nested imports preserve receiver bindings, isolated names and observable global reads',()=>{
-  const code=compile({
+test('nested imports preserve receiver bindings and isolate names when shaking unused typeof tests',()=>{
+  const graph={
     'main.js':'import "./left";import "./inner";import "./right";note(flag)',
     'left.js':'let flag="left";note(flag)',
     'inner.js':'import "./early"; import "./last";note("nested")',
     'early.js':'note(this===exports);return',
     'last.js':'typeof watched == "null"; note("last")',
     'right.js':'let flag="right";note(flag)',
-  })
-  const order=[]
-  runInNewContext(code,{note:item=>order.push(item),flag:'outer',get watched(){order.push('read');return 42}})
-  assert.deepEqual(order,['left',true,'read','last','nested','right','outer'])
+  }
+  for(const treeShaking of [true,false]) {
+    const order=[]
+    const code=compile(graph,{treeShaking})
+    runInNewContext(code,{note:item=>order.push(item),flag:'outer',get watched(){order.push('read');return 42}})
+    assert.deepEqual(order,['left',true,...treeShaking?[]:['read'],'last','nested','right','outer'])
+  }
 })
 
 test('bare script shaking retains observable class initialization and accepts an explicit opt-out',()=>{

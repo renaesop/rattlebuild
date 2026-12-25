@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const min=source=>transformSync(source,{loader:'css',minify:true}).code
+const min=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
 
 test('modern HSL and HWB accept numbers on the 0 to 100 reference scale',()=>{
   assert.equal(min('a{color:hsl(120 100 50);background:hsl(.5turn 100% 50)}'),
@@ -27,5 +27,5 @@ test('legacy separators, missing components and precision-sensitive channels sta
     'a{color:hsl(0 100 none)}','a{color:hsl(0 .5 50)}','a{color:hsl(0 100px 50)}',
     'a{color:rgba(10 20 30/.5)}','a{color:rgb(50% 0 0)}',
     'a{--brand:hsl(0 100 50);content:"rgb(300 -7 0)"}',
-  ])assert.equal(min(source),source+'\n')
+  ])assert.equal(min(source,{preserveCSSSemantics:true}),source+'\n')
 })

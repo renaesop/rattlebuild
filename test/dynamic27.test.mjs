@@ -30,7 +30,7 @@ test('engine cutoffs, Node release gaps and individual overrides select dynamic 
   assert.match(code(expr,lower),/Promise\.resolve/)
 })
 
-test('EvaluateImportCall snapshots reads, coerces once with string hint and defers loading',async()=>{
+test('compound specifiers are captured and identifier reads are deferred like esbuild',async()=>{
   const events=[]
   const obj={get path(){events.push('get');return {[Symbol.toPrimitive](hint){events.push(hint);return '../a b?p=2#frag'}}}}
   const promise=execute('return import(input.path)',name=>{events.push(name);return 42},obj)
@@ -38,17 +38,17 @@ test('EvaluateImportCall snapshots reads, coerces once with string hint and defe
   assert.equal((await promise).default,42)
   assert.deepEqual(events,['get','string','../a b?p=2#frag'])
   const after=execute('var path="first";var p=import(path);path="second";return p',p=>p)
-  assert.equal((await after).default,'first')
+  assert.equal((await after).default,'second')
   const free=Function('require','input',code('var p=import(input);input="late";return p'))(p=>p,'early')
-  assert.equal((await free).default,'early')
+  assert.equal((await free).default,'late')
 })
 
 test('argument evaluation throws synchronously, conversion and module errors reject',async()=>{
   const failure=new Error('fixture')
   const fail=()=>{throw failure}
   assert.throws(()=>execute('return import(input())',fail,fail),e=>e===failure)
-  await assert.rejects(execute('return import(input)',()=>0,{toString:fail}),e=>e===failure)
-  await assert.rejects(execute('return import(input)',()=>0,Symbol('file')),TypeError)
+  await assert.rejects(execute('return import(input.path)',()=>0,{path:{toString:fail}}),e=>e===failure)
+  await assert.rejects(execute('return import(input.path)',()=>0,{path:Symbol('file')}),TypeError)
   await assert.rejects(execute('return import("bad")',fail),e=>e===failure)
 })
 

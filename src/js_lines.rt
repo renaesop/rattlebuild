@@ -1,0 +1,39 @@
+pub fn wrap(writer:&mut crate::line_limit::Writer<'_>)->Result<(),&'static str> {
+    let source=writer.source;
+    let tokens=crate::lexer::scan(source)?;
+    let mut previous="";
+    let mut indent=0;
+    for t in &tokens {
+        if t.start==t.end {break;}
+        let token=&source[t.start..t.end];
+        let gap=&source[writer.cursor..t.start];
+        // ECMA-262 §12.10: introduce trivia only after punctuation
+        // where a line terminator cannot trigger restricted ASI.
+        if gap.contains('\n') || gap.contains('\r') {
+            indent=0;
+            for &c in gap.as_bytes().iter().rev() {
+                if c!=32 {break;}
+                indent+=1;
+            }
+        } else if writer.column>=writer.limit && !matches!(token,")"|"]"|"}"|";"|",") &&
+            matches!(previous,"("|"["|"{"|","|";"|"."|"?."|"?"|"+"|"-"|"*"|"/"|"%"|"**"|"&&"|"||"|"??"|
+                "==="|"!=="|"=="|"!="|"<="|">="|"&"|"|"|"^"|"<<"|">>"|">>>"|"&&="|"||="|"??=") {
+            let mut space=0;
+            for &c in gap.as_bytes() {
+                if !matches!(c,9|32) {break;}
+                space+=1;
+            }
+            writer.newline(writer.cursor+space,indent);
+        }
+        writer.copy(t.start);
+        // Preserve strict directives, tagged template raw strings,
+        // regular expressions and linker-owned path substitutions.
+        if token.len()>2 && matches!(token.as_bytes()[0],34|39) &&
+            !matches!(token,"\"use strict\""|"'use strict'") && writer.protected.binary_search(&token).is_err() {
+            writer.string(t.start+1,t.end-1,false);
+        }
+        writer.copy(t.end);
+        previous=token;
+    }
+    Ok(())
+}

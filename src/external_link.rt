@@ -15,8 +15,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     if let Some(data)=input.strip_prefix("async ") {return crate::async_link::emit(data);}
     if let Some(record)=input.strip_prefix("esm ") {
         let (helper,convert)=record.split_once(' ').ok_or(bad)?;
-        if !parser::binding_name(helper) || unicode::name_end(helper,0)!=helper.len() ||
-            !convert.is_empty() && (!parser::binding_name(convert) || unicode::name_end(convert,0)!=convert.len()) {return Err(bad);}
+        if !crate::names::valid_binding(helper) ||
+            !convert.is_empty() && !crate::names::valid_binding(convert) {return Err(bad);}
         // Link native bindings first. A require then creates one stable
         // host view, memoizing both success and abrupt completion.
         let mut out=String::from("function ");
@@ -57,12 +57,12 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         return Ok(out);
     }
     if let Some(name)=input.strip_prefix("glob ") {
-        if !parser::binding_name(name) || unicode::name_end(name,0)!=name.len(){return Err(bad);}
+        if !crate::names::valid_binding(name){return Err(bad);}
         return Ok("function @(map){return function(path){return ({}).hasOwnProperty.call(map,path)?map[path]():Promise.reject(new Error('Module not found in bundle: '+path))}}".replace("@",name));
     }
     if let Some(record)=input.strip_prefix("bridge ") {
         let (mode,name)=record.split_once(' ').ok_or(bad)?;
-        if !parser::binding_name(name) || unicode::name_end(name,0)!=name.len() {return Err(bad);}
+        if !crate::names::valid_binding(name) {return Err(bad);}
         let mut out=String::new();
         lower_import::bridge(&mut out,name,mode=="1");
         return Ok(out);
@@ -70,7 +70,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     if let Some(record)=input.strip_prefix("runtime ") {
         let (name,loader)=record.split_once(' ').ok_or(bad)?;
         for key in [name,loader] {
-            if !parser::binding_name(key) || unicode::name_end(key,0)!=key.len() {return Err(bad);}
+            if !crate::names::valid_binding(key) {return Err(bad);}
         }
         let mut getter=String::from(name);
         getter.push_str("Load");
@@ -89,10 +89,10 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         let (kind,record)=row.split_once(' ').ok_or(bad)?;
         let (name,value)=record.split_once(' ').ok_or(bad)?;
         if !matches!(kind,"call"|"read"|"alias"|"defer") || value.is_empty() {return Err(bad);}
-        if kind=="alias" && (!parser::binding_name(value) || unicode::name_end(value,0)!=value.len()){return Err(bad);}
+        if kind=="alias" && !crate::names::valid_binding(value){return Err(bad);}
         edits.push((name,kind,value));
     }
-    edits.sort_unstable();
+    crate::order::sort(&mut edits);
     let mut graph=requests::Graph::new(true);
     for &(name,_,_) in &edits {
         graph.names.push(String::from(name));
@@ -137,7 +137,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             // helper so evaluation and ToString stay in the caller's job.
             let (helper,loader)=value.split_once(' ').ok_or(bad)?;
             for key in [helper,loader] {
-                if !parser::binding_name(key) || unicode::name_end(key,0)!=key.len() {return Err(bad);}
+                if !crate::names::valid_binding(key) {return Err(bad);}
             }
             if t[i].key || word(i+1)!="(" || t[i+1].left!=i || t[i+1].right<=i+3 {return Ok(String::new());}
             let close=t[i+1].right-1;

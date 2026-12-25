@@ -116,9 +116,9 @@ function @gen(receiver,args,body){
 ";
 
 // GetIterator(async) caches the next method. Only Async-from-Sync
-// iterators unwrap the value of each iterator result. In particular,
-// AsyncFromSyncIteratorPrototype.throw uses IteratorClose when throw
-// is missing. This validates the object without reading done or value.
+// iterators unwrap the value of each iterator result.
+// A sync delegate with no throw closes if possible. Without either
+// method, esbuild propagates the caller's original rejection.
 // Errors in that adapter reject its promise before the outer yield*
 // can resume. A native async iterator has no such extra adapter.
 const ITERATOR: &str = "
@@ -160,7 +160,8 @@ function @iter(source){
           }
           if(sync){
             const cleanup=it.return;
-            if(cleanup!=null)@object(Reflect.apply(cleanup,it,[]));
+            if(cleanup==null)throw input;
+            @object(Reflect.apply(cleanup,it,[]));
             throw new TypeError()
           }
           const close=this.close();
@@ -250,9 +251,9 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, free_task
             if !t.atom && !t.key && (i==0 || !matches!(&src[tokens[i-1].start..tokens[i-1].end],"." | "?.")) &&
                 crate::unicode::identifier(word,0,true)!=0 { names.push(word); }
         }
-        names.sort_unstable();
+        crate::order::sort(&mut names);
     }
-    let task=if free_task {String::from("__async")}else{crate::lower_class::fresh(src,tokens,"__async")};
+    let task=if free_task {String::from("__async")}else{crate::names::fresh(src,tokens,"__async")};
     // The CommonJS factory binds its receiver and exports parameter
     // to the same object. Only use the parameter if no nested receiver,
     // mapped arguments, rebinding or dynamic scope could change it.
@@ -302,7 +303,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, free_task
                 if i>=shadow[slot] {globals.push(name);}
             }
         }
-        globals.sort_unstable();
+        crate::order::sort(&mut globals);
     }
     let mut pass = Lower {src,tokens,features,targets,module,names,prefix,task,run:false,generator:false,iterator:false,
         external_generator,loop_id:0,single_loops,compact_names,globals,alias:("",String::new()),compact_iterator:false,
@@ -458,7 +459,7 @@ impl<'a> Lower<'a> {
     // the promise. A var redeclaration must share the parameter binding.
     fn local_params(&self,mut i:usize,last:usize,end:usize)->bool {
         while i<last {
-            if !crate::parser::binding_name(self.text(i)) {return false;}
+            if !crate::names::binding_name(self.text(i)) {return false;}
             i+=1;
             if i<last && self.text(i)=="=" {
                 let value=self.text(i+1);
@@ -486,14 +487,14 @@ impl<'a> Lower<'a> {
         let mut p=begin-2;
         while p>0 && self.text(p)!="(" {
             if self.text(p)!=")" && self.text(p)!="," &&
-                (!crate::parser::binding_name(self.text(p)) || self.text(p)=="arguments") {return false;}
+                (!crate::names::binding_name(self.text(p)) || self.text(p)=="arguments") {return false;}
             p-=1;
         }
         if p==0 || !(self.text(p-1)=="function" || p>1 && self.text(p-2)=="function") {return false;}
         let mut body=begin+2;
         while body<end-1 && self.text(body)!="=>" {
             if !matches!(self.text(body),"("|")"|",") &&
-                (!crate::parser::binding_name(self.text(body)) || self.text(body)=="arguments") {return false;}
+                (!crate::names::binding_name(self.text(body)) || self.text(body)=="arguments") {return false;}
             body+=1;
         }
         if self.text(body+1)!="{" {return false;}
@@ -836,7 +837,7 @@ impl<'a> Lower<'a> {
             !name.starts_with("__") && name!="arguments" &&
             !(body..end).any(|k|matches!(self.text(k),"{"|"=>"|"function"|"class") ||
                 self.text(k)==name && (!self.tokens[k].atom || self.tokens[k].key || self.tokens[k].label_slot!=0));
-        if rename { self.alias=(name,crate::lower_class::fresh(self.src,self.tokens,name)); }
+        if rename { self.alias=(name,crate::names::fresh(self.src,self.tokens,name)); }
         self.range(i+3,of,scope)?;
         if linked { self.code("=@value;"); }
         else { self.out.push_str(&part("=temp#.value;")); }
@@ -872,8 +873,8 @@ impl<'a> Lower<'a> {
         let lexical = matches!(binding,"const" | "let");
         let declaration = lexical || binding == "var";
         if (whole || self.single_loops.binary_search(&i).is_ok()) && self.compact_names &&
-            (declaration && of==first+2 && crate::parser::binding_name(self.text(first+1)) ||
-             !declaration && (of==first+1 || of==first+3 && self.text(first+1)==".") && crate::parser::binding_name(binding)) &&
+            (declaration && of==first+2 && crate::names::binding_name(self.text(first+1)) ||
+             !declaration && (of==first+1 || of==first+3 && self.text(first+1)==".") && crate::names::binding_name(binding)) &&
             (!lexical || of+3==body && self.text(first+1)!=self.text(of+1)) {
             return self.simple_loop(label,i,end,scope);
         }

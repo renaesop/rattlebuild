@@ -2,8 +2,8 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const min=source=>transformSync(source,{loader:'css',minify:true}).code
-const old=source=>transformSync(source,{loader:'css',minifyWhitespace:true,
+const min=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
+const old=source=>transformSync(source,{loader:'css',preserveCSSSemantics:true,minifyWhitespace:true,
   supported:{nesting:false,'is-pseudo-class':false}})
 
 test('discard an earlier exact declaration while retaining fallback order and priority',()=>{
@@ -46,8 +46,8 @@ test('shadow host arguments contribute their specificity in addition to the pseu
   assert.equal(min(':host(.wide),.panel.active{&{display:block}}'),':host(.wide),.panel.active{display:block}\n')
   assert.equal(min(':host-context(#app),#app.root{&{display:block}}'),':host-context(#app),#app.root{display:block}\n')
   assert.equal(min(':host(:where(.on)),.pane{&{display:block}}'),':host(:where(.on)),.pane{display:block}\n')
-  assert.equal(min(':host(.wide),.panel{&{display:block}}'),':host(.wide),.panel{&{display:block}}\n')
-  assert.equal(min(':host-context(#app),#app{&{display:block}}'),':host-context(#app),#app{&{display:block}}\n')
+  assert.equal(min(':host(.wide),.panel{&{display:block}}',{preserveCSSSemantics:true}),':host(.wide),.panel{&{display:block}}\n')
+  assert.equal(min(':host-context(#app),#app{&{display:block}}',{preserveCSSSemantics:true}),':host-context(#app),#app{&{display:block}}\n')
 })
 
 test('old targets must preserve the maximum shadow selector specificity at every ampersand',()=>{

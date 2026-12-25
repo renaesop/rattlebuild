@@ -1,21 +1,13 @@
 // Inlining is restricted to ordinary declarations with no parameter
 // initialization work. A raw argument is a value, never a Reference.
-use crate::lexer::Token;
+use crate::lexer::text_at as word;
+use crate::lexer::{hide, set_text, Token};
 
 const EMPTY:u8=1;
 const IDENTITY:u8=2;
 
-fn word<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
-    if i<t.len() {&src[t[i].start..t[i].end]} else {""}
-}
-
-fn hide(t:&mut [Token]) {
-    for x in t { x.hidden=true;x.semi=false;x.finish=false; }
-}
-
 fn put(t:&mut Token,pool:&mut Vec<String>,s:&str) {
-    pool.push(String::from(s));
-    t.replacement=pool.len();
+    set_text(t,pool,s);
     t.pure=false;
     t.atom=false;
     t.no_side=crate::annotations::EFFECTS;
@@ -29,7 +21,7 @@ fn kind(src:&str,t:&[Token],i:usize,end:usize)->u8 {
     let b=if w(end-2)==";" {end-2}else{end-1};
     if w(i+3)==")" && w(i+4)=="{" &&
         (b==i+5 || b==i+6 && w(i+5)=="return") {return EMPTY;}
-    if b==i+8 && crate::parser::binding_name(w(i+3)) && w(i+4)==")" && w(i+5)=="{" &&
+    if b==i+8 && crate::names::binding_name(w(i+3)) && w(i+4)==")" && w(i+5)=="{" &&
         w(i+6)=="return" && !t[i+7].newline && t[i+7].atom && w(i+3)==w(i+7) {return IDENTITY;}
     0
 }
@@ -37,6 +29,23 @@ fn kind(src:&str,t:&[Token],i:usize,end:usize)->u8 {
 pub(crate) fn literal(s:&str)->bool {
     matches!(s,"true"|"false"|"null") || s.starts_with('"') || s.starts_with('\'') ||
         !s.is_empty() && s.as_bytes()[0].is_ascii_digit()
+}
+
+// A pure call with a final receiver and inert arguments can be
+// relocated with the receiver. Reject spreads, computed keys, captures
+// and even nested calls, whose arguments would need their own analysis.
+pub(crate) fn pure_receiver(src:&str,t:&[Token],start:usize,end:usize)->bool {
+    let word=|i:usize|&src[t[i].start..t[i].end];
+    if end<start+4 || !t[start].pure || !crate::names::binding_name(word(start)) ||
+        matches!(word(start),"eval"|"arguments"|"super"|"this") || word(start+1)!="(" ||
+        word(end-1)!=")" || word(end-2)!="this" || end>start+4 && word(end-3)!="," {return false;}
+    for i in start+2..end-2 {
+        let raw=word(i);
+        if literal(raw) || matches!(raw,"{"|"}"|","|":") || raw=="void" && word(i+1)=="0" ||
+            word(i+1)==":" && crate::names::binding_name(raw) {continue;}
+        return false;
+    }
+    true
 }
 
 // Split only the outer argument list. A template substitution has its own
@@ -98,7 +107,7 @@ fn sequence(src:&str,t:&mut [Token],pool:&mut Vec<String>,i:usize,end:usize)->bo
     let b=stop-1;
     if i>1 && word(src,t,i-2)=="new" {return false;}
     let delete=i>1 && word(src,t,i-2)=="delete";
-    let direct=a+1==b && t[a].atom && crate::parser::binding_name(word(src,t,a));
+    let direct=a+1==b && t[a].atom && crate::names::binding_name(word(src,t,a));
     let path=member(src,t,a,b);
     if (direct || path) && (delete || receiver(src,t,stop) && (path || word(src,t,a)=="eval")) {
         put(&mut t[i],pool,"0");
@@ -136,7 +145,7 @@ fn apply(src:&str,t:&mut [Token],pool:&mut Vec<String>,i:usize,kind:u8,compact:b
     let tail=t[end-1];
     if kind==IDENTITY {
         if args.len()!=1 || args[0].1!=b || word(src,t,a)=="..." {return;}
-        let name=a+1==b && t[a].atom && crate::parser::binding_name(word(src,t,a));
+        let name=a+1==b && t[a].atom && crate::names::binding_name(word(src,t,a));
         let path=member(src,t,a,b);
         let scalar=a+1==b && literal(word(src,t,a));
         let grouped=a+3<b && word(src,t,a)=="(" && t[a].paren_end==b &&
@@ -201,7 +210,7 @@ fn apply(src:&str,t:&mut [Token],pool:&mut Vec<String>,i:usize,kind:u8,compact:b
     // Keep complex argument expressions intact until their precedence
     // and statement grammar can both be preserved.
     if args.iter().any(|&(x,y)|!(y==x+1 && (literal(word(src,t,x)) ||
-        t[x].atom && crate::parser::binding_name(word(src,t,x)) && !matches!(word(src,t,x),"let"|"async")) ||
+        t[x].atom && crate::names::binding_name(word(src,t,x)) && !matches!(word(src,t,x),"let"|"async")) ||
         single_call(src,t,x,y))) {return;}
     let mut first=b;
     let mut last=b;
@@ -420,7 +429,7 @@ pub fn finish(src:&str,t:&mut [Token],ranges:&[(usize,usize)],pool:&mut Vec<Stri
         // assignment in the initializer, before the first condition.
         if bundle && end>=a+10 && word(src,t,a)=="for" && !t[a].hidden &&
             word(src,t,a+2)=="var" && !t[a+2].hidden && !t[a+3].hidden &&
-            crate::parser::binding_name(word(src,t,a+3)) && word(src,t,a+4)=="=" &&
+            crate::names::binding_name(word(src,t,a+3)) && word(src,t,a+4)=="=" &&
             t[a].control_body==end-1 && word(src,t,end-1)==";" &&
             t[a+5].no_side==crate::annotations::EFFECTS &&
             t[a+6].right>a+6 && t[a+6].right<end && word(src,t,t[a+6].right)==";" {
@@ -441,7 +450,7 @@ fn arrow_body(src:&str,t:&[Token],i:usize,call:usize)->Option<usize> {
     if word(src,t,params)!="(" {return None;}
     let mut j=params+1;
     while j<call && word(src,t,j)!=")" {
-        if !crate::parser::binding_name(word(src,t,j)) {return None;}
+        if !crate::names::binding_name(word(src,t,j)) {return None;}
         j+=1;
         if word(src,t,j)=="," {j+=1;}
         else if word(src,t,j)!=")" {return None;}
@@ -525,7 +534,7 @@ fn value_read(src:&str,t:&[Token],i:usize)->bool {
 fn literal_prefix(src:&str,t:&[Token],mut i:usize,a:usize)->bool {
     while i<a {
         let end=t[i].statement_end;
-        if end<=i+3 || end>a || word(src,t,i)!="const" || !crate::parser::binding_name(word(src,t,i+1)) ||
+        if end<=i+3 || end>a || word(src,t,i)!="const" || !crate::names::binding_name(word(src,t,i+1)) ||
             word(src,t,i+2)!="=" || word(src,t,i+3)!="[" {return false;}
         let stop=if word(src,t,end-1)==";"{end-1}else{end};
         if word(src,t,stop-1)!="]" {return false;}
@@ -552,7 +561,7 @@ fn literal_prefix(src:&str,t:&[Token],mut i:usize,a:usize)->bool {
 fn constant(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize,first:usize,close:usize,
             dynamic:bool,undefined:bool,linked:bool)->bool {
     let end=t[a].statement_end;
-    if end<a+4 || end>=close || !crate::parser::binding_name(word(src,t,a+1)) ||
+    if end<a+4 || end>=close || !crate::names::binding_name(word(src,t,a+1)) ||
         t[a+1].hidden || t[a..end].iter().any(|x|x.replacement!=0 || x.module_marker) {return false;}
     // A TypeScript annotation can contain nested generic parameters,
     // including a closing angle adjacent to the initializer's equals.
@@ -604,7 +613,7 @@ fn one_expression(src:&str,t:&mut [Token],open:usize,end:usize) {
     let mut i=open+1;
     while i<close && (t[i].hidden || word(src,t,i)==";") {i+=1;}
     if i>=close || !t[i].expr_stmt || !t[i].in_list || t[i].statement_end!=close || !t[i].atom ||
-        !crate::parser::binding_name(word(src,t,i)) || matches!(word(src,t,i),"debugger"|"let"|"async") {return;}
+        !crate::names::binding_name(word(src,t,i)) || matches!(word(src,t,i),"debugger"|"let"|"async") {return;}
     let mut a=open;
     let mut b=end;
     if t[open].function_end!=0 {
@@ -629,7 +638,7 @@ fn read_only_loop(src:&str,t:&mut [Token],pool:&mut Vec<String>,a:usize) {
     let end=t[a].statement_end;
     let body=t[a].control_body;
     if end<a+8 || end-a>256 || body<=a+5 || body>=end || word(src,t,a+1)!="(" ||
-        word(src,t,a+2)!="const" || !crate::parser::binding_name(word(src,t,a+3)) ||
+        word(src,t,a+2)!="const" || !crate::names::binding_name(word(src,t,a+3)) ||
         !matches!(word(src,t,a+4),"="|"in"|"of") ||
         t[a..end].iter().any(|v|v.hidden || v.replacement!=0 || v.function_end!=0 || v.module_marker) {return;}
     let name=word(src,t,a+3);

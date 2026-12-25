@@ -4,7 +4,7 @@
 use crate::{lexer,parser,requests,unicode};
 
 fn name(s:&str)->bool {
-    parser::binding_name(s) && unicode::name_end(s,0)==s.len()
+    crate::names::valid_binding(s)
 }
 
 // A comma nested in a call, array or object belongs to the initializer.
@@ -74,15 +74,15 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
         if !name(key) || !matches!(value,"*"|"@") && !name(value) {return Ok(String::new());}
         targets.push((key,value));
     }
-    components.sort_unstable();
-    targets.sort_unstable();
+    crate::order::sort(&mut components);
+    crate::order::sort(&mut targets);
     let mut fresh=Vec::new();
     for &(_,target) in &targets {
         if !matches!(target,"*"|"@") {fresh.push(target);}
     }
     for &(_,param) in &parameters {fresh.push(param);}
-    fresh.sort_unstable();
-    parameters.sort_unstable();
+    crate::order::sort(&mut fresh);
+    crate::order::sort(&mut parameters);
     for &(key,_) in &targets {graph.names.push(String::from(key));}
     let (mut t,jsx)=crate::jsx::linked(src,markup)?;
     if inventory {
@@ -91,7 +91,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             let s=&src[token.start..token.end];
             if name(s) {names.push(s);}
         }
-        names.sort_unstable();
+        crate::order::sort(&mut names);
         for s in names {
             if graph.names.last().map_or(true,|v|v!=s) {graph.names.push(String::from(s));}
         }
@@ -160,6 +160,14 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             uninitialized[slot]=true;
             continue;
         }
+        // A lowered decorated class is initialized with an anonymous
+        // class expression and may be assigned its replacement later.
+        if before && *var && word(i-1)=="var" && i+3<t.len() &&
+            word(i+1)=="=" && word(i+2)=="class" && word(i+3)=="{" {
+            declarations[slot]=i;
+            uninitialized[slot]=true;
+            continue;
+        }
         let component=components.binary_search(&s.as_str()).is_ok();
         if word(i-1)=="class" {
             let end=t[i-1].statement_end;
@@ -196,10 +204,13 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             });
         if !simple_var &&
             !ranges.iter().any(|&(a,b)| {
-                if i==a+2 && b>=a+8 && matches!(word(a),"const"|"let"|"var") &&
-                    word(a+1)=="{" && word(a+3)=="}" && word(a+4)=="=" &&
-                    name(word(a+5)) && word(a+6)=="(" && word(a+7)==")" {
-                    return b==a+8 || b==a+9 && word(b-1)==";";
+                // A property pass can expand a shorthand to { key: local }.
+                // Only the local binding participates in symbol allocation.
+                if b>=a+8 && matches!(word(a),"const"|"let"|"var") && word(a+1)=="{" &&
+                    (i==a+2 || i==a+4 && word(a+3)==":" && name(word(a+2))) &&
+                    b>=i+6 && word(i+1)=="}" && word(i+2)=="=" &&
+                    name(word(i+3)) && word(i+4)=="(" && word(i+5)==")" {
+                    return b==i+6 || b==i+7 && word(b-1)==";";
                 }
                 if i==a+2 && word(a)=="async" && word(a+1)=="function" && word(i+1)=="(" {return true;}
                 if a+1!=i {return false;}
@@ -221,7 +232,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             }) {return Ok(String::new());}
         declarations[slot]=i;
     }
-    edits.sort_unstable();
+    crate::order::sort(&mut edits);
     let mut out=String::from("Q");
     let mut body=String::new();
     let mut offset=0;
@@ -356,7 +367,7 @@ fn variables(src:&str,t:&[lexer::Token],bindings:&[(String,usize,bool)],
             !src[t[i-1].end..t[i].start].trim().is_empty() {return None;}
         indexes.push(i);
     }
-    indexes.sort_unstable();
+    crate::order::sort(&mut indexes);
     Some(indexes)
 }
 
@@ -371,7 +382,7 @@ fn relocation_order(src:&str,t:&[lexer::Token],vars:&[usize])->Vec<(usize,usize)
         }else{i};
         order.push((end,t.len()-i));
     }
-    order.sort_unstable();
+    crate::order::sort(&mut order);
     order
 }
 
@@ -383,7 +394,11 @@ fn hoist(src:&str)->Result<String,&'static str> {
     let (_,bindings,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
     let word=|i:usize| &src[t[i].start..t[i].end];
     if (0..t.len()-1).any(|i|t[i].escaped || t[i].with_stmt || word(i)=="eval") {return Ok(String::new());}
-    let Some(vars)=variables(src,&t,&bindings,&[]) else {return Ok(String::new());};
+    let mut vars=Vec::new();
+    for (_,at,var) in bindings {
+        if var {vars.push(at);}
+    }
+    crate::order::sort(&mut vars);
     let mut out=String::from("=");
     let mut pos=0;
     let mut offset=0;
@@ -393,16 +408,46 @@ fn hoist(src:&str)->Result<String,&'static str> {
         while pos<vars.len() && vars[pos]<b {pos+=1;}
         if first==pos || word(a)=="var" {continue;}
         let mut append=String::new();
-        for &i in &vars[first..pos] {
-            out.push_str(&src[offset..t[i-1].start]);
-            offset=t[i].start;
+        let mut order=Vec::new();
+        let mut cursor=first;
+        let mut i=a;
+        while cursor<pos {
+            let at=vars[cursor];
+            while i<at && !(word(i)=="var" && (i+1==at || t[i].property_end>at)) {i+=1;}
+            if i>=at || !src[t[i].end..t[i+1].start].trim().is_empty() {return Ok(String::new());}
+            let header=i>=2 && word(i-2)=="for" && word(i-1)=="(" && t[i-2].statement_end>at;
+            let end=if header {t[i].property_end}else{i+2};
+            if end<=at || end>=b || !matches!(word(end),"="|"of"|"in"|";") {return Ok(String::new());}
+            // Visit the loop body before the header, preserving left-to-right
+            // order within a destructuring pattern. Never move its defaults.
+            let exit=if header {t[i-2].statement_end}else{i};
+            while cursor<pos && vars[cursor]<end {
+                order.push((exit,t.len()-i,vars[cursor]));
+                cursor+=1;
+            }
+            if word(end)==";" {
+                if !src[t[at].end..t[end].start].trim().is_empty() {return Ok(String::new());}
+                if !header && i>a && matches!(word(i-1),"{"|";"|"}") &&
+                    src[t[i-1].end..t[i].start].trim().is_empty() {
+                    out.push_str(&src[offset..t[i-1].end]);
+                    offset=t[end].end;
+                } else {
+                    out.push_str(&src[offset..t[i].start]);
+                    offset=t[end].start;
+                }
+            } else {
+                out.push_str(&src[offset..t[i].start]);
+                offset=t[i+1].start;
+            }
+            i=end;
         }
-        for (_,reverse) in relocation_order(src,&t,&vars[first..pos]) {
-            let key=word(t.len()-reverse);
+        crate::order::sort(&mut order);
+        for (_,_,slot) in order {
+            let key=word(slot);
             if !seen.contains(&key) {
                 if seen.len()>=512 {return Ok(String::new());}
                 seen.push(key);
-                append.push_str(if append.is_empty() {"\nvar "}else{", "});
+                append.push_str(if append.is_empty() {"\nvar "}else{";\nvar "});
                 append.push_str(key);
             }
         }
@@ -590,7 +635,7 @@ fn local_functions(src:&str,t:&[lexer::Token],ranges:&[(usize,usize)])->bool {
         } else if !t[a].expr_stmt {return false;}
     }
     if names.is_empty() {return false;}
-    names.sort_unstable();
+    crate::order::sort(&mut names);
     for &(a,b) in ranges {
         let function=word(a)=="function";
         let start=if function {a+5}else{a};
@@ -649,14 +694,6 @@ fn static_self(src:&str,t:&[lexer::Token],start:usize,end:usize)->bool {
 // isolated. Never apply a partial rewrite on a rejected graph.
 pub fn prepare(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing module bindings")?;
-    if matches!(header,"#initialize"|"#evaluate"|"#evaluate-var") {
-        return initializer(src,header=="#initialize",header=="#evaluate-var");
-    }
-    if matches!(header,"#enums"|"#enums!") {return crate::ts_runtime::exported_enums(src,header=="#enums!");}
-    if let Some(keys)=header.strip_prefix("#enum-sites ") {return enum_sites(keys,src);}
-    if header=="#constants" {return constants(src);}
-    if header=="#hoist" {return hoist(src);}
-    if let Some(spans)=header.strip_prefix("#linked-syntax ") {return linked_syntax(spans,src);}
     if header=="#directives" {
         let mut out=String::from("[");
         for (i,item) in crate::print::directives(src).iter().enumerate() {
@@ -666,6 +703,15 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         out.push(']');
         return Ok(out);
     }
+    if !crate::profile::PROJECT {return Err("Expected module directives");}
+    if matches!(header,"#initialize"|"#evaluate"|"#evaluate-var") {
+        return initializer(src,header=="#initialize",header=="#evaluate-var");
+    }
+    if matches!(header,"#enums"|"#enums!") {return crate::ts_runtime::exported_enums(src,header=="#enums!");}
+    if let Some(keys)=header.strip_prefix("#enum-sites ") {return enum_sites(keys,src);}
+    if header=="#constants" {return constants(src);}
+    if header=="#hoist" {return hoist(src);}
+    if let Some(spans)=header.strip_prefix("#linked-syntax ") {return linked_syntax(spans,src);}
     if header=="#namespace" {
         let (helper,register)=src.split_once('\n').ok_or("Missing namespace helper")?;
         if !helper.is_empty() && !name(helper) || !register.is_empty() && !name(register) {return Err("Invalid namespace helper");}
@@ -732,11 +778,11 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         if !name(local) || !name(target) {return Ok(String::new());}
         aliases.push((String::from(local),String::from(target)));
     }
-    dynamic.sort_unstable();
-    aliases.sort_unstable();
-    exposed.sort_unstable();
-    bases.sort_unstable();
-    retained.sort_unstable();
+    crate::order::sort(&mut dynamic);
+    crate::order::sort(&mut aliases);
+    crate::order::sort(&mut exposed);
+    crate::order::sort(&mut bases);
+    crate::order::sort(&mut retained);
     // Track both ends of every alias. The destination can be shadowed
     // by a nested parameter even when it is not itself an import.
     let mut tracked=Vec::new();
@@ -744,7 +790,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         tracked.push(local.clone());
         tracked.push(target.clone());
     }
-    tracked.sort_unstable();
+    crate::order::sort(&mut tracked);
     for key in tracked {
         if graph.names.last()!=Some(&key) {graph.names.push(key);}
     }
@@ -819,7 +865,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
                 (i==0 || !matches!(word(i-1),"."|"?.")) {used.push((raw,i));}
         }
     }
-    used.sort_unstable();
+    crate::order::sort(&mut used);
     if !synthetic.is_empty() && used.iter().any(|&(s,_)|s==allocated) {return Ok(String::new());}
     if !home.is_empty() && used.iter().any(|&(s,_)|s==local) {return Ok(String::new());}
     let mut previous="";
@@ -1267,9 +1313,9 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
         if !name(key) {return Ok(String::new());}
         graph.names.push(String::from(key));
     }
-    graph.names.sort_unstable();
-    defs.sort_unstable();
-    literals.sort_unstable();
+    crate::order::sort(&mut graph.names);
+    crate::order::sort(&mut defs);
+    crate::order::sort(&mut literals);
     let mut t=lexer::scan(src)?;
     let (graph,bindings,ranges)=parser::link_scope(src,&mut t,graph)?;
     let word=|i:usize| &src[t[i].start..t[i].end];
@@ -1380,7 +1426,7 @@ fn fold_linked(spans:&str,src:&str,t:&mut [lexer::Token])->Result<String,&'stati
         if !ends[a..b].iter().any(|v|*v!=0) || t[a].expr_stmt {continue;}
         order.push((b-a,i,a,b));
     }
-    order.sort_unstable();
+    crate::order::sort(&mut order);
     let mut fold=crate::fold::Fold::new(src,t,true,true);
     let mut tail=vec![0usize;t.len()];
     for (_,i,a,b) in order {

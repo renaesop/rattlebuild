@@ -236,7 +236,7 @@ test('disk watch startup, errors, recovery and disposal serialize access to the 
   await Promise.all([assert.rejects(late,/Cannot watch/),assert.rejects(job,/Cannot watch|Cannot rebuild/),second.dispose()])
 })
 
-test('removing a style import keeps module this, direct eval and strict writes',async t=>{
+test('removing a style import preserves the entry receiver, eval isolation and strict writes',async t=>{
   async function bundle(source){
     const {ctx,put}=await project(t,{entryPoints:['mod.js'],bundle:true,outdir:'out',write:false})
     put('style.css','')
@@ -244,8 +244,16 @@ test('removing a style import keeps module this, direct eval and strict writes',
     return Function('capture',(await ctx.rebuild()).outputFiles[0].text)
   }
   const values=[]
-  ;(await bundle('capture(this);capture(eval("this"))'))(v=>values.push(v))
-  assert.deepEqual(values,[undefined,undefined])
+  const capture='capture(this);capture(eval("this"))'
+  ;(await bundle(capture))(v=>values.push(v))
+  // A side-effect import alone keeps the CommonJS receiver. Direct eval
+  // stays on that same object and cannot see the host global as "this".
+  assert.deepEqual(values[0],{})
+  assert.notEqual(values[0],globalThis)
+  assert.equal(values[1],values[0])
+  const moduleValues=[]
+  ;(await bundle('export {};'+capture))(v=>moduleValues.push(v))
+  assert.deepEqual(moduleValues,[undefined,undefined])
   assert.throws(await bundle('Object.freeze({x:1}).x=2'),TypeError)
   assert.throws(await bundle('rattlebuildUnbound=42'),ReferenceError)
 })

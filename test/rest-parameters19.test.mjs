@@ -29,7 +29,8 @@ test('several parameters, arrows, methods, shadowed helper names and early failu
   run(`const __objRest=2,_a=1;const f=({x,...rest},{y,...tail})=>[x+rest.b+y+tail.a,__objRest,_a];
     const obj={f({a,...rest}){return [a,rest.x]}}
     return [f({x:30,b:5},{y:4,a:3}),obj.f({a:1,x:2}),f.length]`,[[42,2,1],[1,2],2])
-  run('let entered=0;function f({...rest}){entered++}for(const x of [null,undefined]){try{f(x)}catch(e){if(!(e instanceof TypeError))throw e}}return entered',0)
+  run('function f({...rest}){return rest}return [f(null),f(undefined)]',[{},{}])
+  run('let entered=0;function f({key,...rest}){entered++}for(const x of [null,undefined]){try{f(x)}catch(e){if(!(e instanceof TypeError))throw e}}return entered',0)
   run('function f(x,{...rest}){x=3;return [x,arguments[0],rest.x]}return f(1,{x:2})',[3,1,2])
   assert.throws(()=>transformSync('function f({...rest,a}){}',{target}),/rest/i)
 })

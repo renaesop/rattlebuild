@@ -1,0 +1,16 @@
+// Simple non-overlapping edits in byte offsets. Keep the full tuple order
+// for insertions at the same offset. Callers supply their own diagnostic
+// or fall back to the original transform when edits cannot be combined.
+pub(crate) fn apply(src: &str, edits: &mut [(usize, usize, String)]) -> Option<String> {
+    crate::order::sort(edits);
+    let mut out = String::new();
+    let mut pos = 0;
+    for (start, end, text) in edits.iter() {
+        if *start < pos || *end < *start || *end > src.len() { return None; }
+        out.push_str(&src[pos..*start]);
+        out.push_str(text);
+        pos = *end;
+    }
+    out.push_str(&src[pos..]);
+    Some(out)
+}

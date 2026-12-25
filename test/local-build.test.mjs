@@ -40,9 +40,20 @@ test('local build refuses missing bootstrap inputs before invoking tools or a ca
 })
 
 test('an optimizer error preserves the last successful Wasm even after a partial write',shell,t=>{
-  const {command,run,unchanged}=workspace(t)
-  command('node_modules/.bin/wasm-opt','while [ "$1" != "-o" ]; do shift; done\nprintf partial > "$2"\nexit 19')
+  const {dir,run,unchanged}=workspace(t)
+  writeFileSync(join(dir,'scripts/optimize.mjs'),
+    "import fs from 'node:fs'\nfs.writeFileSync(process.argv[3],'partial')\nprocess.exit(19)")
   assert.equal(run('optimize','local.wasm').status,19)
+  unchanged()
+})
+
+test('invalid optimizer output never replaces the working module',shell,t=>{
+  const {dir,run,unchanged}=workspace(t)
+  writeFileSync(join(dir,'scripts/optimize.mjs'),
+    "import fs from 'node:fs'\nfs.writeFileSync(process.argv[3],'partial')")
+  const result=run('optimize','local.wasm')
+  assert.notEqual(result.status,0)
+  assert.match(result.stderr,/Invalid optimized Wasm/)
   unchanged()
 })
 

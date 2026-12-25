@@ -1,6 +1,7 @@
 // TypeScript executable declarations. This pass runs before type erasure.
 // Delegate all expression and statement boundaries to the normal parser,
 // including comma-containing type arguments, templates and arrow bodies.
+use crate::emit::{append_parts, join};
 use crate::lexer::Token;
 
 type Output = Result<String,&'static str>;
@@ -87,12 +88,6 @@ fn id(s: &str) -> bool {
 
 fn quoted(s: &str) -> bool {
     s.starts_with('"') || s.starts_with('\'')
-}
-
-fn join(parts: &[&str]) -> String {
-    let mut value = String::new();
-    for part in parts { value.push_str(part); }
-    value
 }
 
 fn short_name(path:&str)->&str {
@@ -187,7 +182,7 @@ pub fn lower(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,c
                 if i>=shadow[k] {resolved.push((*token,key.clone()));}
             }
         }
-        resolved.sort_unstable();
+        crate::order::sort(&mut resolved);
     }
     lower_pass(src,tokens,bundle,syntax,legacy,compact,logical,unsupported_lexical,link_names,
         options,angles,names,jsx_dev,imports,None,&resolved)
@@ -229,7 +224,7 @@ fn lower_pass(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,
             if span==angles.len() || t.start<angles[span].0 {jsx.push(i);}
         }
     }
-    let name_helper=if names.is_some() {crate::lower_class::fresh(src,tokens,"__name")}else{String::new()};
+    let name_helper=if names.is_some() {crate::names::fresh(src,tokens,"__name")}else{String::new()};
     let blocks=matches!(&names,Some(n) if n.blocks);
     let globals=crate::fold::Fold::new(src,tokens,false,false);
     let number_names=!tokens.iter().any(|t|{
@@ -269,7 +264,7 @@ fn lower_pass(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,
         let mut t=crate::lexer::scan(&out)?;
         let edits=crate::parser::export_local(&out,&mut t,options,&rt.assignments)?;
         if !edits.is_empty() {
-            let name=crate::lower_class::fresh(&out,&t,"module");
+            let name=crate::names::fresh(&out,&t,"module");
             let mut next=String::new();
             let mut offset=0;
             let mut shifts=Vec::new();
@@ -299,8 +294,8 @@ fn lower_pass(src: &str, tokens: &[Token], bundle:bool, syntax:bool,legacy:bool,
         }
     }
     if rt.named && matches!(&names,Some(n) if !n.before_link) {
-        out.push_str(&join(&["\nfunction ",&rt.name_helper,
-            "(target,name){return ({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}"]));
+        append_parts(&mut out,&["\nfunction ",&rt.name_helper,
+            "(target,name){return ({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}"]);
     }
     for e in &mut rt.enums { e.values.sort_unstable_by(|a,b|a.name.cmp(&b.name)); }
     Ok(Some(Lowered {js:out,erased_namespaces:rt.erased_namespaces,number_names,compact,enums:rt.enums,comments:rt.comments,calls:rt.calls,debug_offsets:rt.debug_offsets}))
@@ -361,7 +356,7 @@ impl<'a> Runtime<'a> {
                 if self.pairs[p]>p {p=self.pairs[p];}
                 p+=1;
             }
-            hoisted.sort_unstable();
+            crate::order::sort(&mut hoisted);
         }
         let mut out=String::new();
         let mut i=start;
@@ -760,7 +755,7 @@ impl<'a> Runtime<'a> {
             // A runtime namespace introduces both a file binding and
             // an IIFE parameter. Reserve user bindings before assigning
             // the parameter. Independent declarations can reuse the name.
-            s=crate::lower_class::fresh(self.src,self.tokens,key);
+            s=crate::names::fresh(self.src,self.tokens,key);
         }
         s
     }
@@ -814,7 +809,9 @@ impl<'a> Runtime<'a> {
                     pure=false;
                     dynamic=self.rewrite_reads(begin,i,owner,param,true,Some(&mut pending))?;
                 } else if matches!(val,Value::Unknown) {
-                    if i!=begin+1 || first!=param && !matches!(first,"true"|"false"|"null") {pure=false;}
+                    let generated=self.generated_self.binary_search(&(i-2)).is_ok() &&
+                        crate::inline::pure_receiver(self.src,self.tokens,begin,i);
+                    if !generated && (i!=begin+1 || first!=param && !matches!(first,"true"|"false"|"null")) {pure=false;}
                     // Fold a whole left operand, never reassociate a sum
                     // across a dynamic operand (which can coerce to text).
                     for op in begin+2..i {
@@ -846,7 +843,11 @@ impl<'a> Runtime<'a> {
                         self.work[j].atom && self.known(owner,self.text(j),true).is_some()) {escaped=true;}
                     // E[E.X = expr] = "X" can replace any earlier forward
                     // mapping. A later member writes its own name again.
-                    if !string && !self.numeric_key(begin,i) {stable=self.members.len()+1;}
+                    // Like esbuild, assume a bare external enum initializer
+                    // has the numeric type required by TypeScript. Calls and
+                    // property accesses can still replace earlier entries.
+                    let external=i==begin+1 && id(first) && !escaped && first!=param;
+                    if !string && !external && !self.numeric_key(begin,i) {stable=self.members.len()+1;}
                 }
                 val
             } else if let Some(n)=next { Value::Number(n) } else {
@@ -870,7 +871,7 @@ impl<'a> Runtime<'a> {
             let quoted=property(&key);
             if concise && !out.is_empty() {out.push(',');}
             if !string { out.push_str(param); out.push('['); }
-            out.push_str(&join(&[param,"[",&quoted,"]="]));
+            append_parts(&mut out,&[param,"[",&quoted,"]="]);
             if !alias.is_empty() {self.comments.push((out.len()+if expression.starts_with('-') {1}else{0},alias,0));}
             for (pos,key,token) in pending {self.comments.push((out.len()+pos,key,token));}
             out.push_str(&expression);
@@ -930,6 +931,11 @@ impl<'a> Runtime<'a> {
         if start>=end { return Ok(String::new()); }
         let mut cursor=self.tokens[start].start;
         let mut out=String::new();
+        // The source slice starts at the callee and skips its leading
+        // annotation. Keep it when copying a generated JSX expression.
+        if self.tokens[start].pure && self.jsx.binary_search(&start).is_ok() {
+            out.push_str("/* @__PURE__ */ ");
+        }
         let mut ordinary=0;
         let mut function=0;
         let mut class_end=0;
@@ -1090,14 +1096,14 @@ impl<'a> Runtime<'a> {
         }
         if !existing {bound.push((key,d.exported));}
         if d.exported && parent.is_empty() && !exposed {
-            if existing {out.push_str(&join(&["export {",key,"};"]));}
+            if existing {append_parts(&mut out,&["export {",key,"};"]);}
             else {out.push_str("export ");}
         }
         // A top-level enum returns its object. A block declaration must
         // instead introduce a lexical binding, even inside a function.
         let global=d.enumeration && depth==0;
         if global {
-            out.push_str(&join(&["var ",key,"="]));
+            append_parts(&mut out,&["var ",key,"="]);
             if pure { out.push_str("/* @__PURE__ */ "); }
         } else if !existing {
             // A child declaration is inside the enclosing namespace's
@@ -1111,11 +1117,11 @@ impl<'a> Runtime<'a> {
         if join_return {out.push_str("return ");}
         if function {
             if !global && !join_return {out.push('(');}
-            out.push_str(&join(&["function(",&param,"){"]));
+            append_parts(&mut out,&["function(",&param,"){"]);
         } else {
             out.push('(');
             if short {out.push_str(&param);}
-            else {out.push_str(&join(&["(",&param,")"]));}
+            else {append_parts(&mut out,&["(",&param,")"]);}
             out.push_str(if concise {"=>("}else if single {"=>"}else{"=>{"});
         }
         if (single || function && !global && d.enumeration) && body.ends_with(';') {body.pop();}
@@ -1128,7 +1134,7 @@ impl<'a> Runtime<'a> {
                     !matches!(member.value,Value::Text(_)|Value::Number(_)) {stable=false;break;}
                 keys.push(member.name.as_str());
             }
-            keys.sort_unstable();
+            crate::order::sort(&mut keys);
             for item in &mut self.closed {if item==&path {item.clear();}}
             if stable && !keys.windows(2).any(|pair|pair[0]==pair[1]) && self.closed_path(&path) {
                 self.closed.push(path.clone());
@@ -1145,16 +1151,16 @@ impl<'a> Runtime<'a> {
         } else if single && !function {
             out.push_str(")(");
         } else {
-            if global {out.push_str(&join(&["return ",&param,";"]));}
+            if global {append_parts(&mut out,&["return ",&param,";"]);}
             out.push_str(if function && (global || join_return) {"}("}else{"})("});
         }
-        if global {out.push_str(&join(&[key,"||{}"]));}
+        if global {append_parts(&mut out,&[key,"||{}"]);}
         else if d.exported && !parent.is_empty() {
-            if self.logical && self.syntax {out.push_str(&join(&[key,"=",parent,".",key,"||={}"]));}
-            else {out.push_str(&join(&[key,"=",parent,".",key,"||(",parent,".",key,"={})"]));}
+            if self.logical && self.syntax {append_parts(&mut out,&[key,"=",parent,".",key,"||={}"]);}
+            else {append_parts(&mut out,&[key,"=",parent,".",key,"||(",parent,".",key,"={})"]);}
             self.members.push(Member {owner:String::from(parent_path),name:String::from(key),enumeration:false,linkable:false,value:Value::Unknown});
-        } else if self.logical && self.syntax {out.push_str(&join(&[key,"||={}"]));}
-        else {out.push_str(&join(&[key,"||(",key,"={})"]));}
+        } else if self.logical && self.syntax {append_parts(&mut out,&[key,"||={}"]);}
+        else {append_parts(&mut out,&[key,"||(",key,"={})"]);}
         out.push_str(if join_return {"),"}else{");"});
         Ok(out)
     }
@@ -1187,13 +1193,13 @@ impl<'a> Runtime<'a> {
         let label=property(key);
         self.named=true;
         if self.blocks {
-            body.push_str(&join(&[head,"static{",&self.name_helper,"(this,",&label,");}",tail]));
+            append_parts(body,&[head,"static{",&self.name_helper,"(this,",&label,");}",tail]);
             Some(String::from(key))
         } else {
-            let mut temp=crate::lower_class::fresh(self.src,self.tokens,&join(&["_",key]));
-            if temp==self.name_helper {temp=crate::lower_class::fresh(self.src,self.tokens,&join(&["_",&temp]));}
-            body.push_str(&join(&["const ",&temp,"=class ",&temp,"{",tail,";",&self.name_helper,
-                "(",&temp,",",&label,");let ",key,"=",&temp,";"]));
+            let mut temp=crate::names::fresh(self.src,self.tokens,&join(&["_",key]));
+            if temp==self.name_helper {temp=crate::names::fresh(self.src,self.tokens,&join(&["_",&temp]));}
+            append_parts(body,&["const ",&temp,"=class ",&temp,"{",tail,";",&self.name_helper,
+                "(",&temp,",",&label,");let ",key,"=",&temp,";"]);
             Some(temp)
         }
     }
@@ -1214,18 +1220,18 @@ impl<'a> Runtime<'a> {
             let exported=self.text(i)=="export";
             if exported {i+=1;}
             if i+4>call || self.text(i)!="const" || self.text(i+2)!="=" ||
-                !crate::parser::binding_name(self.text(i+1)) || !crate::inline::literal(self.text(i+3)) ||
+                !crate::names::binding_name(self.text(i+1)) || !crate::inline::literal(self.text(i+3)) ||
                 self.text(i+3).len()>32 {return None;}
             let name=self.text(i+1);
             if name=="__proto__" || values.iter().any(|&(n,_)|n==name) {return None;}
-            if exported {out.push_str(&join(&[param,".",name,"=",self.text(i+3),","]));}
+            if exported {append_parts(&mut out,&[param,".",name,"=",self.text(i+3),","]);}
             else if self.src.contains("eval") {return None;}
             values.push((name,self.text(i+3)));
             i+=4;
             if self.text(i)==";" {i+=1;}
             else if i<call && !self.tokens[i].newline {return None;}
         }
-        if out.len()==1 || !crate::parser::binding_name(self.text(call)) {return None;}
+        if out.len()==1 || !crate::names::binding_name(self.text(call)) {return None;}
         let stop=if self.text(end-1)==";" {end-1}else{end};
         let mut open=call+1;
         while open+1<stop && self.text(open)=="." && id(self.text(open+1)) {open+=2;}
@@ -1325,7 +1331,7 @@ impl<'a> Runtime<'a> {
             if exported && matches!(kind,"default" | "{" | "*") {return Err("Unsupported namespace export");}
             let import=kind=="import" && !matches!(self.text(first+1),"(" | ".");
             if import && self.text(first+1)!="type" && self.text(first+2)!="=" {
-                if !crate::parser::binding_name(self.text(first+1)) {
+                if !crate::names::binding_name(self.text(first+1)) {
                     crate::parser::module_error("Expected identifier but found ",self.text(first+1),"")?;
                 }
                 crate::parser::module_error("Expected \"=\" but found ",self.text(first+2),"")?;
@@ -1349,7 +1355,7 @@ impl<'a> Runtime<'a> {
                 let offset=body.len();
                 if exported {body.push_str(param);body.push('.');}
                 else {body.push_str(if self.unsupported_lexical {"var "} else {"const "});}
-                body.push_str(&join(&[key,"=",&expr,";"]));
+                append_parts(&mut body,&[key,"=",&expr,";"]);
                 if exported || require {runtime=true;}
                 else {
                     // An alias RHS only becomes a read if the alias survives
@@ -1410,8 +1416,8 @@ impl<'a> Runtime<'a> {
                         self.anonymous_function(var.value,var.end) {
                         self.named=true;
                         let label=property(self.text(var.start));
-                        body.push_str(&join(&[&target,"=/* @__PURE__ */ ",&self.name_helper,"(",marker,&expr,",",&label,")"]));
-                    } else {body.push_str(&join(&[&target,"=",marker,&expr]));}
+                        append_parts(&mut body,&[&target,"=/* @__PURE__ */ ",&self.name_helper,"(",marker,&expr,",",&label,")"]);
+                    } else {append_parts(&mut body,&[&target,"=",marker,&expr]);}
                     if object {body.push(')');}
                     // Only an emitted assignment can use the enclosing
                     // brace as its terminator. A user loop may require ';'.
@@ -1451,10 +1457,10 @@ impl<'a> Runtime<'a> {
                     else if self.text(last-1)!=";" && (!declaration || self.text(last-1)!="}") {body.push(';');}
                     if exported {
                         if !declaration && kind!="import" {return Err("Unsupported namespace declaration");}
-                        body.push_str(&join(&[param,".",key,"=",local.as_deref().unwrap_or(key)]));
+                        append_parts(&mut body,&[param,".",key,"=",local.as_deref().unwrap_or(key)]);
                         if self.text(p)=="function" && !self.name_helper.is_empty() {
                             self.named=true;
-                            body.push_str(&join(&[";",&self.name_helper,"(",key,",",&property(key),")"]));
+                            append_parts(&mut body,&[";",&self.name_helper,"(",key,",",&property(key),")"]);
                         }
                         if !self.compact || self.syntax || last!=end {body.push(';');}
                         self.members.push(Member {owner:String::from(path),name:String::from(key),enumeration:false,linkable:false,value:Value::Unknown});
@@ -1475,7 +1481,7 @@ impl<'a> Runtime<'a> {
                 index.push((alias.2,i));
                 live.push(false);
             }
-            index.sort_unstable();
+            crate::order::sort(&mut index);
             while let Some(name)=used.pop() {
                 if let Ok(position)=index.binary_search_by_key(&name,|item|item.0) {
                     let i=index[position].1;
@@ -1551,7 +1557,7 @@ fn annotate(t:&mut Token,pool:&mut Vec<String>,name:&str) {
 }
 
 impl Lowered {
-    pub fn inline(&self,t:&mut [Token],pool:&mut Vec<String>,syntax:bool,shake:bool) {
+    pub fn inline(&self,t:&mut [Token],pool:&mut Vec<String>,syntax:bool,shake:bool,enum_keys:&[(&str,bool)],keep:&str) {
         if self.enums.is_empty() && self.comments.is_empty() {return;}
         let src=self.js.as_str();
         let raw=|i:usize| &src[t[i].start..t[i].end];
@@ -1565,7 +1571,7 @@ impl Lowered {
             if token.with_stmt {scopes.push((token.control_body,token.statement_end));}
             if token.atom && raw(i)=="eval" {eval=true;}
         }
-        scopes.sort_unstable();
+        crate::order::sort(&mut scopes);
         let dynamic=eval || !scopes.is_empty();
         for (k,e) in self.enums.iter().enumerate() {
             index.push((e.name.as_str(),k));
@@ -1575,7 +1581,7 @@ impl Lowered {
             // ordinary enum can instead resolve to a property of with.
             valid.push((!dynamic || e.constant) && static_enum(e,e.constant));
         }
-        index.sort_unstable();
+        crate::order::sort(&mut index);
         for i in 1..index.len() {
             if index[i-1].0==index[i].0 {valid[index[i-1].1]=false; valid[index[i].1]=false;}
         }
@@ -1630,6 +1636,9 @@ impl Lowered {
                 let Some(key)=crate::fold::string_value(part) else {valid[k]=false;continue;};
                 key
             } else {valid[k]=false;continue;};
+            // Property mangling happens after lowering. Retain selected
+            // accesses for it, including quoted keys only when requested.
+            if enum_keys.binary_search(&(key.as_str(),raw(bracket)=="[")).is_ok() {continue;}
             let Ok(member)=e.values.binary_search_by(|v|v.name.cmp(&key)) else {
                 if token.pure && tail=="(" && self.calls.binary_search(&token.start).is_ok() {continue;}
                 valid[k]=false;
@@ -1672,13 +1681,14 @@ impl Lowered {
             reads.push((k,i,after,literal,if after==end {key}else{String::new()}));
         }
         // The main tree-shaking pass runs before enum member folding.
-        // Remove only our own static, private declarations when all
-        // their uses were replaced. Optional and reverse reads still
+        // Static enums whose exports have no consumers can be removed
+        // just like private ones. Optional and reverse reads still
         // need an object. Never expose a new directive prologue.
         let mut erased=Vec::new();
         if shake && !dynamic {
             for (k,e) in self.enums.iter().enumerate() {
-                if !e.private || !valid[k] || uses[k]!=0 {continue;}
+                if !valid[k] || uses[k]!=0 {continue;}
+                if !e.private && (e.parts.len()!=1 || keep.split_ascii_whitespace().any(|s|s=="*" || s==e.name)) {continue;}
                 let mark=erased.len();
                 for &(begin,limit) in &e.parts {
                     let Ok(a)=t.binary_search_by_key(&begin,|token|token.start) else {erased.truncate(mark);break;};
@@ -1686,7 +1696,8 @@ impl Lowered {
                     while b<t.len()-1 && t[b].start<limit {b+=1;}
                     let mut next=b;
                     while next<t.len()-1 && t[next].hidden {next+=1;}
-                    if a==b || !t[a].in_list || raw(a)!="var" || raw(b-1)!=";" || quoted(raw(next)) {
+                    let exported=raw(a)=="export" && t[a].hidden && a+1<b && raw(a+1)=="var";
+                    if a==b || !t[a].in_list || !(exported || e.private && raw(a)=="var") || raw(b-1)!=";" || quoted(raw(next)) {
                         erased.truncate(mark);
                         break;
                     }

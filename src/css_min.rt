@@ -1,7 +1,7 @@
 // Native CSS value reductions. A failed match leaves the original component
 // values with the ordinary printer. No substitutions are made inside var().
 use crate::css::{plain_ident, string, Token};
-use crate::lexer::at;
+use crate::text::at;
 
 // Find the shortest decimal which round-trips to this alpha byte.
 // Three decimal places always suffice for an eight-bit component.
@@ -306,7 +306,7 @@ impl<'a> Legacy<'a> {
                     wide |= self.value(t,i+2,last,gradient || (name != "drop-shadow" && !mapped));
                 } else if !gradient && self.features & 8 != 0 &&
                     matches!(name.as_str(),"color"|"lab"|"lch"|"oklab"|"oklch") {
-                    if let Some((text,clipped)) = crate::css_color::convert(&name,t,i+2,last,self.compact,self.syntax) {
+                    if let Some((text,clipped)) = crate::css_color::convert(&name,t,i+2,last,self.compact,self.syntax,self.features & crate::css::PRESERVE!=0) {
                         replacement = Some(text);
                         wide |= clipped;
                     }
@@ -944,7 +944,25 @@ fn exact_hue(hwb: bool, hue: Option<u64>, a: u64, b: u64, percent: bool) -> Opti
     })
 }
 
-pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Option<String> {
+// Match the channel evaluation order used by esbuild. In particular,
+// 50 * (255 / 100) rounds down but .5 * 255 rounds up.
+fn color_byte(n:&Scalar,alpha:bool)->Option<usize> {
+    if let Some(byte)=exact_byte(n,alpha) {return Some(byte);}
+    let number=n.number.parse::<f64>().ok()?;
+    let scale=if n.unit=="%" {2.55} else if alpha {255.0} else {1.0};
+    Some(((number*scale).clamp(0.0,255.0)+0.5) as usize)
+}
+
+fn hue_byte(h:f64,low:f64,high:f64)->usize {
+    let turn=h%1.0;
+    let phase=if turn<0.0 {turn+1.0} else {turn} * 6.0;
+    let weight=if phase<1.0 {phase} else if phase<3.0 {1.0}
+        else if phase<4.0 {4.0-phase} else {0.0};
+    let value=low*(1.0-weight)+high*weight;
+    (value.clamp(0.0,1.0)*255.0+0.5) as usize
+}
+
+pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool, preserve:bool) -> Option<String> {
     let name = t[open-1].raw.to_ascii_lowercase();
     let f = name.as_str();
     if !matches!(f,"rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "color") { return None; }
@@ -962,8 +980,10 @@ pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Opt
     let mut legacy = false;
     let mut percent = false;
     let mut rgba = [0usize,0,0,255];
-    let mut hue = None;
-    let mut levels = [0u64;2];
+    let mut hue = 0.0;
+    let mut exact=None;
+    let mut units=[0u64;2];
+    let mut levels = [0.0;2];
     let rgb = matches!(f,"rgb" | "rgba");
     for j in 0..4 {
         if i == end && j == 3 { break; }
@@ -990,31 +1010,49 @@ pub fn literal_color(t: &[Token], open: usize, end: usize, compact: bool) -> Opt
             continue;
         }
         if !rgb && j == 0 {
-            hue=exact_angle(&n,degree(&n)?);
+            let angle=degree(&n)?;
+            if preserve {exact=exact_angle(&n,angle);}
+            hue=angle/360.0;
         } else {
             if !pct && !unit.is_empty() { return None; }
             if j == 0 { percent = pct; }
             if rgb || j == 3 {
                 if legacy && j != 3 && percent != pct { return None; }
-                rgba[j] = exact_byte(&n,j == 3)?;
+                rgba[j] = if preserve {exact_byte(&n,j==3)?} else {color_byte(&n,j==3)?};
             } else {
                 if legacy && !pct { return None; }
                 if n.number.starts_with('-') {
                     // Only HSL's negative saturation is clamped to zero.
                     if j != 1 || f == "hwb" { return None; }
                 } else {
-                    let value = millionths(&n.number)?;
-                    if value > 100000000 { return None; }
-                    levels[j-1] = value;
+                    if preserve {
+                        let value=millionths(&n.number)?;
+                        if value>100000000 {return None;}
+                        units[j-1]=value;
+                    }
+                    let value = n.number.parse::<f64>().ok()?;
+                    levels[j-1] = value.min(100.0)/100.0;
                 }
             }
         }
     }
     if i != end { return None; }
     if f == "color" { out.push(')'); return Some(out); }
-    if !rgb {
-        let channels = exact_hue(f == "hwb",hue,levels[0],levels[1],false)?;
-        for j in 0..3 { rgba[j] = channels[j]; }
+    if !rgb && preserve {
+        let channels=exact_hue(f=="hwb",exact,units[0],units[1],false)?;
+        for j in 0..3 {rgba[j]=channels[j];}
+    } else if !rgb {
+        let a=levels[0];
+        let b=levels[1];
+        let (low,high)=if f=="hwb" {
+            if a+b>=1.0 {let gray=a/(a+b); (gray,gray)} else {(a,1.0-b)}
+        } else {
+            let high=if b<=0.5 {(a+1.0)*b} else {b+a-b*a};
+            (b*2.0-high,high)
+        };
+        rgba[0]=hue_byte(hue+1.0/3.0,low,high);
+        rgba[1]=hue_byte(hue,low,high);
+        rgba[2]=hue_byte(hue-1.0/3.0,low,high);
     }
     out.push('#');
     let digits = b"0123456789abcdef";
@@ -1198,7 +1236,7 @@ pub fn font(t: &[Token], start: usize, end: usize) -> Option<(usize,String)> {
 // CSS Syntax 3 §4.3.13. A dot is part of the number only if a digit
 // immediately follows it. Preserve the lexical sign (including -0) and
 // avoid turning a <number> into a valid <integer> in integer grammars.
-fn decimal(t: &[Token], start: usize, mut i: usize, end: usize) -> Option<(usize,String)> {
+fn decimal(t: &[Token], start: usize, mut i: usize, end: usize, preserve:bool) -> Option<(usize,String)> {
     if i != start && !t[i].space && !matches!(t[i-1].raw,","|"/") { return None; }
     if let Some(mut n) = numeric_scalar(t,i,end) {
         let last = &t[n.end-1];
@@ -1221,7 +1259,8 @@ fn decimal(t: &[Token], start: usize, mut i: usize, end: usize) -> Option<(usize
         if i == end || t[i].space || t[i].comment { return None; }
     }
     let mut integer = "";
-    if t[i].raw != "." {
+    let whole = t[i].raw != ".";
+    if whole {
         let mut digits = t[i].raw;
         if digits.starts_with('-') && out.is_empty() { out.push('-'); digits = &digits[1..]; }
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
@@ -1230,6 +1269,11 @@ fn decimal(t: &[Token], start: usize, mut i: usize, end: usize) -> Option<(usize
         if i == end || t[i].raw != "." || t[i].space || t[i].comment { return None; }
     }
     i += 1;
+    if whole && !preserve && (i == end || t[i].space || t[i].raw == "%" ||
+        !t[i].comment && t[i].raw.bytes().all(|b| b.is_ascii_alphabetic())) {
+        out.push_str(if integer.is_empty() { "0" } else { integer });
+        return Some((i,out));
+    }
     if i == end || t[i].space || t[i].comment { return None; }
     let raw = t[i].raw;
     let mut j = 0;
@@ -1251,7 +1295,7 @@ fn decimal(t: &[Token], start: usize, mut i: usize, end: usize) -> Option<(usize
     Some((i+1,out))
 }
 
-pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, compact: bool) -> Option<(usize,String)> {
+pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, compact: bool, preserve:bool) -> Option<(usize,String)> {
     let s = t[i].raw;
     let mut next = i+1;
     let value = match property {
@@ -1259,7 +1303,7 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
         "block-size"|"inline-size"|"min-block-size"|"min-inline-size"|"max-block-size"|"max-inline-size"|
         "opacity"|"fill-opacity"|"stroke-opacity"|"stop-opacity"|"flood-opacity"|"stroke-width"|
         "font-size"|"text-indent"|"letter-spacing"|"word-spacing"|"line-height"|"border-width"|
-        "gap"|"column-gap"|"row-gap"|"flex-basis"|"flex-grow"|"flex-shrink" => return decimal(t,start,i,end),
+        "gap"|"column-gap"|"row-gap"|"flex-basis"|"flex-grow"|"flex-shrink" => return decimal(t,start,i,end,preserve),
         "box-shadow" if s.as_bytes()[0].is_ascii_digit() || matches!(s, "." | "+" | "-") || s.starts_with('-') => {
             return shadow(t,start,i,end);
         }
@@ -1274,7 +1318,7 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
                 if close >= end { return None; }
                 next = close+1;
                 if next < end && !t[next].space && t[next].raw != "," { return None; }
-                literal_color(t,i+1,close,compact)?
+                literal_color(t,i+1,close,compact,preserve)?
             } else { color(s)? }
         }
         "font-weight" if start == i && next == end => {
@@ -1295,6 +1339,10 @@ pub fn item(t: &[Token], start: usize, i: usize, end: usize, property: &str, com
         "transition" | "transition-delay" | "transition-duration" |
         "animation" | "animation-delay" | "animation-duration" => {
             if i > start && !t[i].space && t[i-1].raw != "," { return None; }
+            if i+2 < end && t[i+1].raw=="." && matches!(t[i+2].raw,"s"|"ms") &&
+                !t[i+2].comment && !t[i+2].space {
+                return decimal(t,start,i,end,preserve);
+            }
             let n = compact_scalar(t,i,end)?;
             next = n.end;
             time(n)?

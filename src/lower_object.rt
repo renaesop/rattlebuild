@@ -1,3 +1,4 @@
+use crate::emit::{append_parts, join};
 use crate::lexer::Token;
 
 // CopyDataProperties takes a single snapshot of the own keys, then tests
@@ -27,9 +28,9 @@ impl Helpers {
     }
     fn reserve(&mut self,src:&str,t:&[Token]) {
         if self.names[0].is_empty() {
-            self.names[0]=crate::lower_class::fresh(src,t,"__spreadValues");
-            self.names[1]=crate::lower_class::fresh(src,t,"__spreadProps");
-            self.names[2]=crate::lower_class::fresh(src,t,"__objRest");
+            self.names[0]=crate::names::fresh(src,t,"__spreadValues");
+            self.names[1]=crate::names::fresh(src,t,"__spreadProps");
+            self.names[2]=crate::names::fresh(src,t,"__objRest");
         }
     }
     pub fn emit(&self,src:&str,t:&[Token],es5:bool)->Option<String> {
@@ -41,9 +42,10 @@ impl Helpers {
             if k==0 {runtime.push_str(if es5 {COPY5}else{COPY});}
             else if k==1 {runtime.push_str(if es5 {DEFINE5}else{DEFINE});}
             else {
-                // Rest bindings require an object-coercible source.
-                // Object spread, in contrast, skips null and undefined.
-                runtime.push_str("(source,exclude){if(source===null||source===void 0)({}).constructor.keys(source);return ");
+                // esbuild's rest helper copies no keys from a nullish source.
+                // A preceding named binding still destructures the source
+                // before copying and throws when it isn't object-coercible.
+                runtime.push_str("(source,exclude){return ");
                 runtime.push_str(&self.names[0]);
                 runtime.push_str("({},source,exclude);}");
             }
@@ -199,11 +201,14 @@ fn assignment(src: &str,tokens: &[Token],open: usize,dots: usize,name: &str,out:
     excluded.push(']');
     out.push_str("((f)=>({set v(x){f(x)}}))((");
     out.push_str(name);
-    out.push_str(")=>{(");
-    out.push_str(&src[tokens[open].start..tokens[dots].start]);
-    out.push_str("}=");
-    out.push_str(name);
-    out.push_str(");");
+    out.push_str(")=>{");
+    if dots>open+1 {
+        out.push('(');
+        out.push_str(&src[tokens[open].start..tokens[dots].start]);
+        out.push_str("}=");
+        out.push_str(name);
+        out.push_str(");");
+    }
     out.push_str(&src[tokens[dots+1].start..tokens[end-2].end]);
     out.push('=');
     out.push_str(helper);
@@ -286,7 +291,7 @@ fn control(src:&str,t:&[Token],links:&[usize])->Result<Option<String>,&'static s
         let s=&src[token.start..token.end];
         if s.starts_with("__rbItem_"){taken.push(s);}
     }
-    taken.sort_unstable();
+    crate::order::sort(&mut taken);
     for i in 0..t.len()-1{
         let body=t[i].control_body;
         if body<=i || !matches!(word(i),"for"|"catch"){continue;}
@@ -306,7 +311,7 @@ fn control(src:&str,t:&[Token],links:&[usize])->Result<Option<String>,&'static s
             while j<dots {
                 if crate::unicode::identifier(word(j),0,true)==0{return Err("Unsupported object rest loop key");}
                 if word(j+1)==":"{j+=2;}
-                if j>=dots || !crate::parser::binding_name(word(j)){return Err("Unsupported nested object rest loop");}
+                if j>=dots || !crate::names::binding_name(word(j)){return Err("Unsupported nested object rest loop");}
                 names.push(word(j));
                 j+=1;
                 if word(j)=="=" && t[j].right>j {j=t[j].right;}
@@ -314,7 +319,7 @@ fn control(src:&str,t:&[Token],links:&[usize])->Result<Option<String>,&'static s
                 j+=1;
             }
             names.push(word(dots+1));
-            names.sort_unstable();
+            crate::order::sort(&mut names);
             let rhs=end+1;
             if (rhs..body-1).any(|k|word(k)=="eval" || names.binary_search(&word(k)).is_ok()){
                 if (rhs..body-1).any(|k|t[k].unary && matches!(word(k),"await"|"yield")){
@@ -353,17 +358,7 @@ fn control(src:&str,t:&[Token],links:&[usize])->Result<Option<String>,&'static s
         edits.push((t[stop-1].end,t[stop-1].end,String::from("}")));
     }
     if edits.is_empty(){return Ok(None);}
-    edits.sort_unstable();
-    let mut out=String::new();
-    let mut from=0;
-    for (a,b,s) in edits{
-        if a<from{return Err("Overlapping object rest patterns");}
-        out.push_str(&src[from..a]);
-        out.push_str(&s);
-        from=b;
-    }
-    out.push_str(&src[from..]);
-    Ok(Some(out))
+    Ok(Some(crate::edits::apply(src,&mut edits).ok_or("Overlapping object rest patterns")?))
 }
 
 // Recreate a separate parameter environment using defaults of an inner
@@ -384,7 +379,7 @@ fn default_head(src:&str,t:&[Token],open:usize,end:usize,links:&[usize],helper:&
         let mut base=String::from("__param");
         base.push_str(&count.to_string());
         base.push('_');
-        let arg=crate::lower_class::fresh(src,t,&base);
+        let arg=crate::names::fresh(src,t,&base);
         count+=1;
         head.push_str(&arg);
         let start=j;
@@ -394,7 +389,7 @@ fn default_head(src:&str,t:&[Token],open:usize,end:usize,links:&[usize],helper:&
             if dots<=j || dots+2>=end || !t[dots].key || word(dots+2)!="}" {return Err(bad);}
             j=dots+3;
         }else{
-            if !crate::parser::binding_name(word(j)){return Err(bad);}
+            if !crate::names::binding_name(word(j)){return Err(bad);}
             j+=1;
         }
         let mut value=arg.clone();
@@ -420,7 +415,7 @@ fn default_head(src:&str,t:&[Token],open:usize,end:usize,links:&[usize],helper:&
                 crate::data::quote(key,&mut keys);
                 k+=1;
                 if word(k)==":"{
-                    if k+1>=dots || !crate::parser::binding_name(word(k+1)){return Err(bad);}
+                    if k+1>=dots || !crate::names::binding_name(word(k+1)){return Err(bad);}
                     k+=2;
                 }
                 if word(k)=="=" && t[k].right>k {k=t[k].right;}
@@ -459,7 +454,7 @@ fn default_head(src:&str,t:&[Token],open:usize,end:usize,links:&[usize],helper:&
 fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,helper:&str) -> Result<Option<String>,&'static str> {
     let mut from=0;
     let mut out=String::new();
-    let ignored=crate::lower_class::fresh(src,t,"__unusedBinding");
+    let ignored=crate::names::fresh(src,t,"__unusedBinding");
     let mut temporaries:Vec<String>=Vec::new();
     let mut i=0;
     while i<t.len()-1 {
@@ -526,8 +521,8 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,helper:&str) -> Result
                     k+=1;
                 }
                 if k>=end-2 || links[k]==0 || links[k]+3!=end-2 || !t[links[k]].key {break;}
-                let argument=crate::lower_class::fresh(src,t,"__restArgs");
-                let value=crate::lower_class::fresh(src,t,"__restValue");
+                let argument=crate::names::fresh(src,t,"__restArgs");
+                let value=crate::names::fresh(src,t,"__restValue");
                 head.push_str("...");
                 head.push_str(&argument);
                 init.push_str("var ");
@@ -548,7 +543,7 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,helper:&str) -> Result
                     let mut base=String::from("_");
                     base.push((b'a'+(temp%26) as u8) as char);
                     if temp>=26 {base.push('_');base.push_str(&temp.to_string());}
-                    temporaries.push(crate::lower_class::fresh(src,t,&base));
+                    temporaries.push(crate::names::fresh(src,t,&base));
                 }
                 let name=&temporaries[temp];
                 temp+=1;
@@ -610,7 +605,7 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,helper:&str) -> Result
         if simple && !rest_array && !arrow && (body..stop).any(|k|raw(src,t,k)=="arguments") {
             if es5 {return Err("Unsupported object rest with arguments on this target");}
             head.push_str(",...");
-            head.push_str(&crate::lower_class::fresh(src,t,"__unused"));
+            head.push_str(&crate::names::fresh(src,t,"__unused"));
         }
         out.push_str(&src[from..t[open].end]);
         out.push_str(&head);
@@ -633,7 +628,202 @@ fn parameters(src:&str,t:&[Token],links:&[usize],es5:bool,helper:&str) -> Result
     Ok(Some(out))
 }
 
-pub fn lower(src: &str,tokens: &[Token],es5:bool,params:bool,helpers:&mut Helpers) -> Result<Option<String>,&'static str> {
+// Plan temporary slots in source order, before the parameter and loop
+// passes move patterns to other statements. A used assignment expression
+// must return the original RHS, even if the rest target overwrites it.
+struct Slots<'a> {
+    reserved:Vec<&'a str>,
+    reads:Vec<&'a str>,
+    serial:usize,
+    declarations:String,
+}
+impl<'a> Slots<'a> {
+    fn next(&mut self,outer:bool)->String {
+        let key=crate::names::temporary_name(&mut self.serial,&self.reserved);
+        if outer {
+            if !self.declarations.is_empty() {self.declarations.push(',');}
+            self.declarations.push_str(&key);
+        }
+        key
+    }
+    fn parameter(&self,key:&str,unused:bool)->String {
+        if unused && self.reads.binary_search(&key).is_ok() && key.len()<128 {
+            let name=join(&[key,"2"]);
+            if self.reserved.binary_search(&name.as_str()).is_err() {return name;}
+        }
+        String::from(key)
+    }
+}
+
+// Only move defaults into a function body if they cannot see a different
+// environment. Closures, other parameters used by a default, and body
+// declarations continue through the separate parameter environment pass.
+fn direct_head(src:&str,t:&[Token],links:&[usize],open:usize,body:usize,slots:&mut Slots,helper:&str)
+    ->Option<(String,String)> {
+    let w=|i:usize|raw(src,t,i);
+    let end=t[open].param_end-1;
+    let empty=w(body+1)=="}";
+    let mut head=String::new();
+    let mut init=String::new();
+    let mut i=open+1;
+    if !empty && (open+1..end).any(|j|w(j)=="=") {return None;}
+    let stop=t[body].function_end;
+    if !empty && (stop<=body || (body+1..stop).any(|k|matches!(w(k),"arguments"|"function"|"var"|"let"|"const"|"class"))) {return None;}
+    while i<end {
+        if i>open+1 {head.push(',');}
+        let dots=links[i];
+        if w(i)=="{" && dots>i && dots+2<end && t[dots].key && w(dots+2)=="}" {
+            let arg=slots.next(false);
+            head.push_str(&arg);
+            let mut value=arg;
+            let mut exclusions=String::from("[");
+            init.push_str("var ");
+            if dots>i+1 {
+                let mut k=i+1;
+                while k<dots {
+                    if !crate::names::binding_name(w(k)) {return None;}
+                    crate::data::quote(w(k),&mut exclusions);
+                    exclusions.push(',');
+                    k+=1;
+                    if w(k)=="=" {
+                        let after=t[k].right;
+                        if after<=k || after>=dots || (k+1..after).any(|j|matches!(w(j),"=>"|"function"|"class"|"arguments") ||
+                            t[j].atom && (open+1..end).any(|p|p!=j && w(p)==w(j))) {return None;}
+                        k=after;
+                    }
+                    if w(k)!="," {return None;}
+                    k+=1;
+                }
+                let temp=slots.next(false);
+                append_parts(&mut init,&[&temp,"=",&value,",",&src[t[i].start..t[dots-1].start],"}=",&temp,","]);
+                value=temp;
+            }
+            exclusions.push(']');
+            let name=slots.parameter(w(dots+1),empty && !(open+1..end).any(|j|j!=dots+1 && w(j)==w(dots+1)));
+            append_parts(&mut init,&[&name,"=",helper,"(",&value,",",&exclusions,");"]);
+            i=dots+3;
+            if i<end && w(i)=="=" {
+                let after=t[i].right;
+                if after<=i || after>end || i!=end-2 || !crate::names::binding_name(w(i+1)) ||
+                    (open+1..i).any(|p|w(p)==w(i+1)) {return None;}
+                head.push_str(&src[t[i].start..t[after-1].end]);
+                i=after;
+            }
+        } else if w(i)=="..." && i+2<end && w(i+1)=="[" && w(end-1)=="]" {
+            let mut k=i+2;
+            while k<end && (w(k)=="," || crate::names::binding_name(w(k))) {k+=1;}
+            if k+5!=end || w(k)!="{" || links[k]!=k+1 || !t[k+1].key {return None;}
+            let arg=slots.next(false);
+            let value=slots.next(false);
+            append_parts(&mut head,&["...",&arg]);
+            append_parts(&mut init,&["var ",&src[t[i+1].start..t[k].start],&value,"]=",&arg,",",w(k+2),"=",helper,"(",&value,",[]);"]);
+            i=end;
+        } else if crate::names::binding_name(w(i)) {
+            head.push_str(&slots.parameter(w(i),empty && !(open+1..end).any(|j|j!=i && w(j)==w(i))));
+            i+=1;
+        } else {return None;}
+        if i<end && w(i)!="," {return None;}
+        i+=1;
+    }
+    if init.is_empty() {return None;}
+    Some((head,init))
+}
+
+fn direct_patterns(src:&str,t:&[Token],links:&[usize],helper:&str)->Option<String> {
+    let w=|i:usize|raw(src,t,i);
+    let mut slots=Slots{reserved:Vec::new(),reads:Vec::new(),serial:0,declarations:String::new()};
+    let mut until=0;
+    for i in 0..t.len()-1 {
+        if t[i].escaped || t[i].with_stmt || w(i)=="eval" {return None;}
+        until=until.max(t[i].function_end);
+        if w(i).starts_with('_') || w(i).ends_with('2') {slots.reserved.push(w(i));}
+        if i>=until && t[i].atom && !t[i].key {slots.reads.push(w(i));}
+    }
+    crate::order::sort(&mut slots.reserved);
+    crate::order::sort(&mut slots.reads);
+    let mut edits=Vec::new();
+    let mut i=0;
+    until=0;
+    while i<t.len()-1 {
+        let a=i;
+        i+=1;
+        until=until.max(t[a].function_end);
+        let end=t[a].param_end;
+        if end>a+1 && end<t.len()-1 && end-a<=256 && w(end-1)==")" {
+            let body=if w(end)=="=>" {end+1}else{end};
+            if body+1>=t.len()-1 || w(body)!="{" ||
+                !(i..end-1).any(|k|links[k]!=0 && t[links[k]].key) {continue;}
+            if let Some((head,init))=direct_head(src,t,links,a,body,&mut slots,helper) {
+                edits.push((t[a].end,t[end-1].start,head));
+                edits.push((t[body].end,t[body].end,init));
+                i=body;
+            }
+            continue;
+        }
+        let body=t[a].control_body;
+        if body>a && matches!(w(a),"for"|"catch") {
+            let caught=w(a)=="catch";
+            let open=if w(a+1)=="await" {a+3}else{a+2};
+            let decl=matches!(w(open),"let"|"const"|"var");
+            let key=if decl {open+1}else{open};
+            if key+4>=body || w(key)!="{" || links[key]!=key+1 || w(key+3)!="}" ||
+                !crate::names::binding_name(w(key+2)) || !caught && !matches!(w(key+4),"in"|"of") {continue;}
+            let local=w(key+2);
+            if !caught && (key+5..body).any(|j|w(j)==local) {continue;}
+            if !decl && !caught && a<until {continue;}
+            let item=slots.next(!decl && !caught);
+            let keyword=if caught {"let "}else if decl {&src[t[open].start..t[key].start]}else{""};
+            let init=join(&[keyword,local,"=",helper,"(",&item,",[]);"]);
+            edits.push((t[key].start,t[key+3].end,join(&[" ",&item," "])));
+            let stop=t[a].statement_end;
+            if w(body)=="{" && w(body+1)=="}" {
+                edits.push((t[body].end,t[body].end,init));
+            } else if stop>body && stop<t.len() {
+                edits.push((t[body].start,t[body].start,join(&["{",&init])));
+                edits.push((t[stop-1].end,t[stop-1].end,String::from("}")));
+            } else {return None;}
+            i=body;
+            continue;
+        }
+        if !t[a].rest_assignment || w(a)!="{" {continue;}
+        let eq=t[a].object_end;
+        if eq<=a || w(eq)!="=" || t[eq].right<=eq+1 {continue;}
+        let end=t[eq].right;
+        let rhs=&src[t[eq+1].start..t[end-1].end];
+        let discard=a>0 && t[a-1].expr_stmt && t[a-1].group_end==end+1 ||
+            a>=2 && w(a-2)=="for" && w(a-1)=="(" && w(end)==";";
+        let dots=links[a];
+        if dots==a+1 && discard && (dots+2==eq-1 ||
+            dots+4==eq-1 && w(dots+2)=="." && crate::names::binding_name(w(dots+1))) {
+            edits.push((t[a].start,t[end-1].end,join(&[&src[t[dots+1].start..t[eq-2].end],"=",helper,"(",rhs,",[])"])));
+        } else if a>=until && !discard && dots==a+1 && dots+3==eq {
+            let value=slots.next(true);
+            edits.push((t[a].start,t[end-1].end,join(&["(",w(dots+1),"=",helper,"(",&value,"=",rhs,",[]),",&value,")"])));
+        } else if a>=until && !discard && dots==a+3 && dots+3==eq && w(a+2)=="," && crate::names::binding_name(w(a+1)) {
+            let value=slots.next(true);
+            let object=slots.next(true);
+            let mut key=String::new();
+            crate::data::quote(w(a+1),&mut key);
+            edits.push((t[a].start,t[end-1].end,join(&["(",&object,"=",&value,"=",rhs,",{",w(a+1),"}=",&object,
+                ",",w(dots+1),"=",helper,"(",&object,",[",&key,"]),",&value,")"])));
+        } else if a>=until && !discard && eq==a+8 && w(a+2)==":" && w(a+3)=="{" && links[a+3]==a+4 && w(a+6)=="}" &&
+            crate::names::binding_name(w(a+5)) {
+            let value=slots.next(true);
+            let inner=slots.next(true);
+            edits.push((t[a].start,t[end-1].end,join(&["({",w(a+1),":",&inner,"}=",&value,"=",rhs,",",
+                w(a+5),"=",helper,"(",&inner,",[]),",&value,")"])));
+        } else {continue;}
+        i=end;
+    }
+    if edits.is_empty() {return None;}
+    if !slots.declarations.is_empty() {
+        let pos=crate::defines::prelude_offset(src,t);
+        edits.push((pos,pos,join(&["var ",&slots.declarations,";"])));
+    }
+    crate::edits::apply(src,&mut edits)
+}
+
+pub fn lower(src: &str,tokens: &[Token],es5:bool,params:bool,unlinked:bool,helpers:&mut Helpers) -> Result<Option<String>,&'static str> {
     if !src.contains("...") { return Ok(None); }
     let mut links = Vec::new();
     for _ in tokens { links.push(0usize); }
@@ -660,6 +850,9 @@ pub fn lower(src: &str,tokens: &[Token],es5:bool,params:bool,helpers:&mut Helper
     }
     helpers.reserve(src,tokens);
     if params {
+        if unlinked && !es5 {
+            if let Some(code)=direct_patterns(src,tokens,&links,&helpers.names[2]) {return Ok(Some(code));}
+        }
         if let Some(code)=control(src,tokens,&links)?{return Ok(Some(code));}
         let code=parameters(src,tokens,&links,es5,&helpers.names[2])?;
         if code.is_some() {helpers.used[2]=true;}

@@ -38,9 +38,9 @@ test('logical values are only already boolean when both possible results are boo
   await check('let n=0;try{Boolean(++n && missing)}catch(e){return [n,e.name]}',[1,'ReferenceError'])
 })
 
-test('string addition uses the canonical regexp flags and preserves user coercion',async()=>{
+test('string addition uses the authored regexp flags and preserves user coercion',async()=>{
   for (const min of [false,true]) {
-    assert.equal(await print("a='' + /ab/ig",min),'a = "/ab/gi";\n')
+    assert.equal(await print("a='' + /ab/ig",min),'a = "/ab/ig";\n')
     assert.equal(await print("a=/x/.constructor+''",min),'a = "function RegExp() { [native code] }";\n')
     assert.equal(await print("a=''+'x'.constructor",min),'a = "function String() { [native code] }";\n')
   }

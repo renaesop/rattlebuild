@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
 const lower=(source,is=true,extra={})=>transformSync(source,{
-  loader:'css',minify:true,supported:{nesting:false,'is-pseudo-class':is},...extra,
+  loader:'css',preserveCSSSemantics:true,minify:true,supported:{nesting:false,'is-pseudo-class':is},...extra,
 })
 
 test('a malformed parent list cannot become a forgiving :is() while lowering a nested rule',()=>{

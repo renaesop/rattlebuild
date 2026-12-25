@@ -189,7 +189,7 @@ pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
     levels.collect(t,first.unwrap_or(i),limit,"",0);
     for (j,name) in levels.names.iter().enumerate(){
         if j!=0 {out.push(',');}
-        crate::data::quote(name,out);
+        crate::text::quote(name,out);
     }
     out.push(']');
     if !local {
@@ -205,7 +205,7 @@ pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
     let grouped=registrations(source,t,first.unwrap_or(i),limit,0,&mut order);
     if !order.is_empty() {
         out.push_str(",\"registration\":");
-        crate::data::quote(&order,out);
+        crate::text::quote(&order,out);
         if grouped {out.push_str(",\"grouped\":true");}
     }
     let mut prefix_start=0;
@@ -252,7 +252,7 @@ pub fn describe(source:&str,t:&[Token],local:bool,out:&mut String) {
         if ident_token(word) {
             if !first {out.push(',');}
             first=false;
-            crate::data::quote(&decode(word),out);
+            crate::text::quote(&decode(word),out);
         }
     }
     if !local { crate::css_modules::global_names(t,out,first); }
@@ -387,7 +387,7 @@ pub fn names(source:&str)->Result<String,&'static str>{
         chars.push((usize::MAX-count,i));
     }
     if chars.len()!=ALPHABET.len(){return Err(bad);}
-    chars.sort_unstable();
+    crate::order::sort(&mut chars);
     let mut first=Vec::new();
     let mut more=Vec::new();
     for (_,i) in chars {
@@ -396,17 +396,17 @@ pub fn names(source:&str)->Result<String,&'static str>{
         more.push(c);
     }
     let mut taken:Vec<&str>=lines.next().ok_or(bad)?.split_ascii_whitespace().collect();
-    taken.sort_unstable();
+    crate::order::sort(&mut taken);
     let mut weights=Vec::new();
     for (i,n) in lines.next().ok_or(bad)?.split_ascii_whitespace().enumerate(){
         weights.push((usize::MAX-n.parse::<usize>().map_err(|_|bad)?,i));
     }
-    weights.sort_unstable();
+    crate::order::sort(&mut weights);
     let mut id=0;
     let mut result=vec![String::new();weights.len()];
     for (_,index) in weights {
         loop {
-            let alias=crate::rename::name(id,&first,&more);
+            let alias=crate::text::name(id,&first,&more);
             id+=1;
             let lower=alias.to_ascii_lowercase();
             if taken.binary_search(&alias.as_str()).is_ok() || crate::css::animation_reserved(&lower) ||

@@ -74,6 +74,12 @@ function outside(path) {
 function reportError(error) {
   if(args.filter(arg=>arg.startsWith('--log-level=')).at(-1)==='--log-level=silent') return
   const messages=error.errors?.length ? error.errors : [{text:error.message}]
+  // The build API describes a JavaScript loader map. Show the equivalent
+  // command-line flag in diagnostics printed to the terminal.
+  for(const message of messages) if(message.text==='The JSX syntax extension is not currently enabled') {
+    for(const note of message.notes??[])
+      note.text=note.text.replace("loader: { '.js': 'jsx' }","--loader:.js=jsx")
+  }
   for(const formatted of formatMessagesSync(messages,{kind:'error',color})) process.stderr.write(formatted)
 }
 

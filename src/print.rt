@@ -1,4 +1,4 @@
-use crate::lexer::{word, Token};
+use crate::lexer::{spelling, word, Token};
 use crate::js_string;
 
 // At a token boundary a non-ASCII leading or trailing byte can be part
@@ -123,10 +123,6 @@ pub(crate) fn comments(gap: &str, indent: usize, compact: bool, all:bool, mut ou
         padding = 0;
     }
     false
-}
-
-fn spelling<'a>(src: &'a str, token: &Token, pool: &'a [String]) -> &'a str {
-    if token.replacement > 0 { pool[token.replacement-1].as_str() } else { &src[token.start..token.end] }
 }
 
 // Quote properties outside the interoperable IdentifierName subset.
@@ -666,6 +662,7 @@ pub const KEY_COMMENT:&str="/* @__KEY__ */ ";
 // quoted/unquoted policy as the member. User annotations stay distinct.
 pub const GENERATED_KEY:&str="/* @__KEY__ __rb_identifier */ ";
 pub const QUOTED_KEY:&str="/* @__KEY__ __rb_quoted */ ";
+pub const PARAMETER_KEY:&str="/* @__KEY__ __rb_parameter */ ";
 
 pub fn key_comment(src:&str,start:usize)->&'static str {
     if src[..start].ends_with(GENERATED_KEY) {GENERATED_KEY}
@@ -873,7 +870,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         else if compact && raw=="(" && index+3<tokens.len() && t.param_end==index+3 &&
             spelling(src,&tokens[index+3],pool)=="=>" && spelling(src,&tokens[index+2],pool)==")" &&
             !tokens[index..=index+3].iter().any(|x|x.hidden || x.jsx || x.replacement!=0 || x.escaped) &&
-            crate::parser::binding_name(spelling(src,&tokens[index+1],pool)) {
+            crate::names::binding_name(spelling(src,&tokens[index+1],pool)) {
             omitted.push(index+2);
             true
         } else if !preserve && !keep_angle && ctor[index]&COMMENT_OPEN==0 && raw == "(" && t.paren_end > index &&
@@ -1053,7 +1050,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                 out.push_str("/* @__NO_SIDE_EFFECTS__ */ ");
             }
             if (pretty || compact && flags&KEEP_KEYS!=0) && t.key_annotation && (t.atom || t.template_end==index+1) &&
-                matches!(text.as_bytes()[0],34|39|96) {out.push_str(key_comment(src,t.start));}
+                matches!(text.as_bytes()[0],34|39|96) {
+                out.push_str(if t.property_name==3 {QUOTED_KEY}else{key_comment(src,t.start)});
+            }
             if pretty && t.pure { out.push_str("/* @__PURE__ */ "); }
             let first = text.as_bytes()[0];
             if mapped && (word_byte(first) || matches!(first, 34 | 39 | 96 | 35) || text==")" && call_ends[index] ||
@@ -1174,8 +1173,8 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         if syntax && !preserve && !t.hidden && t.in_list && t.atom && t.expr_stmt &&
             next>index && next<tokens.len() && tokens[next-1].semi && !tokens[next-1].hidden &&
             tokens[next].in_list && tokens[next].expr_stmt && tokens[next].atom && !tokens[next].hidden &&
-            crate::parser::binding_name(spelling(src,&tokens[next],pool)) &&
-            (compact && next==index+1 && crate::parser::binding_name(text) ||
+            crate::names::binding_name(spelling(src,&tokens[next],pool)) &&
+            (compact && next==index+1 && crate::names::binding_name(text) ||
              next>index+2 && text=="eval" && spelling(src,&tokens[index+1],pool)=="(" &&
              tokens[index+1].left==index && tokens[index+1].right==next) {joined=next;}
         if joined==index+1 {
@@ -1216,6 +1215,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
                     out.push('\n');
                     for _ in 0..indent { out.push_str("  "); }
                 }
+                if fields && flags&KEEP_KEYS!=0 {out.push_str(PARAMETER_KEY);}
                 if !fields {
                     out.push_str("this.");
                     out.push_str(name);

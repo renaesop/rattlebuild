@@ -4,7 +4,7 @@
 // steps changes early reads, closures, and paths that leave the block.
 use crate::{bindings::Table,lexer::{self,Token}};
 
-pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],convert:bool,lexical:bool,dump:bool,prelink:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
+pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],convert:bool,lexical:bool,dump:bool,prelink:bool,syntax:bool,always_strict:bool,symbols:&mut Vec<(String,String)>)
     ->Result<Option<(String,Vec<Token>)>,&'static str> {
     if table.blocks.is_empty() {return Ok(None);}
     let word=|i:usize| &src[t[i].start..t[i].end];
@@ -32,18 +32,20 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
             }
         }
     }
-    names.sort_unstable();
-    loops.sort_unstable();
-    eval_blocks.sort_unstable();
+    crate::order::sort(&mut names);
+    crate::order::sort(&mut loops);
+    crate::order::sort(&mut eval_blocks);
     let mut serial=0;
     let mut loop_budget=524288usize;
     for &(i,id,arm,_) in &table.blocks {
         if !arm {siblings.push((id,word(i+1),i));}
     }
-    siblings.sort_unstable();
+    crate::order::sort(&mut siblings);
     let mut next=0;
     let mut strict_end=0;
-    for &(i,id,arm,label) in &table.blocks {
+    let mut grouped=0;
+    for (index,&(i,id,arm,label)) in table.blocks.iter().enumerate() {
+        if i<grouped {continue;}
         if t[i].hidden || t[i].statement_end<=i+2 || t[i+1].escaped {continue;}
         let end=t[t[i].statement_end-1].end;
         let name=word(i+1);
@@ -68,7 +70,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
             next+=1;
         }
         let wrap=arm || labeled_block;
-        let owner=if i<strict_end {None}else{table.copy_scope(if wrap {id}else{parent},name)};
+        let owner=if i<strict_end {None}else{table.copy_scope(if wrap {id}else{parent},name,dump)};
         // The parser prints hoisted function statements first in a
         // scope where direct eval must see their original declarations.
         // Collect by source position so multiple declarations stay ordered.
@@ -77,6 +79,57 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
             hoisted.push((t[key].start,t[i].start,end));
             edits.push((t[i].start,end,String::new()));
             continue;
+        }
+        // Adjacent declarations at block entry can share a lexical
+        // declaration. In alwaysStrict mode esbuild also emits var
+        // copies. Only introduce them inside a function where no other
+        // binding or free read can observe the extra names.
+        if prelink && lexical && !arm && !label && !eval && key==i && i>0 &&
+            word(i-1)=="{" && i<strict_end && !table.dynamic && eval_at==0 {
+            let close=t[i-1].statement_end;
+            let mut last=i;
+            let mut locals=Vec::new();
+            for &(at,scope,branch,labeled) in &table.blocks[index..] {
+                if at!=last || scope!=id || branch || labeled || t[at].hidden ||
+                    t[at].statement_end<=at+2 || t[at].statement_end>=close {break;}
+                locals.push(at);
+                last=t[at].statement_end;
+            }
+            if locals.len()>1 && close<t.len() && t.len()<=loop_budget/locals.len() {
+                loop_budget-=t.len()*locals.len();
+                let safe=locals.iter().all(|&at|{
+                    let name=word(at+1);
+                    name.len()<=128 && matches!(table.copy_scope(parent,name,false),Some((owner,true)) if owner>0) &&
+                        (0..t.len()-1).all(|j|!t[j].escaped && !t[j].with_stmt && !t[j].jsx &&
+                            !word(j).starts_with('`') && (word(j)!=name || j==at+1 ||
+                            j>=last && j<close && t[j].atom && word(j+1)=="(" && t[j+1].left==j))
+                });
+                if safe {
+                    let mut copies=String::from(";");
+                    for &at in &locals {
+                        let name=word(at+1);
+                        let local=if always_strict {crate::names::fresh(src,t,name)}else{String::from(name)};
+                        let mut decl=String::from(if at==i {"let "}else{","});
+                        decl.push_str(&local);
+                        decl.push_str("=function");
+                        edits.push((t[at].start,t[at+1].end,decl));
+                        if always_strict {
+                            copies.push_str(if at==i {"var "}else{","});
+                            copies.push_str(name);
+                            copies.push('=');
+                            copies.push_str(&local);
+                            for j in last..close {
+                                if word(j)==name {edits.push((t[j].start,t[j].end,local.clone()));}
+                            }
+                        }
+                    }
+                    if always_strict {copies.push(';');}
+                    let end=t[last-1].end;
+                    edits.push((end,end,copies));
+                    grouped=last;
+                    continue;
+                }
+            }
         }
         // A sole declaration with no use of its inner name can be
         // assigned directly into its function-level var on each iteration.
@@ -110,7 +163,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
                     (scope..limit).all(|j|word(j)!=name || j==i+1 ||
                         j>=key && j<i && t[j].atom && word(j+1)=="(" && t[j+1].left==j) &&
                     (key..i).any(|j|word(j)==name) {
-                    let local=crate::lower_class::fresh(src,t,name);
+                    let local=crate::names::fresh(src,t,name);
                     let mut decl=String::from("let ");
                     decl.push_str(&local);
                     decl.push_str("=function");
@@ -129,6 +182,37 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
                 }
             }
         }
+        // With no other references to either binding, the Annex B
+        // assignment can accompany the lexical initialization at entry.
+        // Exclude dynamic lookup, nested edits, and repeated names.
+        if convert && lexical && !arm && !label && !table.dynamic && eval_at==0 &&
+            key>0 && key<i && word(key-1)=="{" && word(stop)=="}" &&
+            matches!(owner,Some((_,true))) && name.len()<=128 && t.len()<=loop_budget {
+            loop_budget-=t.len();
+            if !(0..t.len()-1).any(|j|t[j].escaped || t[j].jsx || t[j].with_stmt ||
+                word(j).starts_with('`') || j!=i+1 && word(j)==name || j>i && j<stop && word(j)=="function") {
+                let local=crate::names::fresh(src,t,name);
+                let mut decl=String::from("let ");
+                decl.push_str(&local);
+                decl.push_str("=function");
+                decl.push_str(&src[t[i+1].end..end]);
+                let lift=prelink && owner==Some((0,true));
+                decl.push_str(if lift {";"}else{";var "});
+                decl.push_str(name);
+                decl.push('=');
+                decl.push_str(&local);
+                decl.push(';');
+                if lift {
+                    let mut var=String::from("\nvar ");
+                    var.push_str(name);
+                    var.push(';');
+                    edits.push((src.len(),src.len(),var));
+                }
+                edits.push((t[key].start,t[key].start,decl));
+                edits.push((t[i].start,end,String::new()));
+                continue;
+            }
+        }
         // The printable bundle uses distinct names for the block
         // binding and the conditional Annex B copy. Restrict this to a
         // first declaration and plain call sites in the same block. A
@@ -140,7 +224,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
             if close>stop && close<t.len() && !(0..t.len()-1).any(|j|t[j].escaped || t[j].with_stmt || word(j).starts_with('`')) &&
                 (i+2..close).all(|j|word(j)!=name || t[j].property_name==1 || matches!(word(j-1),"."|"?.") ||
                     (j>=stop && t[j].atom && word(j+1)=="(" && t[j+1].left==j)) {
-                let local=crate::lower_class::fresh(src,t,name);
+                let local=crate::names::fresh(src,t,name);
                 let mut decl=String::from("let ");
                 decl.push_str(&local);
                 decl.push_str("=function");
@@ -164,6 +248,14 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
                 }
                 continue;
             }
+        }
+        // A terminal continue guarded only by a read of the hoisted
+        // function is redundant in the unlinked parser representation.
+        if dump && syntax && lexical && !arm && !label && !eval && key+5<=i && i<=key+6 &&
+            loops.binary_search(&key).is_ok() && word(stop)=="}" && word(key)=="if" &&
+            word(key+1)=="(" && word(key+2)==name && word(key+3)==")" && word(key+4)=="continue" &&
+            (i==key+5 || word(key+5)==";") && t[key].statement_end==i {
+            first=key;
         }
         let binding=(lexical || dump && arm && owner.is_some()) && !eval && (wrap || key==first);
         let raw_copy=dump && binding;
@@ -244,7 +336,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         if wrap {update.push('}');}
         if !update.is_empty() {edits.push((end,end,update));}
     }
-    hoisted.sort_unstable();
+    crate::order::sort(&mut hoisted);
     let mut n=0;
     while n<hoisted.len() {
         let at=hoisted[n].0;
@@ -258,7 +350,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
         edits.push((at,at,text));
     }
     if edits.is_empty() {return Ok(None);}
-    edits.sort_unstable();
+    crate::order::sort(&mut edits);
     let mut out=String::new();
     let mut spans=Vec::new();
     let mut offset=0;
@@ -279,7 +371,7 @@ pub fn lower(src:&str,t:&[Token],table:&Table,ranges:&[(usize,usize,usize)],conv
     spans.push((out.len(),offset,true));
     out.push_str(&src[offset..]);
     let mut tokens=lexer::scan(&out)?;
-    symbols.sort_unstable();
+    crate::order::sort(symbols);
     // Map retained code to the original tokens. Generated declarations
     // use the location at the insertion point.
     let mut j=0;

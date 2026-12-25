@@ -23,6 +23,18 @@ test('command line transforms stdin and bundles relative files to disk',t=>{
   assert.equal(JSON.parse(readFileSync(join(dir,'meta.json'),'utf8')).outputs['out/bundle.cjs'].entryPoint,'main.ts')
 })
 
+test('JSX loader diagnostics show the CLI flag for a JavaScript entry',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'rattlebuild-jsx-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  writeFileSync(join(dir,'main.js'),'<View/>')
+  const error=run(['main.js'],'',dir)
+  assert.equal(error.status,1)
+  assert.match(error.stderr,/--loader:\.js=jsx/)
+  const result=run(['main.js','--loader:.js=jsx'],'',dir)
+  assert.equal(result.status,0,result.stderr)
+  assert.match(result.stdout,/createElement\(View/)
+})
+
 test('CLI failures preserve previous output and refuse links outside the project',t=>{
   const dir=mkdtempSync(join(tmpdir(),'rattlebuild-cli-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))

@@ -1,3 +1,4 @@
+use crate::lexer::text_at as text;
 use crate::{lexer,lexer::Token,js_string,diagnostics::Log};
 
 // TARGET selects arrow lowering in the original feature word. The
@@ -19,11 +20,6 @@ const UNKNOWN_FLAG:u32=1<<22;
 const REGEXP:u32=255<<15;
 pub const CHECKS:u32=CLASS|DEFAULTS|PATTERNS|FOR_OF|REST|SPREAD|NESTED_REST|NEW_TARGET|OBJECT|UNICODE;
 pub const REWRITE:u32=OBJECT|TEMPLATE|REGEXP;
-
-fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
-    if i>=t.len() {return "";}
-    &src[t[i].start..t[i].end]
-}
 
 fn pairs(src:&str,t:&[Token])->Vec<usize> {
     let mut stack=Vec::new();
@@ -249,7 +245,7 @@ fn argument_vars(src:&str,t:&[Token],links:&[usize],marks:&mut [u16]) {
 // inside another arrow continues to refer to the same outer binding.
 // An explicit arrow parameter, local var or catch parameter can shadow
 // that binding without changing the owner of lexical this.
-fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u16>,&'static str> {
+fn captures(src:&str,t:&[Token],links:&[usize],unlinked:bool)->Result<Vec<u16>,&'static str> {
     let mut marks=vec![0u16;t.len()];
     if !src.contains("=>") {return Ok(marks);}
     let mut refs=Vec::new();
@@ -350,7 +346,9 @@ fn captures(src:&str,t:&[Token],links:&[usize])->Result<Vec<u16>,&'static str> {
                 if owner==0 {return Err("Cannot capture a top-level new.target in an arrow function");}
                 marks[owner]|=256;
                 marks[i]|=512;
-            } else {
+            } else if owner!=0 || !unlinked {
+                // The pre-link printer leaves the top-level receiver for
+                // the module linker. Nested functions still need captures.
                 marks[owner]|=1;
                 marks[i]|=4;
             }
@@ -527,7 +525,7 @@ fn regexp_binding(src:&str,t:&[Token],targets:u32,marks:&mut [u16])->Result<Stri
         if !copy[i].atom && tag==0 {dynamic=true;}
     }
     if dynamic {return Ok(String::from("/./.constructor"));}
-    if rename {return Ok(crate::lower_class::fresh(src,t,"RegExp"));}
+    if rename {return Ok(crate::names::fresh(src,t,"RegExp"));}
     Ok(String::new())
 }
 
@@ -536,7 +534,7 @@ pub fn lower(src:&str,t:&[Token],compact:bool,features:u32,targets:u32)->Result<
     if !arrows && targets & OBJECT==0 && (targets & TEMPLATE==0 || !src.contains('\x60')) &&
         (targets & REGEXP==0 || !src.contains('/')) {return Ok(None);}
     let links=if arrows {pairs(src,t)}else{Vec::new()};
-    let mut marks=if arrows {captures(src,t,&links)?}else{vec![0u16;t.len()]};
+    let mut marks=if arrows {captures(src,t,&links,targets & (1<<23)!=0)?}else{vec![0u16;t.len()]};
     let local_regexp=regexp_binding(src,t,targets,&mut marks)?;
     let intrinsic=local_regexp=="/./.constructor";
     let receiver=fresh(src,"_this");

@@ -1,5 +1,5 @@
 use crate::css::{synthetic, Token};
-use crate::data::quote;
+use crate::text::quote;
 
 // Each diagnostic is a JSON record on the diagnostic stream. Offsets are
 // bytes in the original input. Notes can refer to a preceding declaration.

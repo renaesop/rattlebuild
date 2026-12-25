@@ -82,6 +82,38 @@ pub struct Token {
     pub label_slot: usize,
 }
 
+// Raw token lookahead. The empty string signals the end of the stream.
+// Unlike spelling(), this intentionally ignores later replacements.
+pub(crate) fn text_at<'a>(src: &'a str, tokens: &[Token], i: usize) -> &'a str {
+    if i >= tokens.len() { return ""; }
+    &src[tokens[i].start..tokens[i].end]
+}
+
+// Each optimization pass reads the latest token text. Source offsets
+// remain unchanged for diagnostics and source maps.
+pub(crate) fn spelling<'a>(src: &'a str, token: &Token, pool: &'a [String]) -> &'a str {
+    if token.replacement == 0 { &src[token.start..token.end] }
+    else { &pool[token.replacement-1] }
+}
+
+pub(crate) fn set_text(token: &mut Token, pool: &mut Vec<String>, text: &str) {
+    pool.push(String::from(text));
+    token.replacement = pool.len();
+}
+
+pub(crate) fn next_visible(tokens: &[Token], mut i: usize, end: usize) -> usize {
+    while i < end && tokens[i].hidden { i += 1; }
+    i
+}
+
+pub(crate) fn hide(tokens: &mut [Token]) {
+    for t in tokens {
+        t.hidden = true;
+        t.finish = false;
+        t.semi = false;
+    }
+}
+
 pub fn token(start: usize, end: usize, newline: bool) -> Token {
     Token { start, end, original: start, escaped: false, newline, hidden: false,
             semi: false,
@@ -167,13 +199,7 @@ fn line(c: u8) -> bool {
     c == b'\n' || c == b'\r'
 }
 
-pub fn at(bytes: &[u8], i: usize) -> u8 {
-    if i < bytes.len() { bytes[i] } else { 0 }
-}
-
-pub fn separator(bytes: &[u8], i: usize) -> bool {
-    at(bytes, i) == 0xe2 && at(bytes, i + 1) == 0x80 && matches!(at(bytes, i + 2), 0xa8 | 0xa9)
-}
+pub use crate::text::{at,separator};
 
 // ECMA-262 NumericLiteral. Decide the radix and the end of each digit
 // run before removing separators or converting any value to a Number.

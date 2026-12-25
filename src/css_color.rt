@@ -161,7 +161,7 @@ fn gamut(v: Triple) -> Triple {
     result
 }
 
-pub fn parse(name: &str, t: &[Token], mut i: usize, end: usize) -> Option<(Triple,String)> {
+pub fn parse(name: &str, t: &[Token], mut i: usize, end: usize, preserve:bool) -> Option<(Triple,String)> {
     let mut space = String::from(name);
     if name == "color" {
         if i+1 >= end || !t[i+1].space { return None; }
@@ -180,7 +180,8 @@ pub fn parse(name: &str, t: &[Token], mut i: usize, end: usize) -> Option<(Tripl
         if n.unit == "%" {
             value *= match name {
                 "lab"|"lch" if j == 0 => 1.0,
-                "lab" => 1.25, "lch" => 1.5,
+                "lch" if preserve => 1.5,
+                "lab"|"lch" => 1.25,
                 "oklab"|"oklch" if j > 0 => 0.004,
                 _ => 0.01,
             };
@@ -202,8 +203,8 @@ pub fn parse(name: &str, t: &[Token], mut i: usize, end: usize) -> Option<(Tripl
     Some((linear(&space,v)?,alpha))
 }
 
-pub fn convert(name: &str, t: &[Token], i: usize, end: usize, compact: bool, syntax: bool) -> Option<(String,bool)> {
-    let (mut rgb,alpha) = parse(name,t,i,end)?;
+pub fn convert(name: &str, t: &[Token], i: usize, end: usize, compact: bool, syntax: bool, preserve:bool) -> Option<(String,bool)> {
+    let (mut rgb,alpha) = parse(name,t,i,end,preserve)?;
     let wide = rgb.iter().any(|&x| x < -0.000001 || x > 1.000001);
     if wide { rgb = gamut(rgb); }
     let mut out = String::from(if alpha == "1" { "#" } else { "rgba(" });

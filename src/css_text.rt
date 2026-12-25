@@ -1,4 +1,4 @@
-use crate::lexer::at;
+use crate::text::at;
 
 pub fn whitespace(c: u8) -> bool {
     matches!(c, 9 | 10 | 12 | 13 | 32)
@@ -128,7 +128,7 @@ pub fn comment(source: &str, start: usize, text: &str, indent: usize, inline: bo
         while i > 0 && !matches!(b[i-1],10|13) {
             i -= 1;
             if b[i] & 192 == 128 { continue; }
-            if crate::lexer::separator(b,i) { break; }
+            if crate::text::separator(b,i) { break; }
             trim += 1;
         }
         for (row,part) in lines.split('\n').enumerate() {

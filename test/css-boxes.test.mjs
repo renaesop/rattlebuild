@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const shrink=source=>transformSync(source,{loader:'css',minify:true}).code
+const shrink=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
 
 test('four physical sides collapse clockwise in any declaration order',()=>{
   assert.equal(shrink('a{margin-bottom:1px;margin-left:auto;margin-top:1px;margin-right:auto}'),
@@ -23,5 +23,5 @@ test('physical sides retain authored fallback and cascade boundaries',()=>{
     'a{margin-top:1Q;margin-left:2Q;margin-right:3Q;margin-bottom:0}',
     'a{margin-top:1px;margin-left:2px;margin-inline-start:0;margin-right:3px;margin-bottom:0}',
     'a{padding-top:1px;padding-left:2px;padding-right:3px;padding-bottom:auto}',
-  ]) assert.equal(shrink(input),input+'\n')
+  ]) assert.equal(shrink(input,{preserveCSSSemantics:true}),input+'\n')
 })

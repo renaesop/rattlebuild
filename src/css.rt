@@ -1,5 +1,5 @@
 use crate::css_text::{decode, escape, ident, name_byte, quote_for_target, whitespace};
-use crate::lexer::at;
+use crate::text::at;
 use crate::css_warn::Log;
 
 type ResultOf<T> = Result<T, &'static str>;
@@ -251,9 +251,9 @@ fn token_end(t: &[Token], next: usize) -> usize {
 
 fn request_record(out: &mut String, kind: &str, path: &str, start: usize, end: usize, at: usize, stop: usize) {
     out.push_str("{\"path\":");
-    crate::data::quote(path,out);
+    crate::text::quote(path,out);
     out.push_str(",\"kind\":");
-    crate::data::quote(kind,out);
+    crate::text::quote(kind,out);
     out.push_str(",\"start\":");
     out.push_str(&start.to_string());
     out.push_str(",\"end\":");
@@ -271,7 +271,7 @@ fn import_conditions(src: &str, t: &[Token], mut i: usize, end: usize, out: &mut
     if i >= end { return; }
     let stop = token_end(t,end);
     out.push_str(",\"conditions\":");
-    crate::data::quote(&src[t[i].offset..stop],out);
+    crate::text::quote(&src[t[i].offset..stop],out);
     for name in ["layer","supports"] {
         if i >= end || !decode(t[i].raw).eq_ignore_ascii_case(name) { continue; }
         let call = i+1 < end && t[i+1].raw == "(" && !t[i+1].space && !t[i+1].comment;
@@ -280,13 +280,13 @@ fn import_conditions(src: &str, t: &[Token], mut i: usize, end: usize, out: &mut
         if call {
             let close = t[i+1].pair;
             let inner = &src[t[i+1].offset+1..t[close].offset];
-            crate::data::quote(inner.trim_matches(|c:char| c.is_ascii() && whitespace(c as u8)),out);
+            crate::text::quote(inner.trim_matches(|c:char| c.is_ascii() && whitespace(c as u8)),out);
             i = close+1;
         } else { out.push_str("\"\""); i += 1; }
     }
     if i < end {
         out.push_str(",\"media\":");
-        crate::data::quote(&src[t[i].offset..stop],out);
+        crate::text::quote(&src[t[i].offset..stop],out);
     }
 }
 
@@ -372,7 +372,7 @@ fn import_eof(t:&[Token],arg:usize,end:usize,out:&mut String) {
         log.semicolon(t[end]);
     }
     out.push_str(",\"eofDiagnostics\":");
-    crate::data::quote(&log.records,out);
+    crate::text::quote(&log.records,out);
 }
 
 // Walk rules and declarations separately. URLs in selectors, at-rule
@@ -431,7 +431,7 @@ pub fn requests(source: &str, local: bool, features:u32) -> Result<String,&'stat
     // Diagnose nesting once per input during dependency scanning. Output
     // wrappers and repeated imports must not move or duplicate warnings.
     if features & 1 != 0 {
-        crate::css_nesting::lower_tokens(source,&t,features & 2 == 0,log)?;
+        crate::css_nesting::lower_tokens(source,&t,features,log)?;
     }
     crate::css_link::describe(source,&t,local,&mut out);
     let scope = if local { ModuleScope::Rules } else { ModuleScope::Plain };
@@ -535,6 +535,7 @@ const NO_INLINE_STYLE: u32 = 256;
 const OMIT_LEGAL: u32 = 32768;
 const EXTRACT_LEGAL: u32 = 131072;
 const SOURCE_MAP: u32 = 262144;
+pub const PRESERVE: u32 = 524288;
 
 struct Printer<'a> {
     source: &'a str,
@@ -703,6 +704,7 @@ impl<'a> Printer<'a> {
                 if hex { self.out.push(' '); }
                 self.out.push(' ');
             } else if t.comment && !t.space && i > begin && separator(prev,s) &&
+                !(self.features & PRESERVE == 0 && selector && nesting == 0 && ident_token(prev) && ident_token(s)) &&
                 !(in_selector && s == "." && !at(tokens[i+1].raw.as_bytes(),0).is_ascii_digit()) {
                 self.out.push_str("/**/");
             }
@@ -803,7 +805,7 @@ impl<'a> Printer<'a> {
                 }
             }
             if self.syntax && !exact && !in_selector && nesting == 0 && !rule.starts_with('@') {
-                if let Some((next,value)) = crate::css_min::item(tokens,begin,i,end,rule,self.compact) {
+                if let Some((next,value)) = crate::css_min::item(tokens,begin,i,end,rule,self.compact,self.features & PRESERVE != 0) {
                     self.out.push_str(&value);
                     prev = tokens[next-1].raw;
                     i = next;
@@ -869,7 +871,7 @@ impl<'a> Printer<'a> {
             t[start+1].space || t[start+1].comment { return false; }
         let width = if t[start].raw.eq_ignore_ascii_case("matrix") { 2 }
             else if t[start].raw.eq_ignore_ascii_case("matrix3d") { 4 } else { return false };
-        if self.syntax && crate::css_min::item(t,start,start,end,"transform",false).is_some() { return false; }
+        if self.syntax && crate::css_min::item(t,start,start,end,"transform",false,true).is_some() { return false; }
         let mut commas = 0;
         let mut i = start+2;
         let mut rows = Vec::new();
@@ -1172,7 +1174,7 @@ pub fn emit_for_target(input: &str, flags: u8, features: u32) -> ResultOf<String
     let mut positions=String::new();
     let mapped=features & SOURCE_MAP!=0;
     let mut code = if features & 1 != 0 {
-        let (lowered,origins) = crate::css_nesting::lower(src,features & 2 == 0)?;
+        let (lowered,origins) = crate::css_nesting::lower(src,features)?;
         if mapped && lowered!=src { return Err("Cannot preserve CSS source positions across nesting expansion"); }
         print(&lowered,flags,features,&mut comments,&mut positions,origins)?
     } else { print(src,flags,features,&mut comments,&mut positions,Vec::new())? };
@@ -1229,7 +1231,7 @@ fn print(src: &str, flags: u8, features: u32, comments: &mut String,positions:&m
     // be recovered unambiguously. Other warnings disable rule rewriting.
     let original = flags & 128 != 0 && !p.compact;
     if !original && p.syntax && p.log.count == p.log.recovered_layers && p.log.count < 128 && end == tokens.len()-1 {
-        if let Some(reduced) = crate::css_rules::reduce(&tokens) {
+        if let Some(reduced) = crate::css_rules::reduce(&tokens,features & PRESERVE != 0) {
             let mut next = Printer { source:src, notices:Vec::new(), points:Vec::new(), out:String::new(),log:Log::new(),compact:p.compact,syntax:true,ascii:p.ascii,features };
             next.rules(&reduced,0,reduced.len()-1,0,true,false);
             if next.log.count == 0 { p.out = next.out; p.points=next.points; }
@@ -1267,7 +1269,7 @@ fn print(src: &str, flags: u8, features: u32, comments: &mut String,positions:&m
             if !comments.is_empty() { comments.push(','); }
             let text = crate::css_text::comment(src,start,&src[start..end],0,
                 features & (OMIT_LEGAL | NO_INLINE_STYLE) == 0);
-            crate::data::quote(&text,comments);
+            crate::text::quote(&text,comments);
         }
         if original {
             p.out.push_str(&src[from..start]);
@@ -1276,4 +1278,14 @@ fn print(src: &str, flags: u8, features: u32, comments: &mut String,positions:&m
     }
     if original { p.out.push_str(&src[from..]); }
     Ok(p.out)
+}
+
+// The CSS feature bank includes the source map, notice and preservation
+// bits. Do not pass through JS header or module format settings.
+pub fn transform(source:&str, flags:u8, features:u32) -> ResultOf<String> {
+    if flags==124 || flags==125 {
+        return crate::css_modules::emit(source,flags==124,features);
+    }
+    if features & 16384 != 0 {return crate::css_modules::print_local(source,flags);}
+    emit_for_target(source,flags,features & (524287 | PRESERVE) & !65536)
 }

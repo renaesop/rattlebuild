@@ -52,6 +52,48 @@ After a full Linux run, use `node scripts/compat-coverage.mjs` to compare the ex
 
 Full compatibility requires adapters for internal Go assertions, complex diagnostics, snapshots, browser and Deno environments, source-map integration tests, decorators, third-party suites and other Make targets. The compiler also needs syntax lowering, live module bindings, cycle handling, plugins and additional APIs. Keep the upstream corpus pristine when expanding coverage. Update its pin, digest, inventory checks and attribution together.
 
+## esbuild 0.28.2 compatibility update
+
+A single full run of `npm run test:upstream` on Linux x64 with Node.js 22.22.0 passed **16,819 of 16,828 checks** (99.95%). This includes all 13 Wasm CLI checks with the native esbuild 0.28.2 reference available. The archive, expected outputs and dev.82 Linux baseline are unchanged.
+
+Compared with the 16,730 passes on this checkout before the compatibility changes, 89 more checks passed. Compared with the dev.82 Linux baseline, `node scripts/compat-coverage.mjs` reported 92 fixes, no missing checks, no added checks and no regressions.
+
+| Checks | Passed | Failed |
+| --- | ---: | ---: |
+| Comparisons extracted from Go tests | 12,906 | 1 |
+| Unix bundler snapshots | 1,064 | 4 |
+| JavaScript API and plugins | 1,370 | 0 |
+| Wasm CLI | 9 | 4 |
+| End-to-end CLI | 1,470 | 0 |
+
+The strict command still exits with status 1. The inventory also tracks 1,400 Go parent functions and 33 Make targets with overlapping coverage. In a separate full run, `npm test` passed 2,877 tests with no failures. Two tests require a case-insensitive filesystem and were skipped on this Linux volume.
+
+The parser adapter now runs Go parser diagnostics through `printParsed`, as it does for printed output. The pinned parser chooses a JSX loader hint based on [the calling API](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/js_parser/js_parser.go#L4040-L4052). The runner still compares the full log. JavaScript and command-line hints have separate [API tests](../esbuild-parity.test.mjs) and [CLI tests](../cli.test.mjs).
+
+Earlier fixes covered TypeScript and quoted properties, block function names, JSX development receivers, conditional CSS layers and `using` exports. The [compatibility tests](../esbuild-parity.test.mjs) cover both the default layer ordering and the opt-in `preserveCSSSemantics` mode. The pre-link printer hoists exported resource bindings. Executable modules retain initialization checks for early reads.
+
+The six additional Unix passes since the previous 16,813 result are listed below. The [regression tests](../linked-compat.test.mjs) cover the pre-link output and executable builds.
+
+| Snapshot | Behavior checked |
+| --- | --- |
+| `TestThisWithES6Syntax` | Distinguish an import-only script's receiver from the undefined receiver of an explicit ES module. |
+| `TestInject` | Preserve provider order, avoid name collisions and resolve external string exports by their original keys. |
+| `TestMetafileVariousCases` | Share the runtime chunk and record static, external, asset and dynamic imports and their byte counts. |
+| `TestManglePropsImportExportBundled` | Keep export names separate from mangled property reads and destructuring keys. |
+| `TestTSLowerObjectRest2017NoBundle` | Lower parameters, loop and catch bindings and assignments. Preserve the original value of an assignment. |
+| `TestTSExperimentalDecorators` | Evaluate computed keys once, apply parameter and member decorators in order, and preserve the class binding after replacement. |
+
+The pre-link printer allocates a symbol for an external string re-export such as `"t.x"`. Executable builds read the original key on the external namespace. The [style import test](../serve.test.mjs) also checks that direct `eval("this")` in the CommonJS wrapper retains the isolated receiver. Exposing the host global through that expression would cross the intended isolation boundary.
+
+Four Unix bundler snapshots still differ from the archived output.
+
+| Area | Snapshot tests | Difference |
+| --- | --- | --- |
+| ES5 JSON | `TestLoaderJSONPrototypeES5` | Preserve an own `__proto__` data property. The same difference affects the ES5 printer assertion in `TestObject`. |
+| Static super and async generators | `TestLowerStaticAsyncSuperES2021NoBundle`, `TestLowerStaticSuperES2021NoBundle`, `TestLowerAsyncGeneratorNoAwait` | Node.js 22.22.0 rejects the expected JavaScript under `--check --input-type=module` because of an out-of-class `super` or a `for await` loop in a synchronous generator. It accepts the corresponding Rattlebuild output. |
+
+The four Wasm CLI checks `stdoutLargeTest`, `outfileLargeTest`, `importRelativeFileTest` and `importAbsoluteFileTest` read files outside the working directory. The first two also exceed 256 KiB. The CLI and compiler retain these limits.
+
 ## v0.3.0-dev.82 Linux test run
 
 Linux x64 on Node.js 22.22.2 passed 16,727 of 16,828 executed checks (99.40%). The strict command exited with status 1. The pinned source archive, assertions and expected output bytes are unchanged.

@@ -1,0 +1,10 @@
+// Append to the caller's buffer unless the result has to outlive this call.
+pub(crate) fn append_parts(out:&mut String, parts:&[&str]) {
+    for part in parts {out.push_str(part);}
+}
+
+pub(crate) fn join(parts:&[&str])->String {
+    let mut out=String::new();
+    append_parts(&mut out,parts);
+    out
+}

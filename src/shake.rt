@@ -240,7 +240,7 @@ fn type_test(src:&str,t:&[Token],a:usize,b:usize,ready:&[&str],bundle:bool)->boo
         !matches!(word(lit).as_bytes().first(),Some(34|39)) ||
         t[op].left!=a || t[op].right!=a+4 {return false;}
     let name=word(ty+1);
-    if !read(src,t,ty+1,ready) && !(bundle && t[ty+1].atom && crate::parser::binding_name(name) &&
+    if !read(src,t,ty+1,ready) && !(bundle && t[ty+1].atom && crate::names::binding_name(name) &&
         !src.contains("global") && !src.contains("window") && !src.contains("definePropert") &&
         t.iter().all(|tok|text(src,*tok)!=name || tok.atom && !tok.key && !tok.hidden)) {return false;}
     let Some(s)=crate::fold::string_value(word(lit)) else {return false;};
@@ -307,7 +307,7 @@ fn array_binding<'a>(src:&'a str,t:&[Token],a:usize,b:usize,names:&mut Vec<&'a s
         if text(src,t[i])=="," {i+=1;continue;}
         let rest=text(src,t[i])=="...";
         if rest {i+=1;}
-        if i>=b || !crate::parser::binding_name(text(src,t[i])) {return false;}
+        if i>=b || !crate::names::binding_name(text(src,t[i])) {return false;}
         names.push(text(src,t[i]));
         i+=1;
         if i>=b || text(src,t[i])!="]" && (rest || text(src,t[i])!=",") {return false;}
@@ -337,7 +337,7 @@ fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,intrins
     if word(a)=="function" || word(a)=="class" && (t[a].inert_end==b ||
         intrinsics && standard_base(src,t,a,b)) {
         let index=if word(a+1)=="*" {a+2}else{a+1};
-        if index<b && crate::parser::binding_name(word(index)) {
+        if index<b && crate::names::binding_name(word(index)) {
             names.push(word(index));
             if word(a)=="function" {ready.push(word(index));}
         }
@@ -356,7 +356,7 @@ fn candidates<'a>(src:&'a str,t:&[Token],mut a:usize,b:usize,bundle:bool,intrins
     }
     let mut i=a+1;
     while i<b {
-        if t[i].hidden || !crate::parser::binding_name(word(i)) {names.clear();return;}
+        if t[i].hidden || !crate::names::binding_name(word(i)) {names.clear();return;}
         let name=word(i);
         i+=1;
         while i<b && t[i].hidden {i+=1;}
@@ -398,7 +398,7 @@ fn prune_literals(src:&str,t:&mut [Token],ranges:&[(usize,usize)],keep:&str) {
         let mut i=a+1;
         while i<b {
             let name=text(src,t[i]);
-            if !crate::parser::binding_name(name) || text(src,t[i+1])!="=" ||
+            if !crate::names::binding_name(name) || text(src,t[i+1])!="=" ||
                 !scalar(src,t,i+2,false) || i+3<b && text(src,t[i+3])!="," {break;}
             let cost=t.len()+keep.len();
             if cost>budget {return;}
@@ -445,22 +445,6 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
     let mut standard=bundle && intrinsics && !src.contains("import") && !src.contains("global") &&
         !src.contains("window") && !src.contains("self") && !src.contains("this") &&
         !src.contains("Function") && !src.contains("Reflect") && !tokens.iter().any(|v|v.escaped);
-    // Function and var bindings are initialized during declaration
-    // instantiation. A lexical binding, an import in a cycle or a host
-    // accessor may still throw or have effects even under typeof.
-    let mut hoisted=Vec::new();
-    if bundle && src.contains("typeof") && !tokens.iter().any(|v|v.escaped) {
-        for &(a,b) in ranges {
-            if b<=a+1 || tokens[a].hidden || tokens[a].module_marker {continue;}
-            let word=|i:usize|text(src,tokens[i]);
-            let start=if word(a)=="async" && word(a+1)=="function" {a+1}else{a};
-            if !matches!(word(start),"function"|"var") {continue;}
-            let key=if word(start)=="function" && word(start+1)=="*" {start+2}else{start+1};
-            if key<b && !tokens[key].hidden && crate::parser::binding_name(word(key)) {
-                hoisted.push(word(key));
-            }
-        }
-    }
     let mut ready=Vec::new();
     let mut owned=Vec::new();
     let mut names = Vec::new();
@@ -479,6 +463,15 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
                 value.as_bytes()[0].is_ascii_digit() {owned.push(default_name);}
         } else if global_undefined || !tokens[start..end].iter().any(|v|text(src,*v)=="undefined") {
             candidates(src,tokens,start,stop,bundle,standard,&mut ready,&mut owned);
+            // Imported identifiers are live references. An unused plain
+            // alias need not read the export, but must not drop the import's
+            // side effects. Leave property accesses and patterns alone.
+            if bundle && owned.is_empty() && stop==start+4 && matches!(text(src,tokens[start]),"var"|"let"|"const") &&
+                text(src,tokens[start+2])=="=" && tokens[start+3].atom &&
+                crate::names::binding_name(text(src,tokens[start+1])) &&
+                imports.split_ascii_whitespace().any(|name|name==text(src,tokens[start+3])) {
+                owned.push(text(src,tokens[start+1]));
+            }
         }
         if standard && start<stop {
             // Any earlier expression statement, computed write or
@@ -487,9 +480,9 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
             standard=match word(start) {
                 "var"|"let"|"const" if start+1<stop => {
                     if word(start+1)=="[" {!owned.is_empty()}
-                    else {crate::parser::binding_name(word(start+1)) && (stop==start+2 ||
+                    else {crate::names::binding_name(word(start+1)) && (stop==start+2 ||
                         stop==start+4 && word(start+2)=="=" && (scalar(src,tokens,start+3,false) ||
-                        crate::parser::binding_name(word(start+3))))}
+                        crate::names::binding_name(word(start+3))))}
                 }
                 "class" => tokens[start].class_body+2==stop && (stop==start+4 ||
                     stop==start+6 && word(start+2)=="extends" && tokens[start+3].atom),
@@ -498,8 +491,17 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
         }
         let removable = tokens[start].expr_stmt && (inert_invocation(src,&tokens[start..end],start,&ready) ||
             inert_statement(src,tokens,start,stop,&ready) ||
-            stop==start+2 && text(src,tokens[start])=="typeof" &&
-                inert_statement(src,tokens,start,stop,&hoisted));
+            bundle && stop==start+1 && number(text(src,tokens[start])) ||
+            bundle && {
+                let mut a=start;
+                let mut b=stop;
+                while b>a+2 && tokens[a].group_end==b {a+=1;b-=1;}
+                b==a+3 && text(src,tokens[a])=="import" && text(src,tokens[a+1])=="." && text(src,tokens[a+2])=="meta"
+            } ||
+            bundle && stop==start+4 && type_test(src,tokens,start,stop,&ready,true) ||
+            bundle && stop==start+2 && text(src,tokens[start])=="typeof" &&
+                tokens[start].unary && tokens[start].right==stop && tokens[start+1].atom &&
+                crate::names::binding_name(text(src,tokens[start+1])));
         // A following string may become a Directive Prologue if all
         // preceding statements are removed. Keep its nearest boundary.
         let mut after=end;

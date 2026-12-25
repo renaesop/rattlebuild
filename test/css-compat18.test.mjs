@@ -49,7 +49,7 @@ test('legacy pseudo-elements are excluded from & even with escapes and mixed cas
   assert.equal(min('.box:hover{&{color:red}}'),'.box:hover{color:red}\n')
 })
 
-const old=source=>transformSync(source,{loader:'css',minifyWhitespace:true,
+const old=source=>transformSync(source,{loader:'css',preserveCSSSemantics:true,minifyWhitespace:true,
   supported:{nesting:false,'is-pseudo-class':false}})
 
 test('unequal parent specificity keeps :is on old targets and warns at the substituted selector',()=>{

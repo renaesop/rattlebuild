@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {buildSync} from '../index.mjs'
 
 function bundle(entry,styles){
- const result=buildSync({entryPoints:['a.css'],bundle:true,write:false,minifyWhitespace:true,
+ const result=buildSync({entryPoints:['a.css'],bundle:true,write:false,minifyWhitespace:true,preserveCSSSemantics:true,
   files:{'a.css':entry,...styles}})
  return result.outputFiles[0].text
 }

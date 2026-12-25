@@ -55,11 +55,13 @@ test('unknown reverse keys can replace earlier members, while later stores win',
   assert.deepEqual(hints,['string'])
 })
 
-test('dynamic values supplied by a binding still produce reverse mappings',()=>{
+test('imported enum constants inline independently of runtime reverse mappings',()=>{
   const code=bundle('Start,Count=123,Tag="ready",Read=next','record(S.Start,S.Count,S.Tag,S.Read)')
   assert.deepEqual(run(code,5),[[0,123,'ready',5]])
-  assert.deepEqual(run(code,'Count'),[[0,'Read','ready','Count']])
-  assert.deepEqual(run(code,'Tag'),[[0,123,'Read','Tag']])
+  assert.deepEqual(run(code,'Count'),[[0,123,'ready','Count']])
+  assert.deepEqual(run(code,'Tag'),[[0,123,'ready','Tag']])
+  const table=bundle('Start,Count=123,Tag="ready",Read=next','record(S)')
+  for(const name of ['Count','Tag']) assert.equal(run(table,name)[0][0][name],'Read')
 })
 
 test('calls in the enum can mutate or expose its object and members',()=>{

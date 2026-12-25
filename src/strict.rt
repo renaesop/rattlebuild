@@ -60,7 +60,7 @@ impl<'a> Rules<'a> {
     }
 
     pub fn parameters(&mut self,tokens:&[Token],names:&mut Vec<(&str,usize)>,unique:bool) -> Result<(),&'static str> {
-        names.sort_unstable();
+        crate::order::sort(names);
         for i in 1..names.len() {
             let (name,at)=names[i];
             if names[i-1].0==name {
@@ -84,7 +84,7 @@ impl<'a> Rules<'a> {
             if t.with_stmt {issues.push(i);}
         }
         if issues.is_empty() {return Ok(());}
-        issues.sort_unstable();
+        crate::order::sort(&mut issues);
         let mut log=crate::diagnostics::Log::new();
         for i in issues {
             let msg=if tokens[i].with_stmt {"With statements cannot be used with the \"esm\" output format due to strict mode"}
@@ -114,7 +114,7 @@ impl<'a> Rules<'a> {
             self.ranges.push((0,tokens.len(),marker));
         }
         if self.ranges.is_empty() { return Ok(()); }
-        self.functions.sort_unstable();
+        crate::order::sort(&mut self.functions);
         for pair in self.functions.windows(2) {
             let (scope,name,i)=pair[1];
             if pair[0].0==scope && pair[0].1==name &&
@@ -122,7 +122,7 @@ impl<'a> Rules<'a> {
                 self.issues.push((i,Issue::Function(pair[0].2,scope==0)));
             }
         }
-        self.ranges.sort_unstable();
+        crate::order::sort(&mut self.ranges);
         self.issues.sort_unstable_by_key(|x| x.0);
         let mut covered=0;
         let mut next=0;

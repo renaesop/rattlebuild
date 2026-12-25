@@ -5,7 +5,7 @@ import {transformSync} from '../index.mjs'
 const lower=(source,useIs=true)=>transformSync(source,{
   loader:'css',minifyWhitespace:true,supported:{nesting:false,'is-pseudo-class':useIs},
 })
-const compact=source=>transformSync(source,{loader:'css',minify:true}).code
+const compact=source=>transformSync(source,{loader:'css',preserveCSSSemantics:true,minify:true}).code
 
 test('the implicit :has anchor applies to the element matched by the entire parent selector',()=>{
   // A .shell ancestor can enclose .item itself, with .row below .item.
@@ -98,7 +98,7 @@ test('root selectors, inherited specificity and token boundaries survive syntax 
   assert.equal(compact('div,span:hover{@layer ui{&{color:red}}}'),
     'div,span:hover{@layer ui{&{color:red}}}\n')
   assert.equal(compact('div{&{color:red}color:green}'),'div{color:red;color:green}\n')
-  const result=transformSync('a/**/b{color:red}',{loader:'css',minify:true})
+  const result=transformSync('a/**/b{color:red}',{loader:'css',preserveCSSSemantics:true,minify:true})
   assert.equal(result.code,'a/**/b{color:red}\n')
   assert.deepEqual(result.warnings.map(w=>[w.text,w.location.column]),[['Unexpected "b"',5]])
 })

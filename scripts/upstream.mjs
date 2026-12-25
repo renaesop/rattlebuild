@@ -145,7 +145,9 @@ async function runGo() {
           // expectPrintedCommon in the pinned js_parser package sets
           // OmitRuntimeForTests for every parse, even without MinifySyntax.
           : noAmbiguousLessThan ? await compiler.printParsed(Input,options,{noAmbiguousLessThan:true})
-          : !diagnostic && ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
+          // expectParseErrorCommon also invokes the Go parser directly.
+          // Its loader notes depend on logger.API, as do build diagnostics.
+          : ID.startsWith('internal/js_parser/') ? await compiler.printParsed(Input,options)
           // js_printer passes the parsed tree directly to Print with
           // runtime imports and the configured printer minification.
           : !diagnostic && ID.startsWith('internal/js_printer/') ? await compiler.printParsed(Input,options,{runtimeImports:true})

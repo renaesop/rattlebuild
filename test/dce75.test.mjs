@@ -57,7 +57,7 @@ test('JSX in a plain JS expression reports the tag location and the supported lo
       const item=error.errors?.[0]
       assert.equal(item?.text,'The JSX syntax extension is not currently enabled')
       assert.deepEqual([item.location.file,item.location.line,item.location.column,item.location.length],['view.js',2,11,1])
-      assert.deepEqual(item.notes,[{text:'Use loader: "jsx" for transform, loader: { ".js": "jsx" } for build, or --loader=jsx for command-line standard input.',location:null}])
+      assert.deepEqual(item.notes,[{text:'The esbuild loader for this file is currently set to "js" but it must be set to "jsx" to be able to parse JSX syntax. You can use "loader: { \'.js\': \'jsx\' }" to do that.',location:null}])
       return true
     })
     assert.doesNotThrow(()=>transformSync(source,{loader:'jsx'}))
@@ -77,34 +77,35 @@ test('discarding comma prefixes preserves inline and extracted legal comments',(
   assert.equal(Function('f','let x;'+r.code+'return x')(()=>2),3)
 })
 
-test('coercions keep canonical RegExp flags and user-defined string conversions',()=>{
+test('coercions keep authored RegExp flags and user-defined string conversions',()=>{
   const call='capture(""+/item/ig,/item/ig+"",/item/ig.toString())'
   for(const compact of [false,true]){
     const values=[]
     const capture=(...items)=>values.push(items)
     runInNewContext(emit(call,compact),{capture})
     runInNewContext(emit('RegExp.prototype.toString=()=>"custom";'+call,compact),{capture})
-    assert.deepEqual(values,[['/item/gi','/item/gi','/item/gi'],['custom','custom','custom']])
+    assert.deepEqual(values,[['/item/ig','/item/ig','/item/ig'],['custom','custom','custom']])
   }
 })
 
-test('discarded object keys allow Symbols and both string operands coerce in order',()=>{
+test('discarded computed keys and concatenations use esbuild string coercion order',()=>{
   for(const compact of [false,true]){
     const log=[]
-    const key={[Symbol.toPrimitive](hint){log.push(hint);return Symbol('key')}}
+    const key={[Symbol.toPrimitive](hint){log.push(hint);return 'key'}}
     const left={[Symbol.toPrimitive](hint){log.push(hint);return 3}}
     const code=emit('({a:1,[key]:2,b:3});(left+"")+(read()+"")',compact)
     Function('key','left','read',code)(key,left,()=>{log.push('right');return 4})
-    assert.deepEqual(log,['string','default','right'])
+    assert.deepEqual(log,['default','right','default'])
+    assert.throws(()=>Function('key',code)(Symbol('key')),TypeError)
   }
 })
 
-test('async arrow statements do not assimilate unused thenable results',()=>{
+test('minified async arrow expressions assimilate their final call results',()=>{
   for(const compact of [false,true]){
     const calls=[]
     const result={get then(){calls.push('getter')}}
     const code=emit('(async()=>{read()})();(async()=>{let fn=read;fn()})()',compact)
     Function('read',code)(()=>{calls.push('read');return result})
-    assert.deepEqual(calls,['read','read'])
+    assert.deepEqual(calls,['read','getter','read','getter'])
   }
 })

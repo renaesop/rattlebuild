@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const css=(source,compact=true)=>transformSync(source,{loader:'css',minifySyntax:true,minifyWhitespace:compact}).code
+const css=(source,compact=true)=>transformSync(source,{loader:'css',preserveCSSSemantics:true,minifySyntax:true,minifyWhitespace:compact}).code
 
 test('independent declarations keep the parent before an inlined nesting rule',()=>{
   assert.equal(css('.panel{&{opacity:.4;color:green}display:block;visibility:visible}'),

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
 const legacy=(source,minifySyntax=true)=>transformSync(source,{
-  loader:'css', minifyWhitespace:true, minifySyntax,
+  loader:'css',preserveCSSSemantics:true, minifyWhitespace:true, minifySyntax,
   supported:{'modern-rgb-hsl':false,hwb:false,'hex-rgba':false},
 }).code
 
@@ -53,7 +53,7 @@ test('a second compilation retains the exact legacy channels',()=>{
   const emitted='a{color:hsla(30,100%,50%,.5);background:rgba(90%,50%,10%,.25)}'
   assert.equal(legacy(emitted),emitted+'\n')
   const result=transformSync('a { color: hwb(0 50% 50%); outline-color: hsl(30 100% 50% / 50%); }',{
-    loader:'css', minifySyntax:true, supported:{hwb:false,'modern-rgb-hsl':false},
+    loader:'css', preserveCSSSemantics:true, minifySyntax:true, supported:{hwb:false,'modern-rgb-hsl':false},
   })
   assert.equal(result.code,'a {\n  color: rgb(50%, 50%, 50%);\n  outline-color: hsla(30, 100%, 50%, .5);\n}\n')
   assert.deepEqual(result.warnings,[])

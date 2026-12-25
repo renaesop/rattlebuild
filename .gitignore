@@ -1,4 +1,6 @@
 node_modules/
+dist/browser/
+dist/transform/
 .tools/
 .DS_Store
 *.tgz

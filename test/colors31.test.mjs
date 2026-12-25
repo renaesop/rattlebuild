@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { transformSync } from '../index.mjs'
 
 const legacy = (source, syntax = true) => transformSync(source, {
-  loader: 'css', minifyWhitespace: true, minifySyntax: syntax,
+  loader: 'css', preserveCSSSemantics: true, minifyWhitespace: true, minifySyntax: syntax,
   supported: {hwb: false, 'modern-rgb-hsl': false, 'hex-rgba': false}
 }).code
 

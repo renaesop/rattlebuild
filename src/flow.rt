@@ -1,4 +1,4 @@
-use crate::lexer::{token, Token};
+use crate::lexer::{next_visible, set_text, spelling, token, Token};
 
 // A branch occupies [start,end); [value,stop) excludes braces, the
 // return/throw keyword and any explicit statement terminator.
@@ -20,6 +20,7 @@ struct Flow<'a> {
     pool: &'a mut Vec<String>,
     out: Vec<Token>,
     optional: bool,
+    mangle_keys: bool,
 }
 
 fn hide(tokens: &mut [Token]) {
@@ -33,14 +34,11 @@ fn hide(tokens: &mut [Token]) {
 
 impl<'a> Flow<'a> {
     fn text(&self, i: usize) -> &str {
-        let t = self.tokens[i];
-        if t.replacement > 0 { self.pool[t.replacement-1].as_str() }
-        else { &self.src[t.start..t.end] }
+        spelling(self.src,&self.tokens[i],self.pool)
     }
 
-    fn next(&self, mut i: usize, end: usize) -> usize {
-        while i < end && self.tokens[i].hidden { i += 1; }
-        i
+    fn next(&self, i: usize, end: usize) -> usize {
+        next_visible(self.tokens,i,end)
     }
 
     // Look through a block only when it is empty or contains exactly
@@ -191,8 +189,7 @@ impl<'a> Flow<'a> {
         let old = self.tokens[at];
         let mut t = token(old.start,old.end,false);
         t.original = old.original;
-        self.pool.push(String::from(spelling));
-        t.replacement = self.pool.len();
+        set_text(&mut t,self.pool,spelling);
         t.pad = spelling == ":" || spelling == ";";
         t.unary = spelling == "!";
         t.atom = matches!(spelling,"true" | "false");
@@ -453,6 +450,16 @@ impl<'a> Flow<'a> {
         true
     }
 
+    // Even identical constant arms must still evaluate the test.
+    fn equal_arms(&mut self, a: usize, q: usize, yes: usize, colon: usize, b: usize) {
+        self.put(a,"(");
+        if !self.value(a,q,0) {return;}
+        self.put(q,",");
+        if !self.value(yes,colon,0) {return;}
+        self.put(colon,")");
+        self.replace(a,b);
+    }
+
     // Only traverse positions that undergo ToBoolean. A logical operand
     // used for its value, or the LHS of ??, must retain its Boolean type.
     fn truth_context(&mut self, a: usize, b: usize, depth: usize) {
@@ -534,12 +541,7 @@ impl<'a> Flow<'a> {
                     self.constant(yes,colon).is_some() && self.constant(no,b).is_some() &&
                     self.text(yes)==self.text(no) && !self.tokens[a..b].iter().any(|t|t.module_marker||t.jsx) {
                     self.out.clear();
-                    self.put(a,"(");
-                    if !self.value(a,q,0) {return;}
-                    self.put(q,",");
-                    if !self.value(yes,colon,0) {return;}
-                    self.put(colon,")");
-                    self.replace(a,b);
+                    self.equal_arms(a,q,yes,colon,b);
                     return;
                 }
             }
@@ -617,12 +619,7 @@ impl<'a> Flow<'a> {
             }
             if name && self.tokens[yes].atom && self.tokens[no].atom {
                 if t == f && self.constant(yes,colon).is_some() && !self.discarded(a,b) {
-                    self.put(a,"(");
-                    if !self.value(a,q,0) { return; }
-                    self.put(q,",");
-                    if !self.value(yes,colon,0) { return; }
-                    self.put(colon,")");
-                    self.replace(a,b);
+                    self.equal_arms(a,q,yes,colon,b);
                     return;
                 }
                 if let Some(truth) = self.constant(yes,colon) {
@@ -842,7 +839,7 @@ impl<'a> Flow<'a> {
     fn bare_var(&self,open:usize,end:usize)->Option<usize> {
         if open+4>end || !self.tokens[open].block || self.text(open)!="{" || self.text(end-1)!="}" ||
             self.text(open+1)!="var" || self.tokens[open+1].statement_end!=end-1 ||
-            !crate::parser::binding_name(self.text(open+2)) || self.tokens[open..end].iter().any(|t|t.hidden || t.escaped ||
+            !crate::names::binding_name(self.text(open+2)) || self.tokens[open..end].iter().any(|t|t.hidden || t.escaped ||
                 t.module_marker || t.jsx || t.resource) {return None;}
         if end==open+4 || end==open+5 && self.text(open+3)==";" {Some(open+2)}else{None}
     }
@@ -1309,6 +1306,20 @@ impl<'a> Flow<'a> {
         // lists. Require every argument slot to be gone. Do not infer
         // anything about an iterator from the spelling of its operand.
         let call=self.tokens[a].group_end;
+        // Shorten a discarded async IIFE without dropping its promise
+        // boundary. Forwarded locals may already be hidden in the body.
+        if outer.kind==Kind::Expr && b>=a+11 && b-a<=256 && call==b-2 &&
+            self.text(a+1)=="async" && self.text(a+2)=="(" && self.text(a+3)==")" &&
+            self.text(a+4)=="=>" && self.tokens[a+5].block && self.text(a+5)=="{" &&
+            self.tokens[a+5].function_end==call-1 && self.text(call)=="(" &&
+            self.tokens[call].right==b && !self.tokens[a..b].iter().any(|t|t.jsx || t.module_marker || t.pure) {
+            let body=self.arm(a+5,call-1);
+            if body.kind==Kind::Expr && body.value<body.stop && !self.tokens[body.value].directive &&
+                self.text(body.value)!="{" && self.value(body.value,body.stop,1) {
+                self.replace(a+5,call-1);
+            }
+            return;
+        }
         if b < a+8 || b-a > 256 || call<a+6 || call>b-2 ||
             self.tokens[a+1].function_end != call-1 || self.text(a+1) != "(" ||
             self.text(a+2) != ")" || self.text(a+3) != "=>" || self.text(call) != "(" ||
@@ -1508,6 +1519,15 @@ impl<'a> Flow<'a> {
         true
     }
 
+    // Only the spelling changes. Keep the original tokens, their statement
+    // boundaries and their source positions in both control-flow passes.
+    fn while_to_for(&mut self, start: usize, body: usize) {
+        self.out.clear();
+        set_text(&mut self.tokens[start],self.pool,"for");
+        set_text(&mut self.tokens[start+1],self.pool,"(;");
+        set_text(&mut self.tokens[body-1],self.pool,";)");
+    }
+
     fn iteration(&mut self, start: usize, end: usize) {
         if end-start > 1024 || end-start < 5 || self.text(start+1) != "(" { return; }
         let mut body = start+3;
@@ -1525,17 +1545,9 @@ impl<'a> Flow<'a> {
                 }
             }
         }
-        if counted { self.break_test(start,body,end); return; }
         self.break_test(start,body,end);
-        if self.text(start)=="for" {return;}
-        self.out.clear();
-        self.put(start,"for");
-        self.put(start+1,"(;");
-        self.put(body-1,";)");
-        self.tokens[start].replacement = self.out[0].replacement;
-        self.tokens[start+1].replacement = self.out[1].replacement;
-        self.tokens[body-1].replacement = self.out[2].replacement;
-        self.out.clear();
+        if counted || self.text(start)=="for" {return;}
+        self.while_to_for(start,body);
         if self.tokens[body].block && self.text(body) == "{" {
             let close = end-1;
             // Consider direct children only. A continue inside a conditional
@@ -1861,6 +1873,10 @@ impl<'a> Flow<'a> {
     fn list_effects(&mut self, stmt:usize, a:usize, b:usize, object:bool, vars:&[(&str,usize,bool)]) -> bool {
         let mut i=a+1;
         let mut kept=false;
+        // An unused object with no spread can be reduced to the sequence
+        // of key coercions and value reads. Spread still needs a container.
+        let sequence=object && !(i..b-1).any(|j|self.text(j)=="...") &&
+            (i..b-1).any(|j|self.text(j)=="[" && self.tokens[j].key);
         while i<b-1 {
             if !object && self.text(i)=="," { i+=1; continue; }
             let first=i;
@@ -1868,9 +1884,23 @@ impl<'a> Flow<'a> {
             let computed=object && self.text(i)=="[";
             if spread { i+=1; }
             else if computed {
-                if i+4>=b-1 || !self.tokens[i].key || !self.tokens[i+1].atom ||
-                    self.text(i+2)!="]" || self.text(i+3)!=":" { return false; }
-                i+=4;
+                if i+4>=b-1 || !self.tokens[i].key {return false;}
+                let key=i+1;
+                if self.tokens[key].atom {
+                    i=key+1;
+                    // A direct call can have nested arguments. Only the
+                    // call result, never the arguments, supplies the key.
+                    if self.text(i)=="(" && self.tokens[i].left==key && self.tokens[i].right>i {
+                        if !crate::names::binding_name(self.text(key)) {return false;}
+                        i=self.tokens[i].right;
+                    }
+                } else if key+5<b-1 && self.tokens[key].paren_end==key+5 &&
+                    self.tokens[key+1].atom && self.text(key+2)=="," && self.tokens[key+3].atom &&
+                    matches!(self.text(key+3).as_bytes().first(),Some(34|39)) {
+                    i=key+5;
+                } else {return false;}
+                if i+2>=b-1 || self.text(i)!="]" || self.text(i+1)!=":" {return false;}
+                i+=2;
             } else if object {
                 if !self.tokens[i].key {return false;}
                 if self.text(i+1)==":" {i+=2;}
@@ -1889,7 +1919,35 @@ impl<'a> Flow<'a> {
             // A quoted literal is already a property key. Other values
             // can invoke a conversion method or yield a Symbol.
             let convert=computed && !matches!(self.text(first+1).as_bytes().first(),Some(34|39));
-            if spread || convert || !inert {
+            if sequence {
+                if convert {
+                    if kept {self.put(first,",");}
+                    let key=first+1;
+                    let close=value-2;
+                    for j in key..close {
+                        let mut token=self.tokens[j];
+                        // Retain the quoted-key policy for the result of
+                        // a sequence after removing its enclosing brackets.
+                        if self.mangle_keys && j+2==close && self.text(key)=="(" && !token.key_annotation {
+                            token.key_annotation=true;
+                            token.property_name=3;
+                        }
+                        self.out.push(token);
+                    }
+                    self.put(close,"+");
+                    self.put(close,"\"\"");
+                    kept=true;
+                }
+                if !inert {
+                    if kept {self.put(value,",");}
+                    let mut token=self.tokens[value];
+                    token.key=false;
+                    token.property_name=0;
+                    self.out.push(token);
+                    for j in value+1..i {self.out.push(self.tokens[j]);}
+                    kept=true;
+                }
+            } else if spread || convert || !inert {
                 if kept {self.put(first-1,",");}
                 else {
                     if object {self.put(stmt,"(");}
@@ -1902,7 +1960,7 @@ impl<'a> Flow<'a> {
             }
             i+=1;
         }
-        if kept {
+        if kept && !sequence {
             self.put(b-1,if object {"}"} else {"]"});
             if object {self.put(b,")");}
         }
@@ -1954,6 +2012,20 @@ impl<'a> Flow<'a> {
             return;
         }
         if self.tokens[a..end].iter().any(|t|t.block) {return;}
+        // In a direct call argument a discarded read of a module var
+        // cannot throw. Leave possible global getters and TDZ reads alone.
+        if b==a+8 && self.tokens[a].atom && self.text(a+1)=="(" &&
+            self.tokens[a+1].left==a && self.tokens[a+1].right==b &&
+            self.tokens[a+2].paren_end==b-1 && self.tokens[a+3].atom &&
+            self.text(a+4)=="," && self.tokens[a+5].atom {
+            if let Ok(k)=vars.binary_search_by_key(&self.text(a+3),|v|v.0) {
+                if vars[k].2 && !self.tokens[vars[k].1].hidden {
+                    hide(&mut self.tokens[a+2..a+5]);
+                    self.tokens[b-2].hidden=true;
+                    return;
+                }
+            }
+        }
         if b>a+6 && self.tokens[a+3].left==a && self.tokens[a+3].right==b &&
             matches!(self.text(a+3),"&&"|"||") && self.tokens[a+1].left==a && self.tokens[a+1].right==a+3 &&
             self.optional_guard(a,end,a,a+4,b,self.text(a+3)=="||") {return;}
@@ -2282,13 +2354,7 @@ impl<'a> Flow<'a> {
         // The value optimizer deliberately skips dynamic environments.
         // Rewriting the loop's punctuation here never moves a read.
         if self.text(start)=="while" && self.text(start+1)=="(" && self.text(body-1)==")" {
-            self.out.clear();
-            self.put(start,"for");
-            self.put(start+1,"(;");
-            self.put(body-1,";)");
-            self.tokens[start].replacement=self.out[0].replacement;
-            self.tokens[start+1].replacement=self.out[1].replacement;
-            self.tokens[body-1].replacement=self.out[2].replacement;
+            self.while_to_for(start,body);
         }
         let stop=self.tokens[body].statement_end;
         if stop<=body || stop>end {return;}
@@ -2425,7 +2491,17 @@ impl<'a> Flow<'a> {
             if self.tokens[start].hidden { return; }
         }
         if !head.in_list { return; }
-        let next = self.tokens[end];
+        // Skip completely discarded expressions in this statement list.
+        // Never cross a block boundary or a partially hidden statement.
+        let mut sibling=end;
+        while self.tokens[sibling].hidden && self.tokens[sibling].in_list && self.tokens[sibling].expr_stmt {
+            let stop=self.tokens[sibling].statement_end;
+            if stop<=sibling || stop>=self.tokens.len() || stop-start>2048 ||
+                self.tokens[sibling..stop].iter().any(|t|!t.hidden) {break;}
+            sibling=stop;
+        }
+        let next = self.tokens[sibling];
+        if sibling!=end && !next.expr_stmt {return;}
         if !next.hidden && next.in_list && next.control_body>end && self.text(end)=="for" {
             self.loop_init(start,end);
             return;
@@ -2446,7 +2522,7 @@ impl<'a> Flow<'a> {
         // Keep a direct SuperCall at a statement boundary. Field lowering
         // inserts initializers immediately after it, before the next effect.
         if self.text(start)=="super" && self.text(start+1)=="(" ||
-            self.text(end)=="super" && self.text(end+1)=="(" {return;}
+            self.text(sibling)=="super" && self.text(sibling+1)=="(" {return;}
         if next.if_body > end+3 && self.tokens[next.if_body].statement_end == next.statement_end {
             let arm = self.arm(next.if_body,next.statement_end);
             if matches!(arm.kind,Kind::Throw | Kind::Return) {
@@ -2474,10 +2550,16 @@ impl<'a> Flow<'a> {
             self.precedence(start,end-1) != 255 {
             self.put(end-1,",");
             self.tokens[end-1] = self.out[0];
+            // A class following a comma is in expression position.
+            if next.group_end>sibling+2 && next.group_end+1==next.statement_end &&
+                self.text(sibling+1)=="class" && self.text(next.group_end)==";" {
+                self.tokens[sibling].hidden=true;
+                self.tokens[next.group_end-1].hidden=true;
+            }
             self.tokens[start].statement_end = next.statement_end;
             return;
         }
-        if next.statement_end-start > 256 { return; }
+        if sibling!=end || next.statement_end-start > 256 { return; }
         let second = self.arm(end,next.statement_end);
         if second.value >= second.stop || self.tokens[end].block { return; }
         if second.kind == Kind::Return { self.put(start,"return"); }
@@ -2493,12 +2575,12 @@ impl<'a> Flow<'a> {
 // Visit children and following siblings before their parent. All ranges
 // originate in the parser; punctuation inside strings cannot change them.
 pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>, options:u32,
-                ranges:&[(usize,usize)],vars:&[(&str,usize,bool)]) {
+                ranges:&[(usize,usize)],vars:&[(&str,usize,bool)],mangle_keys:bool) {
     // Moving a statement must not orphan a retained license comment.
     if src.contains("eval") || src.contains("/*!") || src.contains("//!") ||
         src.contains("@license") || src.contains("@preserve") ||
         tokens.iter().any(|t| t.with_stmt) { return; }
-    let mut flow = Flow { src, tokens, pool, out: Vec::new(), optional:options & 64==0 };
+    let mut flow = Flow { src, tokens, pool, out: Vec::new(), optional:options & 64==0, mangle_keys };
     for i in 0..flow.tokens.len() {
         // DebuggerStatement cannot become a comma or logical operand.
         if flow.tokens[i].expr_stmt && flow.text(i)=="debugger" {flow.tokens[i].expr_stmt=false;}
@@ -2548,7 +2630,7 @@ pub fn optimize(src: &str, tokens: &mut [Token], pool: &mut Vec<String>, options
 // on binding values and can also run around a with or direct eval.
 pub fn bodies(src:&str,tokens:&mut [Token],pool:&mut Vec<String>,optional_catch:bool) {
     if src.contains("/*!") || src.contains("//!") || src.contains("@license") || src.contains("@preserve") {return;}
-    let mut flow=Flow{src,tokens,pool,out:Vec::new(),optional:false};
+    let mut flow=Flow{src,tokens,pool,out:Vec::new(),optional:false,mangle_keys:false};
     let mut i=flow.tokens.len();
     while i>0 {
         i-=1;

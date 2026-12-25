@@ -1,6 +1,6 @@
 // ECMA-262 GetTemplateObject. A tagged literal exposes its source spelling,
 // so escaping the slash in place would change what the tag receives.
-use crate::{data,defines,es5,js_string,lexer::Token,lower_class};
+use crate::{data,defines,es5,js_string,lexer::Token};
 
 pub const NO_INLINE:u32=1<<30;
 const PRINT_IMPORTS:u32=1<<29;
@@ -97,8 +97,8 @@ pub fn lower(src:&str,t:&[Token],targets:u32)->Result<String,&'static str> {
         let s=raw(src,item);
         if s.starts_with('_') {taken.push(s);}
     }
-    taken.sort_unstable();
-    let helper=lower_class::fresh(src,t,"__template");
+    crate::order::sort(&mut taken);
+    let helper=crate::names::fresh(src,t,"__template");
     let mut head=String::new();
     if targets & PRINT_IMPORTS!=0 {
         head.push_str("import {__template");
@@ -119,7 +119,7 @@ pub fn lower(src:&str,t:&[Token],targets:u32)->Result<String,&'static str> {
         let word=raw(src,token);
         out.push_str(&src[offset..token.start]);
         if word.starts_with('\x60') {
-            let name=lower_class::temporary_name(&mut n,&taken);
+            let name=crate::names::temporary_name(&mut n,&taken);
             if offset!=0 {head.push(',');}
             head.push_str(&name);
             out.push('(');

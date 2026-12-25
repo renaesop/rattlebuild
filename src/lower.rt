@@ -3,7 +3,7 @@ use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
-pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, mut plan:Option<&mut String>, symbols:&[(String,String)],field_keys:&[String]) -> Result<Option<String>, &'static str> {
+pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bool, mut changed:bool, targets:u32, mut plan:Option<&mut String>, symbols:&[(String,String)],field_keys:&[String],resource_default:&str) -> Result<Option<String>, &'static str> {
     let records=plan.is_some();
     let features = if code.contains("accessor") { features | 65536 } else { features };
     let mut bigint = false;
@@ -17,8 +17,11 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
     loop {
         if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
         let mut tokens = lexer::scan(&code)?;
+        // The hoisted module's local export clause uses the same
+        // multiline layout as an ESM conversion.
+        let layout=if lowered_resources && !resource_default.is_empty() {2}else{0};
         let (_,mut pool) = parser::parse(&code,&mut tokens,false,false,"",false,"","",
-            false,false,false,false,Vec::new(),0)?;
+            false,false,false,false,Vec::new(),layout)?;
         // Module strictness applies even to unreachable awaits. Only
         // after validation can we remove those keywords, and we must do
         // so before resources synthesize asynchronous disposal code.
@@ -56,7 +59,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
             tokens.iter().any(|token| token.resource_targets & resource_features != 0) {
             if lowered_resources {return Err("Incomplete resource lowering");}
             lowered_resources=true;
-            code=crate::resources::lower(&code,&tokens,resource_features,records,targets & (1<<23)!=0)?;
+            code=crate::resources::lower(&code,&tokens,resource_features,records,targets & (1<<23)!=0,resource_default)?;
             changed=true;
             continue;
         }
@@ -77,7 +80,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
                 // them into a generator. Leave other spreads to pass 6.
                 3 | 6 if features & 512 != 0 => {
                     let es5=features & crate::es5::TARGET!=0 || targets & (8 | crate::es5::FOR_OF)!=0;
-                    let mut value=crate::lower_object::lower(&code,&tokens,es5,pass==3,&mut spread_helpers)?;
+                    let mut value=crate::lower_object::lower(&code,&tokens,es5,pass==3,targets & (1<<23)!=0,&mut spread_helpers)?;
                     if value.is_some() {
                         groups += 1;
                         if groups > 24 { return Err("Object spread nesting limit exceeded"); }
@@ -225,7 +228,7 @@ pub(crate) fn sync_meta(src:&str,t:&mut [lexer::Token],pool:&mut Vec<String>,cjs
         sites.push(i);
     }
     if sites.is_empty() {return String::new();}
-    let name=lower_class::fresh(src,t,"import_meta");
+    let name=crate::names::fresh(src,t,"import_meta");
     pool.push(name.clone());
     let message=if old {"\"import.meta\" is not available in the configured target environment and will be empty"}
         else if cjs {"\"import.meta\" is not available with the \"cjs\" output format and will be empty"}
@@ -413,7 +416,7 @@ fn basic(src: &str, tokens: &[lexer::Token], features: u32, targets:u32, bundle:
             out.push_str(&src[from..token.start]);
         } else if features & 1024 != 0 && word == "catch" && next == "{" {
             // Do not shadow an outer binding used by the catch body.
-            if binding.is_empty() {binding=lower_class::fresh(src,tokens,"e");}
+            if binding.is_empty() {binding=crate::names::fresh(src,tokens,"e");}
             out.push_str(&src[from..token.end]);
             out.push('(');
             out.push_str(&binding);

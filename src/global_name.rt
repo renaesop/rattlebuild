@@ -61,7 +61,7 @@ pub fn emit(src: &str, options: u32) -> Result<String,&'static str> {
     let special = meta || words[0] == "this" || astral;
     let mut path = if meta { i = 3; String::from("import.meta") }
         else if astral { String::from("this") }
-        else if special || (parser::binding_name(words[0]) && identifier(words[0])) { escaped(words[0],ascii) }
+        else if special || (crate::names::binding_name(words[0]) && identifier(words[0])) { escaped(words[0],ascii) }
         else { return Err(bad); };
     let mut props = Vec::new();
     if astral { props.push(property(words[0],true)?); }

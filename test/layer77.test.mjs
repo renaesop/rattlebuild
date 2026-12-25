@@ -61,7 +61,7 @@ test('repeated conditions register each named layer before any corresponding ext
   const first='@import "./a.css" supports(display:grid);',second='@import "./a.css" supports(display:flex);'
   const other='@import "./b.css" supports(display:flex);',last='@import "./b.css" supports(display:grid);'
   const files={'a.css':'@layer a;@import "https://cdn.example/a";','b.css':'@layer b;@import "https://cdn.example/b";'}
-  const text=decoded(bundle(first+second+other+first+last+second+other+last,files))
+  const text=decoded(bundle(first+second+other+first+last+second+other+last,files,{preserveCSSSemantics:true}))
   assert.equal(text,'@import"[@layer a;]"supports(display:grid);@import"[@layer a;@layer b;]"supports(display:flex);'+
     '@import"https://cdn.example/a"supports(display:grid);@import"[@layer b;]"supports(display:grid);'+
     '@import"https://cdn.example/a"supports(display:flex);@import"https://cdn.example/b"supports(display:flex);'+

@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const min=source=>transformSync(source,{loader:'css',minify:true}).code
+const min=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
 
 test('HSL and HWB only become hex colors when the authored channels are exact bytes',()=>{
   for(const input of [
@@ -19,7 +19,7 @@ test('HSL and HWB only become hex colors when the authored channels are exact by
     'a{color:rgba(255 0 0/99.999999999999999999%)}',
     'a{color:hsl(30 100% 50%)}',
     'a{color:hwb(1 50% 50%)}',
-  ]) assert.equal(min(input),input+'\n')
+  ]) assert.equal(min(input,{preserveCSSSemantics:true}),input+'\n')
 })
 
 test('lossless hue conversion handles the six sectors, negative turns and normalized grays',()=>{
@@ -42,5 +42,5 @@ test('fractional middle channels, invalid hue units and opaque custom data are p
     'a{--color:hsl(0 100% 50%);color:var(--color)}',
     'a{color:hsl(none 0 100)}',
     'a{color:hsl(calc(var(--hue)) 100% 50%)}',
-  ]) assert.equal(min(input),input+'\n')
+  ]) assert.equal(min(input,{preserveCSSSemantics:true}),input+'\n')
 })

@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const min=source=>transformSync(source,{loader:'css',minify:true}).code
+const min=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
 const legacy=source=>transformSync(source,{loader:'css',minifyWhitespace:true,
   supported:{'modern-rgb-hsl':false,hwb:false,'color-functions':false}}).code
 
@@ -28,7 +28,7 @@ test('literal alpha and RGB byte conversion never tolerates authored rounding er
     'a{color:hsl(0 100% 50%/99.99999999999999%)}',
     'a{color:rgb(254.99999999999999 0 0)}',
     'a{color:rgb(0.000000000000001% 0% 0%)}',
-  ]) assert.equal(min(source),source+'\n')
+  ]) assert.equal(min(source,{preserveCSSSemantics:true}),source+'\n')
 })
 
 test('bounded numeric exponents distinguish dimensions and malformed tokens',()=>{
@@ -45,5 +45,5 @@ test('bounded numeric exponents distinguish dimensions and malformed tokens',()=
     'a{--size:1e2px;width:1em;height:1ex;z-index:1e0}',
     'a{width:1e-;color:rgb(0 0 0/1e-500);animation-delay:1e20s}',
     'a{color:rgb(1e 2 0);background:rgb(var(--red) 0 0)}',
-  ]) assert.equal(min(source),source+'\n')
+  ]) assert.equal(min(source,{preserveCSSSemantics:true}),source+'\n')
 })

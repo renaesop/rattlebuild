@@ -2,25 +2,7 @@ use crate::lexer::at;
 
 type Check = Result<(), &'static str>;
 
-pub fn quote(value: &str, out: &mut String) {
-    let hex = b"0123456789abcdef";
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 32 => {
-                out.push_str("\\u00");
-                out.push(hex[c as usize / 16] as char);
-                out.push(hex[c as usize % 16] as char);
-            }
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-}
+pub use crate::text::quote;
 
 // ECMA-404 has its own lexical grammar. Only valid, fully consumed JSON
 // literals may reach the JavaScript printer. The define option additionally
@@ -286,7 +268,7 @@ impl<'a> Json<'a> {
     fn warnings(&mut self)->String {
         // Sort within each object rather than scanning every previous key.
         // Report in source order, retaining the first occurrence as the note.
-        self.keys.sort_unstable();
+        crate::order::sort(&mut self.keys);
         let mut duplicates=Vec::new();
         let mut first=0;
         for i in 1..self.keys.len() {
@@ -295,7 +277,7 @@ impl<'a> Json<'a> {
             if a.0==b.0 && a.1==b.1 {duplicates.push((b.2,i,first));}
             else {first=i;}
         }
-        duplicates.sort_unstable();
+        crate::order::sort(&mut duplicates);
         let mut records=String::new();
         for (_,i,first) in duplicates.iter().take(128) {
             let a=&self.keys[*first];
@@ -395,7 +377,7 @@ fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8,default_n
                     let mut stem=if let Some(name)=crate::fold::decode_string(printed) {
                         member_stem(&name)
                     } else {String::from("_")};
-                    if !crate::parser::binding_name(&stem) || matches!(stem.as_str(),
+                    if !crate::names::binding_name(&stem) || matches!(stem.as_str(),
                         "eval"|"arguments"|"undefined"|"NaN"|"Infinity"|"module"|"exports"|"require") {
                         stem.push('2');
                     }
@@ -479,7 +461,7 @@ fn allocate(names:&mut [(String,usize)],base:&str)->String {
     let i=slot(names,base);
     if names[i].0.is_empty() {
         names[i]=(String::from(base),2);
-        if crate::parser::binding_name(base) && !matches!(base,"arguments"|"eval") {
+        if crate::names::binding_name(base) && !matches!(base,"arguments"|"eval") {
             return String::from(base);
         }
     }
@@ -536,7 +518,7 @@ fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_
         keys.push((name,i));
     }
     keys.push((String::from("default"),members.len()));
-    keys.sort_unstable();
+    crate::order::sort(&mut keys);
     // Keep only the last value for a repeated key, then allocate locals
     // in source order independently of the sorted public export names.
     for i in 0..keys.len() {

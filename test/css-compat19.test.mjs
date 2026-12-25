@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const min=source=>transformSync(source,{loader:'css',minify:true}).code
+const min=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
 
 test('equal-weight selector lists can inline a plain nesting rule without merging unrelated selectors',()=>{
   for(const [source,expected] of [
@@ -26,7 +26,7 @@ test('unknown forgiving-list branches, unequal weights and pseudo-elements block
     '.a:before,.b:after{&{color:red}}',
     '.a,.b{&&{color:red}}',
     '.outer{.target:where(&),.item{&{z-index:42}}}.target{z-index:0}',
-  ]) assert.equal(min(source),source+'\n')
+  ]) assert.equal(min(source,{preserveCSSSemantics:true}),source+'\n')
 })
 
 test('safe adjacent rules merge across supported type and attribute selectors',()=>{
@@ -66,10 +66,10 @@ test('bounded exponent normalization is exact for box dimensions and transform o
     'a{padding:10px;padding-left:-1e1px}',
     'a{margin:1.e2px 1.e2px;--size:1e2px}',
     'a{width:0.;height:0.%;animation:b 1.s}',
-  ]) assert.equal(min(source),source+'\n')
+  ]) assert.equal(min(source,{preserveCSSSemantics:true}),source+'\n')
 })
 
 test('escaped of keywords count filter specificity before nesting is removed',()=>{
-  assert.equal(min(String.raw`.inner:nth-child(1 \6f f #b),.item.child{&{z-index:42}}.item.child{z-index:0}`),
+  assert.equal(min(String.raw`.inner:nth-child(1 \6f f #b),.item.child{&{z-index:42}}.item.child{z-index:0}`,{preserveCSSSemantics:true}),
     '.inner:nth-child(1 of#b),.item.child{&{z-index:42}}.item.child{z-index:0}\n')
 })

@@ -29,11 +29,13 @@ jobs:
           npm run setup
           npm run build
           git diff --exit-code -- dist/rattlebuild.wasm
+      - name: Check the compressed browser distribution
+        run: npm run test:browser
       - name: Prepare the playground
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           mkdir -p _site/dist
-          cp index.html index.mjs LICENSE NOTICE _site/
+          cp index.html dist/browser/index.mjs LICENSE NOTICE _site/
           cp -r licenses _site/
           cp dist/rattlebuild.wasm _site/dist/
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

@@ -65,7 +65,7 @@ pub fn unlinked_names(src:&str,t:&mut [Token],pool:&mut Vec<String>) {
         let name=&src[token.start..token.end];
         if name.starts_with('_') {reserved.push(name);}
     }
-    reserved.sort_unstable();
+    crate::order::sort(&mut reserved);
     for i in 0..t.len()-1 {
         let end=t[i].inert_end;
         if t[i].class_body!=i+2 || end<=i+3 || t[i].hidden || t[i+1].hidden {continue;}
@@ -236,7 +236,7 @@ impl<'a> Classes<'a> {
     pub fn leave(&mut self,tokens:&[Token]) {
         let scope=&mut self.scopes[self.current-1];
         self.current=scope.parent;
-        scope.names.sort_unstable();
+        crate::order::sort(&mut scope.names);
         for j in 1..scope.names.len() {
             let (name,id)=scope.names[j];
             let (other,prev)=scope.names[j-1];
@@ -337,7 +337,7 @@ impl<'a> Classes<'a> {
 
     pub fn validate(&mut self,src:&str,tokens:&[Token],warn:bool) -> Result<(),&'static str> {
         let word=|i:usize| &src[tokens[i].start..tokens[i].end];
-        self.writes.sort_unstable();
+        crate::order::sort(&mut self.writes);
         for reference in &self.uses {
             let i=reference.name;
             let name=word(i);

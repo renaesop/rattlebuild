@@ -102,12 +102,12 @@ test('a runtime import referenced only in an unreachable arm still evaluates its
   assert.equal(compile('import {Type} from "lib"; if(false){let x:Type}').includes('import'),false)
 })
 
-test('derived constructors bind this only after a live super call',()=>{
+test('assignment fields follow esbuild when a derived constructor omits super',()=>{
   const run=src=>Function(compile(src,{tsconfigRaw:{compilerOptions:{useDefineForClassFields:false}}}))()
   const base='class Base{};class Derived extends Base{field=1;constructor(){'
   assert.deepEqual(run('let events=[];'+base+'events.push("body")}}'+
-    'try{new Derived()}catch(e){events.push(e.name)}return events'),['body','ReferenceError'])
-  assert.deepEqual(run(base+'return {answer:42}}}return new Derived'),{answer:42})
+    'try{new Derived()}catch(e){events.push(e.name)}return events'),['ReferenceError'])
+  assert.throws(()=>run(base+'return {answer:42}}}return new Derived'),ReferenceError)
   assert.deepEqual(run('const seen=[];class Base{constructor(n){seen.push(n)}}'+
     'class Derived extends Base{constructor(public x=9){if(false)super(1);super(2)}}'+
     'return [new Derived().x,...seen]'),[9,2])

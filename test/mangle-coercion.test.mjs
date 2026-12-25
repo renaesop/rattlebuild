@@ -31,11 +31,14 @@ test('unknown primitive conversions retain the hint, object hooks and abrupt com
     const m={get valueOf(){log+='g';return ()=>2}}+3
     return [n,m,log]`,['44',5,'defaultstringg'])
   await check("let x=0;return [[{toString(){x++;return 'A'}}]+'',x]",['A',1])
-  await check("let x='';let a={valueOf(){x+='a';return 1}},b={valueOf(){x+='b';return 2}};(a+'')+(b+'');return x",'ab')
+  await check("let x='';let a={valueOf(){x+='a';return 1}},b={valueOf(){x+='b';return 2}};(a+'')+(b+'');return x",'ba')
   await check("let s=0;try{Symbol()+''+(s=1)}catch(e){return [s,e.name]}",[0,'TypeError'])
   await check("let s=0;try{[Symbol()]+''+(s=1)}catch(e){return [s,e.name]}",[0,'TypeError'])
   await check("let s=0;try{1n+1+[]+(s=1)}catch(e){return [s,e.name]}",[0,'TypeError'])
-  await check("return [''+/ab/ig,/ab/ig.toString()]",['/ab/gi','/ab/gi'])
+  for(const minifySyntax of [false,true]) {
+    const {code}=await transform("return [''+/ab/ig,/ab/ig.toString()]",{minifySyntax})
+    assert.deepEqual(Function(code)(),['/ab/ig',minifySyntax?'/ab/ig':'/ab/gi'])
+  }
   assert.match(await print("Array.prototype.join=f;return []+1"),/\[\] \+ 1/)
 })
 

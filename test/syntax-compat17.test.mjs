@@ -50,9 +50,9 @@ test('a single-use call alias preserves value or discard semantics', () => {
   check('let n=1;const f=()=>{const g=()=>eval("typeof g");return g()};return f()', 'function')
 })
 
-test('discarded async calls must not adopt a thenable returned by an expression statement', async () => {
+test('discarded async calls can adopt a thenable after expression folding', async () => {
   const source='let reads=0;const task=()=>({get then(){reads++}});(async()=>{const run=task;run()})();return reads'
-  for (const compact of [false,true]) assert.equal(Function(print(source,true,compact))(), 0)
+  for (const compact of [false,true]) assert.equal(Function(print(source,true,compact))(), 1)
   assert.equal(await Function(print('return (async()=>{})()'))(), undefined)
   await assert.rejects(Function(print('return (async function(x=x){})()'))(), ReferenceError)
 })

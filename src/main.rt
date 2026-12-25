@@ -1,7 +1,16 @@
 #![dialect(Rust)]
 
-use std::os::linux;
+use crate::stream::write_all;
 
+mod stream;
+mod text;
+mod js_lines;
+
+mod profile;
+mod names;
+mod order;
+mod emit;
+mod edits;
 mod diagnostics;
 mod annotations;
 mod inline;
@@ -75,27 +84,35 @@ mod commonjs;
 // A one-byte header selects TS, compaction, bundling, JSX, pruning,
 // data loaders, source maps and original whitespace, respectively.
 fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii: bool, features: u32) -> Result<String, &'static str> {
-    let bundle = flags & 4 != 0;
-    if flags == 253 { return data::manifest(source); }
-    if flags == 252 { return commonjs::emit(source); }
-    if flags == 251 { return pnp::extract(source); }
-    if flags == 250 { return external_link::emit(source); }
+    let bundle = profile::PROJECT && flags & 4 != 0;
+    // The standalone script compiler shares this host protocol but has
+    // no project commands, graph records or stylesheet processing.
+    if flags == 244 { return line_limit::emit(source,profile::PROJECT); }
+    if flags == 121 { return global_name::emit(source,features); }
+    if profile::PROJECT {
+        if flags == 253 { return data::manifest(source); }
+        if flags == 252 { return commonjs::emit(source); }
+        if flags == 251 { return pnp::extract(source); }
+        if flags == 250 { return external_link::emit(source); }
+        if flags == 247 { return css_link::order(source); }
+        if flags == 246 { return css_link::ranges(source); }
+        if flags == 245 { return css_link::names(source); }
+        if flags == 118 { return css_modules::order(source); }
+        if flags == 126 { return chunks::partition(source); }
+        if flags == 127 { return data::expression(source); }
+        if flags == 122 || flags == 123 { return css::requests(source,flags == 123,features); }
+        if flags == 124 || flags == 125 {
+            return css::transform(source,flags,features);
+        }
+    }
     if flags == 249 { return js_output::finish(source); }
     if flags == 248 { return rename::run(source); }
-    if flags == 247 { return css_link::order(source); }
-    if flags == 246 { return css_link::ranges(source); }
-    if flags == 244 { return line_limit::emit(source); }
-    if flags == 245 { return css_link::names(source); }
-    if flags == 118 { return css_modules::order(source); }
     if flags == 119 {
-        if let Some(input)=source.strip_prefix("#names ") {return keep_names::emit(input);}
+        if profile::PROJECT {
+            if let Some(input)=source.strip_prefix("#names ") {return keep_names::emit(input);}
+        }
         return scope_link::prepare(source);
     }
-    if flags == 126 { return chunks::partition(source); }
-    if flags == 127 { return data::expression(source); }
-    if flags == 121 { return global_name::emit(source,features); }
-    if flags == 124 || flags == 125 { return css_modules::emit(source,flags == 124,features); }
-    if flags == 122 || flags == 123 { return css::requests(source,flags == 123,features); }
     let mut compat=0u32;
     let targets=if flags & 32 == 0 && features & 65536 != 0 {
         let tag=crate::lexer::at(source.as_bytes(),0);
@@ -106,7 +123,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            if tag==67 && compat & !255!=256 {return Err("Invalid JS feature header");}
+            if tag==67 && (compat<=255 || compat>2047) {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -119,6 +136,29 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             (tag-48) as u32
         }
     } else {0};
+    let mut enum_keys=Vec::new();
+    if compat&512!=0 {
+        let error="Invalid enum property header";
+        if flags&1==0 || compat&128==0 {return Err(error);}
+        loop {
+            let (key,tail)=source.split_once('\0').ok_or(error)?;
+            source=tail;
+            if key.is_empty() {break;}
+            if !matches!(key.as_bytes()[0],80|81) || key.len()==1 || unicode::name_end(key,1)!=key.len() {
+                return Err(error);
+            }
+            enum_keys.push((&key[1..],key.starts_with('Q')));
+        }
+        crate::order::sort(&mut enum_keys);
+    }
+    let mut file_default="";
+    if compat&1024!=0 {
+        let error="Invalid file-derived binding";
+        let (name,tail)=source.split_once('\0').ok_or(error)?;
+        if compat&8==0 || !names::valid_binding(name) {return Err(error);}
+        file_default=name;
+        source=tail;
+    }
     // Header bit 22 is a per-file TS loader option. Release it before
     // target checks reuse the bit internally for unknown regexp flags.
     let restricted=flags & 9==1 && targets & (1<<22)!=0;
@@ -158,7 +198,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             if !ignored {pure.push(parts);}
         }
     }
-    pure.sort_unstable();
+    crate::order::sort(&mut pure);
     let targets=targets & !(1<<28);
     let extra=targets as u8;
     let features=features & !65536;
@@ -187,6 +227,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let live_imports = if output_format != 0 || features & 268435456 != 0 { 2 } else { 0 };
     let es5 = features & es5::TARGET != 0;
     let print_syntax = print_syntax && !es5;
+    let css_options=features & css::PRESERVE;
     let features = (features & (524287 | es5::TARGET)) | (if ts_options & 16777216 != 0 { 16777217 } else { 0 });
     // The outer frame's TS and define bits have been consumed. Carry explicit syntax overrides through the final reparse.
     let features=features | (if es5 && extra & 4 == 0 {536870912} else {0}) |
@@ -197,8 +238,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         return match flags & 24 {
             0 => data::emit(source, true, bundle, format, flags, features & 16384 == 0),
             8 => data::emit(source, false, bundle, format, flags, features & 16384 == 0),
-            16 if features & 16384 != 0 => css_modules::print_local(source,flags),
-            16 => css::emit_for_target(source, flags, features),
+            16 if profile::PROJECT => css::transform(source,flags,features | css_options),
             24 => {
                 let mut out = String::new();
                 css_text::quote(source, false, flags & 1 != 0, &mut out);
@@ -361,7 +401,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     } else {ts_options};
     let mut field_keys=Vec::new();
     let decorated = if !jsx.preserve && source.contains('@') {
-        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0,preserve_names,bundle && omit_helpers!=0,compat&128!=0,&mut field_keys)?
+        decorators::lower(source,&tokens,ts_options,flags & 1 != 0,(targets | omit_helpers) & (1<<23)!=0,preserve_names,bundle && omit_helpers!=0,compat&128!=0,&mut field_keys,file_default)?
     } else { None };
     let source = if let Some(ref js) = decorated {
         if flags & 192 != 0 { return Err("Cannot preserve source positions when lowering decorators"); }
@@ -518,7 +558,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if let Some(ref result)=runtime {
         // An intermediate reparse can change byte positions.
         if decorated.is_none() && (definitions.is_none() || result.js==source) {
-            result.inline(&mut tokens,&mut pool,syntax,shake);
+            result.inline(&mut tokens,&mut pool,syntax,shake,&enum_keys,if records {keep}else{"*"});
         }
     }
     if syntax && print_syntax && compat&128==0 {syntax::computed_keys(source,&mut tokens,&mut pool);}
@@ -596,7 +636,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         // Parser-only mangling can run independently of printer shortening.
         let fields=if compat & 16!=0 {lower_class::NATIVE_STATIC}else{0};
         let fields=if native_accessors && omit_helpers!=0 {fields | lower_class::NATIVE_ACCESSOR}else{fields};
-        let lowered=lower::apply(js,features | fields | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,if records {Some(&mut plan)}else{None},&block_symbols,&field_keys);
+        let lowered=lower::apply(js,features | fields | (if syntax { 8388608 } else { 0 }),flags,jsx.ascii || ascii,print_syntax,split,targets | omit_helpers,if records {Some(&mut plan)}else{None},&block_symbols,&field_keys,if bundle {""}else{file_default});
         // Keep unreachable branches on the existing lowering path. Only
         // report format diagnostics once lowering has rejected a live await.
         if format_await && matches!(lowered,Err("Top-level await is not available in the configured target environment")) {
@@ -652,7 +692,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         let converted=module_format::convert(&plan,&code,output_format,node_mode,flags & (2 | print::KEEP_KEYS),jsx.ascii || ascii,print_syntax,es5 || extra & 8 != 0)?;
         // Format conversion can introduce getter and wrapper arrows.
         let result=if es5 && converted.contains("=>") {
-            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & (2 | print::KEEP_KEYS),jsx.ascii || ascii,false,false,targets,None,&[],&[])?.unwrap_or(converted)
+            lower::apply(converted.clone(),es5::TARGET | (features & (536870912 | 1073741824)),flags & (2 | print::KEEP_KEYS),jsx.ascii || ascii,false,false,targets,None,&[],&[],"")?.unwrap_or(converted)
         } else {converted};
         let result=if es5 && targets & es5::UNICODE!=0 && (ascii || jsx.ascii) {es5::ascii(result)?} else {result};
         // A failed conversion can return a plain error. Never prepend
@@ -698,49 +738,4 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     Ok(js_output::frame(notices,plan))
 }
 
-// Wasm only needs two imports for stream I/O. Keep the read loop byte based
-// because a multibyte character may span chunks.
-fn write_all(fd: u32, mut data: &[u8]) -> bool {
-    while !data.is_empty() {
-        let n = linux::write(fd, data);
-        if n <= 0 || n as usize > data.len() { return false; }
-        data = &data[n as usize..];
-    }
-    true
-}
-
-fn main() -> u8 {
-    let mut buf = [0u8; 8192];
-    let mut bytes = Vec::new();
-    loop {
-        let n = linux::read(0, &mut buf);
-        if n == 0 { break; }
-        if n < 0 || n as usize > buf.len() { return 2; }
-        bytes.extend_from_slice(&buf[..n as usize]);
-    }
-    if bytes.is_empty() { return 2; }
-    // 120 is in the reserved data-loader bank. The optional target
-    // mask is a little-endian u32 preceding the ordinary input frame.
-    let mut features = 0u32;
-    let bytes = if bytes[0] == 120 {
-        if bytes.len() < 6 { return 2; }
-        for i in 0..4 { features |= (bytes[1+i] as u32) << (8*i); }
-        &bytes[5..]
-    } else { &bytes[..] };
-    // Prefix 59 selects parser syntax transforms, 60 also minifies the
-    // printer. The flags byte is binary and must be skipped before UTF-8.
-    // 61..63 request ASCII output in the ordinary, parser-only and
-    // full syntax modes. JSX and CSS have separate loader headers.
-    let extended = matches!(bytes[0],59 | 60 | 61 | 62 | 63);
-    let n = if extended { 2 } else { 1 };
-    if bytes.len() < n { return 2; }
-    let Ok(input) = std::str::from_utf8(&bytes[n..]) else { return 2; };
-    let ascii = extended && bytes[0] >= 61;
-    match run(bytes[n-1],input,extended && bytes[0] != 61,matches!(bytes[0],60 | 63),ascii,features) {
-        Ok(code) => if write_all(1, code.as_bytes()) { 0 } else { 2 },
-        Err(error) => {
-            write_all(2, error.as_bytes());
-            1
-        }
-    }
-}
+fn main() -> u8 { stream::execute() }

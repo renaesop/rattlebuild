@@ -4,7 +4,7 @@ import {buildSync} from '../index.mjs'
 
 function bundle(entry, a, b, options={}) {
   const files={'entry.css':entry,'a.css':a+'@import "https://cdn.example/a";','b.css':b+'@import "https://cdn.example/b";'}
-  return buildSync({entryPoints:['entry.css'],files,bundle:true,write:false,minifyWhitespace:true,...options}).outputFiles[0].text
+  return buildSync({entryPoints:['entry.css'],files,bundle:true,write:false,minifyWhitespace:true,preserveCSSSemantics:true,...options}).outputFiles[0].text
 }
 function imports(text) {
   return [...text.matchAll(/@import"([^"]+)"([^;]*);/g)].map(([,url,guard])=>[
@@ -90,7 +90,7 @@ test('a narrower guard cannot cover a later unconditional declaration in either 
     'dep.css':'@layer base;@import "https://cdn.example/a";',
     'other.css':'@layer base;@import "https://cdn.example/b";',
   }
-  const result=buildSync({entryPoints:['first.css','second.css'],bundle:true,write:false,minifyWhitespace:true,files,outdir:'out'})
+  const result=buildSync({entryPoints:['first.css','second.css'],bundle:true,write:false,minifyWhitespace:true,preserveCSSSemantics:true,files,outdir:'out'})
   assert.deepEqual(result.outputFiles.map(x=>x.text),[
     '@import"data:text/css;base64,QGxheWVyIGJhc2U7"screen;@import"https://cdn.example/a"screen;@import"data:text/css;base64,QGxheWVyIGJhc2U7";@import"https://cdn.example/b";',
     '@layer base;@import"https://cdn.example/b";@import"https://cdn.example/a"screen;'])

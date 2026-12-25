@@ -1,10 +1,6 @@
+use crate::lexer::text_at as text;
 use crate::diagnostics::Log;
 use crate::lexer::Token;
-
-fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
-    if i>=t.len() {return "";}
-    &src[t[i].start..t[i].end]
-}
 
 pub(crate) fn report(log:&mut Log,t:&[Token],i:usize,feature:&str) {
     let mut message=String::from("Transforming ");

@@ -46,7 +46,7 @@ test('private tagged calls distinguish a direct receiver from an unbound referen
   assert.deepEqual(Function(result.code)(), [[true, 'a\\n'], [false, 'b\\t']])
 })
 
-test('regexp conversion respects the standard flag order and argument effects', () => {
+test('folding uses literal flag order while calls with arguments keep their effects', () => {
   assert.deepEqual(Function(optimize("let n=0;return [''+/ab/yi,/ab/yi+'',/ab/yi.toString(n++),n]"))(),
-    ['/ab/iy', '/ab/iy', '/ab/iy', 1])
+    ['/ab/yi', '/ab/yi', '/ab/iy', 1])
 })

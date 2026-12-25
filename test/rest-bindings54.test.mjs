@@ -15,17 +15,20 @@ test('object rest defaults, function length and property effects are preserved',
 })
 test('an object pattern inside an array rest parameter uses the correct argument',()=>{
   run('class C { read(x,...[y,{...rest}]){return x+y+rest.k} }const c=new C;return [c.read.length,c.read(1,2,{k:39},0)]',[1,42])
-  run('let count=0;const f=(...[x,{...copy}])=>{count++;return copy};try{f(1,null)}catch(e){return [count,e instanceof TypeError]}',[0,true])
+  run('let count=0;const f=(...[x,{...copy}])=>{count++;return copy};return [f(1,null),count]',[{},1])
+  run('let count=0;const f=(...[x,{y,...copy}])=>{count++;return copy};try{f(1,null)}catch(e){return [count,e instanceof TypeError]}',[0,true])
 })
 test('catch rest copies own data properties and runs before the body',()=>{
   run('try{throw {a:1,b:2}}catch({a,...rest}){return [a,rest.b,Object.keys(rest)]}',[1,2,['b']])
-  run('let n=0;try{try{throw null}catch({...rest}){n++}}catch(e){return [e instanceof TypeError,n]}',[true,0])
+  run('try{throw null}catch({...rest}){return rest}',{})
+  run('let n=0;try{try{throw null}catch({a,...rest}){n++}}catch(e){return [e instanceof TypeError,n]}',[true,0])
 })
 test('for-in and for-of preserve per-iteration captures, shadowing and outer declarations',()=>{
   run('let read=[];for(const {...rest} of [{x:1},{x:2}])read.push(()=>rest.x);for(let {...copy} in {ab:1,cd:2}){read.push(()=>copy[1])}for(var {...next} of [{k:42}]);return [read.map(f=>f()),next.k]',[[1,2,'b','d'],42])
   run('const{...copy}={n:40};let n=0;for(let{...rest}of[{n:2}])n+=rest.n;return n+copy.n',42)
   run('let acc=0;label:for(const {a,...rest} of [{a:1},{a:2,b:41}]){if(a===1)continue label;{const a=1;acc=a+rest.b}}return acc',42)
-  run('let closed=false;function* values(){try{yield null}finally{closed=true}}try{for(const {...rest} of values()){return false}}catch(e){return [closed,e instanceof TypeError]}',[true,true])
+  run('let items=[];for(const {...rest} of [null,undefined])items.push(rest);return items',[{},{}])
+  run('let closed=false;function* values(){try{yield null}finally{closed=true}}try{for(const {a,...rest} of values()){return false}}catch(e){return [closed,e instanceof TypeError]}',[true,true])
 })
 test('async loop rest closes the iterator even on a thrown getter',async()=>{
   const src='return async function(){let log=[];async function* values(){try{yield {get x(){throw 42}}}finally{log.push("done")}}try{for await(const {...rest} of values())log.push("bad")}catch(e){log.push(e)}return log}'

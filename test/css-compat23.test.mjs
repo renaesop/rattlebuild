@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {transformSync} from '../index.mjs'
 
-const min=source=>transformSync(source,{loader:'css',minify:true}).code
+const min=(source,options)=>transformSync(source,{loader:'css',minify:true,...options}).code
 
 test('an adjacent dot can start a second value in a shorthand',()=>{
   assert.equal(min('a{gap:0.0.5em;border-width:0.000.25rem}'),'a{gap:0 .5em;border-width:0 .25rem}\n')
@@ -22,5 +22,5 @@ test('adjacent numbers must not turn an invalid declaration into a valid overrid
     'a{width:7px;width:0.;height:0.%;animation:x 1.s}',
     'a{opacity:.2;opacity:.5.1}',
     'a{color:rgba(1.0.5 0 0/.5)}',
-  ]) assert.equal(min(input),input+'\n')
+  ]) assert.equal(min(input,{preserveCSSSemantics:true}),input+'\n')
 })

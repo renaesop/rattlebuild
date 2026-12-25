@@ -103,17 +103,7 @@ fn key_values(src:&str,t:&[Token],colons:&[usize],kinds:&mut [u8]) {
 
 const DIGITS:&str="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
 
-pub fn name(mut id:usize,first:&[u8],more:&[u8])->String {
-    let mut result=String::new();
-    result.push(first[id%first.len()] as char);
-    id/=first.len();
-    while id!=0 {
-        id-=1;
-        result.push(more[id%more.len()] as char);
-        id/=more.len();
-    }
-    result
-}
+pub use crate::text::name;
 
 // Use the source histogram before lowering introduces helper names,
 // repeated property accesses and wrapper syntax. Scan files separately
@@ -145,7 +135,7 @@ fn histogram(original:&[&str])->Option<[i32;128]> {
 fn alphabet(freq:&[i32;128])->(Vec<u8>,Vec<u8>) {
     let mut chars=Vec::new();
     for (k,&c) in DIGITS.as_bytes().iter().enumerate() {chars.push((-freq[c as usize],k));}
-    chars.sort_unstable();
+    crate::order::sort(&mut chars);
     let mut first=Vec::new();
     let mut more=Vec::new();
     for (_,k) in chars {
@@ -176,7 +166,7 @@ fn private_names(src:&str,t:&[Token],private:&[(usize,usize,bool)],original:&[&s
         order[slot].0-=1;
         if !decl {for c in word(src,t,i).bytes() {if c<128 {freq[c as usize]-=1;}}}
     }
-    order.sort_unstable();
+    crate::order::sort(&mut order);
     let (first,more)=alphabet(&freq);
     let mut names=vec![String::new();order.len()];
     for (id,&(_,slot)) in order.iter().enumerate() {
@@ -184,7 +174,7 @@ fn private_names(src:&str,t:&[Token],private:&[(usize,usize,bool)],original:&[&s
         names[slot].push_str(&name(id,&first,&more));
     }
     for &(i,slot,_) in private {edits.push((i,names[slot].clone()));}
-    edits.sort_unstable();
+    crate::order::sort(&mut edits);
     edits
 }
 
@@ -254,12 +244,12 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
             }
             if visible[slot]<=i || t[i].module_marker || t[i].module_alias ||
                matches!(raw,"arguments"|"eval"|"async"|"of"|"get"|"set"|"as"|"from"|"using"|"accessor") ||
-               !parser::binding_name(raw) {allowed[slot]=false;}
+               !crate::names::binding_name(raw) {allowed[slot]=false;}
             if start[slot]==t.len() {start[slot]=i;}
             uses[slot]+=1;
         }
     }
-    taken.sort_unstable();
+    crate::order::sort(&mut taken);
     // The Node loader recognizes exports.x and module.exports even
     // inside a function that binds a different object to those names.
     // Only rename lexical locals. An unbound read refers to the host.
@@ -336,20 +326,20 @@ fn locals(src:&str,t:&[Token],graph:&requests::Graph,kinds:&[u8],labels:&mut Vec
         let position=if linked.binary_search(&spelling).is_ok() {start[i]+t.len()}else{start[i]};
         order.push((-count,position,i+1));
     }
-    order.sort_unstable();
+    crate::order::sort(&mut order);
     let (first,more)=ranked(freq,adjust);
     let mut id=0;
     while labels.len()<max_label {
         let alias=name(id,&first,&more);
         id+=1;
-        if parser::binding_name(&alias) {labels.push(alias);}
+        if crate::names::binding_name(&alias) {labels.push(alias);}
     }
     id=0;
     for (_,_,slot) in order {
         loop {
             let alias=name(id,&first,&more);
             id+=1;
-            if taken.binary_search(&alias.as_str()).is_ok() || !parser::binding_name(&alias) {continue;}
+            if taken.binary_search(&alias.as_str()).is_ok() || !crate::names::binding_name(&alias) {continue;}
             if slot!=0 && alias.len()<=graph.names[slot-1].len() {replacements[slot-1]=alias;}
             break;
         }
@@ -408,7 +398,7 @@ fn module_roles(src:&str,t:&[Token],top:&[usize])->Option<Vec<u8>> {
                     decl+=1;
                 }
             } else if !export || w(j)!="default" {
-                if !export && j<end && parser::binding_name(w(j)) {
+                if !export && j<end && crate::names::binding_name(w(j)) {
                     j+=1;
                     if w(j)=="," {j+=1;}
                 }
@@ -462,7 +452,7 @@ fn ordinary(src:&str,t:&[Token],scope:&requests::Scope)->bool {
         !(scope.start>0 && word(src,t,scope.start-1)=="async" && t[scope.start-1].function_end==scope.end)
 }
 
-fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)],readable:bool,adjust:&mut [i32;128])->Option<Plan> {
+fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::Graph,kinds:&[u8],bindings:&Bindings,closed:bool,original:&[&str],layout:&[(&str,&str,usize)],readable:bool,linked_names:bool,adjust:&mut [i32;128])->Option<Plan> {
     if t.len()>32768 || t.iter().any(|v|v.escaped || v.label_slot!=0 || v.module_alias) {return None;}
     let scopes=&graph.scopes;
     let w=|i:usize|word(src,t,i);
@@ -506,7 +496,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
     // Repeated var declarations belong to the same public binding.
     let mut public=Vec::new();
     for &i in &bindings.top {if roles[i]==PUBLIC {public.push(w(i));}}
-    public.sort_unstable();
+    crate::order::sort(&mut public);
     for (j,s) in scopes.iter().enumerate() {
         starts.push(symbols.len());
         let mut names=Vec::new();
@@ -523,7 +513,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             if seen.contains(&name) {continue;}
             seen.push(name);
             let class=classes[s.start] && s.start>0 && w(s.start-1)==name;
-            let fixed=dynamic[j] || !parser::binding_name(name) || matches!(name,"eval"|"async"|"get"|"set"|"using"|"as"|"from"|"of"|"accessor") ||
+            let fixed=dynamic[j] || !crate::names::binding_name(name) || matches!(name,"eval"|"async"|"get"|"set"|"using"|"as"|"from"|"of"|"accessor") ||
                 name=="arguments" && (ordinary(src,t,s) || s.var==j && ordinary(src,t,&scopes[s.parent]));
             // A class declaration has an immutable inner binding whose
             // spelling must track the binding in its enclosing scope.
@@ -532,7 +522,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
         }
     }
     starts.push(symbols.len());
-    table.sort_unstable();
+    crate::order::sort(&mut table);
     let lookup=|j:usize,name:&str|table.binary_search_by(|v|(v.0,v.1).cmp(&(j,name))).ok().map(|k|table[k].2);
     let mut ids=vec![0;t.len()];
     let mut taken=public;
@@ -540,6 +530,8 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
     let mut defaults=vec![false;symbols.len()];
     let mut aliases_default=vec![false;symbols.len()];
     let linked=!layout.is_empty();
+    let single_source=closed && !linked && tags.is_empty() && original.len()==1;
+    let mut exported=vec![false;symbols.len()];
     let host=layout.iter().any(|item|item.1=="n");
     let runtime_end=if linked {src.find('\n')?}else{0};
     let mut freq=if !tags.is_empty() {
@@ -555,10 +547,10 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             for item in t {for c in src[item.start..item.end].bytes() {if c<128 {freq[c as usize]+=1;}}}
         }
         freq
-    } else if linked {histogram(original)?}else{histogram(&[src])?};
+    } else if !original.is_empty() {histogram(original)?}else{histogram(&[src])?};
     for i in 0..t.len()-1 {
         let raw=w(i);
-        if roles[i]==PUBLIC || kinds[i]==1 || meta_property(src,t,i) || !identifier(raw) || !parser::binding_name(raw) {continue;}
+        if roles[i]==PUBLIC || kinds[i]==1 || meta_property(src,t,i) || !identifier(raw) || !crate::names::binding_name(raw) {continue;}
         let mut j=owner[i];
         // Annex B can introduce a second, hoisted binding in sloppy
         // blocks. Retain both spellings if that binding can be observed.
@@ -567,6 +559,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             budget=budget.checked_sub(1)?;
             if let Some(k)=lookup(j,raw) {
                 if i>=2 && matches!(w(i-1),"class"|"function") && w(i-2)=="default" {defaults[k]=true;}
+                if single_source && j==0 && roles[i]==EXPORT_SHORT {exported[k]=true;}
                 if closed && j==0 && roles[i]==DEFAULT_ALIAS && linked_default(raw) {aliases_default[k]=true;}
                 positions[k]=positions[k].min(i);
                 let symbol=&mut symbols[k];
@@ -640,16 +633,42 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             pinned.push(symbol.name);
         }
     }
-    pinned.sort_unstable();
+    crate::order::sort(&mut pinned);
     if readable {
         if t.iter().any(|tok|tok.with_stmt) {return None;}
         // Plain lexical slots shadowing an enclosing parameter have
         // no initializer whose inferred name could be observed. Pin
         // assigned names too, since a later assignment can infer one.
+        let mut free=taken.clone();
+        crate::order::sort(&mut free);
+        // After merging modules, nested bindings can collide with a
+        // free name or a binding from another module. The pre-link
+        // printer gives siblings independent suffixes in their own scope.
+        if linked_names {
+            for i in 0..t.len()-1 {if identifier(w(i)) {taken.push(w(i));}}
+            crate::order::sort(&mut taken);
+            let mut aliases=Vec::new();
+            for symbol in &symbols {
+                let name=symbol.name;
+                let mut local=String::from(name);
+                if symbol.scope!=0 && !symbol.fixed && name.len()<128 && pinned.binary_search(&name).is_err() &&
+                    (lookup(0,name).is_some() || free.binary_search(&name).is_ok()) {
+                    let mut n=2;
+                    loop {
+                        budget=budget.checked_sub(1)?;
+                        local=String::from(name);
+                        local.push_str(&n.to_string());
+                        if taken.binary_search(&local.as_str()).is_err() {break;}
+                        n+=1;
+                    }
+                }
+                aliases.push(local);
+            }
+            return Some(Plan{ids,aliases,roles,tags:Vec::new()});
+        }
         let mut eligible=vec![false;symbols.len()];
         let mut iteration=vec![false;symbols.len()];
-        let mut free=taken.clone();
-        free.sort_unstable();
+
         for i in 0..t.len()-1 {
             // ForIn/OfHeadEvaluation creates a lexical binding around
             // the iterable, and each iteration initializes its own copy.
@@ -672,7 +691,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
         for i in 0..t.len()-1 {
             if identifier(w(i)) {taken.push(w(i));}
         }
-        taken.sort_unstable();
+        crate::order::sort(&mut taken);
         let mut aliases=Vec::new();
         for (id,symbol) in symbols.iter_mut().enumerate() {
             if !eligible[id] || symbol.fixed || symbol.scope==0 ||
@@ -710,7 +729,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
                 expressions.push((owner[i],w(i),i));
             }
         }
-        expressions.sort_unstable();
+        crate::order::sort(&mut expressions);
         // Separate containing scopes can reuse a spelling. Scope indices
         // are in preorder, so earlier overlapping scopes are ancestors.
         let mut owners=vec![0usize;aliases.len()];
@@ -776,7 +795,13 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             }
             let runtime=positions[k]<t.len() && t[positions[k]].start<runtime_end;
             let raw=if runtime {""}else{match role {"e"=>"exports","m"=>"module",""=>symbol.name,_=>""}};
-            for c in raw.bytes() {if c<128 {freq[c as usize]-=symbol.count-1+alias;}}
+            // The original histogram visits parameter symbols in both
+            // the parameter list and the function body. A generated
+            // export clause does not contribute an original read.
+            let mut uses=symbol.count-1+alias;
+            if single_source && scopes[j].mask&16!=0 {uses*=2;}
+            if exported[k] {uses-=1;}
+            for c in raw.bytes() {if c<128 {freq[c as usize]-=uses;}}
             for c in "as".bytes() {freq[c as usize]-=alias;}
             if slot==counts.len() {counts.push((0i32,t.len()*3+layout.len(),slot));}
             // Import entries link to the module namespace before its
@@ -784,7 +809,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             // order even when one of the parameters has an arrow default.
             let at=if positions[k]==t.len() {scopes[j].start-1}
                 else if j!=0 {scopes[j].start}
-                else if alias!=0 {t.len()}
+                else if alias!=0 || exported[k] {t.len()}
                 else if roles[positions[k]]==NAMESPACE_IMPORT {
                     let mut start=positions[k];
                     while start>0 && w(start)!="import" {start-=1;}
@@ -799,7 +824,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             // A generated loader has a definition and an initialization
             // dependency. A published entry has an explicit call instead.
             if role=="c" || matches!(role,"e"|"m") && symbol.count>1 || role=="n" {counts[slot].0-=1;}
-            counts[slot].0-=symbol.count-alias+if defaults[k] {1}else{0};
+            counts[slot].0-=symbol.count-alias+if defaults[k] {1}else if exported[k] {-1}else{0};
             symbol.slot=slot+1;
             slot+=1;
         }
@@ -812,8 +837,8 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
             counts.push((-1,t.len()+order,counts.len()));
         }
     }
-    taken.sort_unstable();
-    counts.sort_unstable();
+    crate::order::sort(&mut taken);
+    crate::order::sort(&mut counts);
     let (first,more)=ranked(freq,adjust);
     let mut aliases=vec![String::new();counts.len()];
     let mut uppercase=vec![false;counts.len()];
@@ -825,7 +850,7 @@ fn scoped_names(src:&str,t:&[Token],tags:&[(usize,usize,bool)],graph:&requests::
         loop {
             let alias=name(id,&first,&more);
             id+=1;
-            if !parser::binding_name(&alias) || taken.binary_search(&alias.as_str()).is_ok() {continue;}
+            if !crate::names::binding_name(&alias) || taken.binary_search(&alias.as_str()).is_ok() {continue;}
             if uppercase[slot] && alias.as_bytes()[0].is_ascii_lowercase() {continue;}
             aliases[slot]=alias;
             break;
@@ -892,6 +917,42 @@ fn final_keys(code:String)->String {
 // mask for lexical, compact and quoted modes followed by key=value pairs.
 pub fn run(input:&str)->Result<String,&'static str> {
     let (header,src)=input.split_once('\n').ok_or("Missing rename header")?;
+    // Collect candidate names before TS enum reads become constants.
+    // The host applies the same RegExp policy as the final name pass.
+    if header=="enum?" || header=="enumx?" {
+        let tokens=if header=="enumx?" {
+            let mut state=crate::jsx::State::new();
+            state.preserve=true;
+            let mut t=Vec::new();
+            let end=lexer::walk(src,0,9,0,&mut t,&mut String::new(),&mut state)?;
+            if state.log.failed {return Err("Invalid TSX");}
+            t.push(lexer::token(end,end,state.trailing_newline));
+            t
+        }else{lexer::scan(src)?};
+        let mut out=String::new();
+        let mut depth=0usize;
+        for i in 1..tokens.len()-1 {
+            let prev=word(src,&tokens,i-1);
+            if prev=="{" {depth+=1;}
+            if prev=="}" && depth>0 {depth-=1;}
+            let name=word(src,&tokens,i);
+            if depth>0 && i>=2 && prev=="enum" && word(src,&tokens,i-2)=="export" && identifier(name) {
+                out.push_str("E ");
+            } else if prev=="." && identifier(name) {
+                out.push_str("P ");
+            } else if prev=="[" && word(src,&tokens,i+1)=="]" && matches!(name.as_bytes().first(),Some(34|39)) {
+                let Some(value)=fold::string_value(name) else {continue;};
+                if !identifier(&value) {continue;}
+                out.push_str("Q ");
+                out.push_str(&value);
+                out.push('\n');
+                continue;
+            } else {continue;}
+            out.push_str(name);
+            out.push('\n');
+        }
+        return Ok(out);
+    }
     // "x" selects preserved JSX. "t?" inventories authored TSX before
     // lowering, for tie-breaking only.
     let tsx=header=="t?";
@@ -920,7 +981,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
             if !identifier(key) || !matches!(role,"h"|"c"|"p"|"e"|"m"|"j"|"n") {return Err(error);}
             layout.push((key,role,order));
         }
-        layout.sort_unstable();
+        crate::order::sort(&mut layout);
     }
     let mut linked=Vec::new();
     if mode&128!=0 {
@@ -929,7 +990,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
             if !identifier(key) {return Err("Invalid chunk binding");}
             linked.push(key);
         }
-        linked.sort_unstable();
+        crate::order::sort(&mut linked);
     }
     let mut jsx=crate::jsx::State::new();
     let mut t=if markup {
@@ -1001,7 +1062,7 @@ pub fn run(input:&str)->Result<String,&'static str> {
         if !valid || !identifier(b) {return Err("Invalid property name mapping");}
         pairs.push((a,b));
     }
-    pairs.sort_unstable();
+    crate::order::sort(&mut pairs);
     let mut adjust=[0i32;128];
     if mode&1!=0 && !pairs.is_empty() {
         for (i,&tag) in kinds.iter().enumerate() {
@@ -1015,10 +1076,10 @@ pub fn run(input:&str)->Result<String,&'static str> {
     }
     let mut labels=Vec::new();
     let readable=mode&1024!=0;
-    let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && (markup || original.is_empty() || !layout.is_empty()) &&
+    let scoped=if mode&49==1 && linked.is_empty() && styles.is_empty() && (markup || original.is_empty() || !layout.is_empty() || mode&8!=0 && original.len()==1) &&
         (markup || readable || !bindings.top.is_empty() || !bindings.private.is_empty() || src.contains("eval") ||
          src.contains("arguments") || src.contains("=>") || t.iter().any(|v|v.with_stmt)) {
-        scoped_names(src,&t,&jsx.components,&graph,&kinds,&bindings,mode&8!=0,&original,&layout,readable,&mut adjust)
+        scoped_names(src,&t,&jsx.components,&graph,&kinds,&bindings,mode&8!=0,&original,&layout,readable,mode&8192!=0,&mut adjust)
     } else {None};
     if markup && mode&1!=0 && scoped.is_none() {return Ok(String::from(printed));}
     if readable && scoped.is_none() {return Ok(String::from(printed));}
@@ -1098,6 +1159,13 @@ pub fn run(input:&str)->Result<String,&'static str> {
         let mut local=raw;
         graph.advance(&mut next,i,&mut visible);
         if meta_property(src,&t,i) {continue;}
+        if tag==1 && offset<=t[i].original && printed[offset..t[i].original].ends_with(crate::print::PARAMETER_KEY) {
+            // A generated TS declaration keeps the parameter name. Its
+            // assignment and reads are ordinary property references.
+            out.push_str(&printed[offset..t[i].original-crate::print::PARAMETER_KEY.len()]);
+            offset=t[i].original;
+            continue;
+        }
         if field<fields.len() && fields[field].0==i {
             local=&fields[field].1;
             field+=1;
@@ -1133,7 +1201,9 @@ pub fn run(input:&str)->Result<String,&'static str> {
             if mode&2!=0 || note!=crate::print::KEY_COMMENT {
                 if let Some(prefix)=printed[offset..start].strip_suffix(note) {
                     out.push_str(prefix);
-                    if mode&2==0 && key!=raw {out.push_str(crate::print::KEY_COMMENT);}
+                    if mode&2==0 && key!=raw && !(note==crate::print::QUOTED_KEY && i>0 && word(src,&t,i-1)==",") {
+                        out.push_str(crate::print::KEY_COMMENT);
+                    }
                     offset=start;
                 }
             }

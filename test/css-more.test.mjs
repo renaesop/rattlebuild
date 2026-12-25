@@ -33,7 +33,7 @@ test('declarations recover at the next top-level semicolon without consuming nes
 })
 
 test('selector recovery keeps adjacent tokens distinct and preserves following rules', async () => {
-  const result=await css('a/**/b{} .broken,{} .ok{margin:0}',{minify:true})
+  const result=await css('a/**/b{} .broken,{} .ok{margin:0}',{minify:true,preserveCSSSemantics:true})
   assert.equal(result.code,'a/**/b{}.broken,{}.ok{margin:0}\n')
   assert.deepEqual(result.warnings.map(w => w.text),['Unexpected "b"','Unexpected "{"'])
   assert.equal((await css('a/**/.x {}')).warnings.length,0)

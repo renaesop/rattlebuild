@@ -156,7 +156,7 @@ test('parameter collisions preserve shorthand keys and only reuse a local name i
   assert.deepEqual(evaluate(src),[['task','app','task']])
 })
 
-test('discarded typeof reads may fold hoisted locals but retain TDZ checks and global accessors',()=>{
+test('bundled typeof reads are discarded only when their result is unused',()=>{
   const opts={keepNames:false,bundle:true,format:'esm'}
   const code=emit('typeof hoisted;typeof plain;typeof gen;typeof asyncFn;var hoisted;function plain(){}function* gen(){}async function asyncFn(){}capture(1)',opts)
   assert.doesNotMatch(code,/hoisted|plain|gen|asyncFn/)
@@ -164,11 +164,14 @@ test('discarded typeof reads may fold hoisted locals but retain TDZ checks and g
   Function('capture',code)(value=>values.push(value))
   assert.deepEqual(values,[1])
   for(const declaration of ['let value','const value=1','class value{}']) {
-    assert.throws(()=>evaluate('typeof value;'+declaration,opts),ReferenceError)
+    assert.doesNotMatch(emit('typeof value;'+declaration,opts),/typeof/)
+    assert.throws(()=>evaluate('capture(typeof value);'+declaration,opts),ReferenceError)
   }
   const calls=[]
   const scope={get watched(){calls.push('read');return 4}}
   runInNewContext(emit('typeof watched',opts),scope)
+  assert.deepEqual(calls,[])
+  runInNewContext(emit('capture(typeof watched)',opts),{__proto__:scope,capture(){}})
   assert.deepEqual(calls,['read'])
 })
 

@@ -1,11 +1,8 @@
 // ECMA-262 IsLooselyEqual, IsStrictlyEqual and CaseClauseIsSelected.
 // Inspect complete operands before flow rewrites. This pass never changes
 // the expression, including property reads, calls or coercions that throw.
+use crate::lexer::text_at as text;
 use crate::{diagnostics::Log,lexer::Token,requests::Graph,strict::location};
-
-fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
-    if i>=t.len() {""} else {&src[t[i].start..t[i].end]}
-}
 
 fn operand(t:&[Token],mut a:usize,mut b:usize)->(usize,usize) {
     while a<b && t[a].group_end==b {a+=1;b-=1;}
@@ -168,7 +165,7 @@ fn duplicates(src:&str,t:&[Token],cases:&[(usize,usize,usize)])->Vec<(usize,usiz
         keys.push((owner,k,if kind==1 {epoch} else {0},at,kind==2));
         if kind==2 {epoch+=1;}
     }
-    keys.sort_unstable();
+    crate::order::sort(&mut keys);
     let mut matches=Vec::new();
     let mut first=0;
     for i in 1..keys.len() {
@@ -177,7 +174,7 @@ fn duplicates(src:&str,t:&[Token],cases:&[(usize,usize,usize)])->Vec<(usize,usiz
         if x.0==y.0 && x.1==y.1 && x.2==y.2 {matches.push((y.3,x.3,y.4));}
         else {first=i;}
     }
-    matches.sort_unstable();
+    crate::order::sort(&mut matches);
     matches
 }
 
@@ -207,7 +204,7 @@ fn logical(src:&str,t:&[Token],i:usize,log:&mut Log) {
 pub fn check(src:&str,t:&[Token],cases:&mut [(usize,usize,usize)],graph:&Graph,out:&mut String) {
     if cases.is_empty() && !src.contains("==") && !src.contains('!') &&
         !src.contains("delete") && !src.contains("=>") {return;}
-    cases.sort_unstable();
+    crate::order::sort(cases);
     let repeats=duplicates(src,t,cases);
     // A case expression can contain a function with a nested switch.
     cases.sort_unstable_by_key(|c|c.1);

@@ -1,0 +1,64 @@
+use crate::lexer::Token;
+
+// For individual tokens. Callers receiving text from an external frame
+// must additionally check that the identifier spans the entire string.
+pub(crate) fn identifier(s: &str) -> bool {
+    s.starts_with('#') || crate::unicode::identifier(s,0,true) != 0
+}
+
+pub(crate) fn module_name(name: &str) -> bool {
+    identifier(name) && !name.starts_with("#")
+}
+
+pub fn binding_name(name: &str) -> bool {
+    module_name(name) && !matches!(name,
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" |
+        "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" |
+        "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null" |
+        "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" |
+        "var" | "void" | "while" | "with" | "await" | "yield" | "implements" | "interface" |
+        "let" | "package" | "private" | "protected" | "public" | "static")
+}
+
+pub(crate) fn valid_binding(name: &str) -> bool {
+    binding_name(name) && crate::unicode::name_end(name, 0) == name.len()
+}
+
+pub(crate) fn temporary_name(n:&mut usize,taken:&[&str])->String {
+    loop {
+        let mut slot=String::from("_");
+        let mut id=*n;
+        loop {
+            slot.push((b'a'+(id%26) as u8) as char);
+            if id<26 {break;}
+            id=id/26-1;
+        }
+        *n+=1;
+        let alias=&slot[1..];
+        if taken.binary_search(&slot.as_str()).is_err() &&
+            taken.binary_search(&alias).is_err() {
+            return slot;
+        }
+    }
+}
+
+// A long source identifier must not multiply the size of every call.
+pub(crate) fn fresh(src:&str,t:&[Token],base:&str) -> String {
+    let mut taken=Vec::new();
+    let mut name=String::from(base);
+    let mut used=false;
+    for token in t {
+        let raw=&src[token.start..token.end];
+        if raw==base {used=true;}
+        else if raw.starts_with(base) {
+            if let Ok(n)=raw[base.len()..].parse::<usize>() {taken.push(n);}
+        }
+    }
+    if used {
+        crate::order::sort(&mut taken);
+        let mut n=2usize;
+        for index in taken {if index==n {n+=1;}}
+        name.push_str(&n.to_string());
+    }
+    name
+}

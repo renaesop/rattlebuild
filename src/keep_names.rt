@@ -1,18 +1,10 @@
 // Function and class names are attached to declarations that survived
 // tree shaking. Reparse the final JS so removed bindings, TypeScript
 // syntax and generated temporaries do not affect scope classification.
+use crate::lexer::text_at as word;
+use crate::emit::{append_parts, join};
 use crate::{data,fold,lexer,parser,requests};
 use crate::lexer::Token;
-
-fn join(parts:&[&str])->String {
-    let mut text=String::new();
-    for s in parts {text.push_str(s);}
-    text
-}
-
-fn word<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
-    if i<t.len() {&src[t[i].start..t[i].end]}else{""}
-}
 
 fn quoted(name:&str)->String {
     let mut text=String::new();
@@ -45,7 +37,7 @@ fn inferred(src:&str,t:&[Token],i:usize)->Option<String> {
     if t[i-2].property_name==1 && matches!(key.as_bytes().first(),Some(34|39)) {
         return fold::decode_string(key);
     }
-    if parser::binding_name(key) || key.starts_with('#') {Some(String::from(key))}else{None}
+    if crate::names::binding_name(key) || key.starts_with('#') {Some(String::from(key))}else{None}
 }
 
 // Do not overwrite a user-supplied static name, even for a getter or
@@ -93,7 +85,7 @@ fn after(src:&str,t:&[Token],start:usize,end:usize,name:&str,helper:&str,syntax:
     let gap=&src[pos..t[end].start];
     let next=t[end];
     let merge=syntax && next.in_list && next.expr_stmt && next.statement_end>end &&
-        gap.trim().is_empty() && parser::binding_name(word(src,t,end)) && word(src,t,end+1)=="(";
+        gap.trim().is_empty() && crate::names::binding_name(word(src,t,end)) && word(src,t,end+1)=="(";
     let suffix=if merge {", "}else{";"};
     let call=join(&["\n",indent(src,t[start].start),helper,"(",name,", ",&quoted(name),")",suffix]);
     (pos,if merge {next.start}else{pos},call)
@@ -110,7 +102,7 @@ fn unused_result(src:&str,t:&[Token],a:usize,end:usize)->Option<(usize,usize,Str
     if close<=end+6 || close>end+256 {return None;}
     let mut i=end;
     while i+1<close && w(i)=="debugger" && w(i+1)==";" {i+=2;}
-    if i+8!=close || !t[i].in_list || !t[i].expr_stmt || !parser::binding_name(w(i)) ||
+    if i+8!=close || !t[i].in_list || !t[i].expr_stmt || !crate::names::binding_name(w(i)) ||
         w(i+1)!="(" || t[i+1].left!=i || t[i+1].right!=i+6 || w(i+2)!=w(a+1) ||
         w(i+3)!="(" || w(i+4)!=")" || w(i+5)!=")" || w(i+6)!=";" {return None;}
     Some((t[i+2].start,t[i+4].end,String::from("void 0")))
@@ -141,7 +133,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         }
     }
     if !stack.is_empty() || count==0 || count>1048576/t.len() {return Ok(String::new());}
-    let helper=crate::lower_class::fresh(src,t,"__name");
+    let helper=crate::names::fresh(src,t,"__name");
     let mut edits=Vec::new();
     for i in 0..t.len()-1 {
         if w(i)=="class" && t[i].class_body>i {
@@ -159,7 +151,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
                 if syntax && !custom {
                     edits.push((t[i].end,t[i+1].end,String::new()));
                 } else if assigned.as_deref()==Some(label.as_str()) {
-                    let local=crate::lower_class::fresh(src,t,&label);
+                    let local=crate::names::fresh(src,t,&label);
                     edits.push((t[i+1].start,t[i+1].end,local));
                 }
             }
@@ -173,7 +165,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         if t[i].function_end==0 {
             let a=if i>0 && w(i-1)=="export" {i-1}else{i};
             let end=t[a].statement_end;
-            if !t[a].in_list || end<i+6 || !parser::binding_name(w(i+1)) ||
+            if !t[a].in_list || end<i+6 || !crate::names::binding_name(w(i+1)) ||
                 w(i+2)!="(" || w(end-1)!="}" {continue;}
             let name=w(i+1);
             // A hoisted declaration can already be frozen or replaced.
@@ -199,11 +191,11 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         if end<=i+3 || w(end-1)!="}" || !matches!(w(end),";"|","|"}"|"]"|")"|"") {continue;}
         let Some(inferred)=inferred(src,t,i) else {continue;};
         let named=w(i+1)!="(";
-        if named && (!syntax || w(i+2)!="(" || !parser::binding_name(w(i+1)) ||
+        if named && (!syntax || w(i+2)!="(" || !crate::names::binding_name(w(i+1)) ||
             (i+2..end).any(|j|w(j)==w(i+1))) {continue;}
         let label=if named {w(i+1)}else{inferred.as_str()};
         if !named && unused_parameter(src,t,i,end) && bindings.iter().any(|v|v.0==label) {
-            let local=crate::lower_class::fresh(src,t,label);
+            let local=crate::names::fresh(src,t,label);
             let replacement=if t[i-2].property_name==2 {join(&[label,": ",&local])}else{local};
             edits.push((t[i-2].start,t[i-2].end,replacement));
             if w(i-3)=="(" {continue;}
@@ -244,8 +236,8 @@ pub fn emit(input:&str)->Result<String,&'static str> {
     }
     result.push_str(&src[offset..]);
     if mode&2==0 {
-        result.push_str(&join(&["\nfunction ",&helper,
-            "(target,name){return typeof target!=='function'||target.name===name?target:({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}\n"]));
+        append_parts(&mut result,&["\nfunction ",&helper,
+            "(target,name){return typeof target!=='function'||target.name===name?target:({}).constructor.defineProperty(target,'name',{value:name,configurable:true})}\n"]);
     }
     Ok(result)
 }

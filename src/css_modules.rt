@@ -3,7 +3,7 @@
 // strings, attribute values, URLs and custom properties remain opaque.
 use crate::css::{self, Token, ModuleScope};
 use crate::css_text::decode;
-use crate::data::quote;
+use crate::text::quote;
 
 type Check = Result<(), &'static str>;
 
@@ -193,24 +193,24 @@ fn animation_number(t: &[Token], start: usize, end: usize) -> Option<(usize,bool
     while i < end && (i == start || t[i].offset == finish(t[i-1])) {
         let word = t[i].raw;
         if !matches!(word,"."|"+"|"-") && !word.as_bytes()[0].is_ascii_digit() &&
-            !(word.starts_with('-') && crate::lexer::at(word.as_bytes(),1).is_ascii_digit()) { break; }
+            !(word.starts_with('-') && crate::text::at(word.as_bytes(),1).is_ascii_digit()) { break; }
         raw.push_str(word);
         i += 1;
     }
     let b = raw.as_bytes();
-    let mut j = if matches!(crate::lexer::at(b,0),b'+'|b'-') { 1 } else { 0 };
+    let mut j = if matches!(crate::text::at(b,0),b'+'|b'-') { 1 } else { 0 };
     let digits = j;
-    while crate::lexer::at(b,j).is_ascii_digit() { j += 1; }
-    if crate::lexer::at(b,j) == b'.' && crate::lexer::at(b,j+1).is_ascii_digit() {
+    while crate::text::at(b,j).is_ascii_digit() { j += 1; }
+    if crate::text::at(b,j) == b'.' && crate::text::at(b,j+1).is_ascii_digit() {
         j += 1;
-        while crate::lexer::at(b,j).is_ascii_digit() { j += 1; }
+        while crate::text::at(b,j).is_ascii_digit() { j += 1; }
     }
     if j == digits { return None; }
-    if matches!(crate::lexer::at(b,j),b'e'|b'E') {
+    if matches!(crate::text::at(b,j),b'e'|b'E') {
         j += 1;
-        if matches!(crate::lexer::at(b,j),b'+'|b'-') { j += 1; }
-        if !crate::lexer::at(b,j).is_ascii_digit() { return None; }
-        while crate::lexer::at(b,j).is_ascii_digit() { j += 1; }
+        if matches!(crate::text::at(b,j),b'+'|b'-') { j += 1; }
+        if !crate::text::at(b,j).is_ascii_digit() { return None; }
+        while crate::text::at(b,j).is_ascii_digit() { j += 1; }
     }
     if j == b.len() { return Some((i,true)); }
     let unit = decode(&raw[j..]);
@@ -941,7 +941,7 @@ fn rewrite(source: &str, local: bool, prefix: &str, linking: bool, features: u32
         let text = &out[body..];
         if at < text.len() { log.origins.push((at,text.len(),offset)); }
         let tokens = css::scan(text,&mut log)?;
-        crate::css_nesting::lower_tokens(text,&tokens,features & 2 == 0,log)?;
+        crate::css_nesting::lower_tokens(text,&tokens,features,log)?;
     }
     Ok(out)
 }

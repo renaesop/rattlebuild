@@ -1,0 +1,41 @@
+// Shared byte access, JSON quoting and short names. No dependency on
+// either language parser or on the project linker.
+pub fn at(bytes: &[u8], i: usize) -> u8 {
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+pub fn separator(bytes: &[u8], i: usize) -> bool {
+    at(bytes, i) == 0xe2 && at(bytes, i + 1) == 0x80 && matches!(at(bytes, i + 2), 0xa8 | 0xa9)
+}
+
+pub fn quote(value: &str, out: &mut String) {
+    let hex = b"0123456789abcdef";
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 32 => {
+                out.push_str("\\u00");
+                out.push(hex[c as usize / 16] as char);
+                out.push(hex[c as usize % 16] as char);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub fn name(mut id:usize,first:&[u8],more:&[u8])->String {
+    let mut result=String::new();
+    result.push(first[id%first.len()] as char);
+    id/=first.len();
+    while id!=0 {
+        id-=1;
+        result.push(more[id%more.len()] as char);
+        id/=more.len();
+    }
+    result
+}

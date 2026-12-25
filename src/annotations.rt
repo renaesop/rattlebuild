@@ -1,3 +1,4 @@
+use crate::lexer::text_at as text;
 use crate::lexer::Token;
 
 pub const RAW:u8=1;
@@ -6,10 +7,6 @@ pub const EXPRESSION:u8=3;
 pub const TAG:u8=4;
 pub const CALL:u8=5;
 pub const EFFECTS:u8=6;
-
-fn text<'a>(src:&'a str,t:&[Token],i:usize)->&'a str {
-    if i<t.len() { &src[t[i].start..t[i].end] } else { "" }
-}
 
 // Only the first initializer of a const statement can inherit a leading
 // annotation. A comment on a function expression belongs to that expression.
@@ -109,7 +106,7 @@ pub fn display(src:&str,t:&mut [Token],pool:&mut Vec<String>) {
         j+=1;
         if text(src,t,j)=="*" {j+=1;}
         let name=text(src,t,j);
-        if j+1>=end || end>t.len() || !crate::parser::binding_name(name) ||
+        if j+1>=end || end>t.len() || !crate::names::binding_name(name) ||
             text(src,t,j+1)!="(" || t[j].escaped || t[j].hidden || t[j].replacement!=0 {continue;}
         if budget<t.len() {return;}
         budget-=t.len();

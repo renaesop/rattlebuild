@@ -159,7 +159,7 @@ test('local runtime names do not override async generator protocol operations',a
     const a=run([Promise.resolve(4)])
     assert.equal(a[Symbol.asyncIterator](),a)
     assert.deepEqual(await a.next(),{value:4,done:false})
-    await assert.rejects(a.throw('absent'),TypeError)
+    await assert.rejects(a.throw('absent'),error=>error==='absent')
     assert.deepEqual(await a.next(),{value:undefined,done:true})
   }
 })

@@ -1,9 +1,6 @@
+use crate::lexer::text_at as text;
 use crate::data::quote;
 use crate::lexer::Token;
-
-fn text<'a>(src: &'a str, t: &[Token], i: usize) -> &'a str {
-    if i >= t.len() { "" } else { &src[t[i].start..t[i].end] }
-}
 
 // Only unwrap parentheses that enclose the whole operand. An expression
 // starting with typeof can still be an addition or a nested comparison.
