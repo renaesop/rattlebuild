@@ -342,6 +342,10 @@ ES 模块转换为 CommonJS 或 IIFE 时，普通导入会在每次使用时读�
 
 每个源文件上限 256 KiB。标识符采用 Unicode 17.0 字符表，部分转义关键字和模块名尚不支持。部分导出是快照，通用循环依赖、实时绑定、语法降级、插件行为及 esbuild 选项尚未完全兼容。部分语法可能报错或产生语义差异，请勿将编译器用于验证不受信任的输入。
 
+## 使用固定版本的构建工具
+
+Linux x64 开发环境可以运行 `npm ci --ignore-scripts`、`npm run setup` 和 `npm run build`。安装脚本下载指定版本的社区编译器，读取[仓库中的 rattle-wasm v0.1.0 原始归档](tools/)，并校验两者的 SHA-256。归档仅供构建使用，不随 npm 包和在线试用页面发布。请在隔离环境中使用这些第三方工具。
+
 ## 使用本地自举的 Rattle 编译器
 
 在支持 AVX2 的 x86-64 Linux 上，按[官方说明](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source)从 AnTT 自举 Rattle。上游估计在 12 核、32 GiB 内存的机器上需要 4 到 6 小时。两个仓库的固定提交和完整命令见[源码构建说明](README.md#use-a-locally-bootstrapped-rattle-compiler)。

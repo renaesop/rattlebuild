@@ -9,7 +9,9 @@ components of the full Rattle project that are not shipped with Rattlebuild.
 
 The WebAssembly backend is mikamika06/rattle-wasm v0.1.0.
 See licenses/rattle-wasm-LICENSE and licenses/rattle-wasm-NOTICE.
-The compiler and backend executables are not included.
+The repository retains the original backend release in tools/ for builds,
+including its BUILD-INFO, LICENSE, NOTICE and third-party notices.
+Neither executable is included in the npm or browser distributions.
 
 The repository includes a separate MIT-licensed archive of esbuild v0.28.2
 for compatibility testing. Copyright (c) 2020 Evan Wallace.

@@ -30,10 +30,11 @@ tar --zstd -xOf compiler.tar.zst rattle-3237c1496-x86_64-linux/rattle > rattle.n
 echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle.new' | sha256sum -c -
 chmod +x rattle.new
 mv rattle.new rattle
-fetch backend.tar.gz \
-  https://github.com/mikamika06/rattle-wasm/releases/download/v0.1.0/rattle-wasm-v0.1.0-x86_64-linux.tar.gz \
-  f850ab252b619847315a3323addbf1b80893e7372665dde3297132023f85b10e
-tar -xzf backend.tar.gz --no-same-owner
+# The upstream release URL no longer serves this backend. Verify the
+# original release digest before extracting the build-only archive.
+backend=../tools/rattle-wasm-v0.1.0-x86_64-linux.tar.gz
+echo "f850ab252b619847315a3323addbf1b80893e7372665dde3297132023f85b10e  $backend" | sha256sum -c -
+tar -xzf "$backend" --no-same-owner
 
 interface() {
   local name=$1

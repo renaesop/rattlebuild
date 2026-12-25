@@ -500,7 +500,7 @@ Both routes use the Binaryen npm package for optimization. The Wasm backend is a
 
 ### Use pinned community binaries
 
-The development CI uses this faster path. It downloads third-party executables. It also needs curl, zstd and sha256sum.
+The development CI uses this faster path. It downloads a third-party compiler. It also needs curl, zstd and sha256sum.
 
 ```sh
 npm ci --ignore-scripts
@@ -510,7 +510,7 @@ npm test
 npm run size
 ```
 
-[Setup](scripts/toolchain.sh) checks out the standard library at [3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle), downloads the [community bootstrap](https://github.com/CS21B043/rattle-bench/releases/tag/rattle-3237c1496) and [rattle-wasm v0.1.0](https://github.com/mikamika06/rattle-wasm/releases/tag/v0.1.0), and checks pinned SHA-256 digests. Review the sources before running these third-party tools. Use an isolated build environment.
+[Setup](scripts/toolchain.sh) checks out the standard library at [3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle), downloads the [community bootstrap](https://github.com/CS21B043/rattle-bench/releases/tag/rattle-3237c1496) and verifies the compiler and the [archived rattle-wasm v0.1.0 backend](tools/) against pinned SHA-256 digests. Review the sources before running these third-party tools. Use an isolated build environment.
 
 [Compilation](scripts/compile.sh) uses `rattle mir` on the Rust dialect of Rattle, lowers MIR with the community backend, then runs [Binaryen](scripts/optimize.mjs) with size optimization, bounded inlining and constant hoisting. The most frequently referenced functions retain one-byte indices while remaining definitions are grouped by name for compression. The build validates the resulting Wasm before replacing the previous module. The pre-generated identifier table can be refreshed separately with `node scripts/unicode.mjs` on a Node build using Unicode 17.0. The Wasm backend is unverified. The build has no esbuild-wasm dependency.
 
