@@ -4,3 +4,4 @@ dist/transform/
 .tools/
 .DS_Store
 *.tgz
+_site/

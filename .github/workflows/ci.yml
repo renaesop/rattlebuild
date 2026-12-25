@@ -31,13 +31,11 @@ jobs:
           git diff --exit-code -- dist/rattlebuild.wasm
       - name: Check the compressed browser distribution
         run: npm run test:browser
-      - name: Prepare the playground
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      - name: Build the React playground for GitHub Pages
         run: |
-          mkdir -p _site/dist
-          cp index.html dist/browser/index.mjs LICENSE NOTICE _site/
-          cp -r licenses _site/
-          cp dist/rattlebuild.wasm _site/dist/
+          npm ci --prefix playground --ignore-scripts
+          npm run build --prefix playground
+          npm test --prefix playground
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
 

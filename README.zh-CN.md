@@ -47,6 +47,23 @@ const { code } = await transform('const n: number = 42;', {
 console.log(code) // const n=42;
 ```
 
+## 在线编辑和预览
+
+打开[在线试用](https://renaesop.github.io/rattlebuild/)，修改 `App.tsx`、`trails.ts` 或 `styles.css`，就能看到效果。Rattlebuild 在本地 Web Worker 中打包虚拟文件。**Preview** 在沙箱 iframe 里渲染默认导出的 React 组件，**Output** 显示生成的 JavaScript 和 CSS。可在 **Settings** 中关闭自动运行、切换目标版本和 JSX 模式。点击 **Run** 或按 Ctrl/⌘ + Enter 重新编译。切换模板时会保留编辑内容，刷新页面后恢复初始示例。
+
+编辑器使用 React、Radix UI 和 CodeMirror。隔离预览内置 React 和 React DOM 18.3.1，支持本地文件导入，限制外部脚本与数据请求。请只运行可信代码，长时间运行的程序仍可能使页面卡住。页面使用独立的依赖和锁文件。
+
+在仓库根目录运行以下命令即可构建 GitHub Pages 页面。浏览器测试使用本机安装的 Chrome 或 Chromium，可通过 `CHROME_BIN` 指定路径。
+
+```sh
+npm ci --ignore-scripts
+npm run build:browser
+npm ci --prefix playground --ignore-scripts
+npm run build --prefix playground
+npm test --prefix playground
+python3 -m http.server 4173 --bind 127.0.0.1 --directory _site
+```
+
 ## 用插件加载虚拟模块
 
 在[在线试用](https://renaesop.github.io/rattlebuild/)中选择 **Virtual plugin**。同一份插件也可以在 Node.js 中使用。
@@ -355,9 +372,9 @@ npm run build:browser
 
 | 浏览器资源 | 原始字节 | gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| `index.mjs` | 352,798 | 116,791 | 99,749 |
+| `index.mjs` | 353,322 | 116,963 | 99,856 |
 | `dist/rattlebuild.wasm` | 2,409,778 | 893,440 | 706,327 |
-| 合计 | 2,762,576 | 1,010,231 | 806,076 |
+| 合计 | 2,763,100 | 1,010,403 | 806,183 |
 
 支持预压缩的服务器可以按请求头 `Accept-Encoding` 选择 `.br`、`.gz` 或原文件。返回压缩文件时设置对应的 `Content-Encoding`，并对这些资源返回 `Vary: Accept-Encoding`。保留原请求地址，JS 和 Wasm 的 MIME 类型分别为 `text/javascript` 和 `application/wasm`。如果托管服务自带压缩功能，只需部署原文件和许可证。运行 `npm run test:browser` 可重新构建并验证压缩内容及 API。
 
@@ -375,13 +392,13 @@ npm run build:browser
 
 `index.mjs` 导出 `transform`、`transformSync`、`stop` 和两个版本号。保留 `dist/script.wasm`、`dist/css.wasm` 及许可证。按实际 loader 加载模块，包含 `default` 推断的文件类型。CSS 指定 `globalName` 时还需要脚本模块校验名称。
 
-`lazy.mjs` 还支持打包、上下文、诊断格式化和元文件分析。部署时另保留 `full/`。首次使用 `build` 或 `context` 会再下载完整浏览器入口和 Wasm，合计 806,076 字节 Brotli。成功后转换也会复用完整版。如果大多数会话都要打包，优先用 `dist/browser/index.mjs`。
+`lazy.mjs` 还支持打包、上下文、诊断格式化和元文件分析。部署时另保留 `full/`。首次使用 `build` 或 `context` 会再下载完整浏览器入口和 Wasm，合计 806,183 字节 Brotli。成功后转换也会复用完整版。如果大多数会话都要打包，优先用 `dist/browser/index.mjs`。
 
 浏览器中先用异步 `transform` 预热相应语言，随后可用 `transformSync`。混合入口的 `buildSync` 需要先完成一次异步 `build` 或 `context`。并发调用共享加载任务，`stop()` 清空编译缓存。所有入口都保留原有输入大小和路径限制。
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.83 的 Wasm 为 2,409,778 字节，gzip 后为 893,440 字节。体积检查仍使用仓库根目录的可读版 JavaScript 入口，分别 gzip 后合计 1,071,118 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.83 的 Wasm 为 2,409,778 字节，gzip 后为 893,440 字节。体积检查仍使用仓库根目录的可读版 JavaScript 入口，分别 gzip 后合计 1,071,555 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 完整版在 Binaryen 之后运行[最后一道 Wasm 代码生成步骤](scripts/wasm-codegen.mjs)，共享栈保护、诊断位置还原和连续写入指令，并简化泛型迭代器中的条件分支。引用频率最高的一组函数保留原始指令。额外调用可能让部分输入处理变慢。模块仍只有原来的四个宿主导入，无需额外运行时依赖。运行 `node --test test/wasm-codegen.test.mjs` 可验证内存越界、栈保护和诊断行为。
 

@@ -6,7 +6,7 @@
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 
-The [compact browser build](#compact-browser-build) transfers **806,076 bytes with Brotli** or **1,010,231 bytes with gzip** for the Wasm module and JavaScript host together. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+The [compact browser build](#compact-browser-build) transfers **806,183 bytes with Brotli** or **1,010,403 bytes with gzip** for the Wasm module and JavaScript host together. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
 
 ## esbuild compatibility
 
@@ -31,6 +31,23 @@ await stop()
 
 Initialization is optional in Node.js. The full browser entry can preload a trusted Rattlebuild binary with `initialize({ wasmURL, worker: false })` or `initialize({ wasmModule })`. Compilation runs on the calling thread. Call `stop()` before initializing again.
 
+## Live playground
+
+Open the [playground](https://renaesop.github.io/rattlebuild/) and edit `App.tsx`, `trails.ts` or `styles.css`. Rattlebuild bundles the virtual files in a local Web Worker. **Preview** renders the default React component in a sandboxed iframe. **Output** shows the generated JavaScript and CSS. Use **Settings** to turn off automatic runs or change the target and JSX mode. **Run** or Ctrl/⌘ + Enter rebuilds the project. Switching templates retains your edits until you reload the page.
+
+The editor uses React, Radix UI and CodeMirror. The isolated preview includes React and React DOM 18.3.1. It supports local imports and blocks external requests for scripts and data. Only run code you trust. A long-running program can still freeze the tab. The playground has its own dependencies and lockfile.
+
+To build the Pages site locally, run the following commands from the repository root. The browser tests use a local Chrome or Chromium installation. Set `CHROME_BIN` to override its location.
+
+```sh
+npm ci --ignore-scripts
+npm run build:browser
+npm ci --prefix playground --ignore-scripts
+npm run build --prefix playground
+npm test --prefix playground
+python3 -m http.server 4173 --bind 127.0.0.1 --directory _site
+```
+
 ## Try it
 
 Use Node.js 22.22 or newer. The repository includes the compiled module.
@@ -41,7 +58,7 @@ cd rattlebuild
 node examples/demo.mjs
 ```
 
-In a browser, serve `index.mjs` beside `dist/rattlebuild.wasm` over HTTP and import it from a module script. Keep the accompanying license files when redistributing. The [playground](https://renaesop.github.io/rattlebuild/) transforms your input locally without executing it.
+In a browser, serve `index.mjs` beside `dist/rattlebuild.wasm` over HTTP and import it from a module script. Keep the accompanying license files when redistributing.
 
 ```js
 import { transform } from './index.mjs'
@@ -298,9 +315,9 @@ For a bundled application that only transforms single files, import the named `t
 
 | Browser asset | Uncompressed | gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| `index.mjs` | 352,798 | 116,791 | 99,749 |
+| `index.mjs` | 353,322 | 116,963 | 99,856 |
 | `dist/rattlebuild.wasm` | 2,409,778 | 893,440 | 706,327 |
-| Total bytes | 2,762,576 | 1,010,231 | 806,076 |
+| Total bytes | 2,763,100 | 1,010,403 | 806,183 |
 
 Each asset has a plain file, a `.gz` copy and a `.br` copy. A server that supports precompressed files can select one per request using `Accept-Encoding`, set the corresponding `Content-Encoding` and send `Vary: Accept-Encoding`. Keep the original URLs and MIME types (`text/javascript` and `application/wasm`). On a host that handles compression itself, deploy only the plain files and licenses. Run `npm run test:browser` to rebuild and check both encodings and the compact API.
 
@@ -318,7 +335,7 @@ With development dependencies installed on Linux x64, run `npm run setup` to pre
 
 `index.mjs` exports `transform`, `transformSync`, `stop` and both version strings. Deploy it with `dist/script.wasm`, `dist/css.wasm` and the licenses. The loader selects the module, including when `default` infers a loader from the file name. A CSS transform with `globalName` also needs the script module to validate the name.
 
-`lazy.mjs` also supports builds, contexts, message formatting and metafile analysis. Include the `full/` directory with this entry. The first `build` or `context` downloads the complete browser host and Wasm, an additional 806,076 bytes with Brotli. Subsequent transforms reuse the full compiler after a successful build or context creation. Prefer `dist/browser/index.mjs` if most sessions need bundling.
+`lazy.mjs` also supports builds, contexts, message formatting and metafile analysis. Include the `full/` directory with this entry. The first `build` or `context` downloads the complete browser host and Wasm, an additional 806,183 bytes with Brotli. Subsequent transforms reuse the full compiler after a successful build or context creation. Prefer `dist/browser/index.mjs` if most sessions need bundling.
 
 In browsers, warm each language with an async `transform` before using `transformSync`. The mixed entry requires a successful async `build` or `context` before `buildSync`. Concurrent requests share compilation and `stop()` clears the caches. All entries retain the input size and path limits.
 
@@ -330,8 +347,8 @@ The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI
 | --- | ---: | ---: |
 | Wasm | 2,409,778 | 13,978,850 |
 | Wasm, gzip | 893,440 | 3,726,180 |
-| Wasm + JS | 3,034,279 | 14,032,885 |
-| Wasm + JS, gzip | 1,071,118 | 3,741,507 |
+| Wasm + JS | 3,035,560 | 14,032,885 |
+| Wasm + JS, gzip | 1,071,555 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to reproduce this measurement of the files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 

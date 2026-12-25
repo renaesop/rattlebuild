@@ -1,0 +1,116 @@
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: #eff3ed;
+  color: #172f2c;
+  font-family: Inter, system-ui, sans-serif;
+}
+#root {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 26px 20px;
+}
+main { width: min(100%, 354px) }
+article {
+  position: relative;
+  background: white;
+  border-radius: 22px;
+  overflow: hidden;
+  box-shadow: 0 14px 35px #193f3020, 0 2px 4px #193f3009;
+}
+.landscape { display: block; width: 100% }
+section { padding: 21px 24px 24px }
+small {
+  color: #49816e;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1.6px;
+}
+h1 {
+  margin: 5px 0 19px;
+  font-size: 29px;
+  letter-spacing: -1.2px;
+  font-weight: 650;
+}
+footer {
+  border-top: 1px solid #e7ebe9;
+  padding-top: 17px;
+  display: flex;
+  justify-content: space-between;
+}
+span {
+  font-size: 12px;
+  color: #71807d;
+}
+b {
+  display: block;
+  margin-top: 4px;
+  font-size: 14px;
+  color: #203734;
+  font-weight: 600;
+}
+nav {
+  margin-top: 26px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+}
+i {
+  width: 7px;
+  height: 7px;
+  border-radius: 9px;
+  background: #bfccc4;
+}
+.active { width: 19px; background: #306f5f }
+button {
+  border: 0;
+  background: white;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 19px;
+  color: inherit;
+  cursor: pointer;
+  box-shadow: 0 2px 6px #213d3214;
+  transition: transform .15s;
+}
+button:hover { transform: scale(1.08) }
+nav button { margin: 0 14px }
+.heart {
+  position: absolute;
+  right: 16px;
+  top: 16px;
+  background: #ffffffeb;
+}
+.heart svg {
+  width: 20px;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  fill: none;
+}
+.heart[aria-pressed=true] svg {
+  stroke: #ed5364;
+  fill: #ed5364;
+}
+@media (max-width: 350px) {
+  section { padding: 16px }
+  b { font-size: 12px }
+}
+@media (max-height: 535px) {
+  #root { padding: 14px 20px }
+  main { max-width: 326px }
+  section { padding: 16px 22px 18px }
+  h1 { font-size: 26px; margin-bottom: 13px }
+  footer { padding-top: 12px }
+  nav { margin-top: 17px }
+}
+@media (max-height: 450px) {
+  .landscape { height: 34vh; object-fit: cover }
+  section { padding: 12px 20px }
+  nav { margin-top: 12px }
+}
