@@ -1,0 +1,267 @@
+///|
+#derive(@json.FromJson)
+priv struct Ref {
+  lo : Int32
+  hi : Int32
+  spec : String
+  deferred : Bool
+}
+
+///|
+#derive(@json.FromJson)
+priv struct Module {
+  path : String
+  code : String
+  refs : Array[Ref]
+}
+
+///|
+#derive(@json.FromJson)
+priv struct Input {
+  roots : Array[String]
+  files : Array[Module]
+}
+
+///|
+#derive(ToJson)
+priv struct Artifact {
+  source : String
+  name : String
+  code : String
+  initial : Bool
+  links : Array[String]
+}
+
+///|
+#derive(ToJson)
+priv struct Build {
+  entry : String
+  entries : Array[String]
+  files : Array[Artifact]
+  omitted : Array[String]
+  routes : Array[EntryRoute]
+}
+
+///|
+priv suberror LinkError {
+  Bad(String)
+}
+
+///|
+fn valid_name(s : String) -> Bool {
+  if s.is_empty() || s == "." || s == ".." {
+    return false
+  }
+  for i in 0..<s.length() {
+    let n = s[i].to_int()
+    if !((n >= 97 && n <= 122) ||
+      (n >= 65 && n <= 90) ||
+      (n >= 48 && n <= 57) ||
+      n == 46 ||
+      n == 95 ||
+      n == 45) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn resolve_path(
+  from : String,
+  spec : String,
+  all : Map[String, Module],
+) -> String raise LinkError {
+  if spec.has_suffix("/.") || spec.has_suffix("/..") || spec.has_suffix("/") {
+    raise Bad("directory import: " + spec)
+  }
+  if !(spec.has_prefix("./") || spec.has_prefix("../")) {
+    raise Bad("\{from}: relative imports required: \{spec}")
+  }
+  let stack = from.split("/").map(s => s.to_owned()).collect()
+  ignore(stack.pop())
+  for seg in spec.split("/") {
+    let part = seg.to_owned()
+    if part == ".." {
+      if stack.pop() is None {
+        raise Bad("\{from}: outside project: \{spec}")
+      }
+    } else if part != "." {
+      if !valid_name(part) {
+        raise Bad("\{from}: unsupported path: \{spec}")
+      }
+      stack.push(part)
+    }
+  }
+  let key = stack.join("/")
+  if all.contains(key) {
+    return key
+  }
+  let found : Array[String] = []
+  for ext in [".js", ".mjs", ".ts", ".jsx", ".tsx"] {
+    if all.contains(key + ext) {
+      found.push(key + ext)
+    }
+  }
+  if found.length() == 0 {
+    raise Bad("\{from}: cannot resolve \{spec}")
+  }
+  if found.length() > 1 {
+    raise Bad("\{from}: ambiguous \{spec}")
+  }
+  found[0]
+}
+
+///|
+priv struct Plan {
+  roots : Array[String]
+  all : Map[String, Module]
+  seen : Map[String, Bool]
+  queue : Array[String]
+  graph : Map[String, Array[String]]
+  mut cursor : Int32
+}
+
+///|
+fn start(roots : Array[String], names : Array[String]) -> Plan raise LinkError {
+  let all : Map[String, Module] = Map([])
+  for name in names {
+    for part in name.split("/") {
+      if !valid_name(part.to_owned()) {
+        raise Bad("invalid source path: " + name)
+      }
+    }
+    if all.contains(name) {
+      raise Bad("duplicate source: " + name)
+    }
+    all[name] = { path: name, code: "", refs: [], }
+  }
+  if roots.is_empty() {
+    raise Bad("entry required")
+  }
+  let queue : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  for key in roots {
+    if !all.contains(key) {
+      raise Bad("missing entry: " + key)
+    }
+    if seen.contains(key) {
+      raise Bad("duplicate entry: " + key)
+    }
+    queue.push(key)
+    seen[key] = true
+  }
+  { roots, all, seen, queue, graph: Map([]), cursor: 0, }
+}
+
+///|
+/// Only a scheduled file may introduce new edges. Source spans are UTF-16
+/// offsets in transformed code. A module enters the queue exactly once.
+fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
+  let key = m.path
+  if plan.cursor >= plan.queue.length() || key != plan.queue[plan.cursor] {
+    raise Bad("unexpected module: " + key)
+  }
+  let deps : Array[String] = []
+  let mut last = 0
+  for edge in m.refs {
+    if edge.lo < last ||
+      edge.hi <= edge.lo ||
+      edge.hi > m.code.length() ||
+      m.code[edge.lo:edge.hi].to_owned() != edge.spec {
+      raise Bad("invalid source span: " + key)
+    }
+    let target = resolve_path(key, edge.spec, plan.all)
+    last = edge.hi
+    deps.push(target)
+    if !plan.seen.contains(target) {
+      plan.seen[target] = true
+      plan.queue.push(target)
+    }
+  }
+  plan.all[key] = m
+  plan.graph[key] = deps
+  plan.cursor += 1
+}
+
+///|
+/// Run the same state machine with a pre-transformed set of input modules.
+fn assemble(input : Input) -> Build raise LinkError {
+  let plan = start(input.roots, input.files.map(m => m.path))
+  let by_name : Map[String, Module] = Map([])
+  for m in input.files {
+    by_name[m.path] = m
+  }
+  while plan.cursor < plan.queue.length() {
+    accept(plan, by_name[plan.queue[plan.cursor]])
+  }
+  finish(plan)
+}
+
+///|
+fn finish(plan : Plan) -> Build raise LinkError {
+  if plan.cursor != plan.queue.length() {
+    raise Bad("missing scheduled module")
+  }
+  let queue = plan.queue
+  let all = plan.all
+  let seen = plan.seen
+  let graph = plan.graph
+  // Aggregate flags stay compatible, while routes preserve each entry's view.
+  let routes = plan.roots.map(root => entry_route(plan, root))
+  let initial : Map[String, Bool] = Map([])
+  for route in routes {
+    for v in route.visits {
+      if v.depth == 0 {
+        initial[v.source] = true
+      }
+    }
+  }
+  let names : Map[String, String] = Map([])
+  queue.sort()
+  for j, k in queue {
+    names[k] = "m\{j}.mjs"
+  }
+  let files : Array[Artifact] = []
+  for key in queue {
+    let m = all[key]
+    let out = StringBuilder()
+    let mut pos = 0
+    for j, e in m.refs {
+      out.write_string(m.code[pos:e.lo].to_owned())
+      out.write_string("./" + names[graph[key][j]])
+      pos = e.hi
+    }
+    out.write_string(m.code[pos:].to_owned())
+    files.push({
+      source: key,
+      name: names[key],
+      code: out.to_string(),
+      initial: initial.contains(key),
+      links: graph[key],
+    })
+  }
+  let omitted = all.keys().filter(k => !seen.contains(k)).collect()
+  omitted.sort()
+  {
+    entry: names[plan.roots[0]],
+    entries: plan.roots.map(k => names[k]),
+    files,
+    omitted,
+    routes,
+  }
+}
+
+///|
+#export_name("link")
+pub fn link(raw : String) -> String {
+  try {
+    let input : Input = @json.from_json(
+      @json.parse(raw, reject_duplicate_keys=true),
+    )
+    Json(assemble(input)).stringify()
+  } catch {
+    Bad(reason) => Json({ "error": reason }).stringify()
+    _ => "{\"error\":\"invalid module data\"}"
+  }
+}

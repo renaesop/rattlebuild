@@ -1,0 +1,9 @@
+{
+  "entry": "app/main.ts",
+  "files": {
+    "app/main.ts": "import {total} from '../lib/money';export const due: number=total([12,30]);export const receipt=()=>import('./receipt.ts');",
+    "lib/money.ts": "export function total(lines: number[]){return lines.reduce((a,b)=>a+b,0)}",
+    "app/receipt.ts": "import {total} from '../lib/money';export function format(lines: number[]){return 'USD '+total(lines).toFixed(2)}",
+    "app/unused.js": "export const sandbox=true;"
+  }
+}

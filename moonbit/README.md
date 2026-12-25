@@ -1,0 +1,75 @@
+# Rattlebuild · MoonBit ES module linker
+
+A browser editor can have a working entry point and a half-written JSX component open at the same time. This experimental linker lets the working entry build. When it imports the draft, the compiler reports the draft's filename and line. Fix the draft and rebuild in the same session.
+
+在浏览器里打开 JSX 示例，点击构建。页面会跳过未引用的 `Draft.jsx`。在入口开头加入 `import './Draft.jsx'` 后再次构建，可定位到草稿的第二行。删掉这行导入，构建即可恢复。示例只显示编译结果，不执行编辑器里的代码。
+
+## Try it
+
+Run from `moonbit/` in a Rattlebuild checkout. Tested with MoonBit CLI 0.1.20261218, Node.js 24.20.0 and Python 3.12. This directory has its own npm lockfile.
+
+~~~sh
+npm ci --ignore-scripts
+moon build --target js --release
+python3 serve.py
+~~~
+
+Open the printed loopback URL. The playground loads the compiler and samples on startup. All three examples then work offline in that tab. The server exposes an explicit file list. Keep it on loopback.
+
+To create a native ESM directory from a trusted fixture, choose a new output directory.
+
+~~~sh
+node build.mjs example.json demo-out
+node --input-type=module -e "import {due,receipt} from './demo-out/m0.mjs'; console.log(due,(await receipt()).format([12,30]))"
+~~~
+
+Expected output is `42 USD 42.00`. The output manifest records which module is deferred and which file is unused.
+
+## How it works
+
+1. The host passes names and entry points to a MoonBit session. MoonBit validates paths and requests one reachable module at a time. Unused files need valid names, but their contents are never read by the compiler.
+2. Rattlebuild's existing WebAssembly transform handles TS and JSX. The host uses es-module-lexer to get import offsets in UTF-16 code units. The MoonBit resolver checks those spans and resolves relative specifiers against the virtual file map.
+3. The linker emits one module per reachable source. It computes the static closure across all entry points. A file that can load both statically and dynamically counts as initial. The JS runtime supplies live bindings, evaluation order and cycles.
+4. In Node.js, keep the function returned by `context()` from `build.mjs` across rebuilds. It reuses transformed code and offsets for an exact filename and text match. Every build rechecks graph resolution to detect deletions and new ambiguities. Only successful builds replace the cache.
+
+Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. Package lookup, computed imports, import attributes, CSS, source maps, JSX runtime injection and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
+
+## Reproduce the checks
+
+After installation, run these commands from this directory.
+
+~~~sh
+moon fmt --check
+moon test --target js
+moon test --target wasm-gc
+moon build --target js --release
+node check.mjs
+node --test rebuild.test.mjs
+node bench.mjs
+~~~
+
+The optional browser check uses Python Playwright with Chromium. Run `python3 test_playground.py` to write screenshots and `browser.json`. Set `CHROME_BIN` to use an existing Chromium executable.
+
+The benchmark changes one module in a synthetic 41-file TypeScript project, warms up five times and times 35 pairs in alternating order. It checks full output equality. Both paths run the same MoonBit linker. This compares in-memory rebuilds within this package. It excludes disk I/O, cold startup and rendering.
+
+## Origin
+
+This experiment uses the existing [Rattlebuild compiler](https://github.com/renaesop/rattlebuild/tree/ab1134f9ee06717f00b24a43d30d0293ad8b8e90) in the parent directory. That compiler uses Rattle and WebAssembly. The new graph, resolver and per-build state machine are written in MoonBit. OpenAI Codex assisted with implementation, tests and documentation. The repository MIT license applies. es-module-lexer is a separate MIT-licensed dependency.
+
+## See which entry loads a module
+
+Try the two-entry example 双入口商店. In the store, card.js loads on demand and receipt.js sits behind two dynamic imports. Switch to admin.js to see the same card become an initial dependency. The price.ts value is editable. Rebuild, switch the output selector and save the JSON to inspect all transformed sources. Inputs remain in this tab until reload. React must be provided by the host to run the JSX output.
+
+The global initial flag describes the union of all entry points. For a single entry, use the matching item in routes. Its visits include each reachable source once. The root has an empty parent. Following parent links back to the root reconstructs one path with the fewest dynamic imports. A depth of 0 means statically reachable. The depth is a graph property and does not measure time or predict network requests.
+
+MoonBit follows the static closure of each frontier before accepting deferred edges. A static path therefore wins over a dynamic path found earlier in the same layer. Per entry this costs O(V + E) time for the reachable graph. The result stores one parent per reachable file. Very large sets of entries may have overlapping trees. Native ESM handles star re-exports, binding conflicts and evaluation.
+
+Run the independent all-pairs check on 1,000 deterministic graphs, then build and test a portable copy. Use the compiler distribution with its core sources under MOON_HOME/lib/core. Set MOON_HOME to the installation directory. Use an output path that does not yet exist.
+
+~~~sh
+node routes.test.mjs
+python3 offline.py ../Rattlebuild.html
+python3 test_offline.py ../Rattlebuild.html ../offline-report
+~~~
+
+The offline builder embeds the installed lexer, compiled linker, existing WebAssembly transform and license notices. It only supports the pinned file layouts. The optional test uses Chromium with networking disabled from the first navigation. It compares exported JSON to the Node build and checks for editor code execution with a harmless marker.
