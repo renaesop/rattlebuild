@@ -36,13 +36,13 @@ All seven produced byte-identical output across eight JS and TSX builds and a CS
 
 | Platform | First | Repeat | Edit 1 file | Edit all |
 | --- | ---: | ---: | ---: | ---: |
-| Windows x64 | 442 | 66 | 65 | 233 |
-| Windows ARM64 | 392 | 79 | 79 | 227 |
-| macOS x64 | 551 | 60 | 71 | 330 |
-| macOS ARM64 | 192 | 17 | 18 | 109 |
-| Linux x64 | 373 | 25 | 28 | 190 |
-| Linux ARM64 | 278 | 24 | 29 | 161 |
-| Linux RISC-V (RISE hardware) | 2,790 | 231 | 245 | 2,014 |
+| Windows x64 | 447 | 67 | 68 | 233 |
+| Windows ARM64 | 387 | 77 | 76 | 219 |
+| macOS x64 | 530 | 98 | 69 | 278 |
+| macOS ARM64 | 354 | 18 | 30 | 145 |
+| Linux x64 | 349 | 23 | 27 | 186 |
+| Linux ARM64 | 270 | 24 | 27 | 162 |
+| Linux RISC-V (RISE hardware) | 3,123 | 281 | 276 | 1,971 |
 
 Timings include disk output and first-build initialization. Hardware and runner load vary.
 

@@ -26,3 +26,17 @@ export function validateReport(report) {
     assert.equal(row.ms, expected[i], 'Incorrect median for ' + row.graph + ' ' + row.stage)
   }
 }
+
+export function validateMoonBit(linker) {
+  assert.match(linker?.manifest, /^[a-f0-9]{64}$/, 'Missing or invalid MoonBit manifest hash')
+  assert.deepEqual(linker.outputs.map(row => row.stage), [...stages, 'restore'])
+  for (const row of linker.outputs) assert.match(row.sha256, /^[a-f0-9]{64}$/)
+  assert.equal(linker.samples.length, 9)
+  for (const mode of ['full', 'edit']) {
+    const times = linker.samples.map(pair => pair[mode])
+    assert.ok(times.every(ms => Number.isFinite(ms) && ms > 0), 'Invalid MoonBit ' + mode + ' timing')
+    assert.equal(linker.medianMs[mode], times.sort((a, b) => a - b)[4])
+  }
+  const { full, edit } = linker.medianMs
+  assert.equal(linker.speedup, +(full / edit).toFixed(3))
+}

@@ -32,17 +32,17 @@ The [earlier six-way run](baseline-dev.84.json) measured the published dev.84 bu
 
 ## Platform builds
 
-[GitHub Actions](https://github.com/renaesop/rattlebuild/actions/runs/51943415579) ran one Wasm file and one Node.js host on seven native targets. Each built and executed the same two 65-file projects and rejected inputs over 256 KiB. The [comparison script](compare-platforms.mjs) verified SHA-256 matches for the compiler, host, eight JS and TSX outputs and CSS across all targets.
+[GitHub Actions](https://github.com/renaesop/rattlebuild/actions/runs/51944078268) ran one Wasm file and one Node.js host on seven native targets. Each built and executed the same two 65-file projects and rejected inputs over 256 KiB. The [comparison script](compare-platforms.mjs) verified SHA-256 matches for the compiler, host, eight JS and TSX outputs and CSS across all targets.
 
 | TSX project | Node | First ms | Repeat ms | Edit 1 ms | Edit all ms |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [Windows x64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924438) | v22.22.0 | 441.54 | 65.85 | 65.38 | 233.35 |
-| [Windows ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924012) | v22.22.0 | 392.44 | 78.85 | 78.74 | 226.56 |
-| [macOS x64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924295) | v22.22.0 | 551.44 | 59.80 | 70.62 | 330.34 |
-| [macOS ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924307) | v22.22.0 | 192.38 | 17.08 | 18.36 | 109.39 |
-| [Linux x64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924358) | v22.22.0 | 372.67 | 25.02 | 27.94 | 189.70 |
-| [Linux ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924352) | v22.22.0 | 278.24 | 24.34 | 28.58 | 161.21 |
-| [Linux RISC-V (RISE hardware)](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160599357327) | v22.23.5 | 2,790.23 | 230.70 | 244.51 | 2,013.60 |
+| [Windows x64](https://github.com/renaesop/rattlebuild/actions/runs/51944078268/job/160600987900) | v22.22.0 | 447.03 | 67.38 | 68.32 | 232.69 |
+| [Windows ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51944078268/job/160600988033) | v22.22.0 | 386.77 | 77.24 | 76.07 | 218.90 |
+| [macOS x64](https://github.com/renaesop/rattlebuild/actions/runs/51944078268/job/160600987903) | v22.22.0 | 530.18 | 97.72 | 68.96 | 278.50 |
+| [macOS ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51944078268/job/160600987929) | v22.22.0 | 354.41 | 17.60 | 30.05 | 145.25 |
+| [Linux x64](https://github.com/renaesop/rattlebuild/actions/runs/51944078268/job/160600987848) | v22.22.0 | 349.02 | 23.21 | 26.94 | 185.95 |
+| [Linux ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51944078268/job/160600987932) | v22.22.0 | 270.13 | 23.82 | 27.26 | 162.18 |
+| [Linux RISC-V (RISE hardware)](https://github.com/renaesop/rattlebuild/actions/runs/51944078268/job/160601535640) | v22.23.5 | 3,123.08 | 280.55 | 275.50 | 1,970.65 |
 
 Native timings are medians of three fresh Node processes per runner. The [MoonBit linker benchmark](../moonbit/README.md#run-the-portable-linker) runs separately after the host trials. The first TSX build includes compiler initialization. All builds include disk output. Each trial runs the JS graph after TSX in the same process. Hardware, load and Node versions vary.
 

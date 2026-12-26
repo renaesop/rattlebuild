@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { validateReport } from '../benchmark/platform-report.mjs'
+import { validateReport, validateMoonBit } from '../benchmark/platform-report.mjs'
 
 const data = JSON.parse(readFileSync(new URL('../benchmark/platforms.json', import.meta.url)))
 function report(host) {
@@ -30,5 +30,19 @@ test('incomplete digests, missing trials and incorrect medians cannot pass compa
     const broken = report(host)
     corrupt(broken)
     assert.throws(() => validateReport(broken), assert.AssertionError)
+  }
+})
+
+test('MoonBit comparison requires nine complete edit pairs and their measured medians', () => {
+  const { moonbit } = JSON.parse(readFileSync(new URL('../moonbit/arm64-sample.json', import.meta.url)))
+  validateMoonBit(moonbit)
+  assert.throws(() => validateMoonBit(undefined), /MoonBit manifest/)
+  for (const corrupt of [
+    r => r.samples.pop(), r => { delete r.samples[0].full },
+    r => { r.medianMs.edit++ }, r => { r.speedup++ }, r => { delete r.outputs[2].sha256 },
+  ]) {
+    const broken = structuredClone(moonbit)
+    corrupt(broken)
+    assert.throws(() => validateMoonBit(broken), assert.AssertionError)
   }
 })
