@@ -11,8 +11,12 @@ export function compiler(parse,newSession,transform) {
     if(typeof file!=='string') throw Error('Expected a filename for '+name)
     return {name,file}
   })
+  // Capture ordinary source strings before transform can yield to the editor.
+  // Keep accessors lazy so an unused draft never invokes its getter.
+  const names=Object.keys(files), sources=Object.create(null)
+  for(const name of names)sources[name]=Object.getOwnPropertyDescriptor(files,name)
   const advance=newSession(JSON.stringify({
-    roots:Array.isArray(entry)?entry:[entry], names:Object.keys(files),bindings,external,packages
+    roots:Array.isArray(entry)?entry:[entry],names,bindings,external,packages
   }))
   const next=new Map()
   let step=JSON.parse(advance(''))
@@ -20,7 +24,10 @@ export function compiler(parse,newSession,transform) {
     const path=step.need
     const asText=path.endsWith('?raw')
     const physical=asText?path.slice(0,-4):path
-    const raw=files[physical]
+    const source=sources[physical]
+    // A compiled module and its ?raw view must see the same read.
+    if(source&&!Object.hasOwn(source,'value'))source.value=source.get?.call(files)
+    const raw=source?.value
     if(typeof raw!=='string') throw Error('Expected source string: '+path)
     const loader = physical.split('.').at(-1)
     const automatic=!asText && jsx==='automatic' && (loader==='jsx'||loader==='tsx')

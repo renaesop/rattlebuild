@@ -67,3 +67,51 @@ test('concurrent rebuilds with equal filenames do not exchange contents',async()
  const all=await Promise.all(inputs.map(x=>run(x)))
  for (let i=0;i<inputs.length;i++)assert.deepEqual(all[i],await build(inputs[i]))
 })
+
+test('overlapping edits on the same file map keep the original dependency',async()=>{
+ const run=context(), files={
+  'view.tsx':"import {label} from './titles'; export const view=<b>{label}</b>",
+  'titles.ts':"export const label:string='first'"
+ }
+ const config={entry:'view.tsx',files}
+ const expected=await build(config)
+ const earlier=run(config)
+ files['view.tsx']=files['view.tsx'].replaceAll('b>','i>')
+ files['titles.ts']="export const label:string='second'"
+ const later=run(config)
+ const [a,b]=await Promise.all([earlier,later])
+ assert.deepEqual(a,expected)
+ assert.deepEqual(b,await build(config))
+})
+
+test('a pending build can finish if the host removes a dependency',async()=>{
+ const run=context(),files={'a.ts':"export {n} from './b'",'b.ts':'export const n:number=1'}
+ const expected=await build({entry:'a.ts',files})
+ const pending=run({entry:'a.ts',files})
+ delete files['b.ts']
+ assert.deepEqual(await pending,expected)
+ await assert.rejects(run({entry:'a.ts',files}),/cannot resolve/)
+ files['b.ts']='export const n:number=2'
+ assert.deepEqual(await run({entry:'a.ts',files}),await build({entry:'a.ts',files}))
+})
+
+test('compiled and raw requests share one lazy read per file per build',async()=>{
+ const run=context()
+ let reads=0
+ const files={
+  'main.js':"import './b.ts';import './b.ts?raw'",
+  get 'b.ts'(){
+   assert.equal(this,files)
+   return 'export const n:number='+(++reads)
+  },
+  get 'unused.js'(){throw Error('unreachable getter')}
+ }
+ for(let i=1;i<=2;i++){
+  const r=await run({entry:'main.js',files})
+  assert.equal(reads,i)
+  const source='export const n:number='+i
+  assert.deepEqual(r,await build({entry:'main.js',files:{
+   'main.js':files['main.js'],'b.ts':source,'unused.js':''
+  }}))
+ }
+})

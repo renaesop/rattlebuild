@@ -80,6 +80,7 @@ fn resolve_path(
   from : String,
   spec : String,
   all : Map[String, Module],
+  raw~ : Bool = false,
 ) -> String raise LinkError {
   if spec.has_suffix("/.") || spec.has_suffix("/..") || spec.has_suffix("/") {
     raise Bad("directory import: " + spec)
@@ -106,19 +107,51 @@ fn resolve_path(
   if all.contains(key) {
     return key
   }
-  let found : Array[String] = []
-  for ext in [".js", ".mjs", ".ts", ".jsx", ".tsx"] {
-    if all.contains(key + ext) {
-      found.push(key + ext)
+  let extensions = [".js", ".mjs", ".ts", ".jsx", ".tsx"]
+  // Resolve by tier. Do not keep a successful answer across a file tree edit.
+  if unique_target(all, key, extensions, from, spec) is Some(file) {
+    return file
+  }
+  // A raw request names the original input, not another file's emitted JS.
+  if !raw {
+    if key.has_suffix(".js") && !key.has_suffix(".d.js") {
+      let stem = key[:key.length() - 3].to_owned()
+      if !stem.has_suffix("/") && !stem.is_empty() {
+        if unique_target(all, stem, [".ts", ".tsx"], from, spec) is Some(ts) {
+          return ts
+        }
+      }
+    } else if !stack[stack.length() - 1].contains(".") {
+      if unique_target(all, key + "/index", extensions, from, spec)
+        is Some(index) {
+        return index
+      }
     }
   }
-  if found.length() == 0 {
-    raise Bad("\{from}: cannot resolve \{spec}")
+  raise Bad("\{from}: cannot resolve \{spec}")
+}
+
+///|
+/// Ambiguity is an error even when another tier could resolve the request.
+/// Include the conflicting names so a user can import the intended file.
+fn unique_target(
+  all : Map[String, Module],
+  stem : String,
+  extensions : Array[String],
+  from : String,
+  spec : String,
+) -> String? raise LinkError {
+  let mut result = None
+  for ext in extensions {
+    let name = stem + ext
+    if all.contains(name) {
+      if result is Some(prev) {
+        raise Bad("\{from}: ambiguous \{spec}: \{prev} or \{name}")
+      }
+      result = Some(name)
+    }
   }
-  if found.length() > 1 {
-    raise Bad("\{from}: ambiguous \{spec}")
-  }
-  found[0]
+  result
 }
 
 ///|
@@ -234,7 +267,7 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
           if path.contains("?") {
             raise Bad("unsupported query: " + edge.spec)
           }
-          resolve_path(key, path, plan.all) + "?raw"
+          resolve_path(key, path, plan.all, raw=true) + "?raw"
         } else {
           resolve_path(key, edge.spec, plan.all)
         }

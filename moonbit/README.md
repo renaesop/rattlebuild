@@ -34,6 +34,23 @@ Expected output is `42 USD 42.00`. The output manifest records which module is d
 
 Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. General package lookup, computed imports, import attributes, CSS modules, source maps and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
 
+## Link component folders and TypeScript source files
+
+For a local import such as `export { Panel } from './ui'`, the linker
+checks the exact name, then looks for a single file with a supported script
+extension. If both checks miss and the last path segment has no dot, it
+looks for a single `ui/index` with one of those extensions. Write `./ui`,
+without a trailing slash. A direct file wins over a directory.
+
+When an unresolved relative import ends in `.js`, MoonBit also tries a
+`.ts` or `.tsx` source with the same stem. For example, `./ui/index.js`
+can refer to `ui/index.tsx`. Two matches in one step produce an error
+with the conflicting names. Use the exact path to disambiguate. This
+fallback skips `.d.js` requests. The new rules leave `?raw`, host packages
+and explicit aliases alone. There is no filesystem lookup or package
+installation. Run `node --test resolution.test.mjs` after the JS build to
+check a live edit that adds and then removes a conflicting module.
+
 ## Plain stylesheets
 
 Use `import './styles.css'` from a script. MoonBit links the sheet at the import position. Loading the emitted ESM in a browser appends a style element when the sheet is first evaluated. Shared imports evaluate once per module URL. A stylesheet imported by a lazy component stays lazy. In Node, importing that same file without a document has no DOM effect. The editor only shows the generated code.
@@ -66,6 +83,17 @@ node react-check/verify.mjs
 ~~~
 
 This renders the included card with React DOM on Node, compares the resulting HTML, then checks an edited label, classic JSX and a lazy TSX component. It uses only fixed example inputs. Read the entry field from manifest.json when importing emitted code because module filenames can change between builds.
+
+## Editing during a build
+
+You can reuse the same `files` object across overlapping `context()` calls.
+Each call captures the current filenames and string values before the first
+asynchronous transform. Replacing or deleting a file then affects the next
+call. With a getter, the linker reads the value once, on first use in that
+build, and shares it with any `?raw` import. Use plain strings when the
+contents must match the exact instant the call started. Unused getters
+never run. Run `node --test rebuild.test.mjs` to reproduce the edit cases.
+OpenAI Codex assisted with this change and its tests.
 
 ## Reproduce the checks
 
