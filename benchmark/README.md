@@ -32,7 +32,7 @@ The [earlier six-way run](baseline-dev.84.json) measured the published dev.84 bu
 
 ## Platform builds
 
-[GitHub Actions](https://github.com/renaesop/rattlebuild/actions/runs/51942635529) ran one Wasm file and one Node.js host on seven native targets. Each built and executed the same two 65-file projects and rejected inputs over 256 KiB. The [comparison script](compare-platforms.mjs) verified SHA-256 matches for the compiler, host, eight JS and TSX outputs and CSS across all targets, including an extra QEMU run.
+[GitHub Actions](https://github.com/renaesop/rattlebuild/actions/runs/51942635529) ran one Wasm file and one Node.js host on seven native targets. Each built and executed the same two 65-file projects and rejected inputs over 256 KiB. The [comparison script](compare-platforms.mjs) verified SHA-256 matches for the compiler, host, eight JS and TSX outputs and CSS across all targets.
 
 | TSX project | Node | First ms | Repeat ms | Edit 1 ms | Edit all ms |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -43,13 +43,12 @@ The [earlier six-way run](baseline-dev.84.json) measured the published dev.84 bu
 | [Linux x64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596433084) | v22.22.0 | 357.21 | 24.43 | 27.73 | 192.28 |
 | [Linux ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596433067) | v22.22.0 | 271.10 | 22.36 | 25.10 | 155.47 |
 | [Linux RISC-V (RISE hardware)](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596773983) | v22.23.5 | 3,163.26 | 249.91 | 275.79 | 1,986.97 |
-| [Linux RISC-V (QEMU)](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596432916) | v20.19.2 | 9,444.78 | 405.05 | 379.51 | 3,889.86 |
 
-Native timings are medians of three fresh Node processes per runner. The first TSX build includes compiler initialization. All builds include disk output. Each trial runs the JS graph after TSX in the same process. Hardware, load and Node versions vary. QEMU ran once and includes emulation overhead.
+Native timings are medians of three fresh Node processes per runner. The first TSX build includes compiler initialization. All builds include disk output. Each trial runs the JS graph after TSX in the same process. Hardware, load and Node versions vary.
 
 [Raw measurements](platforms.json) list each job’s trials (`samples`) and reported timings (`ms`) in `outputs` order. CI compares full hashes within each run. The bundle hashes in this file come from a local reference checked against each job’s logged hash prefixes.
 
-Run `node benchmark/sample-platform.mjs` for three trials or `npm run test:platform` for one. On x64 Debian or Ubuntu, `npm run test:riscv64` runs a pinned Debian Node binary under QEMU. On Linux riscv64 it uses the local Node binary. These checks use the shipped compiler. [Rebuilding the compiler from source](../docs/guide.md#build-from-source) currently requires Linux x64 with AVX2.
+Run `node benchmark/sample-platform.mjs` for three trials or `npm run test:platform` for one. On Linux riscv64, `npm run test:riscv64` checks the Node target before running the project builds. These checks use the shipped compiler. [Rebuilding the compiler from source](../docs/guide.md#build-from-source) currently requires Linux x64 with AVX2.
 
 The [RISE](https://github.com/riseproject-dev/riscv-runner) hardware job uses `ubuntu-24.04-riscv` for pushes to `main` or `verify/platform-*` in the upstream repository. It is excluded from pull requests. Set the Actions variable `RISE_RISCV64=false` to pause automatic hardware runs, or select `native_riscv` on a manual CI run.
 

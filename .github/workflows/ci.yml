@@ -58,7 +58,6 @@ jobs:
           - { runner: windows-11-arm, target: win32-arm64 }
           - { runner: macos-15, target: darwin-arm64 }
           - { runner: macos-15-intel, target: darwin-x64 }
-          - { runner: ubuntu-24.04, target: linux-riscv64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,15 +69,9 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          if [ "$TARGET" = linux-riscv64 ]; then
-            bash scripts/test-riscv64.sh > "$TARGET.json"
-          else
-            node benchmark/sample-platform.mjs "$TARGET" > "$TARGET.json"
-          fi
+        run: node benchmark/sample-platform.mjs "$TARGET" > "$TARGET.json"
       - name: Exercise portable distribution, linker and path checks
         shell: bash
-        if: matrix.target != 'linux-riscv64'
         run: |
           npm ci --ignore-scripts
           npm run build:browser
@@ -118,8 +111,9 @@ jobs:
             if [ -x "$node_bin/node" ]; then export PATH="$node_bin:$PATH"; break; fi
           done
           node --version
+          [[ $(node --version) == v22.* ]] || { echo 'RISE needs Node.js 22' >&2; exit 1; }
           node benchmark/sample-platform.mjs linux-riscv64 > linux-riscv64-native.json
-          node benchmark/compare-platforms.mjs --native reference/linux-x64.json linux-riscv64-native.json | tee -a "$GITHUB_STEP_SUMMARY"
+          node benchmark/compare-platforms.mjs --riscv64 reference/linux-x64.json linux-riscv64-native.json | tee -a "$GITHUB_STEP_SUMMARY"
           node --test test/compiler-hot-paths.test.mjs test/symlinks23.test.mjs test/loaders.test.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -3,18 +3,19 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { machine, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fixture, options } from './workload.mjs'
 import { frontend, frontendOptions } from './frontend.mjs'
 
 const platform = process.platform + '-' + process.arch
 if (process.argv[2]) assert.equal(platform, process.argv[2], 'Unexpected Node target')
+if (platform === 'linux-riscv64') assert.equal(machine(), 'riscv64', 'Expected a riscv64 host')
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const root = new URL('../', import.meta.url)
 const report = {
   platform, node: process.version, v8: process.versions.v8,
-  execution: process.env.RATTLEBUILD_EMULATOR || 'native',
+  machine: machine(),
   wasm: hash(readFileSync(new URL('dist/rattlebuild.wasm', root))),
   host: hash(readFileSync(new URL('index.mjs', root))),
   results: [],
