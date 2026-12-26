@@ -112,7 +112,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             for i in 0..t.len()-1 {
                 graph.advance(&mut next,i,&mut active);
                 if !t[i].atom || t[i].property_name==1 {continue;}
-                if let Ok(slot)=graph.names.binary_search(&String::from(word(i))) {
+                if let Ok(slot)=graph.slot(word(i)) {
                     if i>=active[slot] {
                         out.push_str(" ?");
                         out.push_str(word(i));
@@ -248,7 +248,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             component+=1;
             let tag=&src[a..b];
             if fresh.binary_search(&tag).is_ok() {return Ok(String::new());}
-            let Ok(slot)=graph.names.binary_search(&String::from(tag)) else {continue;};
+            let Ok(slot)=graph.slot(tag) else {continue;};
             if i<shadow[slot] {continue;}
             let target=targets[slot].1;
             if a<offset || plain && target.as_bytes()[0].is_ascii_lowercase() ||
@@ -269,7 +269,7 @@ fn plan(header:&str,src:&str)->Result<String,&'static str> {
             continue;
         }
         if t[i].hidden || t[i].single_param || t[i].start<offset || unicode::identifier(raw,0,true)==0 {continue;}
-        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        let Ok(slot)=graph.slot(raw) else {continue;};
         if i<shadow[slot] {continue;}
         let target=targets[slot].1;
         // Keep a member assignment's receiver alongside its declaration.
@@ -1162,7 +1162,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
             let (a,b,plain)=jsx.components[tag];
             tag+=1;
             let raw=&src[a..b];
-            let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+            let Ok(slot)=graph.slot(raw) else {continue;};
             if i<shadow[slot] {continue;}
             let Ok(alias)=aliases.binary_search_by(|item|item.0.as_str().cmp(raw)) else {continue;};
             let target=&aliases[alias].1;
@@ -1275,7 +1275,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
         }
         if aliases.is_empty() {continue;}
         if unicode::identifier(raw,0,true)==0 {continue;}
-        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        let Ok(slot)=graph.slot(raw) else {continue;};
         if i<shadow[slot] {continue;}
         let Ok(alias)=aliases.binary_search_by(|item|item.0.as_str().cmp(raw)) else {continue;};
         if graph.writes.binary_search(&i).is_ok() {return Ok(String::new());}
@@ -1366,7 +1366,7 @@ fn enum_sites(header:&str,src:&str)->Result<String,&'static str> {
         let raw=word(i);
         if t[i].escaped || t[i].with_stmt || raw=="eval" {return Ok(String::new());}
         if t[i].hidden || t[i].single_param || unicode::identifier(raw,0,true)==0 {continue;}
-        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        let Ok(slot)=graph.slot(raw) else {continue;};
         if i<shadow[slot] {continue;}
         let (a,b)=declarations[slot];
         if b!=0 && i>=a && i<b {

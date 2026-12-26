@@ -299,7 +299,7 @@ pub fn lower(src: &str, tokens: &[Token], features: u32, targets: u32, free_task
             graph.advance(&mut next,i,&mut shadow);
             if !t.atom || t.key || t.label_slot!=0 {continue;}
             let name=&src[t.start..t.end];
-            if let Ok(slot)=graph.names.binary_search(&String::from(name)) {
+            if let Ok(slot)=graph.slot(name) {
                 if i>=shadow[slot] {globals.push(name);}
             }
         }

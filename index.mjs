@@ -5270,7 +5270,7 @@ function projectReadMap(env,node,record) {
   catch {warn('invalid-source-mappings','Invalid input source map')}
 }
 
-function projectRecords(env,node,roots='',live=true) {
+function projectRecords(env,node,roots='',live=true,hint='') {
   // Liveness runs on declarations before target lowering has renamed
   // bindings that shadow constructors needed for private storage.
   if(roots && node.storageNames) {
@@ -5289,8 +5289,8 @@ function projectRecords(env,node,roots='',live=true) {
   }
   const definitions=env.injected?.providers.has(node.id)?env.injected.original:env.definitions
   const notices=collectNotices(env,node)
-  const input=inputFor(node.source,node.loader,env.compact,true,!!roots,roots,jsx,node.label,env.syntax,false,
-    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),definitions,extra,annotations,env.frame.compat | (notices?256:0) | (env.omitRuntime?omitLinkedHelpers:0) | (env.format==='cjs'?bundleCommonJS:0) | (env.renamer?.filter?preservePropertyKeys:0),mangleEnumHeader(env.module,node.source,node.loader,env.renamer))
+  const input=inputFor(node.source,node.loader,env.compact,true,!!roots,hint?hint+'\n':roots,jsx,node.label,env.syntax,false,
+    env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),definitions,extra,annotations,env.frame.compat | (hint?2048:0) | (notices?256:0) | (env.omitRuntime?omitLinkedHelpers:0) | (env.format==='cjs'?bundleCommonJS:0) | (env.renamer?.filter?preservePropertyKeys:0),mangleEnumHeader(env.module,node.source,node.loader,env.renamer))
   if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
   if(mapped) input[input.flagIndex]|=64
@@ -5325,6 +5325,11 @@ function projectRecords(env,node,roots='',live=true) {
   if(!live && env.renamer?.filter) node.code=renameJS(env.module,env.renamer,node.code,false,true)
   let storageNames
   const records=lines.filter(line=>{
+    if(line.startsWith('@flat ')) {
+      const [root,imports,reads,code]=JSON.parse(line.slice(6))
+      node.flat={roots:root+'\n'+imports+'\n',lines:reads.split('\n'),code}
+      return false
+    }
     if(line==='@direct-exports') {node.directExports=true;return false}
     if(line==='@pruned-host') {node.prunedHost=true;return false}
     if(!line.startsWith('@storage '))return line!=='M'
@@ -5384,6 +5389,7 @@ function projectBindings(node,lines) {
       node.requests.push(edge)
     } else if (type==='B') {
       if(node.imports.has(name)) throw new Error('Duplicate binding '+name)
+      edge.hint=!edge.bound && key && key.length<=256 && /^[a-zA-Z_$][\w$]*$/.test(key)?key:''
       edge.bound=true
       node.imports.set(name,{edge,key,importedAs:name,site})
       site=undefined
@@ -5945,7 +5951,13 @@ function* projectVisit(env,ref,depth=0,kind,importer,request) {
   } else {
     if(node.css) node.requests=projectCSSRequests(env.module,node.source,!!node.sheet,node,env)
     else {
-      try {projectBindings(node,projectRecords(env,node))}
+      // A single named import can predict the flat linker's roots. The
+      // complete graph still decides liveness and resolves every edge.
+      const hint=request?.hint && env.bundle && o.treeShaking!==false && !o.sourcemap &&
+        !env.compact && !env.syntax && !env.omitRuntime && !env.injected && !env.definitions &&
+        !env.renamer?.filter && !env.renamer?.identifiers && !env.renamer?.pairs &&
+        node.source.length<=16384 && (node.loader==='tsx' || node.loader==='ts')?request.hint:''
+      try {projectBindings(node,projectRecords(env,node,'',true,hint))}
       catch(error) {return projectParseError(env,node,error)}
       if(node.requests.some(e=>e.segments)) node.requests=node.requests.flatMap(e=>e.segments?projectGlob(env,node,e):[e])
       if(result.errors.length) return
@@ -7242,7 +7254,7 @@ function projectHoist(env,source) {
   // A script can contain valid sloppy operations which the module
   // parser rejects. In that case leave its original declarations alone.
   try {
-    const text=run(env.module,bytes)
+    const text=runPass(env.module,bytes)
     if(text.startsWith('=')) return text.slice(1)
   } catch(error) {
     if(!(error instanceof SyntaxError || error instanceof RangeError)) throw error
@@ -7711,15 +7723,17 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
       // Resolve injected reads through the same native binding checks as
       // ordinary imports. No getters or namespace objects escape this pass.
       const context=env.injected?{...env,definitions:env.injected.direct}:env
-      // The compiler certified the complete top-level statement list.
-      // Reuse only this build's unmodified output, with no import reads
-      // to collect and no binding left for the tree shaker to remove.
-      const retained=shake && node.directExports && node.loader==='js' && !mapped &&
+      const reusable=shake && !mapped &&
         !env.syntax && !env.renamer?.filter && !env.renamer?.identifiers && !env.renamer?.pairs &&
         !env.injected && !env.definitions && !env.omitRuntime &&
-        !node.hostRequire && !node.common && !node.requests.length && !node.storageNames &&
+        !node.hostRequire && !node.common && !node.storageNames
+      // Plain JS can reuse the full output only when every declaration
+      // is retained. Typed candidates also carry their import read set.
+      const retained=reusable && node.directExports && node.loader==='js' && !node.requests.length &&
         node.exports.size && [...node.exports.values()].every(binding=>part.keep.has(binding.local))
-      const lines=retained?[]:projectRecords(context,copy,roots,false)
+      const flat=reusable && node.flat?.roots===roots && node.flat
+      if(flat) copy.code=flat.code
+      const lines=retained?[]:flat?flat.lines:projectRecords(context,copy,roots,false)
       if(mapped) part.record={code:copy.code,mappings:copy.mappings}
       const readsForNode=node===root && (conversion || namedHost)?hostEdits.slice():[]
       const emptyReads=new Set()
@@ -7795,7 +7809,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
         if(copy.code.includes('__rb_ns_') || copy.code.includes('\\u')) return
         const request=encoder.encode('w@'+edits.join(' ')+'\n'+copy.code)
         if(request.length>maxInput) return
-        const plan=run(env.module,request)
+        const plan=runPass(env.module,request)
         if(!plan) return
         const split=plan.indexOf('\n')
         if(plan[0]!=='Q' || split<0) throw new Error('Invalid module rewrite plan')
@@ -8010,7 +8024,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
         for(const name of part.components??[]) edits.push(':component:'+name)
         const request=encoder.encode('w@'+edits.join(' ')+'\n'+part.source)
         if(request.length>maxInput) return
-        const plan=run(env.module,request)
+        const plan=runPass(env.module,request)
         if(!plan.startsWith('Q\n')) return
         part.source=plan.slice(2)
       }
@@ -8045,7 +8059,11 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
     // no linked modules that would require widening local declarations.
     part.code=env.bundle?result.slice(flags+1).trim():part.source.trim()
     if(graph.cycles?.has(node)) part.code=projectCycleBody(env,part).code
-    if(env.bundle) part.code=projectHoist(env,part.code)??part.code
+    // D certifies only direct scalar declarations and functions. A
+    // function's own var declarations cannot escape to module scope.
+    if(env.bundle && (!context.includes('D') || graph.cycles?.has(node))) {
+      part.code=projectHoist(env,part.code)??part.code
+    }
     if(common && !named && options.platform==='node' && !options.keepNames && /\b(exports|module)\b/.test(part.code) ||
         env.bundle && format==='esm' && !options.keepNames && !env.renamer?.identifiers &&
         modules.length===1 && !node.esm && !node.common && /\brequire\b/.test(part.code))

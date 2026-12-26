@@ -318,13 +318,13 @@ pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool,fie
 // may only become known after parsing a later declaration.
 pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Origins,convert:bool,lexical:bool,dump:bool,prelink:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
     ->Result<Option<(String,Vec<Token>)>,&'static str> {
-    // An initial export function is at module scope. Restrict this to
-    // the first statement: an earlier "export" may be a property before
-    // an ASI boundary. Still check nested declarations and if arms.
-    let first=if tokens.len()>1 && token_text(src,tokens,0)=="export" {2}else{1};
-    if !(first..tokens.len()-1).any(|i| tokens[i].end-tokens[i].start==8 &&
-        token_text(src,tokens,i)=="function" &&
-        binding_name(token_text(src,tokens,i+1))) {return Ok(None);}
+    // Direct exports are module declarations even after imports or
+    // erased types. A property named "export" before an ASI boundary
+    // must not hide an Annex B declaration in the following statement.
+    if !(1..tokens.len()-1).any(|i| tokens[i].end-tokens[i].start==8 &&
+        token_text(src,tokens,i)=="function" && binding_name(token_text(src,tokens,i+1)) &&
+        (token_text(src,tokens,i-1)!="export" ||
+            i>1 && matches!(token_text(src,tokens,i-2),"."|"?."|"#"))) {return Ok(None);}
     let mut copy=Vec::new();
     copy.extend_from_slice(tokens);
     let fold=crate::fold::Fold::new(src,&copy,false,false);
@@ -493,7 +493,7 @@ pub(crate) fn export_local(src:&str,t:&mut [Token],options:u32,host:&[usize]) ->
     }
     p.requests.leave(p.tokens.len());
     p.requests.collect_names();
-    let slot=p.requests.names.binary_search(&String::from("module")).ok();
+    let slot=p.requests.slot("module").ok();
     let mut next=0;
     let mut shadow=vec![0usize;p.requests.names.len()];
     for i in 0..p.tokens.len()-1 {
@@ -566,11 +566,11 @@ pub(crate) fn define_scopes(src:&str,tokens:&mut [Token],ts:bool,ts_options:u32,
 
 pub fn parse(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
              default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32) -> Result<(String, Vec<String>), &'static str> {
-    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"",false,false,false)
+    parse_with_warnings(src,tokens,ts,bundle,default_name,shake,keep,imports,optimize,syntax,print_syntax,compact,pool,ts_options,&mut String::new(),src,Origins::empty(),&[],"",false,false,false,None)
 }
 
 pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bool,
-             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str,symbols:bool,mangle_keys:bool,prelink:bool) -> Result<(String, Vec<String>), &'static str> {
+             default_name: &str, shake: bool, keep: &str, imports: &str, optimize: bool, syntax: bool, print_syntax: bool, compact: bool, pool: Vec<String>, ts_options: u32, warnings:&mut String,original:&str,origins:Origins,pure:&[Vec<String>],host:&str,symbols:bool,mangle_keys:bool,prelink:bool,mut flat:Option<&mut crate::shake::Flat>) -> Result<(String, Vec<String>), &'static str> {
     let mut fold = crate::fold::Fold::new(src, tokens, optimize, syntax);
     fold.pool = pool;
     fold.mangle_keys=mangle_keys;
@@ -598,7 +598,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     // generated declarations still need the normal liveness pass.
     let direct=p.requests.active && p.requests.live_imports && !shake && !syntax &&
         !annotations && !symbols && !ts && src==original && p.text(0)=="export";
-    let ranges = program(&mut p,shake || annotations || inline || hoisted || direct)?;
+    let ranges = program(&mut p,shake || annotations || inline || hoisted || direct || flat.is_some())?;
     if direct && !ranges.is_empty() && ranges.iter().all(|&(a,b)| a+2<b &&
         p.words[a]=="export" && matches!(p.words[a+1],"function"|"class"|"var"|"let"|"const") &&
         binding_name(p.words[a+2])) {
@@ -701,7 +701,10 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
         }
     }
     if !pure.is_empty() {p.requests.mark_calls(src,p.tokens,pure);}
-    p.requests.calls(src,p.tokens,origins,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,esm_exports,reason,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host)?;
+    if flat.is_some() && (!p.module || !p.requests.active || !p.requests.live_imports ||
+        annotations || !p.legacy_loops.is_empty() ||
+        p.tokens.iter().any(|t|t.init || t.module_marker || t.escaped || t.jsx)) {flat=None;}
+    p.requests.calls(src,p.tokens,origins,&mut p.plan,&mut p.fold.pool,ts_options & 134217728!=0,p.module,esm_exports,reason,ts_options & WARN_REQUIRE!=0,ts_options & CHECK_IMPORT!=0,warnings,host,flat.as_deref_mut())?;
     if p.requests.active && p.module { p.plan.push_str("S\n"); }
     // Module syntax (including import.meta) does not by itself declare
     // exports. An explicit empty export list still requests strict linking.
@@ -752,6 +755,11 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     // The next build may tree-shake this output even when this one
     // only strips types. Keep safe symbol annotations on retained calls.
     if symbols {crate::shake::symbol_calls(src,p.tokens);}
+    if let Some(result)=flat {
+        if !result.collect(src,&ranges,&p.plan,default_name,&mut p.fold,force_strict && !strict) {
+            result.tokens.clear();
+        }
+    }
     if shake {
         if syntax && src.contains("=>") {crate::inline::arrows(src,p.tokens,&ranges,false);}
         let mut roots = String::new();

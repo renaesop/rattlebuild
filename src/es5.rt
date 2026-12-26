@@ -501,7 +501,7 @@ fn regexp_binding(src:&str,t:&[Token],targets:u32,marks:&mut [u16])->Result<Stri
     }) {return Ok(String::new());}
     let mut copy=crate::lexer::scan(src)?;
     let graph=crate::parser::rename_scope(src,&mut copy,false)?;
-    let slot=graph.names.binary_search(&String::from("RegExp")).ok();
+    let slot=graph.slot("RegExp").ok();
     let mut visible=vec![0usize;graph.names.len()];
     let mut next=0;
     let mut rename=false;

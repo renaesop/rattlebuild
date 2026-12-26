@@ -63,3 +63,69 @@ test('a short or saturated byte-pair filter cannot suppress diagnostics or Unico
     assert.equal((await load(code)).result, 27)
   }
 })
+
+const typed = (entry, files = {}, options = {}) => buildSync({
+  entryPoints: ['entry.ts'], bundle: true, format: 'esm', write: false,
+  target: 'es2019', jsxFactory: 'view',
+  files: {
+    'entry.ts': entry,
+    'view.ts': 'export function view(tag:string, props:any, n:number){return props.weight*n}',
+    'card.tsx': `import { view } from "./view"
+      type Props = {item?: {qty: number}}
+      const weight = 4
+      export function Card(props: Props) {
+        return <span weight={weight}>{props.item?.qty ?? 3}</span>
+      }
+      export const spare = 17`,
+    ...files,
+  },
+  ...options,
+}).outputFiles[0].text
+
+test('a typed dependency can gain a second importer without keeping stale roots', async () => {
+  const first = 'import {Card} from "./card"; export const result=Card({})'
+  const code = typed(first)
+  assert.doesNotMatch(code, /\bspare\b|\?\.|\?\?/)
+  assert.equal((await load(code)).result, 12)
+  const more = typed('import {Card} from "./card"; import {other} from "./other"; export const result=Card({})+other', {
+    'other.ts': 'import {spare} from "./card"; export const other=spare',
+  })
+  assert.equal((await load(more)).result, 29)
+  assert.equal(typed(first), code)
+  const ns = typed('import * as m from "./card"; export const result=m.Card({item:{qty:2}})+m.spare')
+  assert.equal((await load(ns)).result, 25)
+  const full = typed(first, {}, {treeShaking: false})
+  assert.match(full, /\bspare\b/)
+  assert.equal((await load(full)).result, 12)
+})
+
+test('the typed linker preserves live reads, aliased imports, shadows and side effects', async () => {
+  const files = {
+    'data.ts': 'export let n=1; export function tick(){return ++n}',
+    'read.ts': `import {n as value, tick} from "./data"
+      tick()
+      export function read() {
+        function local(value: number){return value + 1}
+        return [value, tick(), local(5), value]
+      }`,
+  }
+  const code = typed('import {read as test} from "./read"; export const result=test()', files)
+  assert.deepEqual((await load(code)).result, [2,3,6,3])
+  const cycle = typed('import {left} from "./left"; export const result=left(3)', {
+    'left.ts': 'import {right} from "./right"; export function left(n:number){return n?right(n-1):11}',
+    'right.ts': 'import {left} from "./left"; export function right(n:number){return n?left(n-1):12}',
+  })
+  assert.equal((await load(cycle)).result, 12)
+})
+
+test('typed imports keep diagnostics, input limits and top-level var hoisting', async () => {
+  const entry = 'import {read} from "./read"; export const result=read()'
+  const output = typed(entry, {
+    'read.ts': 'if (true) { var n = 4 } export function read(){var other = 3; return n + other}',
+  })
+  assert.equal((await load(output)).result, 7)
+  assert.throws(() => typed(entry, {'read.ts':'export function read(){}; export const unused = )'}), /Unexpected/)
+  assert.throws(() => typed(entry, {'read.ts':'export function read(){}' + ' '.repeat(256*1024)}), /256 KiB/)
+  const long = typed(entry, {'read.ts':'export function read(){return 9}' + ' '.repeat(17000)})
+  assert.equal((await load(long)).result, 9)
+})

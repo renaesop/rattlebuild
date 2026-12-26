@@ -11,13 +11,19 @@ pub(crate) fn module_name(name: &str) -> bool {
 }
 
 pub fn binding_name(name: &str) -> bool {
-    module_name(name) && !matches!(name,
-        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" |
-        "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" |
-        "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null" |
-        "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" |
-        "var" | "void" | "while" | "with" | "await" | "yield" | "implements" | "interface" |
-        "let" | "package" | "private" | "protected" | "public" | "static")
+    // Avoid comparing every identifier against the entire reserved set.
+    module_name(name) && !match name.len() {
+        2=>matches!(name,"do"|"if"|"in"),
+        3=>matches!(name,"for"|"new"|"try"|"var"|"let"),
+        4=>matches!(name,"case"|"else"|"enum"|"null"|"this"|"true"|"void"|"with"),
+        5=>matches!(name,"break"|"catch"|"class"|"const"|"false"|"super"|"throw"|"while"|"await"|"yield"),
+        6=>matches!(name,"delete"|"export"|"import"|"return"|"switch"|"typeof"|"public"|"static"),
+        7=>matches!(name,"default"|"extends"|"finally"|"package"|"private"),
+        8=>matches!(name,"continue"|"debugger"|"function"),
+        9=>matches!(name,"interface"|"protected"),
+        10=>matches!(name,"instanceof"|"implements"),
+        _=>false,
+    }
 }
 
 pub(crate) fn valid_binding(name: &str) -> bool {

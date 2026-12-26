@@ -16,6 +16,12 @@ const functions = {
   tokenize: 'rattlebuild::lexer::walk',
   tokens: 'rattlebuild::lexer::token',
   parseProgram: 'rattlebuild::parser::program',
+  // On these two graphs parse() is the generated-JS entry point and
+  // calls parse_with_warnings(). Subtract it to count source passes.
+  parseWithWarnings: 'rattlebuild::parser::parse_with_warnings',
+  parseGenerated: 'rattlebuild::parser::parse',
+  linkScope: 'rattlebuild::parser::link_markup',
+  blockFunctions: 'rattlebuild::block_functions::lower',
   lower: 'rattlebuild::lower::apply',
   print: 'rattlebuild::print::emit_lowered',
   stringEquality: 'core::str::traits::impl-PartialEq-for-str::eq',

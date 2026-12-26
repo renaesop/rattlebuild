@@ -430,6 +430,38 @@ fn prune_literals(src:&str,t:&mut [Token],ranges:&[(usize,usize)],keep:&str) {
     }
 }
 
+// Bounded companion for the first importer's requested names. The
+// host may consume it only if linking chooses exactly the same roots
+// and ordered imports. Each branch runs the regular optimizer and printer.
+pub struct Flat {
+    pub tokens: Vec<Token>,
+    pub roots: String,
+    pub imports: String,
+    pub reads: String,
+}
+
+impl Flat {
+    pub fn collect(&mut self,src:&str,ranges:&[(usize,usize)],plan:&str,
+        default_name:&str,fold:&mut crate::fold::Fold,strict:bool)->bool {
+        if self.tokens.is_empty() {return false;}
+        for line in plan.lines() {
+            if line=="S" || line.starts_with("I ") || line.starts_with("@binding ") ||
+                line.starts_with("J ") || line.starts_with("E ") {continue;}
+            let Some(pair)=line.strip_prefix("B ") else {return false;};
+            let Some((key,local))=pair.split_once(' ') else {return false;};
+            if key=="*" || !crate::names::valid_binding(local) {return false;}
+            if !self.imports.is_empty() {self.imports.push(' ');}
+            self.imports.push_str(local);
+        }
+        crate::syntax::mark_pure(src,&mut self.tokens,fold,src);
+        prune(src,&mut self.tokens,ranges,&self.roots,&self.imports,default_name,
+            &mut self.reads,true,fold.intrinsics,&fold.pairs);
+        crate::syntax::normal(src,&mut self.tokens,fold);
+        self.tokens[0].strict_directive=strict;
+        true
+    }
+}
+
 pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
              keep: &str, imports: &str, default_name:&str, plan: &mut String,bundle:bool,intrinsics:bool,pairs:&crate::fold::Pairs) {
     // Bail out instead of doing unbounded name lookup on large modules.

@@ -127,7 +127,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
         if t[i].hidden || t[i].single_param {continue;}
         let write=graph.writes.binary_search(&i).is_ok();
         if !t[i].atom && !write {continue;}
-        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        let Ok(slot)=graph.slot(raw) else {continue;};
         if i<shadow[slot] {continue;}
         if write && !matches!(word(i+1),"."|"["|"(") {return Ok(String::new());}
         let (_,kind,value)=edits[slot];
@@ -142,7 +142,7 @@ pub fn emit(input:&str)->Result<String,&'static str> {
             if t[i].key || word(i+1)!="(" || t[i+1].left!=i || t[i+1].right<=i+3 {return Ok(String::new());}
             let close=t[i+1].right-1;
             // A nested request must still be edited in its own scope.
-            if (i+2..close).any(|j|t[j].atom && graph.names.binary_search(&String::from(word(j))).is_ok() ||
+            if (i+2..close).any(|j|t[j].atom && graph.slot(word(j)).is_ok() ||
                 matches!(word(j),"await"|"yield"|"super")) {return Ok(String::new());}
             lower_import::load(&mut out,helper,&src[t[i+1].end..t[close].start],false,loader);
             offset=t[close].end;

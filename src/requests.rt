@@ -167,6 +167,10 @@ fn inline_prefix(src:&str,t:&[Token],mut i:usize,constants:&mut Vec<usize>) {
 }
 
 impl Graph {
+    pub(crate) fn slot(&self,word:&str)->Result<usize,usize> {
+        self.names.binary_search_by(|name|name.as_str().cmp(word))
+    }
+
     pub fn new(active: bool) -> Self {
         let mut g = Self { active, observe_nan:false, observe_writes:false, bindings:Vec::new(), assignments:Vec::new(),
             imported:Vec::new(), members:Vec::new(), wrap_using:false, dead_cases:Vec::new(), eval_calls:Vec::new(), defining:false, colons:Vec::new(), writes:Vec::new(), live_imports:false, direct_eval:false, locals:Vec::new(), names:Vec::new(), scopes: Vec::new(), current: 0 };
@@ -432,7 +436,7 @@ impl Graph {
         }
         if name=="NaN" { self.hide_nan(hoist); }
         if self.defining || !self.names.is_empty() {
-            if let Ok(key) = self.names.binary_search(&String::from(name)) {
+            if let Ok(key) = self.slot(name) {
                 let index = if hoist { self.scopes[self.current].var } else { self.current };
                 self.scopes[index].declared.push(key);
             }
@@ -563,7 +567,7 @@ impl Graph {
             let token=t[i];
             if token.hidden || !token.atom || token.single_param || token.replacement!=0 { continue; }
             let name=raw(src,t,i);
-            let Ok(slot)=self.names.binary_search(&String::from(name)) else { continue; };
+            let Ok(slot)=self.slot(name) else { continue; };
             if i<shadow[slot] { continue; }
             read[slot]=true;
             // Record a static property only after resolving the namespace
@@ -654,7 +658,7 @@ impl Graph {
         }
     }
 
-    pub fn calls(&mut self, src: &str, t: &mut [Token], origins:crate::parser::Origins, plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,esm_exports:bool,reason:(Option<(usize,usize)>,&str),warn_require:bool,lower_import:bool,warnings:&mut String,host:&str) -> Check {
+    pub fn calls(&mut self, src: &str, t: &mut [Token], origins:crate::parser::Origins, plan: &mut String, pool: &mut Vec<String>, positions: bool,esm:bool,esm_exports:bool,reason:(Option<(usize,usize)>,&str),warn_require:bool,lower_import:bool,warnings:&mut String,host:&str,flat:Option<&mut crate::shake::Flat>) -> Check {
         if !self.active && !self.live_imports {return Ok(());}
         self.leave(t.len());
         let mut occupied = Vec::new();
@@ -1096,6 +1100,9 @@ impl Graph {
         }
         warnings.push_str(&log.records);
         warnings.push_str(&debug.records);
+        // The scope linker uses direct bindings. Preserve them before
+        // installing live import getters for isolated module wrappers.
+        if let Some(copy)=flat {copy.tokens.extend_from_slice(t);}
         if self.live_imports && (self.active || plan.lines().any(|line|line.starts_with("B "))) {
             // References in direct eval strings cannot be rewritten to
             // getter calls. Retain the original parameter values there.

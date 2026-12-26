@@ -178,7 +178,7 @@ pub fn bindings(input:&str,entry:bool)->Result<String,&'static str>{
         let write=graph.writes.binary_search(&i).is_ok();
         if !write && !(entry && (t[i].atom || declarations[i])){continue;}
         let raw=&src[t[i].start..t[i].end];
-        let Ok(slot)=graph.names.binary_search(&String::from(raw)) else {continue;};
+        let Ok(slot)=graph.slot(raw) else {continue;};
         if i<shadow[slot] && !declarations[i]{continue;}
         if !active[slot] && !(entry && edits[slot].2){continue;}
         if t[i].property_name==1 || i>0 && matches!(&src[t[i-1].start..t[i-1].end],"."|"?."){continue;}

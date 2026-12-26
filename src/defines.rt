@@ -406,7 +406,7 @@ impl Config {
     pub fn apply(&mut self, src: &str, t: &[Token], graph: &requests::Graph, module: bool)
             -> Result<String,&'static str> {
         let mut shadow=vec![0usize;graph.names.len()];
-        let this_slot=graph.names.binary_search(&String::from("this")).ok();
+        let this_slot=graph.slot("this").ok();
         let mut scope=0;
         let mut occupied=Vec::new();
         for token in t { occupied.push(&src[token.start..token.end]); }
@@ -503,7 +503,7 @@ impl Config {
             let write=!token.atom && graph.writes.binary_search(&start).is_ok();
             if !meta && !write && (!token.atom || token.single_param) { continue; }
             let root=if meta { "import.meta" } else { word };
-            let Ok(slot)=graph.names.binary_search(&String::from(root)) else { continue; };
+            let Ok(slot)=graph.slot(root) else { continue; };
             if start<shadow[slot] { continue; }
             let base=if meta { start+3 } else { i };
             let mut best=0;

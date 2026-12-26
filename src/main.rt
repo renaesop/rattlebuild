@@ -123,7 +123,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             for b in &source.as_bytes()[1..start] {
                 compat=(compat<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
             }
-            if tag==67 && (compat<=255 || compat>2047) {return Err("Invalid JS feature header");}
+            if tag==67 && (compat<=255 || compat>4095) {return Err("Invalid JS feature header");}
             let mut mask=0u32;
             for b in &source.as_bytes()[start..end] {
                 mask=(mask<<4) | (*b as char).to_digit(16).ok_or("Invalid JS feature header")?;
@@ -273,6 +273,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
         imports = args;
         source = tail;
     }
+    let hint=if compat & 2048!=0 {
+        let (name,tail)=source.split_once('\n').ok_or("Missing link hint")?;
+        if !bundle || shake || live_imports==0 || name.len()>256 {return Err("Invalid link hint");}
+        source=tail;
+        if crate::names::valid_binding(name) {name}else{""}
+    }else{""};
     let authored=source;
     let mut labels_only=false;
     let markup=if flags&8!=0 && jsx.preserve {
@@ -475,7 +481,15 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let ts_options=if to_esm || bundle && !sync_bundle && ts_options&67108864!=0 {
         ts_options|parser::STRICT_OUTPUT
     }else{ts_options};
-    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 81),&mut jsx.log.records,original,origins,&pure,host,symbols,compat&128!=0,omit_helpers!=0);
+    // Limit speculative work independently of the ordinary input cap.
+    // Mapped, transformed and helper-bearing sources use a fresh pass.
+    let mut flat=shake::Flat{tokens:Vec::new(),roots:String::from(hint),imports:String::new(),reads:String::new()};
+    let candidate=!hint.is_empty() && !syntax && !symbols && !keep_names && !source.contains("accessor") &&
+        flags & 1!=0 && flags & 194==0 && !jsx.preserve && !jsx.mapped && !es5 && !ascii &&
+        !jsx.ascii && no_blocks && runtime.is_none() && decorated.is_none() && definitions.is_none() &&
+        omit_helpers==0 && compat & 384==0 && source==original && source.len()<=16384 &&
+        tokens.len()<=1024 && extra & 12==0 && targets & es5::CHECKS==0;
+    let parsed = parser::parse_with_warnings(source, &mut tokens, flags & 1 != 0, records, &default_name, shake, keep, imports, flags & 128 == 0, syntax && flags & 128 == 0, print_syntax, flags & 2 != 0, jsx.pool, ts_options | live_imports | reference_policy | (features & 81),&mut jsx.log.records,original,origins,&pure,host,symbols,compat&128!=0,omit_helpers!=0,if candidate {Some(&mut flat)}else{None});
     if let Err("")=parsed {if jsx.last_html.is_some() {write_all(2,jsx.log.records.as_bytes());}}
     let (mut plan,mut pool)=parsed?;
     // Bundlers decide which names survive linking. A plain transform
@@ -749,6 +763,33 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     }
     if ts_options & 67108864!=0 && flags & 192==0 && plan.lines().any(|line| line.starts_with("E ")) {
         requests::link_literal(&code,&mut plan);
+    }
+    // Validate and lower the unpruned module first, including its dead
+    // exports. A failed speculative lowering must not fail this module.
+    if !flat.tokens.is_empty() && meta_name.is_empty() && !dynamic && !inline &&
+        !template::needs_inline(source,&flat.tokens) && plan.len()<=16384 {
+        if targets & es5::OBJECT==0 && source.contains(':') {
+            syntax::shorthand(source,&mut flat.tokens,&pool,false);
+        }
+        let mut extra_plan=String::new();
+        let fields=if compat & 16!=0 {lower_class::NATIVE_STATIC}else{0};
+        let alternative=if needs_lower {
+            let js=print::emit(source,&flat.tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
+            lower::apply(js,features | fields,flags | 16,false,print_syntax,false,targets,
+                Some(&mut extra_plan),&[],&[],"")
+        } else {Ok(None)};
+        if let Ok(value)=alternative {
+            let body=if let Some(value)=value {value}else{
+                print::emit(source,&flat.tokens,flags | 16,&default_name,&pool,original,false,print_syntax)
+            };
+            if extra_plan.is_empty() && body.len()<=32768 {
+                plan.push_str("@flat [");
+                data::quote(&flat.roots,&mut plan);plan.push(',');
+                data::quote(&flat.imports,&mut plan);plan.push(',');
+                data::quote(&flat.reads,&mut plan);plan.push(',');
+                data::quote(&body,&mut plan);plan.push_str("]\n");
+            }
+        }
     }
     // A blank line ends the record stream, including an empty one.
     if plan.is_empty() { plan.push('\n'); }
