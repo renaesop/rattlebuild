@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Volume, createFsFromVolume } from 'memfs'
 import { fixture, measure, options } from './workload.mjs'
@@ -28,4 +29,12 @@ async function setup() {
   return async () => (await api.build({ ...options, absWorkingDir: dir })).outputFiles[0].text
 }
 
-process.stdout.write(JSON.stringify(await measure(setup, fixture().expected)))
+function replace(files) {
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text)
+}
+const { files, expected } = fixture()
+try {
+  process.stdout.write(JSON.stringify(await measure(setup, expected, replace)))
+} finally {
+  replace(files)
+}

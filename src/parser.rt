@@ -185,6 +185,7 @@ struct Parser<'a> {
     functions: Vec<(usize,&'a str,usize)>,
     src: &'a str,
     tokens: &'a mut [Token],
+    words: Vec<&'a str>,
     pos: usize,
     target: Target,
     context: Context,
@@ -359,6 +360,11 @@ pub fn prefix_regex_error(src:&str,tokens:&mut [Token],options:u32,slash:usize,t
 }
 
 fn program(p: &mut Parser, shake: bool) -> Result<Vec<(usize,usize)>,&'static str> {
+    // Full-program parsing repeatedly looks ahead over the same tokens.
+    // Check each UTF-8 slice once. Parsers for fragments (e.g. a type or
+    // decorator inside a large file) only slice the tokens they visit.
+    p.words=Vec::with_capacity(p.tokens.len());
+    for token in p.tokens.iter() {p.words.push(&p.src[token.start..token.end]);}
     let mut ranges = Vec::new();
     let mut defaults=Vec::new();
     while p.text(0) != "" {
@@ -858,7 +864,7 @@ impl<'a> Parser<'a> {
     fn new(src:&'a str,tokens:&'a mut [Token],fold:crate::fold::Fold,ts:bool,
            ts_options:u32,requests:crate::requests::Graph) -> Self {
         Self {
-            src,original:src,origins:Origins::empty(),file_returns:Vec::new(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,binding_ranges:false,
+            src,original:src,origins:Origins::empty(),file_returns:Vec::new(),legacy_loops:Vec::new(),cases:Vec::new(),functions:Vec::new(),tokens,words:Vec::new(),fold,ts,ts_options,requests,pos:0,depth:0,assertion_end:0,binding_ranges:false,
             target:Target::Invalid,context:Context::Top,await_mode:2,position:Position::Body,generator:false,fn_head:0,
             angles:crate::diagnostics::Log::new(),casts:crate::diagnostics::Log::new(),jumps:Vec::new(),decorated:Vec::new(),collect_fields:false,strict:Rules::new(),
             classes:crate::class_rules::Classes::new(),declarations:crate::bindings::Table::new(),
@@ -870,7 +876,8 @@ impl<'a> Parser<'a> {
     fn text(&self, ahead: usize) -> &'a str {
         let index = self.pos + ahead;
         if index >= self.tokens.len() { return ""; }
-        let t = self.tokens[index];
+        if !self.words.is_empty() {return self.words[index];}
+        let t = &self.tokens[index];
         &self.src[t.start..t.end]
     }
 
@@ -1002,6 +1009,13 @@ impl<'a> Parser<'a> {
                 self.tokens[self.pos-1].end = split;
             }
             self.tokens[self.pos].start = split;
+            // erase() is the only parser operation changing token bounds.
+            if !self.words.is_empty() {
+                for at in self.pos-1..self.pos+1 {
+                    let token=&self.tokens[at];
+                    self.words[at]=&self.src[token.start..token.end];
+                }
+            }
             self.tokens[self.pos].newline = false;
         }
         self.hide(start);

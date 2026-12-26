@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -70,9 +71,9 @@ try {
     // Rotate the starting engine each round. Never run two builds in parallel.
     for (const key of [...engines.slice(round), ...engines.slice(0, round)]) {
       const [host, engine] = key.split('/')
-      const { code, cold, warm } = host === 'node' ? nodeRun(engine) : await browserRun(engine)
+      const { code, cold, warm, oneEdit, allEdited } = host === 'node' ? nodeRun(engine) : await browserRun(engine)
       const bytes = Buffer.byteLength(code), gzip = gzipSync(code, { level: 9 }).length
-      samples[key].push({ cold, warm, bytes, gzip })
+      samples[key].push({ cold, warm, oneEdit, allEdited, bytes, gzip })
       console.log(round + 1, key, cold.toFixed(2), median(warm), bytes)
     }
   }
@@ -84,6 +85,7 @@ const summary = {}
 for (const [key, rows] of Object.entries(samples)) {
   summary[key] = {
     cold: median(rows.map(r => r.cold)), warm: median(rows.flatMap(r => r.warm)),
+    oneEdit: median(rows.map(r => r.oneEdit)), allEdited: median(rows.map(r => r.allEdited)),
     bytes: median(rows.map(r => r.bytes)), gzip: median(rows.map(r => r.gzip)),
   }
 }
@@ -94,6 +96,8 @@ if (!smoke) {
     if (name === '/' || name === '/workload.mjs') continue
     transfer[name] = { bytes: asset.length, gzip: gzipSync(asset, { level: 9 }).length, br: brotliCompressSync(asset).length }
   }
-  const report = { environment, versions, input, summary, transfer, samples }
+  const sources = Object.fromEntries(['../index.mjs', '../dist/rattlebuild.wasm', '../dist/browser/index.mjs'].map(name =>
+    [name.slice(3), createHash('sha256').update(read(name)).digest('hex')]))
+  const report = { environment, versions, sources, input, summary, transfer, samples }
   writeFileSync(new URL('results.json', import.meta.url), JSON.stringify(report, null, 2) + '\n')
 }

@@ -1,0 +1,115 @@
+{
+  "node": "v22.22.0",
+  "chromium": "156.0.8078.79",
+  "disk": [
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 382.63,
+      "nativeMs": 1541.25,
+      "totalMs": 2322.24
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 212.67,
+      "nativeMs": 1295.33,
+      "totalMs": 1836.26
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 180.18,
+      "nativeMs": 938.51,
+      "totalMs": 1390.07
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 138.15,
+      "nativeMs": 921.75,
+      "totalMs": 1306.71
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 133.09,
+      "nativeMs": 960.61,
+      "totalMs": 1332.04
+    }
+  ],
+  "memory": [
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 130.02,
+      "nativeMs": 892.48,
+      "totalMs": 1266.46
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 354.27,
+      "nativeMs": 1635.02,
+      "totalMs": 2348.73
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 404.07,
+      "nativeMs": 1877.24,
+      "totalMs": 2662.72
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 221.46,
+      "nativeMs": 1405.86,
+      "totalMs": 1986.64
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 247.85,
+      "nativeMs": 1309.71,
+      "totalMs": 1989.89
+    }
+  ],
+  "chromiumMemory": [
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 123.6,
+      "nativeMs": 898.7,
+      "totalMs": 1214.6
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 87.6,
+      "nativeMs": 479.6,
+      "totalMs": 609.1
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 78.4,
+      "nativeMs": 490.2,
+      "totalMs": 635.3
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 101.9,
+      "nativeMs": 490.8,
+      "totalMs": 644.6
+    },
+    {
+      "instances": 260,
+      "calls": 260,
+      "initMs": 93.2,
+      "nativeMs": 517.3,
+      "totalMs": 662.9
+    }
+  ]
+}

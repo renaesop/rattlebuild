@@ -1,0 +1,11 @@
+{
+  "name": "rattlebuild-frontend-example",
+  "private": true,
+  "scripts": {
+    "dev": "node build.mjs --dev",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "rattlebuild": "next"
+  }
+}

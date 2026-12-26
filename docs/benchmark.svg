@@ -8,45 +8,45 @@
   <path d="M38 80H1160M38 300H1160M38 375H1160" stroke="#344445"/>
   <g fill="#a6bed6"><text x="38" y="120">esbuild · native</text>
     <rect x="320" y="103" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="320" y="103" width="6.75" height="15" rx="3" fill="#a6bed6"/>
-    <text x="722" y="120" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">53.46</text>
+    <rect x="320" y="103" width="8.89" height="15" rx="3" fill="#a6bed6"/>
+    <text x="722" y="120" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">65.83</text>
     <rect x="758" y="103" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="758" y="103" width="1.93" height="15" rx="3" fill="#a6bed6"/>
-    <text x="1160" y="120" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">15.25</text></g>
+    <rect x="758" y="103" width="2.25" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="120" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">16.69</text></g>
   <g fill="#a6bed6"><text x="38" y="168">webpack · JS</text>
     <rect x="320" y="151" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="320" y="151" width="100.15" height="15" rx="3" fill="#a6bed6"/>
-    <text x="722" y="168" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">793.37</text>
+    <rect x="320" y="151" width="105.79" height="15" rx="3" fill="#a6bed6"/>
+    <text x="722" y="168" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">783.00</text>
     <rect x="758" y="151" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="758" y="151" width="9.92" height="15" rx="3" fill="#a6bed6"/>
-    <text x="1160" y="168" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">78.60</text></g>
+    <rect x="758" y="151" width="11.01" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="168" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">81.52</text></g>
   <g fill="#a6bed6"><text x="38" y="216">esbuild · Wasm</text>
     <rect x="320" y="199" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="320" y="199" width="171.91" height="15" rx="3" fill="#a6bed6"/>
-    <text x="722" y="216" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1361.84</text>
+    <rect x="320" y="199" width="178.23" height="15" rx="3" fill="#a6bed6"/>
+    <text x="722" y="216" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1319.19</text>
     <rect x="758" y="199" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="758" y="199" width="17.41" height="15" rx="3" fill="#a6bed6"/>
-    <text x="1160" y="216" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">137.92</text></g>
+    <rect x="758" y="199" width="22.26" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="216" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">164.75</text></g>
   <g fill="#72e5b4"><text x="38" y="264">Rattlebuild · Wasm</text>
     <rect x="320" y="247" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="320" y="247" width="211.45" height="15" rx="3" fill="#72e5b4"/>
-    <text x="722" y="264" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1675.09</text>
+    <rect x="320" y="247" width="81.66" height="15" rx="3" fill="#72e5b4"/>
+    <text x="722" y="264" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">604.40</text>
     <rect x="758" y="247" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="758" y="247" width="185.77" height="15" rx="3" fill="#72e5b4"/>
-    <text x="1160" y="264" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1471.59</text></g>
+    <rect x="758" y="247" width="2.04" height="15" rx="3" fill="#72e5b4"/>
+    <text x="1160" y="264" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">15.11</text></g>
   <g fill="#a6bed6"><text x="38" y="412">esbuild · Wasm</text>
     <rect x="320" y="395" width="294" height="15" rx="3" fill="#243437"/>
     <rect x="320" y="395" width="294.00" height="15" rx="3" fill="#a6bed6"/>
-    <text x="722" y="412" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">2329.00</text>
+    <text x="722" y="412" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">2176.10</text>
     <rect x="758" y="395" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="758" y="395" width="51.25" height="15" rx="3" fill="#a6bed6"/>
-    <text x="1160" y="412" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">406.00</text></g>
+    <rect x="758" y="395" width="54.57" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="412" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">403.90</text></g>
   <g fill="#72e5b4"><text x="38" y="460">Rattlebuild · Wasm</text>
     <rect x="320" y="443" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="320" y="443" width="126.46" height="15" rx="3" fill="#72e5b4"/>
-    <text x="722" y="460" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1001.80</text>
+    <rect x="320" y="443" width="138.08" height="15" rx="3" fill="#72e5b4"/>
+    <text x="722" y="460" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1022.00</text>
     <rect x="758" y="443" width="294" height="15" rx="3" fill="#243437"/>
-    <rect x="758" y="443" width="70.86" height="15" rx="3" fill="#72e5b4"/>
-    <text x="1160" y="460" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">561.30</text></g>
+    <rect x="758" y="443" width="2.18" height="15" rx="3" fill="#72e5b4"/>
+    <text x="1160" y="460" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">16.10</text></g>
   </g>
 </svg>

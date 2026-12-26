@@ -69,6 +69,7 @@ function compilerFor(moduleURL) {
   }
 
   function stop() {
+    if(cached) passCaches.delete(cached)
     initializing = pending = cached = undefined
     return Promise.resolve()
   }
@@ -229,11 +230,63 @@ function readDiagnostics(text, input, file, warnings, partialCode, policy) {
   }
 }
 
-// Each call owns its memory, input cursor, and output. Only compiled code is shared.
-function run(module, input, warnings, sourcefile, policy) {
-  let cursor = 0
-  const stdout = []
-  const stderr = []
+// Keep pure parser and scope responses with the compiled engine. The
+// entire binary request contains the source, loader, flags, definitions,
+// live roots and aliases. The hash only selects a candidate. Compare
+// every byte before using it, including any non-UTF-8 header bytes.
+const passCaches=new WeakMap()
+class PassCache {
+  entries=new Map()
+  bytes=0
+
+  key(input) {
+    let hash=0
+    for(let i=0;i<input.length;i++) hash=(Math.imul(hash,31)+input[i])|0
+    return hash
+  }
+
+  get(key,input) {
+    const hit=this.entries.get(key)
+    if(!hit || hit.input.length!==input.length) return
+    for(let i=0;i<input.length;i++) if(hit.input[i]!==input[i]) return
+    this.entries.delete(key)
+    this.entries.set(key,hit)
+    return hit.text
+  }
+
+  add(key,input,text) {
+    const size=input.length+2*text.length
+    if(size>maxInput) return
+    // Bound both retained data and the number of small entries.
+    if(this.entries.has(key)) this.drop(key)
+    while(this.entries.size>=1024 || this.bytes+size>4*1024*1024)
+      this.drop(this.entries.keys().next().value)
+    this.entries.set(key,{input:new Uint8Array(input),text,size})
+    this.bytes+=size
+  }
+
+  drop(key) {
+    this.bytes-=this.entries.get(key).size
+    this.entries.delete(key)
+  }
+}
+
+// Each build or rebuild owns one private instance. Only successful,
+// diagnostic-free native passes can be shared. The resolver, plugin
+// hooks, file reads and output assembly run on every build.
+class BuildCompiler {
+  constructor(module) {
+    this.module=module
+    this.cache=passCaches.get(module)
+    if(!this.cache) {
+      this.cache=new PassCache()
+      passCaches.set(module,this.cache)
+    }
+  }
+}
+
+function instantiate(module) {
+  let input,cursor,stdout,stderr
   const bytes = (ptr, len) => new Uint8Array(instance.exports.memory.buffer,
     Number(ptr) >>> 0, Number(len))
   function write(fd, ptr, len) {
@@ -259,7 +312,35 @@ function run(module, input, warnings, sourcefile, policy) {
       report(ptr, len) { return write(2, ptr, len) },
     },
   })
-  const status = instance.exports._start()
+  function execute(source,out,err) {
+    input=source
+    cursor=0
+    stdout=out
+    stderr=err
+    try {return instance.exports._start()}
+    finally {
+      input=stdout=stderr=undefined
+    }
+  }
+  execute.memory=instance.exports.memory
+  return execute
+}
+
+function runPass(module,input,warnings,sourcefile,policy) {
+  const cache=module instanceof BuildCompiler?module.cache:undefined
+  const key=cache?.key(input)
+  const hit=cache?.get(key,input)
+  return hit??run(module,input,warnings,sourcefile,policy,cache,key)
+}
+
+function run(module, input, warnings, sourcefile, policy, cache, key) {
+  const job=module instanceof BuildCompiler?module:undefined
+  const stdout=[],stderr=[]
+  const execute=job?.execute??instantiate(job?job.module:module)
+  // Never reuse a trapped instance or retain a large high-water mark.
+  if(job) job.execute=undefined
+  const status=execute(input,stdout,stderr)
+  if(job && !status && execute.memory.buffer.byteLength<=32*1024*1024) job.execute=execute
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   const text = (status ? stderr : stdout)
     .map(chunk => decoder.decode(chunk, { stream: true })).join('') + decoder.decode()
@@ -270,6 +351,7 @@ function run(module, input, warnings, sourcefile, policy) {
     const log = stderr.map(chunk => decoder.decode(chunk,{stream:true})).join('') + decoder.decode()
     readDiagnostics(log,input,sourcefile,warnings,text,policy)
   }
+  if(cache && !stderr.length) cache.add(key,input,text)
   return text
 }
 
@@ -5215,7 +5297,7 @@ function projectRecords(env,node,roots='',live=true) {
   const mappedJSON=env.options.sourcemap && node.loader==='json'
   if(mappedJSON) input[input.flagIndex]|=128
   const file=displayPath(node,'log')
-  let result=run(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,file,
+  let result=runPass(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,file,
     moduleDiagnostics(env.result.debugMessages && live && !roots && !node.hostRequire?
       {overrides:new Map(),...env.policy,debugMessages:env.result.debugMessages}:env.policy,
       file,node.loader,node.typePoint,env.omitRuntime?'go':'js',config?.strictNote))
@@ -7781,10 +7863,28 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
     for(const [node,part] of schedule) {
       if(part.local || !node.esm || !part.source) continue
       const markup=options.jsx==='preserve' && (node.loader==='jsx' || node.loader==='tsx')
-      const input=encoder.encode((markup?'w?x\n':typed?'w?+\n':'w?\n')+part.source)
+      // For a plain module with no import edits, the linker already
+      // returns the declaration inventory on its first line. Retain the
+      // rest for emission if allocating names leaves the header empty.
+      const prepare=!typed && !markup && !env.syntax && !env.omitRuntime && !cyclic &&
+        !env.localInject && !env.injected && !common && !part.references.size &&
+        !part.externalNames.length && !part.allocated
+      const input=encoder.encode((markup?'w?x\n':typed?'w?+\n':prepare?'w\n':'w?\n')+part.source)
       if(input.length>maxInput) return
       let result
-      try {result=run(env.module,input)}
+      try {
+        result=runPass(env.module,input)
+        if(prepare) {
+          if(result.startsWith('D')) {
+            part.prepared=result
+            result=result.slice(0,result.indexOf('\n'))
+          } else {
+            const fallback=encoder.encode('w?\n'+part.source)
+            if(fallback.length>maxInput) return
+            result=runPass(env.module,fallback)
+          }
+        }
+      }
       catch(error) {
         if(error instanceof SyntaxError || error instanceof RangeError) return
         throw error
@@ -7905,9 +8005,12 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
         if(!plan.startsWith('Q\n')) return
         part.source=plan.slice(2)
       }
-      const input=encoder.encode('w'+aliases.join(' ')+'\n'+part.source)
-      if(input.length>maxInput) return
-      result=run(env.module,input)
+      if(part.prepared && !part.renames.size && !aliases.length) result=part.prepared
+      else {
+        const input=encoder.encode('w'+aliases.join(' ')+'\n'+part.source)
+        if(input.length>maxInput) return
+        result=runPass(env.module,input)
+      }
     } catch(error) {
       if(error instanceof SyntaxError || error instanceof RangeError) return
       throw error
@@ -10450,6 +10553,7 @@ function projectJS(env,root,out,graph) {
 }
 
 function projectEnv(module,options,hooks,externalSettings,internal=false) {
+  module=new BuildCompiler(module)
   const sys=projectSystem(options)
   let features
   const frame={}
@@ -12356,6 +12460,7 @@ function projectFinish(env) {
   }
   if(result.errors.length) files.length=0
   state.finished=true
+  if(env.module instanceof BuildCompiler) env.module.execute=undefined
 }
 
 const ESBUILD_PACKAGE_PATH=import.meta.url.startsWith('file:') && typeof process!=='undefined' &&

@@ -1,6 +1,6 @@
 // Shared by the Node runner and the browser page. Exercise real imports,
 // exported functions, and a result that depends on every generated module.
-export function fixture() {
+export function fixture(edit = 0) {
   const files = {}
   const imports = [], calls = []
   let expected = 0
@@ -9,7 +9,7 @@ export function fixture() {
     const body = []
     let value = i
     for (let j = 1; j <= 16; j++) {
-      const salt = i * 257 + j
+      const salt = i * 257 + j + (edit === 2 ? 2 : edit === 1 && i === 1 ? 1 : 0)
       body.push('  x = Math.imul(x ^ ' + salt + ', 16777619) >>> 0')
       value = Math.imul(value ^ salt, 16777619) >>> 0
     }
@@ -19,6 +19,10 @@ export function fixture() {
     expected += value
   }
   files['entry.js'] = imports.join('\n') + '\nglobalThis.bundleResult = ' + calls.join(' + ') + '\n'
+  if (edit === 2) {
+    files['entry.js'] += 'globalThis.bundleResult += 1\n'
+    expected++
+  }
   return { files, expected }
 }
 
@@ -27,7 +31,16 @@ export const options = {
   platform: 'browser', target: 'es2022', minify: false, logLevel: 'silent',
 }
 
-export async function measure(setup, expected) {
+function check(code, expected) {
+  // Only execute our generated, local fixture. Validate every result
+  // outside the timed section, including the two warm-up runs.
+  delete globalThis.bundleResult
+  Function(code)()
+  if (globalThis.bundleResult !== expected) throw new Error('Incorrect bundle result')
+  delete globalThis.bundleResult
+}
+
+export async function measure(setup, expected, replace) {
   const start = performance.now()
   const build = await setup()
   const warm = []
@@ -38,28 +51,38 @@ export async function measure(setup, expected) {
     const end = performance.now()
     if (i === 0) cold = end - start
     if (i >= 3) warm.push(end - before)
-    // Only execute our generated, local fixture. Check every build outside
-    // the timed section, including the two discarded warm-up runs.
-    delete globalThis.bundleResult
-    Function(code)()
-    if (globalThis.bundleResult !== expected) throw new Error('Incorrect bundle result')
-    delete globalThis.bundleResult
+    check(code, expected)
   }
-  return { cold, warm, code }
+  // Time content changes separately, keeping the original eight builds
+  // and the bundle byte count directly comparable with the earlier run.
+  const changed = []
+  for (const edit of [1, 2]) {
+    const updated = fixture(edit)
+    replace(edit === 1 ? { 'mix1.js': updated.files['mix1.js'] } : updated.files)
+    const before = performance.now()
+    const next = await build()
+    changed.push(performance.now() - before)
+    check(next, updated.expected)
+  }
+  return { cold, warm, oneEdit: changed[0], allEdited: changed[1], code }
 }
 
-export async function inBrowser(engine) {
-  const { files, expected } = fixture()
-  const plugins = [{
+export function memoryPlugin(files) {
+  return {
     name: 'memory',
     setup(api) {
       api.onResolve({ filter: /^\.\// }, ({path}) => ({ path: '/' + path.slice(2), namespace: 'memory' }))
       api.onLoad({ filter: /.*/, namespace: 'memory' }, ({path}) => ({ contents: files[path.slice(1)], loader: 'js' }))
     },
-  }]
+  }
+}
+
+export async function inBrowser(engine) {
+  const { files, expected } = fixture()
+  const plugins = [memoryPlugin(files)]
   return measure(async () => {
     const api = await import('/' + engine + '.mjs')
     await api.initialize({ wasmURL: '/' + engine + '.wasm', worker: false })
     return async () => (await api.build({ ...options, plugins })).outputFiles[0].text
-  }, expected)
+  }, expected, updates => Object.assign(files, updates))
 }

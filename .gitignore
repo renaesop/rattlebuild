@@ -5,3 +5,6 @@ dist/transform/
 .DS_Store
 *.tgz
 _site/
+
+examples/frontend/dist/
+examples/react/dist/
