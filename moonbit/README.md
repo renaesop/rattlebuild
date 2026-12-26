@@ -106,3 +106,18 @@ python3 test_offline.py ../Rattlebuild.html ../offline-report
 ~~~
 
 The offline builder embeds the installed lexer, compiled linker, existing WebAssembly transform and license notices. It only supports the pinned file layouts. The optional test uses Chromium with networking disabled from the first navigation. It compares exported JSON to the Node build and checks for editor code execution with a harmless marker.
+
+## Open a local React module set
+
+Click **打开本机文件…**. Select the scripts and styles of one flat folder together. Pick **构建入口** to switch the entry. The app holds these files in memory, builds with automatic JSX and treats react, react/jsx-runtime, react-dom and react-dom/client as host dependencies. It never uploads the files or runs the editor contents. Re-selecting a valid set replaces the local workspace. The original files on disk are unchanged.
+
+Use UTF-8, up to 128 files, 256 KiB each and 2 MiB total. Use letters A–Z or a–z, digits, hyphens, underscores and dots. Directory trees, package discovery and CSS Modules are not supported by the picker. The JSON export includes your transformed sources.
+
+For an end-to-end fixture, use the four files in `playground/example` from [the main repository at f2fcd05](https://github.com/renaesop/rattlebuild/tree/f2fcd0580acbca8e212d5b128a317b76d90672aa/playground/example). Choose App.tsx as the entry. Expect four linked modules and two host imports. Change the route name in trails.ts, rebuild, then choose trails.ts in the output. The new name should appear immediately. Switch back to App.tsx to check the ordered local imports.
+
+Run this check against either the default branch compiler in your checkout or a matching build from the main repository. Set RATTLEBUILD to the absolute path of a separate main checkout only if you want to use that compiler. Pass the same setting to the packer and Node tests. The optional final argument is the path to the four-file fixture. Omit it to test the self-contained example.
+
+~~~sh
+python3 offline.py ../editor.html
+python3 test_local_files.py ../editor.html ../reports /path/to/main/playground/example
+~~~

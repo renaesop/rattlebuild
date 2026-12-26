@@ -41,6 +41,13 @@ function sources(){
 }
 function pick(k){
  reset();key=k;selected=examples[k]
+ $('local-error').textContent=''
+ $('entry-choice').hidden=k!=='local'
+ if(k==='local'){
+   const paths=Object.keys(selected.files).filter(f=>!f.endsWith('.css'))
+   options('local-root',paths.map(f=>[f,f]))
+   $('local-root').value=selected.entry
+ }
  $('mapping').hidden=key!=='jsx'
  if(key==='jsx'){
    $('mode').value=selected.mode??selected.jsx
@@ -79,9 +86,9 @@ async function run(){
  const id=serial,{entry,files}=selected
  $('status').textContent='构建中…'
  try{
-   const host=selected.mode==='host'
-   const imports=host?{'@/labels':'labels.js'}:selected.imports
-   const external=host?['react','react/jsx-runtime']:[]
+   const host=key==='local'||selected.mode==='host'
+   const imports=key==='local'?{}:host?{'@/labels':'labels.js'}:selected.imports
+   const external=key==='local'?['react','react/jsx-runtime','react-dom','react-dom/client']:host?['react','react/jsx-runtime']:[]
    const jsx=selected.mode==='classic'?'classic':selected.jsx
    if(imports){
      $('bindings').textContent='精确映射　'+Object.entries(imports).map(([name,file])=>name+' → '+file).join('　·　')
@@ -106,6 +113,51 @@ async function run(){
    $('out').textContent=String(e.message)
  }
 }
+// File.text is not used for decoding. A bad UTF-8 file must not replace
+// the current editor selection with a lossy or partial file set.
+$('open-local').onclick=()=>$('local-files').click()
+$('local-files').onchange=async event=>{
+ const items=Array.from(event.target.files)
+ event.target.value=''
+ if(!items.length)return
+ const initial=serial
+ $('local-error').textContent=''
+ $('open-local').disabled=true
+ try{
+  if(items.length>128||items.reduce((sum,f)=>sum+f.size,0)>2*1024*1024)
+    throw Error('一次最多选择 128 个文件，共 2 MiB。')
+  const files=Object.create(null)
+  for(const file of items){
+    const name=file.name
+    if(!/^[a-zA-Z0-9_.-]+\.(mjs|js|ts|tsx|jsx|css)$/.test(name))
+      throw Error('请使用英文字母、数字、点、下划线或短横线命名的源文件。')
+    if(Object.hasOwn(files,name))throw Error('同名文件无法区分：'+name)
+    if(file.size>256*1024)throw Error(name+' 超过单文件 256 KiB 限制。')
+    files[name]=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())
+  }
+  const scripts=Object.keys(files).filter(f=>!f.endsWith('.css'))
+  if(!scripts.length)throw Error('还需选择至少一个脚本文件作为入口。')
+  const entry=['main','index','App'].map(n=>scripts.find(f=>f.split('.')[0]===n)).find(Boolean)??scripts[0]
+  if(initial!==serial)return
+  examples.local={entry,files,jsx:'automatic'}
+  pristine.local=structuredClone(examples.local)
+  $('local').hidden=false
+  pick('local')
+  $('file').value=entry;viewSource()
+  await run()
+ }catch(e){
+  if(initial===serial)$('local-error').textContent=e.message
+ }finally{
+  $('open-local').disabled=false
+ }
+}
+$('local-root').onchange=()=>{
+ if(key!=='local')return
+ selected.entry=$('local-root').value
+ $('file').value=selected.entry
+ viewSource();run()
+}
+$('local').onclick=()=>{pick('local');run()}
 for(const k of Object.keys(examples))$(k).onclick=()=>{pick(k);run()}
 $('mode').onchange=()=>{selected.mode=$('mode').value;run()}
 $('edit').oninput=()=>{selected.files[$('file').value]=$('edit').value;reset();sources()}
