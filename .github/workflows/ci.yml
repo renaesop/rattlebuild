@@ -4,6 +4,11 @@ on:
     branches: [main, 'verify/platform-*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      native_riscv:
+        description: Also run on physical RISC-V hardware after installing the RISE app
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -74,10 +79,48 @@ jobs:
           npm ci --ignore-scripts
           npm run build:browser
           node --test test/compiler-hot-paths.test.mjs test/symlinks23.test.mjs test/loaders.test.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-${{ matrix.target }}
           path: ${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  riscv-native:
+    name: Build / RISE physical RISC-V
+    needs: platform
+    if: >-
+      github.repository == 'renaesop/rattlebuild' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.native_riscv) ||
+       (github.event_name == 'push' && vars.RISE_RISCV64 == 'true'))
+    runs-on: ubuntu-24.04-riscv
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform-linux-x64
+          path: reference
+      - name: Verify target, build and compare with x64
+        shell: bash
+        run: |
+          test "$(uname -m)" = riscv64
+          lscpu
+          for node_bin in "${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}"/node/22.*/riscv64/bin; do
+            if [ -x "$node_bin/node" ]; then export PATH="$node_bin:$PATH"; break; fi
+          done
+          node --version
+          node benchmark/platform.mjs linux-riscv64 > linux-riscv64-native.json
+          node benchmark/compare-platforms.mjs --native reference/linux-x64.json linux-riscv64-native.json | tee -a "$GITHUB_STEP_SUMMARY"
+          node --test test/compiler-hot-paths.test.mjs test/symlinks23.test.mjs test/loaders.test.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: physical-riscv64
+          path: linux-riscv64-native.json
           if-no-files-found: error
           retention-days: 7
 
@@ -92,7 +135,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.0
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: platform-*
           path: reports
