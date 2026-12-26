@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       native_riscv:
-        description: Also run on physical RISC-V hardware after installing the RISE app
+        description: Also run on physical RISC-V hardware with RISE
         type: boolean
         default: false
 
@@ -92,7 +92,7 @@ jobs:
     if: >-
       github.repository == 'renaesop/rattlebuild' &&
       ((github.event_name == 'workflow_dispatch' && inputs.native_riscv) ||
-       (github.event_name == 'push' && vars.RISE_RISCV64 == 'true'))
+       (github.event_name == 'push' && vars.RISE_RISCV64 != 'false'))
     runs-on: ubuntu-24.04-riscv
     timeout-minutes: 20
     permissions:
