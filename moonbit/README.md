@@ -121,3 +121,7 @@ Run this check against either the default branch compiler in your checkout or a 
 python3 offline.py ../editor.html
 python3 test_local_files.py ../editor.html ../reports /path/to/main/playground/example
 ~~~
+
+## Measure incremental builds on a real component
+
+Run `node bench-ui.mjs /path/to/main/playground/example`. The benchmark reads the four trusted public fixture files once. It edits the data, component and stylesheet separately. Each trial alternates which compiler runs first, compares every output byte and checks that only the edited file changed. Each series excludes six initial builds and reports median times for forty timed edits. These are warm in-process Node build times. They exclude file reads, browser rendering, package installation and application startup.
