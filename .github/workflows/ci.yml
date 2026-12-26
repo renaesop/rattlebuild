@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, 'verify/platform-*']
   pull_request:
   workflow_dispatch:
 
@@ -39,9 +39,71 @@ jobs:
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
 
+  platform:
+    name: Build / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+          - { runner: macos-15, target: darwin-arm64 }
+          - { runner: macos-15-intel, target: darwin-x64 }
+          - { runner: ubuntu-24.04, target: linux-riscv64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.0
+      - name: Build and execute both 65-file projects
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$TARGET" = linux-riscv64 ]; then
+            bash scripts/test-riscv64.sh > "$TARGET.json"
+          else
+            node benchmark/platform.mjs "$TARGET" > "$TARGET.json"
+          fi
+      - name: Exercise portable distribution, linker and path checks
+        if: matrix.target != 'linux-riscv64'
+        run: |
+          npm ci --ignore-scripts
+          npm run build:browser
+          node --test test/compiler-hot-paths.test.mjs test/symlinks23.test.mjs test/loaders.test.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: platform-${{ matrix.target }}
+          path: ${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    needs: platform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.0
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: platform-*
+          path: reports
+          merge-multiple: true
+      - name: Compare compiler and output hashes
+        shell: bash
+        run: node benchmark/compare-platforms.mjs reports/*.json | tee -a "$GITHUB_STEP_SUMMARY"
+
   pages:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: test
+    needs: [test, compare]
     runs-on: ubuntu-24.04
     permissions:
       pages: write

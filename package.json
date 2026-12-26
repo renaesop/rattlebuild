@@ -29,6 +29,8 @@
     "build": "bash scripts/compile.sh && npm run optimize",
     "build:browser": "node scripts/browser.mjs",
     "build:transform": "npm run build:browser && bash scripts/compile.sh script && bash scripts/compile.sh css && node scripts/browser.mjs --split",
+    "test:platform": "node benchmark/platform.mjs",
+    "test:riscv64": "bash scripts/test-riscv64.sh",
     "test:transform": "npm run build:transform && node --experimental-vm-modules --test scripts/transform-entry.test.mjs",
     "test:browser": "npm run build:browser && node --test scripts/browser.test.mjs",
     "build:local": "bash scripts/build-local.sh",
