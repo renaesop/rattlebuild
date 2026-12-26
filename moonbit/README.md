@@ -111,7 +111,7 @@ The offline builder embeds the installed lexer, compiled linker, existing WebAss
 
 Click **打开本机文件…**. Select the scripts and styles of one flat folder together. Pick **构建入口** to switch the entry. The app holds these files in memory, builds with automatic JSX and treats react, react/jsx-runtime, react-dom and react-dom/client as host dependencies. It never uploads the files or runs the editor contents. Re-selecting a valid set replaces the local workspace. The original files on disk are unchanged.
 
-Use UTF-8, up to 128 files, 256 KiB each and 2 MiB total. Use letters A–Z or a–z, digits, hyphens, underscores and dots. Directory trees, package discovery and CSS Modules are not supported by the picker. The JSON export includes your transformed sources.
+Use UTF-8, up to 128 files, 256 KiB each and 2 MiB total. Use letters A–Z or a–z, digits, hyphens, underscores and dots. The multi-file picker uses basenames. For nested paths select a folder instead. CSS Modules remain unsupported. The JSON export includes your transformed sources.
 
 For an end-to-end fixture, use the four files in `playground/example` from [the main repository at f2fcd05](https://github.com/renaesop/rattlebuild/tree/f2fcd0580acbca8e212d5b128a317b76d90672aa/playground/example). Choose App.tsx as the entry. Expect four linked modules and two host imports. Change the route name in trails.ts, rebuild, then choose trails.ts in the output. The new name should appear immediately. Switch back to App.tsx to check the ordered local imports.
 
@@ -147,3 +147,20 @@ empty by default. An exact local alias takes precedence over a package.
 MoonBit reports the paths that reachable code actually used. No metadata,
 package or remote code is fetched, and export maps are up to the host.
 Run `node --test packages.test.mjs` to check scoped and generated imports.
+
+## Open a project folder
+
+Click **打开项目文件夹…** in a browser with directory selection. Select just
+the project to review. The editor keeps paths relative to that directory.
+It skips hidden paths, node_modules, build, dist, _build, vendor and coverage.
+The size and file count limits above include the root package.json if present.
+Only source files are editable. The editor reads the root manifest for
+dependency and peer dependency names, without running scripts or installing
+packages. Exact React defaults still apply. Selecting a file used only as
+text shows its ?raw output. A failed read or malformed dependency list keeps
+the current workspace intact.
+
+To compare the portable editor with Node on the original UI, install Python
+Playwright and Chromium, build the offline page as above, and run
+`python3 test_folder.py ../editor.html /path/to/main/playground ../reports`.
+This test copies only the known sample files into a temporary tree.

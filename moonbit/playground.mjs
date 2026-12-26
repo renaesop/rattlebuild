@@ -29,11 +29,15 @@ function reset(){
 function viewOutput(){
  $('out').textContent=result.files.find(f=>f.source===$('target').value).code
 }
+function targetFor(build,src){
+ return (build.files.find(f=>f.source===src)??build.files.find(f=>f.source===src+'?raw'))?.source
+}
 function viewSource(){
  const src=$('file').value
  $('edit').value=selected.files[src]
- if(result&&result.files.some(f=>f.source===src)){
-   $('target').value=src;viewOutput()
+ const target=result&&targetFor(result,src)
+ if(target){
+   $('target').value=target;viewOutput()
  }
 }
 function sources(){
@@ -93,12 +97,12 @@ async function run(){
    if(imports){
      $('bindings').textContent='精确映射　'+Object.entries(imports).map(([name,file])=>name+' → '+file).join('　·　')
    }
-   const r=await build({entry,files:{...files},jsx,imports,external})
+   const r=await build({entry,files:{...files},jsx,imports,external,packages:selected.packages})
    if(id!==serial)return
    result=r
    options('target',r.files.map(f=>[f.name+' · '+f.source,f.source]))
    $('target').disabled=false
-   $('target').value=r.files.find(f=>f.source===$('file').value)?.source??r.routes[0].root
+   $('target').value=targetFor(r,$('file').value)??r.routes[0].root
    viewOutput()
    options('page',r.routes.map(({root})=>[root,root]))
    $('page').disabled=r.routes.length===1
@@ -115,31 +119,78 @@ async function run(){
 }
 // File.text is not used for decoding. A bad UTF-8 file must not replace
 // the current editor selection with a lossy or partial file set.
+// A folder grants access to many unrelated files. Inspect names before
+// reading. Only take the source tree and root dependency *names*.
+function folderEntries(items){
+ const result=[]
+ const excluded=new Set(['node_modules','dist','build','_build','coverage','vendor'])
+ let root
+ for(const file of items){
+  const parts=file.webkitRelativePath.split('/')
+  const folder=parts.shift()
+  if(!folder||!parts.length||folder==='.'||folder==='..'||(root&&folder!==root))
+   throw Error('请选择一个项目文件夹。')
+  root=folder
+  if(parts.some(s=>s==='.'||s==='..'||!s||s.includes('\\')))throw Error('目录路径无效。')
+  if(parts.some(s=>s.startsWith('.'))||parts.slice(0,-1).some(s=>excluded.has(s)))continue
+  const name=parts.join('/')
+  if(name!=='package.json'&&!/\.(mjs|js|ts|tsx|jsx|css)$/.test(name))continue
+  if(!parts.every(s=>/^[a-zA-Z0-9_.-]+$/.test(s)))throw Error('目录和源文件请使用英文、数字、点、下划线或短横线。')
+  result.push([name,file])
+  if(result.length>128)throw Error('一次最多选择 128 个文件。')
+ }
+ return result.sort(([a],[b])=>a<b?-1:a>b?1:0)
+}
+function packageRoots(text){
+ let pkg
+ try{pkg=JSON.parse(text)}catch{throw Error('无法解析根目录的 package.json。')}
+ const dict=x=>x&&typeof x==='object'&&!Array.isArray(x)
+ if(!dict(pkg))throw Error('package.json 应为对象。')
+ const names=new Set()
+ for(const k of ['dependencies','peerDependencies']){
+  if(!(k in pkg))continue
+  if(!dict(pkg[k]))throw Error('请检查 package.json 中的 '+k+'。')
+  for(const name of Object.keys(pkg[k])){
+   if(!/^(?:@[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)?[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(name))throw Error('请检查 package.json 中的依赖名称。')
+   names.add(name)
+  }
+ }
+ return [...names].sort()
+}
 $('open-local').onclick=()=>$('local-files').click()
-$('local-files').onchange=async event=>{
+$('open-folder').hidden= !('webkitdirectory' in $('folder-files'))
+$('open-folder').onclick=()=>$('folder-files').click()
+$('local-files').onchange=$('folder-files').onchange=async event=>{
+ const folder=event.target.id==='folder-files'
  const items=Array.from(event.target.files)
  event.target.value=''
  if(!items.length)return
  const initial=serial
  $('local-error').textContent=''
- $('open-local').disabled=true
+ $('open-folder').disabled=$('open-local').disabled=true
  try{
-  if(items.length>128||items.reduce((sum,f)=>sum+f.size,0)>2*1024*1024)
+  const entries=folder?folderEntries(items):items.map(f=>[f.name,f])
+  if(entries.length>128||entries.reduce((sum,[,f])=>sum+f.size,0)>2*1024*1024)
     throw Error('一次最多选择 128 个文件，共 2 MiB。')
   const files=Object.create(null)
-  for(const file of items){
-    const name=file.name
-    if(!/^[a-zA-Z0-9_.-]+\.(mjs|js|ts|tsx|jsx|css)$/.test(name))
+  const names=new Set()
+  let packages=[]
+  for(const [name,file] of entries){
+    if(!folder&&!/^[a-zA-Z0-9_.-]+\.(mjs|js|ts|tsx|jsx|css)$/.test(name))
       throw Error('请使用英文字母、数字、点、下划线或短横线命名的源文件。')
-    if(Object.hasOwn(files,name))throw Error('同名文件无法区分：'+name)
+    if(names.has(name))throw Error('同名文件无法区分：'+name)
+    names.add(name)
     if(file.size>256*1024)throw Error(name+' 超过单文件 256 KiB 限制。')
-    files[name]=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())
+    const content=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())
+    if(folder&&name==='package.json')packages=packageRoots(content)
+    else files[name]=content
   }
   const scripts=Object.keys(files).filter(f=>!f.endsWith('.css'))
   if(!scripts.length)throw Error('还需选择至少一个脚本文件作为入口。')
-  const entry=['main','index','App'].map(n=>scripts.find(f=>f.split('.')[0]===n)).find(Boolean)??scripts[0]
+  const priority=['main','index','App','src/main','src/index','src/App']
+  const entry=priority.map(n=>scripts.find(f=>f.replace(/\.[^.]+$/,'')===n)).find(Boolean)??scripts[0]
   if(initial!==serial)return
-  examples.local={entry,files,jsx:'automatic'}
+  examples.local={entry,files,jsx:'automatic',packages}
   pristine.local=structuredClone(examples.local)
   $('local').hidden=false
   pick('local')
@@ -148,9 +199,10 @@ $('local-files').onchange=async event=>{
  }catch(e){
   if(initial===serial)$('local-error').textContent=e.message
  }finally{
-  $('open-local').disabled=false
+  $('open-folder').disabled=$('open-local').disabled=false
  }
 }
+
 $('local-root').onchange=()=>{
  if(key!=='local')return
  selected.entry=$('local-root').value
