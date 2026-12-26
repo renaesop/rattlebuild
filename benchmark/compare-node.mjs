@@ -33,7 +33,7 @@ const input = { graph, files: Object.keys(files).length, bytes: Buffer.byteLengt
 const dir = mkdtempSync(join(tmpdir(), 'rattlebuild-node-'))
 try {
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text)
-  for (let round = 0; round < 5; round++) {
+  for (let round = 0; round < 15; round++) {
     for (const i of round % 2 ? [1, 2, 0] : [0, 2, 1]) {
       const entry = i === 2 ? 'esbuild' : pathToFileURL(join(i ? source : baseline, 'index.mjs')).href
       const { cold, warm, oneEdit, allEdited, code } =

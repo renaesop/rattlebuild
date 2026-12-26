@@ -4,12 +4,12 @@
   "disk": [
     {
       "instances": 1,
-      "calls": 196,
-      "initMs": 0.96,
-      "nativeMs": 839.82,
+      "calls": 132,
+      "initMs": 2.25,
+      "nativeMs": 313.8,
       "initialBytes": 8847360,
-      "peakBytes": 21495808,
-      "totalMs": 1048.1
+      "peakBytes": 23068672,
+      "totalMs": 475.3
     },
     {
       "instances": 0,
@@ -18,7 +18,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 37.22
+      "totalMs": 27.01
     },
     {
       "instances": 0,
@@ -27,7 +27,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 52.05
+      "totalMs": 31.14
     },
     {
       "instances": 0,
@@ -36,7 +36,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 85.45
+      "totalMs": 51.99
     },
     {
       "instances": 0,
@@ -45,27 +45,27 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 97.64
+      "totalMs": 49.95
     },
     {
       "instances": 1,
-      "calls": 196,
-      "initMs": 1.96,
-      "nativeMs": 674.83,
+      "calls": 132,
+      "initMs": 1.78,
+      "nativeMs": 173.22,
       "initialBytes": 8847360,
-      "peakBytes": 25165824,
-      "totalMs": 737.17
+      "peakBytes": 23068672,
+      "totalMs": 232.01
     }
   ],
   "memory": [
     {
       "instances": 1,
-      "calls": 196,
-      "initMs": 1.22,
-      "nativeMs": 618.96,
+      "calls": 132,
+      "initMs": 3.62,
+      "nativeMs": 181.51,
       "initialBytes": 8847360,
-      "peakBytes": 21495808,
-      "totalMs": 678.87
+      "peakBytes": 23068672,
+      "totalMs": 240.53
     },
     {
       "instances": 0,
@@ -74,7 +74,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 12.85
+      "totalMs": 13.12
     },
     {
       "instances": 0,
@@ -83,7 +83,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 17.98
+      "totalMs": 16.46
     },
     {
       "instances": 0,
@@ -92,7 +92,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 17.44
+      "totalMs": 16.57
     },
     {
       "instances": 0,
@@ -101,27 +101,27 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 13.31
+      "totalMs": 14.32
     },
     {
       "instances": 1,
-      "calls": 196,
-      "initMs": 2.16,
-      "nativeMs": 642.29,
+      "calls": 132,
+      "initMs": 2.84,
+      "nativeMs": 172.82,
       "initialBytes": 8847360,
-      "peakBytes": 25165824,
-      "totalMs": 696.7
+      "peakBytes": 23068672,
+      "totalMs": 209.17
     }
   ],
   "chromiumMemory": [
     {
       "instances": 1,
-      "calls": 196,
-      "initMs": 0.8,
-      "nativeMs": 1137.4,
+      "calls": 132,
+      "initMs": 3.1,
+      "nativeMs": 432.7,
       "initialBytes": 8847360,
-      "peakBytes": 21495808,
-      "totalMs": 1543.3
+      "peakBytes": 23068672,
+      "totalMs": 729.1
     },
     {
       "instances": 0,
@@ -130,7 +130,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 35.2
+      "totalMs": 28.8
     },
     {
       "instances": 0,
@@ -139,7 +139,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 42.6
+      "totalMs": 25.9
     },
     {
       "instances": 0,
@@ -148,7 +148,7 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 44.8
+      "totalMs": 17.1
     },
     {
       "instances": 0,
@@ -157,16 +157,16 @@
       "nativeMs": 0,
       "initialBytes": 0,
       "peakBytes": 0,
-      "totalMs": 39.5
+      "totalMs": 16.1
     },
     {
       "instances": 1,
-      "calls": 196,
-      "initMs": 4.1,
-      "nativeMs": 479.8,
+      "calls": 132,
+      "initMs": 0.9,
+      "nativeMs": 114,
       "initialBytes": 8847360,
-      "peakBytes": 25165824,
-      "totalMs": 537.9
+      "peakBytes": 23068672,
+      "totalMs": 151
     }
   ]
 }

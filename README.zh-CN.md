@@ -40,12 +40,14 @@ await build({ entryPoints: ['src/main.ts'], bundle: true, outdir: 'dist' })
 
 | 环境 | 工具 | 首次 | 预热 | 改 1 个文件 | 改全部文件 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Node.js | esbuild · native | 59.52 | 15.38 | 12.53 | 20.18 |
-| Node.js | webpack | 792.58 | 88.63 | 86.04 | 106.97 |
-| Node.js | esbuild-wasm | 1,345.55 | 173.71 | 157.28 | 214.12 |
-| Node.js | **Rattlebuild** | 448.07 | 16.77 | 22.40 | 201.50 |
-| Chromium | esbuild-wasm | 2,246.80 | 415.60 | 392.70 | 402.20 |
-| Chromium | **Rattlebuild** | 640.40 | 17.00 | 19.80 | 133.50 |
+| Node.js | esbuild · native | 60.59 | 15.52 | 10.99 | 17.48 |
+| Node.js | webpack | 812.20 | 89.71 | 86.43 | 106.25 |
+| Node.js | esbuild-wasm | 1,500.17 | 164.74 | 160.55 | 152.99 |
+| Node.js | **Rattlebuild** | 410.16 | 17.92 | 16.67 | 178.59 |
+| Chromium | esbuild-wasm | 2,078.30 | 412.20 | 382.60 | 388.90 |
+| Chromium | **Rattlebuild** | 744.50 | 19.20 | 20.60 | 157.10 |
+
+[跨平台实测](benchmark/README.md#platform-builds)覆盖 Linux、macOS 的 x64 和 arm64，以及 Linux RISC-V 真机，打包产物逐字节一致。
 
 [六组基准和复跑命令](benchmark/README.md) · [缓存与内存](docs/guide.zh-CN.md#构建复用与内存) · [上游测试](test/upstream/README.md#esbuild-0282-compatibility-update)
 

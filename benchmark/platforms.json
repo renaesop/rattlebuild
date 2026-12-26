@@ -1,0 +1,164 @@
+{
+  "revision": "52d5560e574e92786a5cdb417f9036c377354e11",
+  "run": 51941008399,
+  "comparisonJob": 160591882114,
+  "host": "eb75f9353b25890d22069c4d7731f20f69175ca4dd0fccdd7564c530bf608442",
+  "wasm": "422539d698b5a713b453d2f7bc614447c57b7333f3291601addca3f62ef9422d",
+  "css": "f1efdae7713ca43d2b78133baaaba25af2884e966016906215c64369dbead890",
+  "hosts": [
+    {
+      "platform": "linux-x64",
+      "job": 160591328242,
+      "node": "v22.22.0",
+      "execution": "native",
+      "ms": [
+        254.18,
+        13.32,
+        16.99,
+        114.36,
+        90.02,
+        9.69,
+        13.85,
+        88.14
+      ]
+    },
+    {
+      "platform": "linux-arm64",
+      "job": 160591328248,
+      "node": "v22.22.0",
+      "execution": "native",
+      "ms": [
+        264.06,
+        22.61,
+        24.94,
+        154.62,
+        119.97,
+        12.89,
+        16.7,
+        118.29
+      ]
+    },
+    {
+      "platform": "darwin-x64",
+      "job": 160591328265,
+      "node": "v22.22.0",
+      "execution": "native",
+      "ms": [
+        1232.85,
+        85.01,
+        85.28,
+        968.22,
+        1297.21,
+        62.16,
+        85.41,
+        322.68
+      ]
+    },
+    {
+      "platform": "darwin-arm64",
+      "job": 160591328277,
+      "node": "v22.22.0",
+      "execution": "native",
+      "ms": [
+        292.49,
+        40.11,
+        26.47,
+        167.95,
+        142.07,
+        32.91,
+        21.29,
+        104.86
+      ]
+    },
+    {
+      "platform": "linux-riscv64",
+      "job": 160591328240,
+      "node": "v20.19.2",
+      "execution": "QEMU 10.0.13",
+      "ms": [
+        9795.94,
+        434.4,
+        413.95,
+        4333.61,
+        3251.44,
+        402.74,
+        400.84,
+        3300.97
+      ]
+    },
+    {
+      "platform": "linux-riscv64",
+      "job": 160591882122,
+      "node": "v22.23.5",
+      "execution": "RISE native",
+      "ms": [
+        3343.86,
+        278.99,
+        363.61,
+        2095.34,
+        1600.56,
+        172.25,
+        221.91,
+        1512.58
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "graph": "tsx",
+      "stage": "first",
+      "bytes": 16515,
+      "sha256": "09164bbbdc59f87a35e85ba07971a3891e79c5f070ea440c021845835e03a961",
+      "expected": 44988
+    },
+    {
+      "graph": "tsx",
+      "stage": "repeat",
+      "bytes": 16515,
+      "sha256": "09164bbbdc59f87a35e85ba07971a3891e79c5f070ea440c021845835e03a961",
+      "expected": 44988
+    },
+    {
+      "graph": "tsx",
+      "stage": "oneEdit",
+      "bytes": 16515,
+      "sha256": "6e7e06603d78469c74313291944132bb0118d01411bdcfc5f4f4c4281653a363",
+      "expected": 44991
+    },
+    {
+      "graph": "tsx",
+      "stage": "allEdited",
+      "bytes": 16517,
+      "sha256": "ab0000f071467fca182597eb478e172830bdaa183df7cc27a26f52e6287eb493",
+      "expected": 47292
+    },
+    {
+      "graph": "js",
+      "stage": "first",
+      "bytes": 50771,
+      "sha256": "ec1185693365bfa78a7c5a7b89aaa6108258fdb6d0df44f592682615891d931d",
+      "expected": 150729799328
+    },
+    {
+      "graph": "js",
+      "stage": "repeat",
+      "bytes": 50771,
+      "sha256": "ec1185693365bfa78a7c5a7b89aaa6108258fdb6d0df44f592682615891d931d",
+      "expected": 150729799328
+    },
+    {
+      "graph": "js",
+      "stage": "oneEdit",
+      "bytes": 50771,
+      "sha256": "d17259c30e5a88cb1b74836b92e269f61788c729f167a10fe857d09c85e664c6",
+      "expected": 153938118512
+    },
+    {
+      "graph": "js",
+      "stage": "allEdited",
+      "bytes": 50803,
+      "sha256": "221cc5cece8c8c77ff592f5c114785261c3eddb23e8e282c01fd039941b6b4eb",
+      "expected": 144382683425
+    }
+  ]
+}
