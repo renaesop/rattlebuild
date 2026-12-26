@@ -1,6 +1,6 @@
 # [![Rattlebuild](docs/cover.svg)](https://renaesop.github.io/rattlebuild/)
 
-Bundle TypeScript, JSX and CSS for the web with Node.js. The same Wasm compiler also runs in a browser tab. Rattlebuild is in preview.
+One Wasm compiler bundles TypeScript, JSX and CSS on **Windows, macOS and Linux (including RISC-V)**. It also runs in your browser.
 
 [▶ Open Playground](https://renaesop.github.io/rattlebuild/) · [Full guide](docs/guide.md) · [Benchmarks](benchmark/README.md) · [中文](README.zh-CN.md)
 
@@ -28,15 +28,28 @@ import { build } from 'rattlebuild'
 await build({ entryPoints: ['src/main.ts'], bundle: true, outdir: 'dist' })
 ```
 
-## Run a starter
+Try the [TypeScript + CSS](examples/frontend) or [React + TSX](examples/react) starter. Run `npm ci` and `npm run build` in its directory.
 
-In a checkout, open the [TypeScript + CSS starter](examples/frontend) and run `npm ci` followed by `npm run dev`. Open the printed local URL and refresh after edits. Run `npm run build` to write a deployable `dist/` including HTML.
+## One Wasm file, seven platforms
 
-For React, run `npm ci` and `npm run build` in the [React 18 + TSX starter](examples/react). It copies the production React files from local npm packages and keeps the 256 KiB compiler input limit in place.
+All seven produced byte-identical output across eight JS and TSX builds and a CSS transform. Times for the [65-file TSX project](benchmark/README.md#platform-builds) are medians of three GitHub Actions trials in milliseconds.
 
-## Performance and compatibility
+| Platform | First | Repeat | Edit 1 file | Edit all |
+| --- | ---: | ---: | ---: | ---: |
+| Windows x64 | 309 | 41 | 42 | 157 |
+| Windows ARM64 | 388 | 78 | 78 | 222 |
+| macOS x64 | 407 | 48 | 48 | 235 |
+| macOS ARM64 | 464 | 50 | 41 | 192 |
+| Linux x64 | 357 | 24 | 28 | 192 |
+| Linux ARM64 | 271 | 22 | 25 | 155 |
+| Linux RISC-V (RISE hardware) | 3,163 | 250 | 276 | 1,987 |
 
-Median build time in ms for 65 files on this branch. The npm preview dev.84 predates these optimizations. First includes initialization. Warm repeats identical inputs in one process with cache hits. Each CLI invocation starts fresh.
+Timings include disk output and first-build initialization. Hardware and runner load vary.
+
+<details>
+<summary>Node.js and Chromium benchmarks with esbuild and webpack</summary>
+
+Medians in ms for a separate 65-file JS project. Warm builds repeat identical inputs in one process. Each CLI invocation starts fresh.
 
 | Host | Engine | First | Warm | Edit 1 file | Edit all files |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -47,10 +60,10 @@ Median build time in ms for 65 files on this branch. The npm preview dev.84 pred
 | Chromium | esbuild-wasm | 2,078.30 | 412.20 | 382.60 | 388.90 |
 | Chromium | **Rattlebuild** | 744.50 | 19.20 | 20.60 | 157.10 |
 
-[Cross-platform checks](benchmark/README.md#platform-builds) produced identical bundles on Linux and macOS (x64 and arm64) and on physical Linux RISC-V hardware.
+[Reproduce the benchmark](benchmark/README.md) · [Cache and memory](docs/guide.md#build-reuse-and-memory)
 
-[Six configurations and reproduction steps](benchmark/README.md) · [Cache and memory](docs/guide.md#build-reuse-and-memory) · [Upstream results](test/upstream/README.md#esbuild-0282-compatibility-update)
+</details>
 
-Rattlebuild targets esbuild 0.28.2. It passes 16,819 of 16,828 direct checks. Nine differences and additional coverage gaps remain. The full build exceeds the 200 KB gzip release target.
+These results use the repository build. The npm preview dev.84 predates these optimizations. Rattlebuild passes [16,819 of 16,828 direct esbuild 0.28.2 checks](test/upstream/README.md#esbuild-0282-compatibility-update). Coverage gaps remain. The full build exceeds the 200 KB gzip target.
 
 [MIT](LICENSE) · [Releases](https://github.com/renaesop/rattlebuild/releases) · [MoonBit ES module linker](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
