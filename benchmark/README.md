@@ -32,21 +32,23 @@ The [earlier six-way run](baseline-dev.84.json) measured the published dev.84 bu
 
 ## Platform builds
 
-[GitHub Actions](https://github.com/renaesop/rattlebuild/actions/runs/51942635529) ran one Wasm file and one Node.js host on seven native targets. Each built and executed the same two 65-file projects and rejected inputs over 256 KiB. The [comparison script](compare-platforms.mjs) verified SHA-256 matches for the compiler, host, eight JS and TSX outputs and CSS across all targets.
+[GitHub Actions](https://github.com/renaesop/rattlebuild/actions/runs/51943415579) ran one Wasm file and one Node.js host on seven native targets. Each built and executed the same two 65-file projects and rejected inputs over 256 KiB. The [comparison script](compare-platforms.mjs) verified SHA-256 matches for the compiler, host, eight JS and TSX outputs and CSS across all targets.
 
 | TSX project | Node | First ms | Repeat ms | Edit 1 ms | Edit all ms |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [Windows x64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596433206) | v22.22.0 | 308.65 | 40.51 | 42.26 | 157.23 |
-| [Windows ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596432650) | v22.22.0 | 387.70 | 78.41 | 77.67 | 221.96 |
-| [macOS x64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596433021) | v22.22.0 | 406.91 | 47.72 | 47.77 | 235.48 |
-| [macOS ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596432952) | v22.22.0 | 463.87 | 49.60 | 40.98 | 191.55 |
-| [Linux x64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596433084) | v22.22.0 | 357.21 | 24.43 | 27.73 | 192.28 |
-| [Linux ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596433067) | v22.22.0 | 271.10 | 22.36 | 25.10 | 155.47 |
-| [Linux RISC-V (RISE hardware)](https://github.com/renaesop/rattlebuild/actions/runs/51942635529/job/160596773983) | v22.23.5 | 3,163.26 | 249.91 | 275.79 | 1,986.97 |
+| [Windows x64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924438) | v22.22.0 | 441.54 | 65.85 | 65.38 | 233.35 |
+| [Windows ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924012) | v22.22.0 | 392.44 | 78.85 | 78.74 | 226.56 |
+| [macOS x64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924295) | v22.22.0 | 551.44 | 59.80 | 70.62 | 330.34 |
+| [macOS ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924307) | v22.22.0 | 192.38 | 17.08 | 18.36 | 109.39 |
+| [Linux x64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924358) | v22.22.0 | 372.67 | 25.02 | 27.94 | 189.70 |
+| [Linux ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924352) | v22.22.0 | 278.24 | 24.34 | 28.58 | 161.21 |
+| [Linux RISC-V (RISE hardware)](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160599357327) | v22.23.5 | 2,790.23 | 230.70 | 244.51 | 2,013.60 |
 
 Native timings are medians of three fresh Node processes per runner. The first TSX build includes compiler initialization. All builds include disk output. Each trial runs the JS graph after TSX in the same process. Hardware, load and Node versions vary.
 
 [Raw measurements](platforms.json) list each job’s trials (`samples`) and reported timings (`ms`) in `outputs` order. CI compares full hashes within each run. The bundle hashes in this file come from a local reference checked against each job’s logged hash prefixes.
+
+Each job checks the actual Node platform and architecture. On Windows 11 ARM64, `os.machine()` returned `unknown`. The runner image, Node binary and `process.arch` all identify ARM64. The RISE job also checks `uname -m` and records `lscpu`.
 
 Run `node benchmark/sample-platform.mjs` for three trials or `npm run test:platform` for one. On Linux riscv64, `npm run test:riscv64` checks the Node target before running the project builds. These checks use the shipped compiler. [Rebuilding the compiler from source](../docs/guide.md#build-from-source) currently requires Linux x64 with AVX2.
 
