@@ -5,6 +5,7 @@ priv struct Ref {
   hi : Int32
   spec : String
   deferred : Bool
+  sideEffect : Bool?
 }
 
 ///|
@@ -145,6 +146,9 @@ fn start(roots : Array[String], names : Array[String]) -> Plan raise LinkError {
   let queue : Array[String] = []
   let seen : Map[String, Bool] = Map([])
   for key in roots {
+    if key.has_suffix(".css") {
+      raise Bad("expected script entry: " + key)
+    }
     if !all.contains(key) {
       raise Bad("missing entry: " + key)
     }
@@ -174,6 +178,15 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
   if plan.cursor >= plan.queue.length() || key != plan.queue[plan.cursor] {
     raise Bad("unexpected module: " + key)
   }
+  if key.has_suffix(".css") {
+    if !m.refs.is_empty() {
+      raise Bad("unexpected JS references in stylesheet: " + key)
+    }
+    plan.all[key] = { ..m, code: stylesheet_module(key, m.code), }
+    plan.graph[key] = []
+    plan.cursor += 1
+    return
+  }
   let deps : Array[String] = []
   let local_refs : Array[Ref] = []
   let mut last = 0
@@ -194,6 +207,9 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
     let target = match plan.bindings.get(edge.spec) {
       Some(path) => path
       None => resolve_path(key, edge.spec, plan.all)
+    }
+    if target.has_suffix(".css") {
+      check_stylesheet(key, target, edge)
     }
     local_refs.push(edge)
     deps.push(target)

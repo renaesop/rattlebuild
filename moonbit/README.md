@@ -32,7 +32,13 @@ Expected output is `42 USD 42.00`. The output manifest records which module is d
 3. The linker emits one module per reachable source. It computes the static closure across all entry points. A file that can load both statically and dynamically counts as initial. The JS runtime supplies live bindings, evaluation order and cycles.
 4. In Node.js, keep the function returned by `context()` from `build.mjs` across rebuilds. It reuses transformed code and offsets for an exact filename, source text and JSX mode match. Every build rechecks graph resolution to detect deletions and new ambiguities. Only successful builds replace the cache.
 
-Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. General package lookup, computed imports, import attributes, CSS, source maps and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
+Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. General package lookup, computed imports, import attributes, CSS modules, source maps and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
+
+## Plain stylesheets
+
+Use `import './styles.css'` from a script. MoonBit links the sheet at the import position. Loading the emitted ESM in a browser appends a style element when the sheet is first evaluated. Shared imports evaluate once per module URL. A stylesheet imported by a lazy component stays lazy. In Node, importing that same file without a document has no DOM effect. The editor only shows the generated code.
+
+Styles are passed through as text. Keep styles self-contained. The linker does not copy assets, rewrite URLs or resolve CSS imports. The browser resolves resource URLs against the host document if you run the output. CSS bindings, direct dynamic imports of sheets, CSS module files and CSS roots are unsupported. Use a trusted host with an appropriate style policy.
 
 ## Choose how JSX is linked
 
@@ -71,7 +77,7 @@ moon test --target js
 moon test --target wasm-gc
 moon build --target js --release
 node check.mjs
-node --test rebuild.test.mjs bindings.test.mjs
+node --test rebuild.test.mjs bindings.test.mjs styles.test.mjs
 node bench.mjs
 ~~~
 

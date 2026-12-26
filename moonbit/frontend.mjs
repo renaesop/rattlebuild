@@ -27,19 +27,23 @@ export function compiler(parse,newSession,transform) {
       step=JSON.parse(advance(previous.serialized))
       continue
     }
-    if(!['mjs','js','jsx','ts','tsx'].includes(loader)) throw Error('Not a JS/TS source: '+path)
+    if(!['mjs','js','jsx','ts','tsx','css'].includes(loader)) throw Error('Not a JS/TS source: '+path)
     let code=raw
-    if (loader!=='js' && loader!=='mjs') {
+    if (loader!=='js' && loader!=='mjs' && loader!=='css') {
       const options={loader,sourcefile:path}
       if(automatic)options.jsx='automatic'
       code=(await transform(raw,options)).code
     }
-    const refs = parse(code)[0].map(i=>{
+    const refs = loader==='css' ? [] : parse(code)[0].map(i=>{
       if(!['static','dynamic','reexport-star'].includes(i.type) || !i.specifier || i.attributes || i.phase) throw Error('Literal ESM imports only: '+path)
       const deferred=i.type==='dynamic'
       const lo=i.start+Number(deferred),hi=i.end-Number(deferred)
       if(code.slice(lo,hi)!==i.specifier) throw Error('Unsupported import expression: '+path)
-      return {lo,hi,spec:i.specifier,deferred}
+      // Use the lexer's boundaries. Only an import keyword followed by
+      // whitespace or comments and a string literal is a side-effect import.
+      const sideEffect = i.type==='static' &&
+        code.slice(i.importStart,lo-1).replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n\u2028\u2029]*/gu,'').trim()==='import'
+      return {lo,hi,spec:i.specifier,deferred,sideEffect}
     })
     const serialized=JSON.stringify({path,code,refs})
     next.set(path,{raw,serialized,automatic})

@@ -34,9 +34,9 @@ test "a later static import wins even if there is a shorter dynamic edge" {
         path: "a.js",
         code: "./c ./b ./c",
         refs: [
-          { lo: 0, hi: 3, spec: "./c", deferred: true, },
-          { lo: 4, hi: 7, spec: "./b", deferred: false, },
-          { lo: 8, hi: 11, spec: "./c", deferred: true, },
+          { lo: 0, hi: 3, spec: "./c", deferred: true, sideEffect: None, },
+          { lo: 4, hi: 7, spec: "./b", deferred: false, sideEffect: None, },
+          { lo: 8, hi: 11, spec: "./c", deferred: true, sideEffect: None, },
         ],
       },
       fixture("b.js", "./c", false),

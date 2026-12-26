@@ -6,7 +6,7 @@ fn fixture(path : String, spec : String, deferred : Bool) -> Module {
     refs: if spec.is_empty() {
       []
     } else {
-      [{ lo: 0, hi: spec.length(), spec, deferred, }]
+      [{ lo: 0, hi: spec.length(), spec, deferred, sideEffect: None, }]
     },
   }
 }
