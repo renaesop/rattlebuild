@@ -40,6 +40,7 @@ priv struct Build {
   files : Array[Artifact]
   omitted : Array[String]
   routes : Array[EntryRoute]
+  external : Array[String]
 }
 
 ///|
@@ -116,6 +117,8 @@ fn resolve_path(
 priv struct Plan {
   roots : Array[String]
   all : Map[String, Module]
+  bindings : Map[String, String]
+  host : Map[String, Bool]
   seen : Map[String, Bool]
   queue : Array[String]
   graph : Map[String, Array[String]]
@@ -151,7 +154,16 @@ fn start(roots : Array[String], names : Array[String]) -> Plan raise LinkError {
     queue.push(key)
     seen[key] = true
   }
-  { roots, all, seen, queue, graph: Map([]), cursor: 0, }
+  {
+    roots,
+    all,
+    seen,
+    queue,
+    graph: Map([]),
+    bindings: Map([]),
+    host: Map([]),
+    cursor: 0,
+  }
 }
 
 ///|
@@ -163,6 +175,7 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
     raise Bad("unexpected module: " + key)
   }
   let deps : Array[String] = []
+  let local_refs : Array[Ref] = []
   let mut last = 0
   for edge in m.refs {
     if edge.lo < last ||
@@ -171,15 +184,25 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
       m.code[edge.lo:edge.hi].to_owned() != edge.spec {
       raise Bad("invalid source span: " + key)
     }
-    let target = resolve_path(key, edge.spec, plan.all)
     last = edge.hi
+    // Host imports stay in the source. Keep refs and targets aligned for
+    // every later local rewrite and for the reachability walk.
+    if plan.host.contains(edge.spec) {
+      plan.host[edge.spec] = true
+      continue
+    }
+    let target = match plan.bindings.get(edge.spec) {
+      Some(path) => path
+      None => resolve_path(key, edge.spec, plan.all)
+    }
+    local_refs.push(edge)
     deps.push(target)
     if !plan.seen.contains(target) {
       plan.seen[target] = true
       plan.queue.push(target)
     }
   }
-  plan.all[key] = m
+  plan.all[key] = { ..m, refs: local_refs, }
   plan.graph[key] = deps
   plan.cursor += 1
 }
@@ -243,11 +266,14 @@ fn finish(plan : Plan) -> Build raise LinkError {
   }
   let omitted = all.keys().filter(k => !seen.contains(k)).collect()
   omitted.sort()
+  let external = plan.host.keys().filter(k => plan.host[k]).collect()
+  external.sort()
   {
     entry: names[plan.roots[0]],
     entries: plan.roots.map(k => names[k]),
     files,
     omitted,
+    external,
     routes,
   }
 }

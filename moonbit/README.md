@@ -20,7 +20,7 @@ To create a native ESM directory from a trusted fixture, choose a new output dir
 
 ~~~sh
 node build.mjs example.json demo-out
-node --input-type=module -e "import {due,receipt} from './demo-out/m0.mjs'; console.log(due,(await receipt()).format([12,30]))"
+node --input-type=module -e "import manifest from './demo-out/manifest.json' with {type:'json'}; const {due,receipt}=await import('./demo-out/'+manifest.entry); console.log(due,(await receipt()).format([12,30]))"
 ~~~
 
 Expected output is `42 USD 42.00`. The output manifest records which module is deferred and which file is unused.
@@ -30,9 +30,36 @@ Expected output is `42 USD 42.00`. The output manifest records which module is d
 1. The host passes names and entry points to a MoonBit session. MoonBit validates paths and requests one reachable module at a time. Unused files need valid names, but their contents are never read by the compiler.
 2. Rattlebuild's existing WebAssembly transform handles TS and JSX. The host uses es-module-lexer to get import offsets in UTF-16 code units. The MoonBit resolver checks those spans and resolves relative specifiers against the virtual file map.
 3. The linker emits one module per reachable source. It computes the static closure across all entry points. A file that can load both statically and dynamically counts as initial. The JS runtime supplies live bindings, evaluation order and cycles.
-4. In Node.js, keep the function returned by `context()` from `build.mjs` across rebuilds. It reuses transformed code and offsets for an exact filename and text match. Every build rechecks graph resolution to detect deletions and new ambiguities. Only successful builds replace the cache.
+4. In Node.js, keep the function returned by `context()` from `build.mjs` across rebuilds. It reuses transformed code and offsets for an exact filename, source text and JSX mode match. Every build rechecks graph resolution to detect deletions and new ambiguities. Only successful builds replace the cache.
 
-Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. Package lookup, computed imports, import attributes, CSS, source maps, JSX runtime injection and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
+Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. General package lookup, computed imports, import attributes, CSS, source maps and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
+
+## Choose how JSX is linked
+
+In the playground, open AI 生成的 JSX. Select 自动引入本地运行时 for a self-contained example, 接入宿主 React for a host with React installed, or 传统模式 to see the classic transform. The playground shows generated code without executing it.
+
+- The default API mode is classic. The host needs to provide React or the source must import it explicitly. Setting jsx to automatic lets Rattlebuild emit the runtime import.
+- The imports object maps exact bare names to complete virtual filenames. In card.json, both react and react/jsx-runtime map to ui/tree.js, a tiny fixture that constructs plain data. It cannot render a DOM or run React hooks.
+- The external array names exact modules supplied by the host. MoonBit preserves their specifiers in the output and lists only used names in the manifest. Local links and route depths cover the virtual input files. The host resolves external dependencies when it loads the emitted files.
+- Each specifier has one owner. Relative paths cannot be shadowed. Declaring react does not automatically declare react/jsx-runtime. There is no wildcard or remote module lookup. A change to this mapping forces a new link pass even with cached transforms.
+- The public JS build and context APIs use the MoonBit session interface. The low-level link helper still handles the original pre-transformed relative graph format.
+
+For a real React host, pass the following options alongside entry and files. Only the optional verification directory needs React.
+
+~~~json
+{
+  "jsx": "automatic",
+  "imports": { "@/labels": "labels.js" },
+  "external": ["react", "react/jsx-runtime"]
+}
+~~~
+
+~~~sh
+npm ci --prefix react-check --ignore-scripts --no-audit --no-fund
+node react-check/verify.mjs
+~~~
+
+This renders the included card with React DOM on Node, compares the resulting HTML, then checks an edited label, classic JSX and a lazy TSX component. It uses only fixed example inputs. Read the entry field from manifest.json when importing emitted code because module filenames can change between builds.
 
 ## Reproduce the checks
 
@@ -44,7 +71,7 @@ moon test --target js
 moon test --target wasm-gc
 moon build --target js --release
 node check.mjs
-node --test rebuild.test.mjs
+node --test rebuild.test.mjs bindings.test.mjs
 node bench.mjs
 ~~~
 

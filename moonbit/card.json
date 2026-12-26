@@ -1,0 +1,15 @@
+{
+  "entry": "Status.jsx",
+  "jsx": "automatic",
+  "imports": {
+    "react/jsx-runtime": "ui/tree.js",
+    "react": "ui/tree.js",
+    "@/labels": "labels.js"
+  },
+  "files": {
+    "Status.jsx": "import { label } from '@/labels';\nexport function Status({ count }) {\n  return <section className=\"card\">\n    <b>{label}</b>\n    <span>{count}</span>\n  </section>\n}",
+    "labels.js": "export const label='待处理';",
+    "ui/tree.js": "// Fixture for the demo. Returns plain data, without a DOM or React.\nexport const Fragment = Symbol.for('demo.fragment')\nexport function jsx(type, props, key) {\n  if (type === Fragment) return props.children\n  if (typeof type === 'function') return type(props)\n  return { type, props, key }\n}\nexport const jsxs = jsx\nexport function createElement(type, attrs, ...kids) {\n  const { key, ...props } = attrs || {}\n  if (kids.length) props.children = kids.length === 1 ? kids[0] : kids\n  return jsx(type, props, key)\n}\nexport default { createElement, Fragment }",
+    "Draft.jsx": "// This unfinished draft is outside the entry graph.\nexport const Draft = <div>"
+  }
+}

@@ -6,3 +6,4 @@ __pycache__/
 /playground-*.png
 /jsx-*.png
 /browser.json
+/react-check/node_modules/

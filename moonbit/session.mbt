@@ -3,6 +3,8 @@
 priv struct Directory {
   names : Array[String]
   roots : Array[String]
+  bindings : Array[Binding]?
+  external : Array[String]?
 }
 
 ///|
@@ -26,6 +28,12 @@ pub fn new_session(raw : String) -> (String) -> String {
             @json.parse(raw, reject_duplicate_keys=true),
           )
           let p = start(d.roots, d.names)
+          if d.bindings is Some(bindings) {
+            bind_imports(p, bindings)
+          }
+          if d.external is Some(external) {
+            bind_host(p, external)
+          }
           current = Some(p)
           p
         }

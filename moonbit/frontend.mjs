@@ -2,9 +2,16 @@
 // MoonBit decides reachability, paths, static closure and output text.
 export function compiler(parse,newSession,transform) {
  let cache=new Map()
- return async function rebuild({entry,files}) {
+ return async function rebuild({entry,files,imports={},external=[],jsx='classic'}) {
+  if(jsx!=='classic' && jsx!=='automatic') throw Error('Expected classic or automatic JSX')
+  if(!imports || typeof imports!=='object' || Array.isArray(imports)) throw Error('Expected an import mapping')
+  if(!Array.isArray(external)||external.some(id=>typeof id!=='string')) throw Error('Expected a list of host imports')
+  const bindings=Object.entries(imports).map(([name,file])=>{
+    if(typeof file!=='string') throw Error('Expected a filename for '+name)
+    return {name,file}
+  })
   const advance=newSession(JSON.stringify({
-    roots:Array.isArray(entry)?entry:[entry], names:Object.keys(files)
+    roots:Array.isArray(entry)?entry:[entry], names:Object.keys(files),bindings,external
   }))
   const next=new Map()
   let step=JSON.parse(advance(''))
@@ -12,17 +19,20 @@ export function compiler(parse,newSession,transform) {
     const path=step.need
     const raw=files[path]
     if(typeof raw!=='string') throw Error('Expected source string: '+path)
+    const loader = path.split('.').at(-1)
+    const automatic=jsx==='automatic' && (loader==='jsx'||loader==='tsx')
     const previous=cache.get(path)
-    if (previous&&previous.raw===raw) {
+    if (previous&&previous.raw===raw&&previous.automatic===automatic) {
       next.set(path,previous)
       step=JSON.parse(advance(previous.serialized))
       continue
     }
-    const loader = path.split('.').at(-1)
     if(!['mjs','js','jsx','ts','tsx'].includes(loader)) throw Error('Not a JS/TS source: '+path)
     let code=raw
     if (loader!=='js' && loader!=='mjs') {
-      code=(await transform(raw,{loader,sourcefile:path})).code
+      const options={loader,sourcefile:path}
+      if(automatic)options.jsx='automatic'
+      code=(await transform(raw,options)).code
     }
     const refs = parse(code)[0].map(i=>{
       if(!['static','dynamic','reexport-star'].includes(i.type) || !i.specifier || i.attributes || i.phase) throw Error('Literal ESM imports only: '+path)
@@ -32,7 +42,7 @@ export function compiler(parse,newSession,transform) {
       return {lo,hi,spec:i.specifier,deferred}
     })
     const serialized=JSON.stringify({path,code,refs})
-    next.set(path,{raw,serialized})
+    next.set(path,{raw,serialized,automatic})
     step=JSON.parse(advance(serialized))
   }
   if(step.error)throw Error(step.error)

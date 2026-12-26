@@ -49,7 +49,12 @@ def pack():
         raise ValueError("Unexpected MoonBit export shape")
     front = read("frontend.mjs").replace("export function compiler(", "function compiler(")
     ui = read("playground.mjs")
-    ui = ui[ui.index("await init()"):].replace("await (await fetch('./example.json')).json()", read("example.json").strip())
+    ui = ui[ui.index("await init()"):]
+    for sample in ["example.json", "card.json"]:
+        marker = "await (await fetch('./" + sample + "')).json()"
+        if ui.count(marker) != 1:
+            raise ValueError("Missing sample " + sample)
+        ui = ui.replace(marker, read(sample).strip())
     code = "\n".join((
         "const {parse,init}=(()=>{\n" + lexer + "\nreturn {parse,init}})()",
         "const transform=(()=>{\n" + host + "\nreturn transform})()",

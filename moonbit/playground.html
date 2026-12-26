@@ -26,6 +26,11 @@ textarea,pre{width:100%;height:242px;overflow:auto;white-space:pre-wrap;overflow
 <section><article><div class="caption"><label for="file">源文件</label><select id="file"></select></div><textarea id="edit" aria-label="源代码" spellcheck="false" autocapitalize="off"></textarea></article>
 <article><div class="caption"><label for="target">输出</label><select id="target" disabled></select></div><pre id="out" tabindex="0" aria-label="已生成的代码"></pre></article></section>
 <div id="status" role="status"></div>
+<div id="mapping" hidden>
+<div class="row"><label for="mode">JSX 生成方式</label>
+<select id="mode"><option value="automatic">自动引入本地运行时</option><option value="host">接入宿主 React</option><option value="classic">传统模式，需提供 React</option></select></div>
+<p class="help" id="bindings"></p>
+</div>
 <div id="routes" hidden>
 <div class="row"><h2>加载路径</h2><div class="tools"><label for="page">入口</label><select id="page"></select></div></div>
 <p class="help" id="explain"></p>

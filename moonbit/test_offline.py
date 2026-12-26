@@ -34,6 +34,13 @@ with sync_playwright() as api:
                 src = tab.locator("#deps").text_content()
                 files = dict(piece.split("\n",1) for piece in src.split("\n\n") if piece)
                 request = {"entry":[r["root"] for r in data["routes"]], "files":files}
+                if label.startswith("jsx"):
+                    mode=tab.locator("#mode").input_value()
+                    if mode=="host":
+                        request.update(imports={"@/labels":"labels.js"},jsx="automatic",
+                                       external=["react","react/jsx-runtime"])
+                    else:
+                        request.update(imports=json.loads(Path("card.json").read_text())["imports"],jsx=mode)
                 code = "import {build} from './build.mjs'; console.log(JSON.stringify(await build(JSON.parse(process.argv[1]))))"
                 reference = json.loads(subprocess.check_output(["node","--input-type=module","-e",code,json.dumps(request)]))
                 assert data == reference
@@ -62,7 +69,21 @@ with sync_playwright() as api:
             expect(tab.locator("#out")).to_contain_text("83")
             verify("updated")
             tab.click("#jsx")
+            expect(tab.locator("#out")).to_contain_text('jsxs("section"')
+            expect(tab.locator("#tree")).to_contain_text("Status.jsx → ui/tree.js")
+            fits()
+            verify("jsx-auto")
+            select("#mode","host")
+            expect(tab.locator("#out")).to_contain_text('from "react/jsx-runtime"')
+            expect(status).to_contain_text("由宿主提供 react/jsx-runtime")
+            expect(tab.locator("#tree")).not_to_contain_text("ui/tree.js")
+            expect(tab.locator("#map")).to_contain_text("ui/tree.js")
+            verify("jsx-host")
+            fits()
+            tab.screenshot(path=str(dest/("react-"+str(width)+".png")),full_page=True)
+            select("#mode","classic")
             expect(tab.locator("#out")).to_contain_text("React.createElement")
+            verify("jsx-classic")
             tab.fill("#edit","globalThis.unsafeEvalProbe = 1; export const App = <span>Hello</span>")
             tab.click("#run")
             expect(tab.locator("#out")).to_contain_text("React.createElement")
@@ -72,7 +93,9 @@ with sync_playwright() as api:
             expect(status).to_contain_text("构建失败")
             expect(tab.locator("#out")).to_contain_text("Draft.jsx:2:")
             tab.click("#restore")
-            expect(status).to_contain_text("已生成 2")
+            expect(status).to_contain_text("已生成 3")
+            expect(tab.locator("#out")).to_contain_text('jsxs("section"')
+            expect(tab.locator("#mode")).to_have_value("automatic")
             tab.click("#multi")
             expect(status).to_contain_text("已生成 6")
             select("#file","price.ts")
@@ -83,7 +106,7 @@ with sync_playwright() as api:
             expect(tab.locator("#out")).to_contain_text("42")
             fits()
             assert not errors and seen==["file"],(errors,seen)
-            summary.append({"width":width,"localPage":True,"remoteRequests":0,"nodeMatches":3,
+            summary.append({"width":width,"localPage":True,"remoteRequests":0,"nodeMatches":6,
                             "draftRecovery":True,"editedDependency":True,"executedInput":False})
             tab.close()
     finally:

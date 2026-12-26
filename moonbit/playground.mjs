@@ -7,11 +7,8 @@ const build=compiler(parse,newSession,transform)
 const $=id=>document.getElementById(id)
 const examples={
  ts:await (await fetch('./example.json')).json(),
- jsx:{entry:'Status.jsx',files:{
-  'Status.jsx':"import { label } from './labels.js';\n\nexport function Status({ count }) {\n  return <section className=\"card\">\n    <b>{label}</b>\n    <span>{count}</span>\n  </section>\n}",
-  'labels.js':"export const label='待处理';",
-  'Draft.jsx':"// This unfinished draft is outside the entry graph.\nexport const Draft = <div>"
- }}}
+ jsx:await (await fetch('./card.json')).json()
+}
 examples.multi={entry:['store.js','admin.js'],files:{
  'store.js':"export const viewCard = () => import('./card')\nexport const help = () => import('./guide')",
  'admin.js':"export * from './card'",
@@ -44,6 +41,10 @@ function sources(){
 }
 function pick(k){
  reset();key=k;selected=examples[k]
+ $('mapping').hidden=key!=='jsx'
+ if(key==='jsx'){
+   $('mode').value=selected.mode??selected.jsx
+ }
  options('file',Object.keys(selected.files).map(f=>[f,f]))
  for(const name of Object.keys(examples))$(name).setAttribute('aria-pressed',String(name===k))
  viewSource();sources()
@@ -78,7 +79,14 @@ async function run(){
  const id=serial,{entry,files}=selected
  $('status').textContent='构建中…'
  try{
-   const r=await build({entry,files:{...files}})
+   const host=selected.mode==='host'
+   const imports=host?{'@/labels':'labels.js'}:selected.imports
+   const external=host?['react','react/jsx-runtime']:[]
+   const jsx=selected.mode==='classic'?'classic':selected.jsx
+   if(imports){
+     $('bindings').textContent='精确映射　'+Object.entries(imports).map(([name,file])=>name+' → '+file).join('　·　')
+   }
+   const r=await build({entry,files:{...files},jsx,imports,external})
    if(id!==serial)return
    result=r
    options('target',r.files.map(f=>[f.name+' · '+f.source,f.source]))
@@ -89,7 +97,8 @@ async function run(){
    $('page').disabled=r.routes.length===1
    tree();$('routes').hidden=false
    $('map').textContent=r.omitted.length?'未引用 · '+r.omitted.join(' · '):''
-   $('status').textContent='已生成 '+r.files.length+' 个模块，跳过 '+r.omitted.length+' 个未引用文件。'+(key==='jsx'?'运行 JSX 输出需要宿主提供 React。':'')
+   const hint=host?(r.external.length?'由宿主提供 '+r.external.join('、')+'。':'未用到宿主模块。'):jsx==='automatic'?'本例用本地模块生成组件树，无需联网。':jsx==='classic'?'运行传统 JSX 输出需要提供 React。':''
+   $('status').textContent='已生成 '+r.files.length+' 个模块，跳过 '+r.omitted.length+' 个未引用文件。'+hint
    $('save').disabled=false
  }catch(e){
    if(id!==serial)return
@@ -98,6 +107,7 @@ async function run(){
  }
 }
 for(const k of Object.keys(examples))$(k).onclick=()=>{pick(k);run()}
+$('mode').onchange=()=>{selected.mode=$('mode').value;run()}
 $('edit').oninput=()=>{selected.files[$('file').value]=$('edit').value;reset();sources()}
 $('edit').onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();run()}}
 $('target').onchange=viewOutput
