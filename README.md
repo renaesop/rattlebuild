@@ -3,6 +3,7 @@
 [![CI](https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml/badge.svg)](https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml)
 [![Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml/badge.svg)](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)
 [Playground](https://renaesop.github.io/rattlebuild/) · [Releases](https://github.com/renaesop/rattlebuild/releases) · [中文](README.zh-CN.md)
+· [MoonBit ES module linker](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
 
 An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
 

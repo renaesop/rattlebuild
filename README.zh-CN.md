@@ -1,6 +1,7 @@
 # Rattlebuild
 
 [在线试用](https://renaesop.github.io/rattlebuild/) · [英文文档](README.md) · [发布文件](https://github.com/renaesop/rattlebuild/releases)
+· [MoonBit ES 模块链接器](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
 
 用 Rattle 实现的轻量级 JavaScript 和 TypeScript 转换器，可在浏览器和 Node.js 中运行。词法分析、语法解析、类型擦除、JSX 转换、Tree Shaking、记录源码位置和代码输出都在 Wasm 中完成。JavaScript 负责加载 Wasm、连接模块、合并源码映射、调用插件和读写文件。
 
