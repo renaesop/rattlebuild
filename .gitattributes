@@ -1,0 +1,3 @@
+# The platform checks compare the exact bytes shipped to every host.
+/index.mjs text eol=lf
+/dist/rattlebuild.wasm binary
