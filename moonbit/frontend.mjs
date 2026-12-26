@@ -17,10 +17,12 @@ export function compiler(parse,newSession,transform) {
   let step=JSON.parse(advance(''))
   while(!step.error && step.need) {
     const path=step.need
-    const raw=files[path]
+    const asText=path.endsWith('?raw')
+    const physical=asText?path.slice(0,-4):path
+    const raw=files[physical]
     if(typeof raw!=='string') throw Error('Expected source string: '+path)
-    const loader = path.split('.').at(-1)
-    const automatic=jsx==='automatic' && (loader==='jsx'||loader==='tsx')
+    const loader = physical.split('.').at(-1)
+    const automatic=!asText && jsx==='automatic' && (loader==='jsx'||loader==='tsx')
     const previous=cache.get(path)
     if (previous&&previous.raw===raw&&previous.automatic===automatic) {
       next.set(path,previous)
@@ -29,12 +31,12 @@ export function compiler(parse,newSession,transform) {
     }
     if(!['mjs','js','jsx','ts','tsx','css'].includes(loader)) throw Error('Not a JS/TS source: '+path)
     let code=raw
-    if (loader!=='js' && loader!=='mjs' && loader!=='css') {
+    if (!asText && loader!=='js' && loader!=='mjs' && loader!=='css') {
       const options={loader,sourcefile:path}
       if(automatic)options.jsx='automatic'
       code=(await transform(raw,options)).code
     }
-    const refs = loader==='css' ? [] : parse(code)[0].map(i=>{
+    const refs = asText || loader==='css' ? [] : parse(code)[0].map(i=>{
       if(!['static','dynamic','reexport-star'].includes(i.type) || !i.specifier || i.attributes || i.phase) throw Error('Literal ESM imports only: '+path)
       const deferred=i.type==='dynamic'
       const lo=i.start+Number(deferred),hi=i.end-Number(deferred)

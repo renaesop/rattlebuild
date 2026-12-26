@@ -69,6 +69,13 @@ fn valid_name(s : String) -> Bool {
 }
 
 ///|
+/// A question mark is not a legal input filename character. Use a separate
+/// graph key for the exact text, even if the same file also runs as ESM.
+fn raw_path(s : String) -> String {
+  s[:s.length() - 4].to_owned()
+}
+
+///|
 fn resolve_path(
   from : String,
   spec : String,
@@ -178,6 +185,18 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
   if plan.cursor >= plan.queue.length() || key != plan.queue[plan.cursor] {
     raise Bad("unexpected module: " + key)
   }
+  if key.has_suffix("?raw") {
+    if !m.refs.is_empty() {
+      raise Bad("unexpected imports in raw text: " + key)
+    }
+    plan.all[key] = {
+      ..m,
+      code: "export default " + Json(m.code).stringify() + ";",
+    }
+    plan.graph[key] = []
+    plan.cursor += 1
+    return
+  }
   if key.has_suffix(".css") {
     if !m.refs.is_empty() {
       raise Bad("unexpected JS references in stylesheet: " + key)
@@ -206,7 +225,16 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
     }
     let target = match plan.bindings.get(edge.spec) {
       Some(path) => path
-      None => resolve_path(key, edge.spec, plan.all)
+      None =>
+        if edge.spec.has_suffix("?raw") {
+          let path = raw_path(edge.spec)
+          if path.contains("?") {
+            raise Bad("unsupported query: " + edge.spec)
+          }
+          resolve_path(key, path, plan.all) + "?raw"
+        } else {
+          resolve_path(key, edge.spec, plan.all)
+        }
     }
     if target.has_suffix(".css") {
       check_stylesheet(key, target, edge)
@@ -232,7 +260,12 @@ fn assemble(input : Input) -> Build raise LinkError {
     by_name[m.path] = m
   }
   while plan.cursor < plan.queue.length() {
-    accept(plan, by_name[plan.queue[plan.cursor]])
+    let key = plan.queue[plan.cursor]
+    if key.has_suffix("?raw") {
+      accept(plan, { path: key, code: by_name[raw_path(key)].code, refs: [], })
+    } else {
+      accept(plan, by_name[key])
+    }
   }
   finish(plan)
 }
@@ -280,7 +313,10 @@ fn finish(plan : Plan) -> Build raise LinkError {
       links: graph[key],
     })
   }
-  let omitted = all.keys().filter(k => !seen.contains(k)).collect()
+  let omitted = all
+    .keys()
+    .filter(k => !seen.contains(k) && !seen.contains(k + "?raw"))
+    .collect()
   omitted.sort()
   let external = plan.host.keys().filter(k => plan.host[k]).collect()
   external.sort()

@@ -125,3 +125,14 @@ python3 test_local_files.py ../editor.html ../reports /path/to/main/playground/e
 ## Measure incremental builds on a real component
 
 Run `node bench-ui.mjs /path/to/main/playground/example`. The benchmark reads the four trusted public fixture files once. It edits the data, component and stylesheet separately. Each trial alternates which compiler runs first, compares every output byte and checks that only the edited file changed. Each series excludes six initial builds and reports median times for forty timed edits. These are warm in-process Node build times. They exclude file reads, browser rendering, package installation and application startup.
+
+## Keep editable source as text
+
+Use `import starter from './example/App.tsx?raw'` or a literal dynamic import.
+The default export is the original string. No JSX transform, nested imports
+or style injection runs for a text request. The same physical file may also
+be built normally. The two outputs have independent graph keys and cache
+entries. Only local paths and the exact suffix `?raw` are supported.
+The low-level JSON linker treats the supplied code as its input text.
+Both targets have MoonBit regression tests. Run `node --test raw.test.mjs`
+after building the JS library. Implementation and tests assisted by OpenAI Codex.
