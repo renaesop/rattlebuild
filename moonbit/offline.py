@@ -56,7 +56,7 @@ def pack():
                    "Uint8Array.from(atob('" + wasm + "'), c=>c.charCodeAt(0)))})")
     else:
         raise ValueError("Unknown compiler distribution")
-    lexer = read(lexer_dir / "dist/lexer.js").replace("export function parse(", "function parse(").replace("export const init=", "const init=")
+    lexer = read(lexer_dir / "dist/lexer.asm.js").replace("export function parse(", "function parse(").replace("export const init=", "const init=")
     moon = read("_build/js/release/build/rattlebuild-moon.js")
     name = re.search(r"^export \{ ([\w$]+) as newSession, [\w$]+ as link \}\s*$", moon, re.M)
     if not name:

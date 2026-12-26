@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 root=Path(__file__).resolve().parent
 up=Path(os.getenv('RATTLEBUILD',root.parent))
-files={'/'+n:root/n for n in ['playground.html','playground.mjs','example.json','card.json','frontend.mjs','node_modules/es-module-lexer/dist/lexer.js','_build/js/release/build/rattlebuild-moon.js']}
+files={'/'+n:root/n for n in ['playground.html','playground.mjs','example.json','card.json','frontend.mjs','node_modules/es-module-lexer/dist/lexer.asm.js','_build/js/release/build/rattlebuild-moon.js']}
 files.update({'/rattle/index.mjs':up/'index.mjs','/rattle/dist/rattlebuild.wasm':up/'dist/rattlebuild.wasm','/':root/'playground.html'})
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):

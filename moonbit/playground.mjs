@@ -1,4 +1,4 @@
-import {init,parse} from './node_modules/es-module-lexer/dist/lexer.js'
+import {init,parse} from './node_modules/es-module-lexer/dist/lexer.asm.js'
 import {transform} from '../rattle/index.mjs'
 import {newSession} from './_build/js/release/build/rattlebuild-moon.js'
 import {compiler} from './frontend.mjs'

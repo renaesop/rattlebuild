@@ -2,8 +2,13 @@
 // MoonBit decides reachability, paths, static closure and output text.
 export function compiler(parse,newSession,transform) {
  let cache=new Map()
- return async function rebuild({entry,files,imports={},external=[],packages=[],jsx='classic'}) {
+ return async function rebuild({entry,files,imports={},external=[],packages=[],jsx='classic',jsxFactory,jsxFragment,target}) {
   if(jsx!=='classic' && jsx!=='automatic') throw Error('Expected classic or automatic JSX')
+  if(jsx==='automatic' && (jsxFactory!==undefined || jsxFragment!==undefined))
+    throw Error('jsxFactory and jsxFragment require classic JSX')
+  for(const [key,value] of Object.entries({jsxFactory,jsxFragment,target})){
+    if(value!==undefined && (typeof value!=='string'||!value.trim())) throw Error('Expected a non-empty string for '+key)
+  }
   if(!imports || typeof imports!=='object' || Array.isArray(imports)) throw Error('Expected an import mapping')
   if(!Array.isArray(external)||external.some(id=>typeof id!=='string')) throw Error('Expected a list of host imports')
   if(!Array.isArray(packages)||packages.some(id=>typeof id!=='string')) throw Error('Expected a list of package names')
@@ -30,20 +35,25 @@ export function compiler(parse,newSession,transform) {
     const raw=source?.value
     if(typeof raw!=='string') throw Error('Expected source string: '+path)
     const loader = physical.split('.').at(-1)
-    const automatic=!asText && jsx==='automatic' && (loader==='jsx'||loader==='tsx')
+    const markup=!asText && (loader==='jsx'||loader==='tsx')
+    const compile=markup||(!asText && loader==='ts')
+    // Key the cache by the effective options, including the transform target.
+    // A new JSX factory can change which imports survive TS erasure.
+    const options={loader,sourcefile:path}
+    if(compile && target!==undefined)options.target=target
+    if(markup && jsx==='automatic')options.jsx='automatic'
+    if(markup && jsxFactory!==undefined)options.jsxFactory=jsxFactory
+    if(markup && jsxFragment!==undefined)options.jsxFragment=jsxFragment
+    const settings=compile?JSON.stringify(options):''
     const previous=cache.get(path)
-    if (previous&&previous.raw===raw&&previous.automatic===automatic) {
+    if (previous&&previous.raw===raw&&previous.settings===settings) {
       next.set(path,previous)
       step=JSON.parse(advance(previous.serialized))
       continue
     }
     if(!['mjs','js','jsx','ts','tsx','css'].includes(loader)) throw Error('Not a JS/TS source: '+path)
     let code=raw
-    if (!asText && loader!=='js' && loader!=='mjs' && loader!=='css') {
-      const options={loader,sourcefile:path}
-      if(automatic)options.jsx='automatic'
-      code=(await transform(raw,options)).code
-    }
+    if(compile)code=(await transform(raw,options)).code
     const refs = asText || loader==='css' ? [] : parse(code)[0].map(i=>{
       if(!['static','dynamic','reexport-star'].includes(i.type) || !i.specifier || i.attributes || i.phase) throw Error('Literal ESM imports only: '+path)
       const deferred=i.type==='dynamic'
@@ -56,7 +66,7 @@ export function compiler(parse,newSession,transform) {
       return {lo,hi,spec:i.specifier,deferred,sideEffect}
     })
     const serialized=JSON.stringify({path,code,refs})
-    next.set(path,{raw,serialized,automatic})
+    next.set(path,{raw,serialized,settings})
     step=JSON.parse(advance(serialized))
   }
   if(step.error)throw Error(step.error)

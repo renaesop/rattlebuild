@@ -95,6 +95,21 @@ contents must match the exact instant the call started. Unused getters
 never run. Run `node --test rebuild.test.mjs` to reproduce the edit cases.
 OpenAI Codex assisted with this change and its tests.
 
+## Custom JSX factories and portable builds
+
+Set `jsxFactory: 'view'` for a TSX component that imports its own `view`
+function. Classic JSX also accepts `jsxFragment`. Both options are rejected
+in automatic mode. A string `target` such as `'es2019'` applies to transformed
+TS, TSX and JSX sources. Plain JS and MJS pass through unchanged. Switching
+options on a live context invalidates the affected cached transformations.
+Run `node --test jsx-options.test.mjs` to exercise these changes.
+
+The graph core has no external MoonBit packages. The host uses the full
+JavaScript build of es-module-lexer, its only npm runtime dependency.
+This avoids requiring Wasm SIMD for parsing imports. Rattlebuild still
+needs WebAssembly to transform TypeScript and JSX. The offline HTML
+packages the compiler, lexer, linker and notices together.
+
 ## Reproduce the checks
 
 After installation, run these commands from this directory.

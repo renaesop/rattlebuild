@@ -1,4 +1,4 @@
-import { init, parse } from 'es-module-lexer'
+import { init, parse } from 'es-module-lexer/js'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { resolve, join } from 'node:path'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
