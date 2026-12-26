@@ -1708,14 +1708,14 @@ fn definition_wrappers(src:&str,t:&mut [Token]) {
 // direct use. Any potential declaration, write or alias disables that
 // name for the whole source, including uses before a lexical declaration.
 pub fn mark_pure(src:&str,t:&mut [Token],fold:&Fold,original:&str) {
-    if !fold.intrinsics || src.contains("global") || src.contains("window") || src.contains("self") ||
-        src.contains("this") || src.contains("Function") || t.iter().any(|x|x.with_stmt) {return;}
-    if src.contains("=>") {definition_wrappers(src,t);}
+    if !fold.intrinsics || fold.pairs.contains(src,"global") || fold.pairs.contains(src,"window") || fold.pairs.contains(src,"self") ||
+        fold.pairs.contains(src,"this") || fold.pairs.contains(src,"Function") || t.iter().any(|x|x.with_stmt) {return;}
+    if fold.pairs.contains(src,"=>") {definition_wrappers(src,t);}
     for (name,method) in [("Object","create"),("RegExp","escape"),("Map",""),("Set",""),
         ("Date",""),("WeakMap",""),("WeakSet","")] {
         // Only annotate source intrinsics. Re-parsing generated helpers
         // can introduce allocations such as accessor storage.
-        if !src.contains(name) || !original.contains(name) {continue;}
+        if !fold.pairs.contains(src,name) || !original.contains(name) {continue;}
         let mut uses=Vec::new();
         for i in 0..t.len()-1 {
             if &src[t[i].start..t[i].end]!=name {continue;}

@@ -319,7 +319,11 @@ pub fn scan(source: &str) -> Result<Vec<Token>, &'static str> {
 }
 
 pub fn scan_with_state(source:&str,state:&mut crate::jsx::State)->Result<Vec<Token>,&'static str> {
-    let mut tokens = Vec::new();
+    // Token includes annotations for later passes. Avoid repeatedly
+    // copying the vector as it grows, but cap speculative storage for
+    // sparse inputs such as a single string or a large comment.
+    let capacity=if source.len()>2048 {1024} else {source.len()/2+1};
+    let mut tokens = Vec::with_capacity(capacity);
     let end = walk(source, 0, 0, 0, &mut tokens, &mut String::new(), state)?;
     tokens.push(token(end,end,state.trailing_newline));
     Ok(tokens)
@@ -697,7 +701,9 @@ pub fn walk(source: &str, offset: usize, mode: u8, depth: usize,
                 return Err(crate::number::invalid(source,i));
             }
             i = end;
-        } else if b"{}[]().,;:?+-*/%~!&|^=<>@".contains(&c) {
+        } else if matches!(c,b'{'|b'}'|b'['|b']'|b'('|b')'|b','|b';'|b':'|b'~'|b'@') {
+            i+=1;
+        } else if matches!(c,b'.'|b'?'|b'+'|b'-'|b'*'|b'/'|b'%'|b'!'|b'&'|b'|'|b'^'|b'='|b'<'|b'>') {
             i += operator(bytes, i);
         } else {
             return Err("Unsupported character outside a string or comment");

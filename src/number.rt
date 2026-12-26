@@ -158,6 +158,12 @@ fn hexadecimal(mut n: u64) -> String {
 }
 
 pub fn spelling(raw: &str, compact: bool) -> Option<String> {
+    // All decimal integers below 10^12 are exact in binary64. With no
+    // leading zero or trailing zeroes, neither exponent notation nor
+    // the compact hexadecimal spelling can improve the original token.
+    let b=raw.as_bytes();
+    if !b.is_empty() && b.len()<=12 && (b.len()==1 || b[0]!=48 && b[b.len()-1]!=48) &&
+        b.iter().all(|c| c.is_ascii_digit()) {return None;}
     if raw.ends_with('n') {
         return if raw.contains("_") { Some(raw.replace("_","")) } else { None };
     }

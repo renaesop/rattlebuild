@@ -1,0 +1,172 @@
+{
+  "node": "v22.22.0",
+  "chromium": "156.0.8078.79",
+  "disk": [
+    {
+      "instances": 1,
+      "calls": 196,
+      "initMs": 0.96,
+      "nativeMs": 839.82,
+      "initialBytes": 8847360,
+      "peakBytes": 21495808,
+      "totalMs": 1048.1
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 37.22
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 52.05
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 85.45
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 97.64
+    },
+    {
+      "instances": 1,
+      "calls": 196,
+      "initMs": 1.96,
+      "nativeMs": 674.83,
+      "initialBytes": 8847360,
+      "peakBytes": 25165824,
+      "totalMs": 737.17
+    }
+  ],
+  "memory": [
+    {
+      "instances": 1,
+      "calls": 196,
+      "initMs": 1.22,
+      "nativeMs": 618.96,
+      "initialBytes": 8847360,
+      "peakBytes": 21495808,
+      "totalMs": 678.87
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 12.85
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 17.98
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 17.44
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 13.31
+    },
+    {
+      "instances": 1,
+      "calls": 196,
+      "initMs": 2.16,
+      "nativeMs": 642.29,
+      "initialBytes": 8847360,
+      "peakBytes": 25165824,
+      "totalMs": 696.7
+    }
+  ],
+  "chromiumMemory": [
+    {
+      "instances": 1,
+      "calls": 196,
+      "initMs": 0.8,
+      "nativeMs": 1137.4,
+      "initialBytes": 8847360,
+      "peakBytes": 21495808,
+      "totalMs": 1543.3
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 35.2
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 42.6
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 44.8
+    },
+    {
+      "instances": 0,
+      "calls": 0,
+      "initMs": 0,
+      "nativeMs": 0,
+      "initialBytes": 0,
+      "peakBytes": 0,
+      "totalMs": 39.5
+    },
+    {
+      "instances": 1,
+      "calls": 196,
+      "initMs": 4.1,
+      "nativeMs": 479.8,
+      "initialBytes": 8847360,
+      "peakBytes": 25165824,
+      "totalMs": 537.9
+    }
+  ]
+}

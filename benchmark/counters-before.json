@@ -1,0 +1,111 @@
+{
+  "rawSHA256": "1ba2d11e17484efa36df808490deb51b639e5c266ec6483336b5b1b3f613a136",
+  "js": {
+    "first": {
+      "instances": 1,
+      "allocate": 73522,
+      "reallocate": 6370,
+      "tokenize": 454,
+      "tokens": 113372,
+      "parseProgram": 454,
+      "lower": 130,
+      "print": 260,
+      "stringEquality": 8854832,
+      "substringSearch": 22341,
+      "stringSlice": 943798
+    },
+    "warm": {
+      "instances": 0,
+      "allocate": 0,
+      "reallocate": 0,
+      "tokenize": 0,
+      "tokens": 0,
+      "parseProgram": 0,
+      "lower": 0,
+      "print": 0,
+      "stringEquality": 0,
+      "substringSearch": 0,
+      "stringSlice": 0
+    },
+    "oneEdit": {
+      "instances": 1,
+      "allocate": 1098,
+      "reallocate": 95,
+      "tokenize": 7,
+      "tokens": 1725,
+      "parseProgram": 7,
+      "lower": 2,
+      "print": 4,
+      "stringEquality": 134791,
+      "substringSearch": 347,
+      "stringSlice": 14134
+    },
+    "allEdited": {
+      "instances": 1,
+      "allocate": 73534,
+      "reallocate": 6366,
+      "tokenize": 454,
+      "tokens": 113406,
+      "parseProgram": 454,
+      "lower": 130,
+      "print": 260,
+      "stringEquality": 8857360,
+      "substringSearch": 22341,
+      "stringSlice": 944115
+    }
+  },
+  "tsx": {
+    "first": {
+      "instances": 1,
+      "allocate": 51463,
+      "reallocate": 10791,
+      "tokenize": 1147,
+      "tokens": 49469,
+      "parseProgram": 769,
+      "lower": 130,
+      "print": 260,
+      "stringEquality": 3073509,
+      "substringSearch": 18919,
+      "stringSlice": 549591
+    },
+    "warm": {
+      "instances": 1,
+      "allocate": 7357,
+      "reallocate": 872,
+      "tokenize": 125,
+      "tokens": 7624,
+      "parseProgram": 125,
+      "lower": 0,
+      "print": 0,
+      "stringEquality": 354413,
+      "substringSearch": 2749,
+      "stringSlice": 53428
+    },
+    "oneEdit": {
+      "instances": 1,
+      "allocate": 7995,
+      "reallocate": 1021,
+      "tokenize": 141,
+      "tokens": 8209,
+      "parseProgram": 135,
+      "lower": 2,
+      "print": 4,
+      "stringEquality": 391731,
+      "substringSearch": 2964,
+      "stringSlice": 60150
+    },
+    "allEdited": {
+      "instances": 1,
+      "allocate": 51463,
+      "reallocate": 10791,
+      "tokenize": 1147,
+      "tokens": 49469,
+      "parseProgram": 769,
+      "lower": 130,
+      "print": 260,
+      "stringEquality": 3073509,
+      "substringSearch": 18919,
+      "stringSlice": 549591
+    }
+  }
+}

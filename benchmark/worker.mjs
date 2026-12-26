@@ -2,8 +2,11 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Volume, createFsFromVolume } from 'memfs'
 import { fixture, measure, options } from './workload.mjs'
+import { frontend, frontendOptions } from './frontend.mjs'
 
-const [, , engine, dir] = process.argv
+const [, , engine, dir, graph] = process.argv
+const generate = graph === 'tsx' ? frontend : fixture
+const settings = graph === 'tsx' ? { ...options, ...frontendOptions } : options
 
 async function webpackSetup() {
   const { default: webpack } = await import('webpack')
@@ -26,15 +29,15 @@ async function webpackSetup() {
 async function setup() {
   if (engine === 'webpack') return webpackSetup()
   const api = await import(engine === 'rattlebuild' ? '../index.mjs' : engine)
-  return async () => (await api.build({ ...options, absWorkingDir: dir })).outputFiles[0].text
+  return async () => (await api.build({ ...settings, absWorkingDir: dir })).outputFiles[0].text
 }
 
 function replace(files) {
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text)
 }
-const { files, expected } = fixture()
+const { files, expected } = generate()
 try {
-  process.stdout.write(JSON.stringify(await measure(setup, expected, replace)))
+  process.stdout.write(JSON.stringify(await measure(setup, expected, replace, generate)))
 } finally {
   replace(files)
 }

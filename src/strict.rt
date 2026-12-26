@@ -130,9 +130,13 @@ impl<'a> Rules<'a> {
             if end<=covered { continue; }
             covered=end;
             for i in start..end {
-                let t=tokens[i];
-                let s=word(i);
+                let t=&tokens[i];
                 while next<self.issues.len() && self.issues[next].0<i { next+=1; }
+                // Avoid preparing a diagnostic for every ordinary token.
+                if (next==self.issues.len() || self.issues[next].0!=i) && !t.with_stmt &&
+                    (t.statement_end==0 || t.in_list) &&
+                    !matches!(crate::lexer::at(src.as_bytes(),t.start),34|39|48) {continue;}
+                let s=word(i);
                 let mut msg=String::new();
                 let mut extra=None;
                 let (mut at,mut len)=location(tokens,i);
@@ -194,7 +198,7 @@ impl<'a> Rules<'a> {
                         point=Some((self.origins.offset(tokens[marker]),location(tokens,marker).1));
                     }
                 }
-                at=self.origins.offset(t)+(at-t.original);
+                at=self.origins.offset(*t)+(at-t.original);
                 let mut log=crate::diagnostics::Log::new();
                 if let Some(first)=extra {
                     let mut title=String::from("The symbol ");

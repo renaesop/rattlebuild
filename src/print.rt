@@ -689,7 +689,9 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
             }
         }
     }
-    let mut out = String::new();
+    // Avoid growing the output on each small run of tokens. Limit the
+    // reservation for large inputs that may be mostly erased or pruned.
+    let mut out = String::with_capacity(if src.len()<16384 {src.len()+32}else{16384});
     let hash = crate::lexer::hashbang(src);
     if hash > 0 && !preserve && flags & 4 == 0 {
         js_string::protect(&src[..hash],&mut out);
@@ -977,7 +979,7 @@ pub fn emit_lowered(src: &str, tokens: &[Token], flags: u8, default_name: &str, 
         }
         let mut number = None;
         if !t.hidden && !preserve && !raw.is_empty() && (raw.as_bytes()[0].is_ascii_digit() ||
-            (raw.starts_with('.') && raw.len() > 1 && raw.as_bytes()[1].is_ascii_digit())) {
+            (raw.as_bytes()[0]==b'.' && raw.len() > 1 && raw.as_bytes()[1].is_ascii_digit())) {
             // Lowering selects the shorter exact integer spelling for
             // generated BigInt calls, after rejecting shadowed bindings.
             if !(bigint && index >= 2 && previous == "(" && spelling(src,&tokens[index-2],pool) == "BigInt") {

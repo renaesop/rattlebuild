@@ -882,9 +882,9 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
                 return Ok(String::new());
             }
         }
-        if matches!(raw,"this"|"arguments"|"super") {receiver=true;}
-        if matches!(raw,"this"|"arguments"|"super"|"function"|"class"|"new"|"return"|"delete"|"throw"|
-            "++"|"--"|"="|"require"|"exports"|"module") || raw=="=>" && dynamic.is_empty() {script=false;}
+        if !receiver && raw.len()>=4 && matches!(raw,"this"|"arguments"|"super") {receiver=true;}
+        if script && (matches!(raw,"this"|"arguments"|"super"|"function"|"class"|"new"|"return"|"delete"|"throw"|
+            "++"|"--"|"="|"require"|"exports"|"module") || raw=="=>" && dynamic.is_empty()) {script=false;}
         if unicode::identifier(raw,0,true)!=0 {
             if unicode::name_end(raw,0)!=raw.len() {return Ok(String::new());}
             // An explicit property key in a pattern is not a reference

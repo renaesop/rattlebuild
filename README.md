@@ -40,12 +40,12 @@ Median build time in ms for 65 files on this branch. The npm preview dev.84 pred
 
 | Host | Engine | First | Warm | Edit 1 file | Edit all files |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Node.js | esbuild · native | 65.83 | 16.69 | 13.89 | 27.84 |
-| Node.js | webpack | 783.00 | 81.52 | 82.04 | 79.90 |
-| Node.js | esbuild-wasm | 1,319.19 | 164.75 | 184.35 | 196.51 |
-| Node.js | **Rattlebuild** | 604.40 | 15.11 | 29.60 | 443.61 |
-| Chromium | esbuild-wasm | 2,176.10 | 403.90 | 387.40 | 412.20 |
-| Chromium | **Rattlebuild** | 1,022.00 | 16.10 | 20.80 | 345.80 |
+| Node.js | esbuild · native | 59.52 | 15.38 | 12.53 | 20.18 |
+| Node.js | webpack | 792.58 | 88.63 | 86.04 | 106.97 |
+| Node.js | esbuild-wasm | 1,345.55 | 173.71 | 157.28 | 214.12 |
+| Node.js | **Rattlebuild** | 448.07 | 16.77 | 22.40 | 201.50 |
+| Chromium | esbuild-wasm | 2,246.80 | 415.60 | 392.70 | 402.20 |
+| Chromium | **Rattlebuild** | 640.40 | 17.00 | 19.80 | 133.50 |
 
 [Six configurations and reproduction steps](benchmark/README.md) · [Cache and memory](docs/guide.md#build-reuse-and-memory) · [Upstream results](test/upstream/README.md#esbuild-0282-compatibility-update)
 

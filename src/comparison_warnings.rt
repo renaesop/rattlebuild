@@ -201,9 +201,9 @@ fn logical(src:&str,t:&[Token],i:usize,log:&mut Log) {
         "","suspicious-logical-operator",">=");
 }
 
-pub fn check(src:&str,t:&[Token],cases:&mut [(usize,usize,usize)],graph:&Graph,out:&mut String) {
-    if cases.is_empty() && !src.contains("==") && !src.contains('!') &&
-        !src.contains("delete") && !src.contains("=>") {return;}
+pub fn check(src:&str,t:&[Token],cases:&mut [(usize,usize,usize)],graph:&Graph,pairs:&crate::fold::Pairs,out:&mut String) {
+    if cases.is_empty() && !pairs.contains(src,"==") && !src.contains('!') &&
+        !pairs.contains(src,"delete") && !pairs.contains(src,"=>") {return;}
     crate::order::sort(cases);
     let repeats=duplicates(src,t,cases);
     // A case expression can contain a function with a nested switch.

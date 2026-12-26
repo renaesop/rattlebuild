@@ -326,7 +326,42 @@ fn word(src: &str, token: Token) -> &str {
     &src[token.start..token.end]
 }
 
+// Repeated keyword searches dominate small JS modules. Record adjacent
+// byte pairs once. A missing bit proves absence, while a possible hit
+// always uses the original substring check (also inside comments).
+pub struct Pairs {
+    bits:u64,
+}
+
+fn pair(a:u8,b:u8)->u64 {
+    1u64 << (((a as u32)*31+(b as u32)) & 63)
+}
+
+impl Pairs {
+    fn new(src:&str)->Self {
+        let mut bits=0u64;
+        let bytes=src.as_bytes();
+        let mut i=1;
+        while i<bytes.len() && bits!=!0u64 {
+            bits |= pair(bytes[i-1],bytes[i]);
+            i+=1;
+        }
+        Self {bits}
+    }
+
+    pub fn contains(&self,src:&str,word:&str)->bool {
+        if self.bits!=!0u64 {
+            let bytes=word.as_bytes();
+            for i in 1..bytes.len() {
+                if self.bits & pair(bytes[i-1],bytes[i])==0 {return false;}
+            }
+        }
+        src.contains(word)
+    }
+}
+
 pub struct Fold {
+    pub pairs: Pairs,
     pub pool: Vec<String>,
     pub enabled: bool,
     pub syntax: bool,
@@ -345,12 +380,19 @@ impl Fold {
     pub fn new(src: &str, tokens: &[Token], enabled: bool, syntax: bool) -> Fold {
         // Only assume a built-in when every occurrence is unambiguously a
         // read. An uncertain binding anywhere disables it for this module.
-        let mut mask = if src.contains("eval") { 0 } else { 7 };
+        let pairs=Pairs::new(src);
+        let eval=pairs.contains(src,"eval");
+        let with=pairs.contains(src,"with");
+        let mut mask = if eval { 0 } else { 7 };
         let mut undefined_reads = 0;
         let mut strings = 0;
         for i in 0..tokens.len()-1 {
-            if word(src,tokens[i])=="String" { strings+=1; }
-            let bit = global_mask(word(src,tokens[i]));
+            // Only NaN, String, Infinity and undefined affect these flags.
+            let token=&tokens[i];
+            if !matches!(token.end-token.start,3|6|8|9) {continue;}
+            let spelling=&src[token.start..token.end];
+            if spelling=="String" { strings+=1; }
+            let bit = global_mask(spelling);
             if bit == 0 { continue; }
             if bit == 1 { undefined_reads += 1; }
             let left = if i > 0 { word(src,tokens[i-1]) } else { "" };
@@ -378,13 +420,13 @@ impl Fold {
         // The printer can exclude complete with statements after parsing.
         // Earlier folds cannot yet tell where the dynamic scope ends.
         let global_undefined=mask & 1!=0 && undefined_reads!=0;
-        if src.contains("with") && tokens.iter().any(|t|word(src,*t)=="with") {mask=0;}
+        if with && tokens.iter().any(|t|word(src,*t)=="with") {mask=0;}
         // As in esbuild, assume standard built-in prototypes for literal
         // conversions. Bail out for visible hooks and dynamic scope.
-        let intrinsics = enabled && !src.contains("eval") && !src.contains("with") &&
-            !src.contains("prototype") && !src.contains("Prototype") && !src.contains("__proto__") &&
-            !src.contains("definePropert") && !src.contains("Symbol") && !src.contains("\\u");
-        Fold {pool: Vec::new(),enabled,syntax,mask,in_delete:false,mangle_keys:false,intrinsics,global_undefined,
+        let intrinsics = enabled && !eval && !with &&
+            !pairs.contains(src,"prototype") && !pairs.contains(src,"Prototype") && !pairs.contains(src,"__proto__") &&
+            !pairs.contains(src,"definePropert") && !pairs.contains(src,"Symbol") && !pairs.contains(src,"\\u");
+        Fold {pairs,pool: Vec::new(),enabled,syntax,mask,in_delete:false,mangle_keys:false,intrinsics,global_undefined,
             lone_undefined:undefined_reads==1,lone_string:strings==1}
     }
 

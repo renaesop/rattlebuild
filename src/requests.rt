@@ -1281,6 +1281,9 @@ fn glob(src:&str,t:&[Token],start:usize,end:usize)->Option<Vec<String>> {
 // of a module without moving initialization, this or captured bindings.
 // Scan the final output to preserve its quoting and literal spelling.
 pub fn link_literal(code:&str,plan:&mut String) {
+    // A literal binding must contain an initializer. A function or class
+    // declaration at the very start cannot be a literal binding either.
+    if code.starts_with("function ") || code.starts_with("class ") || !code.contains('=') {return;}
     let Ok(t)=crate::lexer::scan(code) else {return;};
     if !(t.len()==5 || t.len()==6 && raw(code,&t,4)==";") ||
         !matches!(raw(code,&t,0),"let"|"const"|"var") || raw(code,&t,2)!="=" {return;}

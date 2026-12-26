@@ -1,5 +1,7 @@
 use crate::{lexer, parser, print, lower_class, lower_async, lower_expr};
 
+pub const OUTPUT_LIMIT:usize=4194304;
+
 // Each pass receives plain JS, with erased types, expanded JSX and linker
 // rewrites already applied. Reuse a parse until a pass changes the source.
 // The final parse also validates the generated JavaScript before printing.
@@ -15,7 +17,7 @@ pub fn apply(mut code: String, features: u32, flags: u8, ascii: bool, syntax: bo
     let mut groups = 0;
     let mut spread_helpers=crate::lower_object::Helpers::new();
     loop {
-        if code.len() > 4194304 { return Err("Target lowering output limit exceeded"); }
+        if code.len() > OUTPUT_LIMIT { return Err("Target lowering output limit exceeded"); }
         let mut tokens = lexer::scan(&code)?;
         // The hoisted module's local export clause uses the same
         // multiline layout as an ESM conversion.

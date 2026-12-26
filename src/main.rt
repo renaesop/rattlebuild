@@ -635,7 +635,20 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let stripped=if compat&256!=0 {Some(js_output::extract(source,&mut tokens,&mut notices))}else{None};
     let source=if let Some(ref text)=stripped {text.as_str()}else{source};
     let flags=if compat&128!=0 {flags | print::KEEP_KEYS}else{flags};
-    let lowered = if !inline && !split && features == 0 && targets & (es5::REWRITE | lower_import::TARGET)==0 && !(extra & 8 != 0 && records) { None } else {
+    // A modern target may only need resource disposal and RegExp
+    // lowering. For plain JS with neither construct, the checked token
+    // stream already produces the requested intermediate print. Keep
+    // all other feature checks and generated inputs on the normal path.
+    let rewrite=targets & (es5::REWRITE | lower_import::TARGET);
+    let needs_lower=features!=0 || rewrite!=0;
+    let reuse_print=needs_lower && !inline && !split && features & !32768==0 &&
+        rewrite & !es5::REGEXP==0 && targets & es5::CHECKS==0 && extra & 8==0 &&
+        flags & !(4|16)==0 && !syntax && !ascii && !jsx.ascii && !jsx.preserve &&
+        original_positions && no_blocks && definitions.is_none() && source==original &&
+        !source.contains("accessor") && (rewrite==0 || !tokens.iter().any(|t|
+            t.end>t.start+2 && source.as_bytes()[t.start]==b'/')) &&
+        !tokens.iter().any(|t| t.resource_targets!=0);
+    let lowered = if reuse_print || !inline && !split && !needs_lower && !(extra & 8 != 0 && records) { None } else {
         if jsx.preserve && tokens.iter().any(|t| t.jsx) { return Err("Target lowering with preserved JSX is unsupported"); }
         let js = print::emit(source,&tokens,flags & 4,&default_name,&pool,original,false,print_syntax);
         // Parser-only mangling can run independently of printer shortening.
@@ -665,6 +678,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
             block_functions::display(source,&mut tokens,&mut pool,&block_symbols);
             print::emit(source,&tokens,flags,&default_name,&pool,if jsx.mapped {authored}else{original},jsx.ascii || ascii,print_syntax)
         };
+    if reuse_print && code.len()>lower::OUTPUT_LIMIT {return Err("Target lowering output limit exceeded");}
     let code = if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) { es5::ascii(code)? } else { code };
     let code=if meta_name.is_empty() {code} else {
         // A generated declaration must not end the source directive

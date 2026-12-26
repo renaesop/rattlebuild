@@ -40,7 +40,7 @@ function check(code, expected) {
   delete globalThis.bundleResult
 }
 
-export async function measure(setup, expected, replace) {
+export async function measure(setup, expected, replace, generate = fixture) {
   const start = performance.now()
   const build = await setup()
   const warm = []
@@ -57,8 +57,11 @@ export async function measure(setup, expected, replace) {
   // and the bundle byte count directly comparable with the earlier run.
   const changed = []
   for (const edit of [1, 2]) {
-    const updated = fixture(edit)
-    replace(edit === 1 ? { 'mix1.js': updated.files['mix1.js'] } : updated.files)
+    const updated = generate(edit)
+    const previous = generate(edit - 1).files
+    const changes = Object.entries(updated.files).filter(([name, text]) => text !== previous[name])
+    if (changes.length !== (edit === 1 ? 1 : Object.keys(previous).length)) throw new Error('Wrong edit count')
+    replace(Object.fromEntries(changes))
     const before = performance.now()
     const next = await build()
     changed.push(performance.now() - before)

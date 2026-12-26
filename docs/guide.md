@@ -327,9 +327,9 @@ For a bundled application that only transforms single files, import the named `t
 
 | Browser asset | Uncompressed | gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| `index.mjs` | 359,551 | 119,244 | 101,676 |
-| `dist/rattlebuild.wasm` | 2,415,764 | 895,786 | 707,936 |
-| Total bytes | 2,775,315 | 1,015,030 | 809,612 |
+| `index.mjs` | 359,930 | 119,343 | 101,704 |
+| `dist/rattlebuild.wasm` | 2,419,482 | 897,192 | 709,626 |
+| Total bytes | 2,779,412 | 1,016,535 | 811,330 |
 
 Each asset has a plain file, a `.gz` copy and a `.br` copy. A server that supports precompressed files can select one per request using `Accept-Encoding`, set the corresponding `Content-Encoding` and send `Vary: Accept-Encoding`. Keep the original URLs and MIME types (`text/javascript` and `application/wasm`). On a host that handles compression itself, deploy only the plain files and licenses. Run `npm run test:browser` to rebuild and check both encodings and the compact API.
 
@@ -339,15 +339,15 @@ With development dependencies installed on Linux x64, run `npm run setup` to pre
 
 | Entry and workload | gzip bytes | Brotli bytes |
 | --- | ---: | ---: |
-| `index.mjs`, scripts or data only | 791,390 | 622,784 |
+| `index.mjs`, scripts or data only | 792,899 | 624,245 |
 | `index.mjs`, CSS only | 208,680 | 169,303 |
-| `index.mjs`, both | 975,409 | 770,208 |
-| `lazy.mjs`, scripts or data first | 792,677 | 623,951 |
+| `index.mjs`, both | 976,918 | 771,669 |
+| `lazy.mjs`, scripts or data first | 794,186 | 625,412 |
 | `lazy.mjs`, CSS first | 209,967 | 170,470 |
 
 `index.mjs` exports `transform`, `transformSync`, `stop` and both version strings. Deploy it with `dist/script.wasm`, `dist/css.wasm` and the licenses. The loader selects the module, including when `default` infers a loader from the file name. A CSS transform with `globalName` also needs the script module to validate the name.
 
-`lazy.mjs` also supports builds, contexts, message formatting and metafile analysis. Include the `full/` directory with this entry. The first `build` or `context` downloads the complete browser host and Wasm, an additional 809,612 bytes with Brotli. Subsequent transforms reuse the full compiler after a successful build or context creation. Prefer `dist/browser/index.mjs` if most sessions need bundling.
+`lazy.mjs` also supports builds, contexts, message formatting and metafile analysis. Include the `full/` directory with this entry. The first `build` or `context` downloads the complete browser host and Wasm, an additional 811,330 bytes with Brotli. Subsequent transforms reuse the full compiler after a successful build or context creation. Prefer `dist/browser/index.mjs` if most sessions need bundling.
 
 In browsers, warm each language with an async `transform` before using `transformSync`. The mixed entry requires a successful async `build` or `context` before `buildSync`. Concurrent requests share compilation and `stop()` clears the caches. All entries retain the input size and path limits.
 
@@ -357,10 +357,10 @@ The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI
 
 | Payload in bytes | Rattlebuild (working tree) | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 2,415,764 | 13,978,850 |
-| Wasm, gzip | 895,786 | 3,726,180 |
-| Wasm + JS | 3,053,742 | 14,032,885 |
-| Wasm + JS, gzip | 1,077,866 | 3,741,507 |
+| Wasm | 2,419,482 | 13,978,850 |
+| Wasm, gzip | 897,192 | 3,726,180 |
+| Wasm + JS | 3,058,201 | 14,032,885 |
+| Wasm + JS, gzip | 1,079,486 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to reproduce this measurement of the files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 

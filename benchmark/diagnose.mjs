@@ -26,6 +26,7 @@ const server = createServer((req, res) => {
 // identical. Do not use these instrumented times as the headline benchmark.
 async function probe(api, workingDirectory) {
   const { files, expected } = fixture()
+  const edited = fixture(2)
   const inputs = workingDirectory ? { absWorkingDir: workingDirectory } : { plugins: [memoryPlugin(files)] }
   const Native = WebAssembly.Instance
   let counters
@@ -35,24 +36,33 @@ async function probe(api, workingDirectory) {
       const { exports } = new target(...args)
       counters.instances++
       counters.initMs += performance.now() - start
+      const initial = exports.memory.buffer.byteLength
+      counters.initialBytes += initial
       return { exports: { ...exports, _start() {
         const t = performance.now()
         const status = exports._start()
         counters.nativeMs += performance.now() - t
         counters.calls++
+        counters.peakBytes = Math.max(counters.peakBytes, exports.memory.buffer.byteLength)
         return status
       } } }
     },
   })
   const samples = []
   try {
-    for (let i = 0; i < 5; i++) {
-      counters = { instances: 0, calls: 0, initMs: 0, nativeMs: 0 }
+    for (let i = 0; i < 6; i++) {
+      // Change every input outside the timer, after the warm samples.
+      if (i === 5) {
+        if (workingDirectory) {
+          for (const [name, text] of Object.entries(edited.files)) writeFileSync(join(workingDirectory, name), text)
+        } else Object.assign(files, edited.files)
+      }
+      counters = { instances: 0, calls: 0, initMs: 0, nativeMs: 0, initialBytes: 0, peakBytes: 0 }
       const start = performance.now()
       const code = (await api.build({ ...options, ...inputs })).outputFiles[0].text
       counters.totalMs = performance.now() - start
       Function(code)()
-      if (globalThis.bundleResult !== expected) throw new Error('Invalid output')
+      if (globalThis.bundleResult !== (i === 5 ? edited.expected : expected)) throw new Error('Invalid output')
       delete globalThis.bundleResult
       samples.push(counters)
     }

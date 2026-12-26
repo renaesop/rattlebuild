@@ -318,7 +318,12 @@ pub fn decorated_classes(src:&str,tokens:&mut [Token],ts_options:u32,ts:bool,fie
 // may only become known after parsing a later declaration.
 pub fn block_functions(src:&str,tokens:&[Token],ts:bool,options:u32,origins:Origins,convert:bool,lexical:bool,dump:bool,prelink:bool,syntax:bool,symbols:&mut Vec<(String,String)>)
     ->Result<Option<(String,Vec<Token>)>,&'static str> {
-    if !src.contains("function") || !(1..tokens.len()-1).any(|i| token_text(src,tokens,i)=="function" &&
+    // An initial export function is at module scope. Restrict this to
+    // the first statement: an earlier "export" may be a property before
+    // an ASI boundary. Still check nested declarations and if arms.
+    let first=if tokens.len()>1 && token_text(src,tokens,0)=="export" {2}else{1};
+    if !(first..tokens.len()-1).any(|i| tokens[i].end-tokens[i].start==8 &&
+        token_text(src,tokens,i)=="function" &&
         binding_name(token_text(src,tokens,i+1))) {return Ok(None);}
     let mut copy=Vec::new();
     copy.extend_from_slice(tokens);
@@ -575,19 +580,30 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
     p.origins=origins;
     if ts_options & 2 != 0 { p.requests.track_imports(); }
     if !pure.is_empty() {p.requests.track_calls(pure);}
-    let namespace_calls=(p.requests.active || p.requests.live_imports) && src.contains("import") &&
+    let namespace_calls=(p.requests.active || p.requests.live_imports) && p.fold.pairs.contains(src,"import") &&
         (ts_options & 134217728!=0 || !origins.spans.is_empty());
     if namespace_calls || ts_options & 134217728!=0 &&
-        (src.contains("class") || src.contains("const") || src.contains("using") || src.contains("import")) {
+        (p.fold.pairs.contains(src,"class") || p.fold.pairs.contains(src,"const") || p.fold.pairs.contains(src,"using") || p.fold.pairs.contains(src,"import")) {
         p.requests.watch_writes();
     }
-    if ts_options & 134217728!=0 && src.contains("NaN") { p.requests.watch_nan(); }
+    if ts_options & 134217728!=0 && p.fold.pairs.contains(src,"NaN") { p.requests.watch_nan(); }
     p.bundle=bundle;
     p.default_name=default_name;
     let annotations = p.tokens.iter().any(|t|t.no_side==crate::annotations::RAW);
     let inline=syntax && (src.contains("function") || keep.contains('~'));
     let hoisted=syntax && !ts && src.contains("var") && src.contains('{');
-    let ranges = program(&mut p,shake || annotations || inline || hoisted)?;
+    // A module made entirely of direct, named export declarations has
+    // no top-level statement to prune when every export is retained.
+    // Only certify parsed plain JS. Alias lists, defaults, imports and
+    // generated declarations still need the normal liveness pass.
+    let direct=p.requests.active && p.requests.live_imports && !shake && !syntax &&
+        !annotations && !symbols && !ts && src==original && p.text(0)=="export";
+    let ranges = program(&mut p,shake || annotations || inline || hoisted || direct)?;
+    if direct && !ranges.is_empty() && ranges.iter().all(|&(a,b)| a+2<b &&
+        p.words[a]=="export" && matches!(p.words[a+1],"function"|"class"|"var"|"let"|"const") &&
+        binding_name(p.words[a+2])) {
+        p.plan.push_str("@direct-exports\n");
+    }
     if namespace_calls {p.requests.namespace_calls(src,p.tokens,ts,origins,warnings);}
     // ECMA-262 16.2 ModuleItem uses StatementListItem[~Yield,+Await,~Return].
     // A later import or export can change the goal of an earlier statement.
@@ -651,7 +667,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
             }
         }
         warnings.push_str(&log.records);
-        crate::comparison_warnings::check(src,p.tokens,&mut p.cases,&p.requests,warnings);
+        crate::comparison_warnings::check(src,p.tokens,&mut p.cases,&p.requests,&p.fold.pairs,warnings);
     }
     warnings.push_str(&p.casts.records);
     warnings.push_str(&p.classes.warnings);
@@ -748,7 +764,7 @@ pub fn parse_with_warnings(src: &str, tokens: &mut [Token], ts: bool, bundle: bo
             }
         }
         let keep = if keep == "*" { roots.as_str() } else { keep };
-        crate::shake::prune(src, p.tokens, &ranges, keep, imports, default_name, &mut p.plan,p.requests.active,p.fold.intrinsics && src==original);
+        crate::shake::prune(src, p.tokens, &ranges, keep, imports, default_name, &mut p.plan,p.requests.active,p.fold.intrinsics && src==original,&p.fold.pairs);
         if syntax && src.contains("=>") {crate::inline::arrows(src,p.tokens,&ranges,true);}
         if p.requests.active && keep.starts_with('#') {
             crate::chunks::ranges(src,p.tokens,&ranges,keep.starts_with("#entry "),&mut p.plan);
@@ -841,20 +857,21 @@ fn literal(s: &str) -> bool {
 }
 
 fn precedence(s: &str) -> u8 {
+    // Separators and closing delimiters terminate most subexpressions.
+    if s.len()==1 {
+        return match s.as_bytes()[0] {
+            b'='=>1, b'?'=>2, b'|'=>5, b'^'=>6, b'&'=>7,
+            b'<'|b'>'=>9, b'+'|b'-'=>11, b'*'|b'/'|b'%'=>12, _=>0,
+        };
+    }
     match s {
-        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&&=" | "||=" | "??="
+        "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&&=" | "||=" | "??="
         | "|=" | "&=" | "^=" | "<<=" | ">>=" | ">>>=" => 1,
-        "?" => 2,
         "||" | "??" => 3,
         "&&" => 4,
-        "|" => 5,
-        "^" => 6,
-        "&" => 7,
         "==" | "!=" | "===" | "!==" => 8,
-        "<" | ">" | "<=" | ">=" | "in" | "instanceof" => 9,
+        "<=" | ">=" | "in" | "instanceof" => 9,
         "<<" | ">>" | ">>>" => 10,
-        "+" | "-" => 11,
-        "*" | "/" | "%" => 12,
         "**" => 13,
         _ => 0,
     }

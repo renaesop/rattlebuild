@@ -5325,6 +5325,7 @@ function projectRecords(env,node,roots='',live=true) {
   if(!live && env.renamer?.filter) node.code=renameJS(env.module,env.renamer,node.code,false,true)
   let storageNames
   const records=lines.filter(line=>{
+    if(line==='@direct-exports') {node.directExports=true;return false}
     if(line==='@pruned-host') {node.prunedHost=true;return false}
     if(!line.startsWith('@storage '))return line!=='M'
     const [,alias,local]=line.split(' ')
@@ -7710,7 +7711,15 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
       // Resolve injected reads through the same native binding checks as
       // ordinary imports. No getters or namespace objects escape this pass.
       const context=env.injected?{...env,definitions:env.injected.direct}:env
-      const lines=projectRecords(context,copy,roots,false)
+      // The compiler certified the complete top-level statement list.
+      // Reuse only this build's unmodified output, with no import reads
+      // to collect and no binding left for the tree shaker to remove.
+      const retained=shake && node.directExports && node.loader==='js' && !mapped &&
+        !env.syntax && !env.renamer?.filter && !env.renamer?.identifiers && !env.renamer?.pairs &&
+        !env.injected && !env.definitions && !env.omitRuntime &&
+        !node.hostRequire && !node.common && !node.requests.length && !node.storageNames &&
+        node.exports.size && [...node.exports.values()].every(binding=>part.keep.has(binding.local))
+      const lines=retained?[]:projectRecords(context,copy,roots,false)
       if(mapped) part.record={code:copy.code,mappings:copy.mappings}
       const readsForNode=node===root && (conversion || namedHost)?hostEdits.slice():[]
       const emptyReads=new Set()

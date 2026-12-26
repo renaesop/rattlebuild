@@ -431,10 +431,10 @@ fn prune_literals(src:&str,t:&mut [Token],ranges:&[(usize,usize)],keep:&str) {
 }
 
 pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
-             keep: &str, imports: &str, default_name:&str, plan: &mut String,bundle:bool,intrinsics:bool) {
+             keep: &str, imports: &str, default_name:&str, plan: &mut String,bundle:bool,intrinsics:bool,pairs:&crate::fold::Pairs) {
     // Bail out instead of doing unbounded name lookup on large modules.
     let size = ranges.len() + imports.split_ascii_whitespace().count();
-    if size > 8_000_000 / tokens.len() || src.contains("eval") || tokens.iter().any(|t| t.jsx || t.with_stmt) {
+    if size > 8_000_000 / tokens.len() || pairs.contains(src,"eval") || tokens.iter().any(|t| t.jsx || t.with_stmt) {
         mark_imports(imports, plan);
         return;
     }
@@ -442,9 +442,9 @@ pub fn prune(src: &str, tokens: &mut [Token], ranges: &[(usize, usize)],
     let global_undefined=tokens.iter().all(|t|text(src,*t)!="undefined" || t.atom && !t.key && !t.hidden);
     // Follow Fold's built-in assumptions only in the initial declaration
     // prefix, without imported code or visible hooks into the prototypes.
-    let mut standard=bundle && intrinsics && !src.contains("import") && !src.contains("global") &&
-        !src.contains("window") && !src.contains("self") && !src.contains("this") &&
-        !src.contains("Function") && !src.contains("Reflect") && !tokens.iter().any(|v|v.escaped);
+    let mut standard=bundle && intrinsics && !pairs.contains(src,"import") && !pairs.contains(src,"global") &&
+        !pairs.contains(src,"window") && !pairs.contains(src,"self") && !pairs.contains(src,"this") &&
+        !pairs.contains(src,"Function") && !pairs.contains(src,"Reflect") && !tokens.iter().any(|v|v.escaped);
     let mut ready=Vec::new();
     let mut owned=Vec::new();
     let mut names = Vec::new();
