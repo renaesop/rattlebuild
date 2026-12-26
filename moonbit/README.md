@@ -1,0 +1,215 @@
+# Rattlebuild · MoonBit ES module linker
+
+A browser editor can have a working entry point and a half-written JSX component open at the same time. This experimental linker lets the working entry build. When it imports the draft, the compiler reports the draft's filename and line. Fix the draft and rebuild in the same session.
+
+在浏览器里打开 JSX 示例，点击构建。页面会跳过未引用的 `Draft.jsx`。在入口开头加入 `import './Draft.jsx'` 后再次构建，可定位到草稿的第二行。删掉这行导入，构建即可恢复。示例只显示编译结果，不执行编辑器里的代码。
+
+## Try it
+
+Run from `moonbit/` in a Rattlebuild checkout. Tested with MoonBit CLI 0.1.20261218, Node.js 24.20.0 and Python 3.12. This directory has its own npm lockfile.
+
+~~~sh
+npm ci --ignore-scripts
+moon build --target js --release
+python3 serve.py
+~~~
+
+Open the printed loopback URL. The playground loads the compiler and samples on startup. All three examples then work offline in that tab. The server exposes an explicit file list. Keep it on loopback.
+
+To create a native ESM directory from a trusted fixture, choose a new output directory.
+
+~~~sh
+node build.mjs example.json demo-out
+node --input-type=module -e "import manifest from './demo-out/manifest.json' with {type:'json'}; const {due,receipt}=await import('./demo-out/'+manifest.entry); console.log(due,(await receipt()).format([12,30]))"
+~~~
+
+Expected output is `42 USD 42.00`. The output manifest records which module is deferred and which file is unused.
+
+## How it works
+
+1. The host passes names and entry points to a MoonBit session. MoonBit validates paths and requests one reachable module at a time. Unused files need valid names, but their contents are never read by the compiler.
+2. Rattlebuild's existing WebAssembly transform handles TS and JSX. The host uses es-module-lexer to get import offsets in UTF-16 code units. The MoonBit resolver checks those spans and resolves relative specifiers against the virtual file map.
+3. The linker emits one module per reachable source. It computes the static closure across all entry points. A file that can load both statically and dynamically counts as initial. The JS runtime supplies live bindings, evaluation order and cycles.
+4. In Node.js, keep the function returned by `context()` from `build.mjs` across rebuilds. It reuses transformed code and offsets for an exact filename, source text and JSX mode match. Every build rechecks graph resolution to detect deletions and new ambiguities. Only successful builds replace the cache.
+
+Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. General package lookup, computed imports, import attributes, CSS modules, source maps and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
+
+## Link component folders and TypeScript source files
+
+For a local import such as `export { Panel } from './ui'`, the linker
+checks the exact name, then looks for a single file with a supported script
+extension. If both checks miss and the last path segment has no dot, it
+looks for a single `ui/index` with one of those extensions. Write `./ui`,
+without a trailing slash. A direct file wins over a directory.
+
+When an unresolved relative import ends in `.js`, MoonBit also tries a
+`.ts` or `.tsx` source with the same stem. For example, `./ui/index.js`
+can refer to `ui/index.tsx`. Two matches in one step produce an error
+with the conflicting names. Use the exact path to disambiguate. This
+fallback skips `.d.js` requests. The new rules leave `?raw`, host packages
+and explicit aliases alone. There is no filesystem lookup or package
+installation. Run `node --test resolution.test.mjs` after the JS build to
+check a live edit that adds and then removes a conflicting module.
+
+## Plain stylesheets
+
+Use `import './styles.css'` from a script. MoonBit links the sheet at the import position. Loading the emitted ESM in a browser appends a style element when the sheet is first evaluated. Shared imports evaluate once per module URL. A stylesheet imported by a lazy component stays lazy. In Node, importing that same file without a document has no DOM effect. The editor only shows the generated code.
+
+Styles are passed through as text. Keep styles self-contained. The linker does not copy assets, rewrite URLs or resolve CSS imports. The browser resolves resource URLs against the host document if you run the output. CSS bindings, direct dynamic imports of sheets, CSS module files and CSS roots are unsupported. Use a trusted host with an appropriate style policy.
+
+## Choose how JSX is linked
+
+In the playground, open AI 生成的 JSX. Select 自动引入本地运行时 for a self-contained example, 接入宿主 React for a host with React installed, or 传统模式 to see the classic transform. The playground shows generated code without executing it.
+
+- The default API mode is classic. The host needs to provide React or the source must import it explicitly. Setting jsx to automatic lets Rattlebuild emit the runtime import.
+- The imports object maps exact bare names to complete virtual filenames. In card.json, both react and react/jsx-runtime map to ui/tree.js, a tiny fixture that constructs plain data. It cannot render a DOM or run React hooks.
+- The external array names exact modules supplied by the host. MoonBit preserves their specifiers in the output and lists only used names in the manifest. Local links and route depths cover the virtual input files. The host resolves external dependencies when it loads the emitted files.
+- Each specifier has one owner. Relative paths cannot be shadowed. Declaring react does not automatically declare react/jsx-runtime. There is no wildcard or remote module lookup. A change to this mapping forces a new link pass even with cached transforms.
+- The public JS build and context APIs use the MoonBit session interface. The low-level link helper still handles the original pre-transformed relative graph format.
+
+For a real React host, pass the following options alongside entry and files. Only the optional verification directory needs React.
+
+~~~json
+{
+  "jsx": "automatic",
+  "imports": { "@/labels": "labels.js" },
+  "external": ["react", "react/jsx-runtime"]
+}
+~~~
+
+~~~sh
+npm ci --prefix react-check --ignore-scripts --no-audit --no-fund
+node react-check/verify.mjs
+~~~
+
+This renders the included card with React DOM on Node, compares the resulting HTML, then checks an edited label, classic JSX and a lazy TSX component. It uses only fixed example inputs. Read the entry field from manifest.json when importing emitted code because module filenames can change between builds.
+
+## Editing during a build
+
+You can reuse the same `files` object across overlapping `context()` calls.
+Each call captures the current filenames and string values before the first
+asynchronous transform. Replacing or deleting a file then affects the next
+call. With a getter, the linker reads the value once, on first use in that
+build, and shares it with any `?raw` import. Use plain strings when the
+contents must match the exact instant the call started. Unused getters
+never run. Run `node --test rebuild.test.mjs` to reproduce the edit cases.
+OpenAI Codex assisted with this change and its tests.
+
+## Reproduce the checks
+
+After installation, run these commands from this directory.
+
+~~~sh
+moon fmt --check
+moon test --target js
+moon test --target wasm-gc
+moon build --target js --release
+node check.mjs
+node --test rebuild.test.mjs bindings.test.mjs styles.test.mjs
+node bench.mjs
+~~~
+
+The optional browser check uses Python Playwright with Chromium. Run `python3 test_playground.py` to write screenshots and `browser.json`. Set `CHROME_BIN` to use an existing Chromium executable.
+
+The benchmark changes one module in a synthetic 41-file TypeScript project, warms up five times and times 35 pairs in alternating order. It checks full output equality. Both paths run the same MoonBit linker. This compares in-memory rebuilds within this package. It excludes disk I/O, cold startup and rendering.
+
+## Origin
+
+This experiment uses the existing [Rattlebuild compiler](https://github.com/renaesop/rattlebuild/tree/ab1134f9ee06717f00b24a43d30d0293ad8b8e90) in the parent directory. That compiler uses Rattle and WebAssembly. The new graph, resolver and per-build state machine are written in MoonBit. OpenAI Codex assisted with implementation, tests and documentation. The repository MIT license applies. es-module-lexer is a separate MIT-licensed dependency.
+
+## See which entry loads a module
+
+Try the two-entry example 双入口商店. In the store, card.js loads on demand and receipt.js sits behind two dynamic imports. Switch to admin.js to see the same card become an initial dependency. The price.ts value is editable. Rebuild, switch the output selector and save the JSON to inspect all transformed sources. Inputs remain in this tab until reload. React must be provided by the host to run the JSX output.
+
+The global initial flag describes the union of all entry points. For a single entry, use the matching item in routes. Its visits include each reachable source once. The root has an empty parent. Following parent links back to the root reconstructs one path with the fewest dynamic imports. A depth of 0 means statically reachable. The depth is a graph property and does not measure time or predict network requests.
+
+MoonBit follows the static closure of each frontier before accepting deferred edges. A static path therefore wins over a dynamic path found earlier in the same layer. Per entry this costs O(V + E) time for the reachable graph. The result stores one parent per reachable file. Very large sets of entries may have overlapping trees. Native ESM handles star re-exports, binding conflicts and evaluation.
+
+Run the independent all-pairs check on 1,000 deterministic graphs, then build and test a portable copy. Use the compiler distribution with its core sources under MOON_HOME/lib/core. Set MOON_HOME to the installation directory. Use an output path that does not yet exist.
+
+~~~sh
+node routes.test.mjs
+python3 offline.py ../Rattlebuild.html
+python3 test_offline.py ../Rattlebuild.html ../offline-report
+~~~
+
+The offline builder embeds the installed lexer, compiled linker, existing WebAssembly transform and license notices. It only supports the pinned file layouts. The optional test uses Chromium with networking disabled from the first navigation. It compares exported JSON to the Node build and checks for editor code execution with a harmless marker.
+
+## Open a local React module set
+
+Click **打开本机文件…**. Select the scripts and styles of one flat folder together. Pick **构建入口** to switch the entry. The app holds these files in memory, builds with automatic JSX and treats react, react/jsx-runtime, react-dom and react-dom/client as host dependencies. It never uploads the files or runs the editor contents. Re-selecting a valid set replaces the local workspace. The original files on disk are unchanged.
+
+Use UTF-8, up to 128 files, 256 KiB each and 2 MiB total. Use letters A–Z or a–z, digits, hyphens, underscores and dots. The multi-file picker uses basenames. For nested paths select a folder instead. CSS Modules remain unsupported. The JSON export includes your transformed sources.
+
+For an end-to-end fixture, use the four files in `playground/example` from [the main repository at f2fcd05](https://github.com/renaesop/rattlebuild/tree/f2fcd0580acbca8e212d5b128a317b76d90672aa/playground/example). Choose App.tsx as the entry. Expect four linked modules and two host imports. Change the route name in trails.ts, rebuild, then choose trails.ts in the output. The new name should appear immediately. Switch back to App.tsx to check the ordered local imports.
+
+Run this check against either the default branch compiler in your checkout or a matching build from the main repository. Set RATTLEBUILD to the absolute path of a separate main checkout only if you want to use that compiler. Pass the same setting to the packer and Node tests. The optional final argument is the path to the four-file fixture. Omit it to test the self-contained example.
+
+~~~sh
+python3 offline.py ../editor.html
+python3 test_local_files.py ../editor.html ../reports /path/to/main/playground/example
+~~~
+
+## Measure incremental builds on a real component
+
+Run `node bench-ui.mjs /path/to/main/playground/example`. The benchmark reads the four trusted public fixture files once. It edits the data, component and stylesheet separately. Each trial alternates which compiler runs first, compares every output byte and checks that only the edited file changed. Each series excludes six initial builds and reports median times for forty timed edits. These are warm in-process Node build times. They exclude file reads, browser rendering, package installation and application startup.
+
+## Keep editable source as text
+
+Use `import starter from './example/App.tsx?raw'` or a literal dynamic import.
+The default export is the original string. No JSX transform, nested imports
+or style injection runs for a text request. The same physical file may also
+be built normally. The two outputs have independent graph keys and cache
+entries. Only local paths and the exact suffix `?raw` are supported.
+The low-level JSON linker treats the supplied code as its input text.
+Both targets have MoonBit regression tests. Run `node --test raw.test.mjs`
+after building the JS library. Implementation and tests assisted by OpenAI Codex.
+
+## Host packages
+
+The optional `packages` list accepts complete package names, including
+scoped names. For example, `packages: ['react', '@one/kit']` lets the host
+provide `react/jsx-runtime` and `@one/kit/view`, but never `react-dom`.
+Use `external` for a strict list of individual import paths. Both lists are
+empty by default. An exact local alias takes precedence over a package.
+MoonBit reports the paths that reachable code actually used. No metadata,
+package or remote code is fetched, and export maps are up to the host.
+Run `node --test packages.test.mjs` to check scoped and generated imports.
+
+## Open a project folder
+
+Click **打开项目文件夹…** in a browser with directory selection. Select just
+the project to review. The editor keeps paths relative to that directory.
+It skips hidden paths, node_modules, build, dist, _build, vendor and coverage.
+The size and file count limits above include the root package.json if present.
+Only source files are editable. The editor reads the root manifest for
+dependency and peer dependency names, without running scripts or installing
+packages. Exact React defaults still apply. Selecting a file used only as
+text shows its ?raw output. A failed read or malformed dependency list keeps
+the current workspace intact.
+
+To compare the portable editor with Node on the original UI, install Python
+Playwright and Chromium, build the offline page as above, and run
+`python3 test_folder.py ../editor.html /path/to/main/playground ../reports`.
+This test copies only the known sample files into a temporary tree.
+
+## Build the upstream editor UI
+
+This check compiles the playground itself, not just its starter example.
+Use a trusted disposable checkout of Rattlebuild main at
+`f2fcd0580acbca8e212d5b128a317b76d90672aa` as MAIN. Run from moonbit/
+after the MoonBit build. The browser suite needs Chromium.
+
+~~~sh
+npm ci --prefix "$MAIN/playground" --ignore-scripts
+CHROME_BIN=/path/to/chromium node check-playground.mjs "$MAIN"
+RATTLEBUILD="$MAIN" CHROME_BIN=/path/to/chromium node check-playground.mjs "$MAIN"
+~~~
+
+MoonBit resolves and links the UI. The check compares four template exports
+with their original text and requires Vite to load all eleven linked
+modules. Vite still packages the final site and third-party dependencies.
+The test host embeds two specific local fonts. The upstream worker and
+React preview runtime are unchanged. The upstream test suite exercises
+the editor, all fifteen templates, recovery after errors, and mobile
+layout. A temporary test directory is removed on exit. No site is published.
