@@ -21,3 +21,19 @@ for (const report of reports) {
 }
 console.log('\nAll eight JS and TSX bundles and the CSS transform matched byte for byte across targets.')
 console.log('Each timing is a single build. QEMU includes CPU emulation overhead.')
+
+// Reports recorded before the linker was added can still be compared together.
+if (reports.some(r => r.moonbit)) {
+  assert.equal(reference.moonbit?.outputs.length, 5)
+  console.log('\n### MoonBit JS linker · 65 files · 9 paired edits\n')
+  console.log('| Target | Runtime | Full median (ms) | Card1 edit median (ms) | Full / edit |')
+  console.log('| --- | --- | ---: | ---: | ---: |')
+  for (const { platform, execution, moonbit } of reports) {
+    assert.equal(moonbit?.manifest, reference.moonbit.manifest, platform + ' linker mismatch')
+    assert.deepEqual(moonbit.outputs, reference.moonbit.outputs, platform + ' ESM mismatch')
+    assert.equal(moonbit.samples.length, 9)
+    const { full, edit } = moonbit.medianMs
+    console.log('|', [platform, execution, full, edit, moonbit.speedup + '×'].join(' | '), '|')
+  }
+  console.log('\nAll five ESM graphs matched across targets. Timings exclude file I/O and execution.')
+}

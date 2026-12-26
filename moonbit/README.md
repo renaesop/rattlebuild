@@ -1,5 +1,31 @@
 # Rattlebuild · MoonBit ES module linker
 
+**月赛作品范围**　[MoonBit 会话](session.mbt)控制可达模块的读取和链接顺序，[依赖图](graph.mbt)处理路径与输出，[导入绑定](bindings.mbt)和[样式](styles.mbt)处理模块引用。Node 和浏览器共用这套链接逻辑。TS 和 JSX 转换由主库的 Wasm 编译器负责，宿主缓存已转换的模块。
+
+在仓库根目录用 Node.js 22.22 或更高版本执行 `node benchmark/moonbit.mjs`，无需安装 npm 包或 MoonBit 工具链。它会实际运行 65 个文件生成的 ES 模块，核对首次、重复、单文件修改、全改和恢复五种结果。
+
+在一次 [macOS ARM64 测试](arm64-sample.json)中，重新构建的中位数为 **38.325 ms**，只改 Card1 后复用会话为 **2.095 ms**，相差 **18.29 倍**。这是同一套代码在预热进程中的比较。两组均排除写盘及执行时间。不同机器和项目的结果会变化。
+
+## Run the portable linker
+
+From a clean repository checkout, run `node benchmark/moonbit.mjs` with Node.js 22.22 or newer.
+The [benchmark](../benchmark/moonbit.mjs) compares every incremental result with a fresh build and executes five versions of the TSX example in separate directories. It alternates the order of the two builds, discards two warm-up pairs and reports nine pairs of in-memory timings. The [platform check](../benchmark/platform.mjs) also records the host and compiler hashes. The RISE hardware job compares the five ESM outputs against Linux x64. QEMU runs have a separate runtime label.
+
+The graph implementation uses only MoonBit core. The main package has zero npm runtime dependencies.
+The Node adapter uses one third-party package, es-module-lexer. The [portable entry](portable.mjs) loads its JavaScript distribution and the compiled MoonBit JS target from this checkout. It needs no package installation. See [notices](portable/NOTICES.txt) and [build hashes](portable/manifest.json).
+
+To regenerate those modules, use the toolchain versions in the manifest, set `MOON_HOME` to your MoonBit installation and run the following from the repository root.
+
+~~~sh
+npm ci --ignore-scripts
+npm ci --prefix moonbit --ignore-scripts
+node moonbit/make-portable.mjs
+node --test moonbit/portable.test.mjs
+node benchmark/moonbit.mjs
+~~~
+
+## Edit a draft in the browser
+
 A browser editor can have a working entry point and a half-written JSX component open at the same time. This experimental linker lets the working entry build. When it imports the draft, the compiler reports the draft's filename and line. Fix the draft and rebuild in the same session.
 
 在浏览器里打开 JSX 示例，点击构建。页面会跳过未引用的 `Draft.jsx`。在入口开头加入 `import './Draft.jsx'` 后再次构建，可定位到草稿的第二行。删掉这行导入，构建即可恢复。示例只显示编译结果，不执行编辑器里的代码。
@@ -130,7 +156,7 @@ The benchmark changes one module in a synthetic 41-file TypeScript project, warm
 
 ## Origin
 
-This experiment uses the existing [Rattlebuild compiler](https://github.com/renaesop/rattlebuild/tree/ab1134f9ee06717f00b24a43d30d0293ad8b8e90) in the parent directory. That compiler uses Rattle and WebAssembly. The new graph, resolver and per-build state machine are written in MoonBit. OpenAI Codex assisted with implementation, tests and documentation. The repository MIT license applies. es-module-lexer is a separate MIT-licensed dependency.
+This experiment uses the [Rattlebuild compiler](../index.mjs) in the parent directory. That compiler uses Rattle and WebAssembly. The new graph, resolver and per-build state machine are written in MoonBit. OpenAI Codex assisted with implementation, tests and documentation. The repository MIT license applies to the original code. es-module-lexer is a separate MIT-licensed dependency.
 
 ## See which entry loads a module
 

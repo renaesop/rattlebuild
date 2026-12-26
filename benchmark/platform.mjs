@@ -54,6 +54,10 @@ try {
   assert.equal(css.trim(), 'a{color:red}')
   report.css = hash(css)
   await stop()
+  // Keep the host timings independent of the optional MoonBit distribution.
+  const { measureMoonBit } = await import('./moonbit.mjs')
+  report.moonbit = await measureMoonBit()
+  console.error(platform, 'MoonBit JS, 65 files, median ms', report.moonbit.medianMs)
   console.log(JSON.stringify(report, null, 2))
 } finally {
   rmSync(dir, { recursive: true, force: true })

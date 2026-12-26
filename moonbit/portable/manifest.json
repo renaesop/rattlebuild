@@ -1,0 +1,20 @@
+{
+  "moon": "moon 0.1.20261218 (6ec65ea 2026-12-18)",
+  "terser": "5.51.4",
+  "inputs": {
+    "bindings.mbt": "4e4eeb2d2ffaee7edc4604bcb069a0b11de68c3db12353ca3a167bb4616cd60d",
+    "graph.mbt": "dd2d014cfcda33aaa7e6f319b2a2e249f19950b82a5cf67a9ed313fc4119a254",
+    "make-portable.mjs": "5f1f51ed50cf0134a2b814607d989b9486b924cb48414a4153830d9140935a65",
+    "moon.mod": "bbc4aaa10ccb9f9e35b4cab4c28f34986ebe1115cb6ee1fc0b251cc9468df74d",
+    "moon.pkg": "4bdb7f957efe9510f36a48c6370e6daf6db6d77ae34b7ca28e963369d3adcf29",
+    "package-lock.json": "aa8ecc958570de8d64f21ea2ac46fc969e9598a86c618100806117a66b12f5f9",
+    "routes.mbt": "a504cf58b0534ef710fca4c308e39735a3195d711e5f671120c85fbdbffc6ac6",
+    "session.mbt": "b5471944ec495b5628390b075d4f8d6f952e8f92f6e68faa8e01cfc6ea640d11",
+    "styles.mbt": "a81bb0d409e3649541d5c5917eae7a18658677cd2a2a42ffb40897ca07f22464"
+  },
+  "outputs": {
+    "linker.mjs": "2998e9e0ab2f5e0cd4302fd3cc72ca01f68a198b124f392bd6277337a0a2b01c",
+    "lexer.mjs": "7f88a26b4faeda123946c2527c62d50a22d9e187d7db3c4a17e49ec9705265e6",
+    "NOTICES.txt": "8a6ea61ed10726344571be69e1828310456f3ff5638cbd2d421741109d53e84e"
+  }
+}

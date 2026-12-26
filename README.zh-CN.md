@@ -2,7 +2,7 @@
 
 用 Node.js 把 TypeScript、JSX 和 CSS 打包成网页。也可以在浏览器中用同一份 Wasm 编译。项目仍处于预览阶段。
 
-[▶ 在线试用](https://renaesop.github.io/rattlebuild/) · [完整指南](docs/guide.zh-CN.md) · [性能实测](benchmark/README.md) · [English](README.md)
+[▶ 在线试用](https://renaesop.github.io/rattlebuild/) · [MoonBit ES 模块链接器](moonbit/) · [完整指南](docs/guide.zh-CN.md) · [性能实测](benchmark/README.md) · [English](README.md)
 
 ## 在前端项目中使用
 
@@ -53,4 +53,4 @@ await build({ entryPoints: ['src/main.ts'], bundle: true, outdir: 'dist' })
 
 目标为 esbuild 0.28.2。直接检查通过 16,819 / 16,828，仍有 9 项差异及未覆盖用例。正式版的 200 KB gzip 目标尚未达到。
 
-[MIT](LICENSE) · [发布记录](https://github.com/renaesop/rattlebuild/releases) · [MoonBit ES 模块链接器](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
+[MIT](LICENSE) · [发布记录](https://github.com/renaesop/rattlebuild/releases)

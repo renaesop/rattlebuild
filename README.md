@@ -2,7 +2,7 @@
 
 Bundle TypeScript, JSX and CSS for the web with Node.js. The same Wasm compiler also runs in a browser tab. Rattlebuild is in preview.
 
-[▶ Open Playground](https://renaesop.github.io/rattlebuild/) · [Full guide](docs/guide.md) · [Benchmarks](benchmark/README.md) · [中文](README.zh-CN.md)
+[▶ Open Playground](https://renaesop.github.io/rattlebuild/) · [MoonBit ES module linker](moonbit/) · [Full guide](docs/guide.md) · [Benchmarks](benchmark/README.md) · [中文](README.zh-CN.md)
 
 ## Build a frontend with Node.js
 
@@ -53,4 +53,4 @@ Median build time in ms for 65 files on this branch. The npm preview dev.84 pred
 
 Rattlebuild targets esbuild 0.28.2. It passes 16,819 of 16,828 direct checks. Nine differences and additional coverage gaps remain. The full build exceeds the 200 KB gzip release target.
 
-[MIT](LICENSE) · [Releases](https://github.com/renaesop/rattlebuild/releases) · [MoonBit ES module linker](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
+[MIT](LICENSE) · [Releases](https://github.com/renaesop/rattlebuild/releases)
