@@ -136,3 +136,14 @@ entries. Only local paths and the exact suffix `?raw` are supported.
 The low-level JSON linker treats the supplied code as its input text.
 Both targets have MoonBit regression tests. Run `node --test raw.test.mjs`
 after building the JS library. Implementation and tests assisted by OpenAI Codex.
+
+## Host packages
+
+The optional `packages` list accepts complete package names, including
+scoped names. For example, `packages: ['react', '@one/kit']` lets the host
+provide `react/jsx-runtime` and `@one/kit/view`, but never `react-dom`.
+Use `external` for a strict list of individual import paths. Both lists are
+empty by default. An exact local alias takes precedence over a package.
+MoonBit reports the paths that reachable code actually used. No metadata,
+package or remote code is fetched, and export maps are up to the host.
+Run `node --test packages.test.mjs` to check scoped and generated imports.

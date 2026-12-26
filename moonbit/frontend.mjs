@@ -2,16 +2,17 @@
 // MoonBit decides reachability, paths, static closure and output text.
 export function compiler(parse,newSession,transform) {
  let cache=new Map()
- return async function rebuild({entry,files,imports={},external=[],jsx='classic'}) {
+ return async function rebuild({entry,files,imports={},external=[],packages=[],jsx='classic'}) {
   if(jsx!=='classic' && jsx!=='automatic') throw Error('Expected classic or automatic JSX')
   if(!imports || typeof imports!=='object' || Array.isArray(imports)) throw Error('Expected an import mapping')
   if(!Array.isArray(external)||external.some(id=>typeof id!=='string')) throw Error('Expected a list of host imports')
+  if(!Array.isArray(packages)||packages.some(id=>typeof id!=='string')) throw Error('Expected a list of package names')
   const bindings=Object.entries(imports).map(([name,file])=>{
     if(typeof file!=='string') throw Error('Expected a filename for '+name)
     return {name,file}
   })
   const advance=newSession(JSON.stringify({
-    roots:Array.isArray(entry)?entry:[entry], names:Object.keys(files),bindings,external
+    roots:Array.isArray(entry)?entry:[entry], names:Object.keys(files),bindings,external,packages
   }))
   const next=new Map()
   let step=JSON.parse(advance(''))

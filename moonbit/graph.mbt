@@ -127,6 +127,7 @@ priv struct Plan {
   all : Map[String, Module]
   bindings : Map[String, String]
   host : Map[String, Bool]
+  packages : Map[String, Bool]
   seen : Map[String, Bool]
   queue : Array[String]
   graph : Map[String, Array[String]]
@@ -173,6 +174,7 @@ fn start(roots : Array[String], names : Array[String]) -> Plan raise LinkError {
     graph: Map([]),
     bindings: Map([]),
     host: Map([]),
+    packages: Map([]),
     cursor: 0,
   }
 }
@@ -219,7 +221,8 @@ fn accept(plan : Plan, m : Module) -> Unit raise LinkError {
     last = edge.hi
     // Host imports stay in the source. Keep refs and targets aligned for
     // every later local rewrite and for the reachability walk.
-    if plan.host.contains(edge.spec) {
+    if plan.host.contains(edge.spec) ||
+      (!plan.bindings.contains(edge.spec) && host_package(plan, edge.spec)) {
       plan.host[edge.spec] = true
       continue
     }

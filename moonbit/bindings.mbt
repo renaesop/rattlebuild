@@ -59,3 +59,42 @@ fn bind_host(plan : Plan, external : Array[String]) -> Unit raise LinkError {
     plan.host[name] = false
   }
 }
+
+///|
+/// Extract a package by complete path segments. The virtual "@/x" alias
+/// is not a package, nor are URI schemes, dot segments or relative files.
+fn package_name(spec : String) -> String? {
+  if !valid_binding_name(spec) || spec.has_prefix("@/") {
+    return None
+  }
+  let parts = spec.split("/").map(s => s.to_owned()).collect()
+  if spec.has_prefix("@") {
+    Some(parts[0] + "/" + parts[1])
+  } else {
+    Some(parts[0])
+  }
+}
+
+///|
+fn bind_packages(plan : Plan, names : Array[String]) -> Unit raise LinkError {
+  for name in names {
+    if package_name(name) != Some(name) {
+      raise Bad("expected package root: " + name)
+    }
+    if plan.packages.contains(name) {
+      raise Bad("duplicate package: " + name)
+    }
+    plan.packages[name] = true
+  }
+}
+
+///|
+fn host_package(plan : Plan, spec : String) -> Bool {
+  if plan.packages.is_empty() {
+    return false
+  }
+  match package_name(spec) {
+    Some(name) => plan.packages.contains(name)
+    None => false
+  }
+}

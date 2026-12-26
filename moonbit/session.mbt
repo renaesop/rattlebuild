@@ -5,6 +5,7 @@ priv struct Directory {
   roots : Array[String]
   bindings : Array[Binding]?
   external : Array[String]?
+  packages : Array[String]?
 }
 
 ///|
@@ -33,6 +34,9 @@ pub fn new_session(raw : String) -> (String) -> String {
           }
           if d.external is Some(external) {
             bind_host(p, external)
+          }
+          if d.packages is Some(packages) {
+            bind_packages(p, packages)
           }
           current = Some(p)
           p
