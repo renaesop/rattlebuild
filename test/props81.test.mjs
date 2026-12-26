@@ -148,7 +148,7 @@ test('discarding a class before a string cannot enable strict mode',()=>{
 test('cycles and direct eval keep runtime bindings even when literal values are known',async()=>{
   const cycle=bundle('import {first} from "./dep.js";export const late=7;export const pair=[first,late]',
     'import {late} from "./entry.js";export const first=late')
-  await assert.rejects(load(cycle),ReferenceError)
+  assert.deepEqual((await load(cycle)).pair,[undefined,7])
   const named=bundle('import {localValue} from "./dep.js";export const pair=[localValue,eval("localValue")]',
     'export const localValue=3')
   assert.deepEqual((await load(named)).pair,[3,3])

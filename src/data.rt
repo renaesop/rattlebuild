@@ -16,6 +16,8 @@ struct Json<'a> {
     pretty: bool,
     ascii: bool,
     members: Vec<(usize,usize,usize)>,
+    mapped: bool,
+    points: Vec<(usize,usize)>,
     log: crate::diagnostics::Log,
     keys: Vec<(usize,String,usize,usize)>,
 }
@@ -217,6 +219,7 @@ impl<'a> Json<'a> {
     fn value(&mut self,out:&mut String,depth:usize)->Check {
         self.space()?;
         let start=self.pos;
+        if self.mapped {self.points.push((out.len(),start));}
         if depth>=96 {return self.fail(start,0,"JSON nesting limit exceeded");}
         let byte=self.byte();
         if matches!(byte,b'{'|b'[') {
@@ -231,7 +234,10 @@ impl<'a> Json<'a> {
                 if object && self.pretty {out.push(' ');}
                 loop {
                     let key=out.len();
-                    if object {self.property(start,out)?;}
+                    if object {
+                        if self.mapped {self.points.push((key,self.pos));}
+                        self.property(start,out)?;
+                    }
                     let value=out.len();
                     self.value(out,depth+1)?;
                     if self.module && object && depth==0 {
@@ -309,7 +315,7 @@ impl<'a> Json<'a> {
 // modules. Avoid generating JS for metadata, including deeply nested
 // arrays and objects that never enter the recursive expression printer.
 pub fn manifest(src:&str)->Result<String,&'static str> {
-    let mut parser=Json{src,pos:0,define:false,expression:false,module:false,pretty:false,ascii:false,
+    let mut parser=Json{src,pos:0,mapped:false,points:Vec::new(),define:false,expression:false,module:false,pretty:false,ascii:false,
         members:Vec::new(),log:crate::diagnostics::Log::new(),keys:Vec::new()};
     let mut objects=Vec::new();
     while parser.pos<src.len() {
@@ -347,7 +353,7 @@ fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8,default_n
     let linked=flags&4!=0;
     let module=linked || format!=0;
     let pretty=module && flags&2==0;
-    let mut parser=Json{src,pos:0,define,expression,module,pretty,ascii:module && flags&1==0,
+    let mut parser=Json{src,pos:0,mapped:flags&128!=0,points:Vec::new(),define,expression,module,pretty,ascii:module && flags&1==0,
         members:Vec::new(),log:crate::diagnostics::Log::new(),keys:Vec::new()};
     let mut out=String::new();
     let mut result=parser.value(&mut out,0);
@@ -383,11 +389,14 @@ fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8,default_n
                     }
                     plan.push(',');
                     quote(&stem,&mut plan);
+                    if parser.mapped {plan.push(',');plan.push_str(&expr.to_string());}
                     plan.push_str("]\n");
                 }
             }
         }
-        plan.push_str("E __rb_data default\n\nconst __rb_data=");
+        plan.push_str("E __rb_data default\n\n");
+        if parser.mapped {positions(&parser.points,&mut plan);}
+        plan.push_str("const __rb_data=");
         plan.push_str(&out);
         plan.push(';');
         out=plan;
@@ -398,8 +407,26 @@ fn parse_mode(src:&str,define:bool,expression:bool,format:u32,flags:u8,default_n
         if !records.is_empty() {crate::write_all(2,records.as_bytes());}
     }
     result?;
-    if format==3145728 {return Ok(esm(&out,&parser.members,pretty,parser.ascii,default_name,arbitrary));}
+    if format==3145728 {return Ok(esm(&out,&parser.members,pretty,parser.ascii,default_name,arbitrary,&parser.points));}
+    if parser.mapped && !linked {
+        let mut result=String::new();
+        positions(&parser.points,&mut result);
+        result.push_str(&out);
+        return Ok(result);
+    }
     Ok(out)
+}
+
+// Byte pairs relative to the literal, before host wrappers and line wrapping.
+fn positions(points:&[(usize,usize)],out:&mut String) {
+    out.push('[');
+    for (i,(generated,original)) in points.iter().enumerate() {
+        if i!=0 {out.push(',');}
+        out.push_str(&generated.to_string());
+        out.push(',');
+        out.push_str(&original.to_string());
+    }
+    out.push_str("]\n");
 }
 
 pub fn constant(src:&str)->Result<String,&'static str> {parse(src,true,false)}
@@ -410,6 +437,16 @@ pub fn emit(src: &str, json: bool, bundle: bool, format: u32, flags: u8, arbitra
     // The project linker asks for individual members. Legacy bundles and
     // standard JSON modules only consume the default object.
     if bundle && json && flags&1!=0 {return parse_mode(src,false,false,0,flags|2,"",false);}
+    if bundle && json && flags&128!=0 {
+        let value=parse_mode(src,false,false,0,128,"",false)?;
+        let (points,body)=value.split_once('\n').ok_or("Missing JSON positions")?;
+        let mut result=String::from("E __rb_data default\n\n");
+        result.push_str(points);
+        result.push_str("\nconst __rb_data=");
+        result.push_str(body);
+        result.push(';');
+        return Ok(result);
+    }
     if !bundle && (format==1048576 || format==3145728) {
         let pretty=flags&2==0;
         let mut value=String::new();
@@ -422,11 +459,19 @@ pub fn emit(src: &str, json: bool, bundle: bool, format: u32, flags: u8, arbitra
             } else {("stdin_default",src)};
             value=parse_mode(source,false,false,format,flags,name,arbitrary)?;
             if format==3145728 {return Ok(value);}
+            if flags&128!=0 {
+                let (points,body)=value.split_once('\n').ok_or("Missing JSON positions")?;
+                let mut result=String::from(points);
+                result.push_str(if pretty {"\nmodule.exports = "}else{"\nmodule.exports="});
+                result.push_str(body);
+                result.push_str(";\n");
+                return Ok(result);
+            }
         } else {
             let mut raw=String::new();
             quote(src,&mut raw);
             crate::js_string::literal(&raw,false,false,flags&1==0,&mut value);
-            if format==3145728 {return Ok(esm(&value,&[],pretty,false,"stdin_default",false));}
+            if format==3145728 {return Ok(esm(&value,&[],pretty,false,"stdin_default",false,&[]));}
         }
         let mut result=String::from(if pretty {"module.exports = "} else {"module.exports="});
         result.push_str(&value);
@@ -501,7 +546,7 @@ fn symbol(name:&str,ascii:bool)->String {
 // JSON data can contain isolated surrogates. These are legal object keys
 // but not ModuleExportNames. Decode only the canonical printed spelling,
 // keeping the original property in the default object in every case.
-fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_name:&str,arbitrary:bool)->String {
+fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_name:&str,arbitrary:bool,points:&[(usize,usize)])->String {
     let mut keys=Vec::new();
     let mut locals=vec![String::new();members.len()+1];
     let colon=if pretty {2} else {1};
@@ -537,6 +582,11 @@ fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_
     let tail=if pretty {";\n"} else {";"};
     let mut code=String::new();
     let mut object=String::new();
+    // Named declarations move their values out of the default object.
+    // Walk the input points once, keeping each output section in order.
+    let mut values=Vec::new();
+    let mut fields=Vec::new();
+    let mut cursor=0;
     let mut pos=0;
     for (i,&(start,expr,end)) in members.iter().enumerate() {
         let local=&locals[i];
@@ -545,6 +595,14 @@ fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_
         code.push_str("var ");
         code.push_str(local);
         code.push_str(eq);
+        while cursor<points.len() && points[cursor].0<end {
+            let (at,original)=points[cursor];
+            if at<expr {
+                fields.push((object.len()+at-pos,original));
+                if at==start {values.push((code.len()-eq.len()-local.len(),original));}
+            } else {values.push((code.len()+at-expr,original));}
+            cursor+=1;
+        }
         code.push_str(&value[expr..end]);
         code.push_str(tail);
         let stop=if key==local {start} else {expr};
@@ -556,6 +614,10 @@ fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_
     code.push_str("var ");
     code.push_str(&locals[members.len()]);
     code.push_str(eq);
+    for (at,original) in fields {values.push((code.len()+at,original));}
+    for &(at,original) in &points[cursor..] {
+        values.push((code.len()+object.len()-(value.len()-pos)+at-pos,original));
+    }
     code.push_str(&object);
     code.push_str(tail);
     code.push_str(if pretty {"export {\n  "} else {"export{"});
@@ -578,5 +640,11 @@ fn esm(value:&str,members:&[(usize,usize,usize)],pretty:bool,ascii:bool,default_
         }
     }
     code.push_str(if pretty {"\n};\n"} else {"};\n"});
+    if !points.is_empty() {
+        let mut result=String::new();
+        positions(&values,&mut result);
+        result.push_str(&code);
+        return result;
+    }
     code
 }

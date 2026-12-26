@@ -363,7 +363,7 @@ async function main(args, opts) {
       try {opts.mangleCache=data===undefined?{}:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data))}
       catch {throw new Error('Invalid mangle cache JSON')}
     }
-    const result=await build({...opts,entryPoints,stdin,files,readFile,absWorkingDir:root,write:false,
+    const result=await build({...opts,logLevel:undefined,entryPoints,stdin,files,readFile,absWorkingDir:root,write:false,
       bundle,format:format??(opts.splitting?'esm':bundle?(opts.platform==='node'?'cjs':opts.platform==='neutral'?'esm':'iife'):undefined),
       globalName,outfile,outdir,metafile:!!(metafile || analyze)})
     if(emptyUntil>Date.now()) await pause(emptyUntil-Date.now(),undefined,{signal})

@@ -254,9 +254,12 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     } else {features};
     let mut jsx = jsx::State::new();
     if flags & 72 == 72 {
-        // Source maps are currently JS/TS only. For JSX this bit indicates
-        // a settings byte, classic factories, import source and source file.
-        flags &= !64;
+        // JSX already uses bit 6 to signal its settings frame. The optional
+        // marker requests positions in the authored JSX instead of lowered JS.
+        if let Some(rest)=source.strip_prefix('!') {
+            source=rest;
+            jsx.mapped=true;
+        } else {flags &= !64;}
         source = jsx.header(source)?;
     }
     if format != 0 && flags & 192 != 0 { return Err("Cannot preserve source positions across module format conversion"); }
@@ -564,7 +567,9 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     if syntax && print_syntax && compat&128==0 {syntax::computed_keys(source,&mut tokens,&mut pool);}
     let jsx_positions=!jsx.spans.is_empty() && runtime.is_none() && decorated.is_none() &&
         (es5 || targets & es5::CHECKS!=0 || extra & 15!=0 || features & 4096!=0);
-    if jsx_positions {jsx::positions(&jsx.spans,jsx_imports,&mut tokens);}
+    if jsx.mapped && !jsx.preserve {
+        jsx::map_positions(&jsx.spans,jsx_imports,&mut tokens);
+    } else if jsx_positions {jsx::positions(&jsx.spans,jsx_imports,&mut tokens);}
     let dynamic=targets & lower_import::TARGET!=0 && tokens.iter().enumerate().any(|(i,t)|
         t.atom && !t.key && !t.hidden && t.right>i+2 && &source[t.start..t.end]=="import");
     let targets=if dynamic {targets} else {targets & !lower_import::TARGET};
@@ -658,7 +663,7 @@ fn run(mut flags: u8, mut source: &str, syntax: bool, print_syntax: bool, ascii:
     let code = if let Some(result) = lowered { result }
         else {
             block_functions::display(source,&mut tokens,&mut pool,&block_symbols);
-            print::emit(source,&tokens,flags,&default_name,&pool,original,jsx.ascii || ascii,print_syntax)
+            print::emit(source,&tokens,flags,&default_name,&pool,if jsx.mapped {authored}else{original},jsx.ascii || ascii,print_syntax)
         };
     let code = if targets & es5::UNICODE!=0 && (ascii || jsx.ascii) { es5::ascii(code)? } else { code };
     let code=if meta_name.is_empty() {code} else {

@@ -39,7 +39,8 @@ test('inline and both return a decodable UTF-8 source map, invalid combinations 
     assert.equal(map, sourcemap === 'inline' ? '' : decoded)
   }
   await assert.rejects(transform('42',{sourcemap:'invalid'}),/sourcemap/)
-  await assert.rejects(transform('const x=<p/>',{sourcemap:true, loader:'jsx'}),/source map/)
+  const jsx=await transform('const x=<p/>',{sourcemap:true,loader:'jsx'})
+  assert.ok(JSON.parse(jsx.map).mappings)
 })
 
 test('inverting a test maps both reordered arms to original UTF-16 columns', async () => {

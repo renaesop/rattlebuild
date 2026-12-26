@@ -144,7 +144,7 @@ test('shared declarations remain live while cycles, lexical errors and ambiguous
   assert.equal(copies[1].n,3)
   const [cycle]=events({'app.js':'track(import("./a"))',
     'a.js':'import {b} from "./b"; export const a=b','b.js':'import {a} from "./a"; export const b=a'})
-  await assert.rejects(cycle,ReferenceError)
+  assert.equal((await cycle).a,undefined)
   const [early]=events({'app.js':'track(import("./late"))',
     'late.js':'export const first=last; export const last=2'})
   await assert.rejects(early,ReferenceError)

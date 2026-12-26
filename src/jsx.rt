@@ -24,6 +24,7 @@ pub struct State {
     pub start: usize,
     pub newline: bool,
     pub preserve: bool,
+    pub mapped: bool,
     pub ascii: bool,
     pub runtime: crate::jsx_runtime::Runtime,
     pub log: crate::diagnostics::Log,
@@ -82,7 +83,7 @@ pub fn linked(src:&str,markup:bool)->Result<(Vec<Token>,State),&'static str> {
 impl State {
     pub fn new() -> Self {
         Self { pool: Vec::new(), tags:Vec::new(), components:Vec::new(), spreads:Vec::new(), spread_keys:Vec::new(), track_props:false, props:Vec::new(), spans:Vec::new(), fragment_reads:Vec::new(), last_html:None, automatic_at:None, trailing_newline:false,
-            start: 0, newline: false, preserve: false,
+            start: 0, newline: false, preserve: false, mapped:false,
             ascii: false, runtime: crate::jsx_runtime::Runtime::new(),
             log: crate::diagnostics::Log::new(), pragma: [0;3],
             collecting: false, replaying: false, arrow_hint: None, effects: false,
@@ -253,6 +254,29 @@ pub fn original(spans:&[(usize,usize,usize)],imports:(usize,usize),mut pos:usize
         else {return Some(source+(pos-generated));}
     }
     None
+}
+
+// Copied expressions retain their exact byte offsets. Synthetic factory
+// calls, attributes and helper text use the closest preceding JSX anchor.
+// Zero-width anchors do not claim any bytes in the diagnostic span table.
+pub fn map_positions(spans:&[(usize,usize,usize)],imports:(usize,usize),tokens:&mut [Token]) {
+    for t in tokens {
+        let mut pos=t.original;
+        if pos>=imports.0 {
+            if pos<imports.0+imports.1 {t.original=0;continue;}
+            pos-=imports.1;
+        }
+        let mut lo=0;
+        let mut hi=spans.len();
+        while lo<hi {
+            let mid=(lo+hi)/2;
+            if spans[mid].0<=pos {lo=mid+1;} else {hi=mid;}
+        }
+        t.original=if lo==0 {0} else {
+            let (at,source,len)=spans[lo-1];
+            source+(pos-at).min(len)
+        };
+    }
 }
 
 pub fn positions(spans:&[(usize,usize,usize)],imports:(usize,usize),tokens:&mut [Token]) {
@@ -623,6 +647,8 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
     if depth > 64 { return Err("JSX nesting limit exceeded"); }
     let preserve = state.preserve;
     let automatic = state.runtime.automatic && !state.collecting;
+    let mapped=state.mapped && !state.collecting && !preserve;
+    if mapped {state.spans.push((out.len(),start,0));}
     let first_span=state.spans.len();
     if automatic && state.automatic_at.is_none() {state.automatic_at=Some(start);}
     if automatic { state.runtime.prepare(); }
@@ -675,6 +701,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
                 out.push_str(if state.fragment.is_empty() { "React.Fragment" } else { &state.fragment });
             }
         } else if (b[begin].is_ascii_lowercase() && !tag.contains(".") && tag != "this") || tag.contains("-") || tag.contains(":") {
+            if mapped {state.spans.push((out.len(),begin,0));}
             quoted(&tag,out);
         } else { state.copy(out,begin,&tag); }
     }
@@ -745,6 +772,7 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
                 "Both \"__source\" and \"__self\" are set automatically by esbuild when using React's \"automatic\" JSX transform. This duplicate prop may have come from a plugin.","");
             return Err("");
         }
+        if mapped && (!is_key || fallback) {state.spans.push((out.len(),mark,0));}
         if preserve { out.push_str(&key); }
         else {
             if key == "__proto__" { out.push_str("[\"__proto__\"]"); }
@@ -773,7 +801,10 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
             if i == b.len() { return Err("Unterminated JSX attribute"); }
             if i>begin && b[i-1]==b'\\' {backslash=Some((begin-1,i-1));}
             if preserve { literal(out,&src[begin-1..i+1]); }
-            else { quoted(&src[begin..i],out); }
+            else {
+                if mapped {state.spans.push((out.len(),begin-1,0));}
+                quoted(&src[begin..i],out);
+            }
             i += 1;
         } else { return Err(state.expected(src,i,"\"{\"")); }
         if is_key && !fallback {
@@ -882,7 +913,11 @@ pub fn element(src: &str, start: usize, out: &mut String, depth: usize, mode: u8
                 // replay so each is emitted exactly once.
                 if tsx || !state.collecting {state.log.jsx_text(begin,&src[begin..i],tsx,state.arrow_hint.as_ref());}
                 if preserve { literal(out,&src[begin..i]); }
-                else { text_child(&src[begin..i],out); }
+                else {
+                    let at=out.len();
+                    text_child(&src[begin..i],out);
+                    if mapped && out.len()>at {state.spans.push((at+1,begin,0));}
+                }
             }
             if out.len() > before { count += 1; }
         }

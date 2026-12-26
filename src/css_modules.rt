@@ -692,7 +692,7 @@ impl<'a> Sheet<'a> {
 
     // Emit direct references. The host resolves paths and maps each scoped
     // symbol to a graph index before asking order() for the final expansion.
-    fn metadata(&self, t: &[Token], prefix: &str, bom: usize, out: &mut String) -> Check {
+    fn metadata(&self, t: &[Token], prefix: &str, bom: usize, mapped:bool, out: &mut String) -> Check {
         out.push_str("{\"prefix\":");
         quote(prefix,out);
         out.push_str(",\"symbols\":[");
@@ -724,6 +724,17 @@ impl<'a> Sheet<'a> {
                 out.push(']');
                 added+=prefix.len();
                 slot+=1;
+            }
+        }
+        if mapped {
+            // Original byte offset, removed bytes, inserted bytes. The host
+            // composes this with linker renames and the CSS printer positions.
+            out.push_str("],\"edits\":[");
+            if bom!=0 {out.push_str("0,3,0");}
+            for (i,&(start,end,replacement)) in self.edits.iter().enumerate() {
+                if i!=0 || bom!=0 {out.push(',');}
+                out.push_str(&start.to_string());
+                position(out,end-start,replacement.map_or(prefix.len(),|text|text.len()));
             }
         }
         out.push_str("],\"properties\":[");
@@ -905,7 +916,7 @@ fn rewrite(source: &str, local: bool, prefix: &str, linking: bool, features: u32
     if !crate::write_all(2,sheet.log.records.as_bytes()) { return Err("Could not write CSS module diagnostics"); }
     let prefix = if prefix.is_empty() { String::new() } else { sheet.unique_prefix(prefix) };
     let mut out = String::new();
-    if !prefix.is_empty() { sheet.metadata(&t,&prefix,bom,&mut out)?; }
+    if !prefix.is_empty() { sheet.metadata(&t,&prefix,bom,features & 262144!=0,&mut out)?; }
     else if bom != 0 { out.push_str("   "); }
     let mut offset = bom;
     // The nesting pass consumes real selectors with module syntax

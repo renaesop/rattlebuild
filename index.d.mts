@@ -87,6 +87,9 @@ interface CommonOptions {
   absPaths?: AbsPaths[]
   /** Documentation: https://esbuild.github.io/api/#log-level */
   logLevel?: LogLevel
+  color?: boolean
+  logLimit?: number
+  logStyle?: LogStyle
   /** Documentation: https://esbuild.github.io/api/#log-override */
   logOverride?: Record<string, LogLevel>
 
@@ -276,9 +279,6 @@ export interface ServeResult {
 }
 
 export interface TransformOptions extends CommonOptions {
-  color?: boolean
-  logLimit?: number
-  logStyle?: LogStyle
   /** Documentation: https://esbuild.github.io/api/#sourcefile */
   sourcefile?: string
   /** Documentation: https://esbuild.github.io/api/#loader */

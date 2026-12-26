@@ -65,11 +65,11 @@ test('linked literals retain observable reads, valid token boundaries and initia
   }
 })
 
-test('cycles, direct eval and exported bindings keep their original declarations',async()=>{
+test('cycles preserve live reads alongside direct eval and exported bindings',async()=>{
   const cycle={'values.ts':'import {read} from "./main"; read(); export const n=5'}
   for(const minify of [false,true]){
     const code=bundle('import {n} from "./values";export function read(){return n+1}',cycle,{minify})
-    await assert.rejects(import('data:text/javascript,'+encodeURIComponent(code)),ReferenceError)
+    assert.equal((await import('data:text/javascript,'+encodeURIComponent(code))).read(),6)
     const files={'vars.ts':'export const n=7'}
     const direct=bundle('import {n} from "./vars";send(eval("n"),n+1)',files,{minify})
     assert.deepEqual(run(direct),[[7,8]])

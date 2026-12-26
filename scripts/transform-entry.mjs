@@ -14,14 +14,14 @@ async function transformAsync(input,options={}) {
   const module=!stylesheet(copy) ? await compile()
     : copy.globalName===undefined ? await styles.compile()
     : await Promise.all([styles.compile(),compile()])
-  return transformWith(module,source,copy)
+  return logged(copy,()=>transformWith(module,source,copy))
 }
 
 function transformNow(source,options={}) {
   const module=!stylesheet(options) ? compileSync()
     : options.globalName===undefined ? styles.compileSync()
     : [styles.compileSync(),compileSync()]
-  return transformWith(module,source,options)
+  return logged(options,()=>transformWith(module,source,options))
 }
 
 function stopBoth() {

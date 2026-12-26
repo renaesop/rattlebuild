@@ -1,5 +1,5 @@
 const version = '0.28.2'
-const rattlebuildVersion = '0.3.0-dev.83'
+const rattlebuildVersion = '0.3.0-dev.84'
 const encoder = new TextEncoder()
 const maxInput = 256 * 1024
 // Each compiler owns its pending request and compiled module. Instances
@@ -78,13 +78,21 @@ function compilerFor(moduleURL) {
 
 const {compile,compileSync,initialize,stop} = /* @__PURE__ */ compilerFor(() => new URL('./dist/rattlebuild.wasm', import.meta.url))
 
+const logKeys=['logLevel','color','logLimit','logStyle','logOverride']
+const logLevels=['silent','error','warning','info','debug','verbose']
+
 function logPolicy(options, scope, frame) {
+  const {logLevel,color,logLimit,logStyle}=options
+  if(logLevel!==undefined && !logLevels.includes(logLevel)) fail(scope,'Invalid logLevel')
+  if(color!==undefined && typeof color!=='boolean') fail(scope,'Invalid color')
+  if(logStyle!==undefined && !['default','visualstudio'].includes(logStyle)) fail(scope,'Invalid logStyle')
+  if(logLimit!==undefined && (!Number.isInteger(logLimit) || logLimit<0 || logLimit>2147483647)) fail(scope,'Invalid logLimit')
   const {logOverride:levels} = options
   if (levels === undefined) return options.target === undefined ? undefined : {scope,frame,overrides:new Map()}
   if (!levels || typeof levels !== 'object' || Array.isArray(levels)) fail(scope,'Invalid logOverride')
   const overrides = new Map(Object.entries(levels))
   for (const [id,value] of overrides) {
-    const validLevel=['silent','verbose','debug','info','warning','error'].includes(value)
+    const validLevel=logLevels.includes(value)
     if ((id==='commonjs-variable-in-esm' || id==='assign-to-import' || id==='call-import-namespace') && validLevel) continue
     if (!['unsupported-jsx-comment','indirect-require','this-is-undefined-in-esm','ambiguous-reexport','assert-to-with','assert-type-json','assign-to-constant','assign-to-define','different-path-case','empty-glob','empty-import-meta','ignored-bare-import','require-resolve-not-external','html-comment-in-js','import-is-undefined','bigint','class-name-will-throw','confusing-typescript-cast','delete-super-property','direct-eval','duplicate-case','duplicate-class-member','duplicate-object-key','equals-nan','equals-negative-zero','equals-new-object','impossible-typeof','private-name-will-throw','semicolon-after-return','unsupported-require-call','suspicious-boolean-not','suspicious-define','suspicious-logical-operator','suspicious-nullish-coalescing','css-syntax-error','undefined-composes-from','unsupported-css-nesting','unsupported-css-property','invalid-@layer','unsupported-@namespace','package.json','tsconfig.json','missing-source-map','invalid-source-mappings'].includes(id) ||
         !validLevel) fail(scope,'Invalid logOverride for ' + id)
@@ -289,7 +297,7 @@ function jsxHeader(options, scope) {
   }
   const settings = Number(jsx === 'preserve') + 2 * Number(jsxSideEffects) + 4 * Number(options.charset === 'ascii') +
     8 * Number(jsx === 'automatic') + 16 * Number(jsxDev) + 32 * Number(!jsxRuntimeImports)
-  return String.fromCharCode(48 + settings) + jsxFactory + '\n' + jsxFragment + '\n' + jsxImportSource + '\n'
+  return (options.sourcemap?'!':'') + String.fromCharCode(48 + settings) + jsxFactory + '\n' + jsxFragment + '\n' + jsxImportSource + '\n'
 }
 
 const renameOptions=['minifyIdentifiers','mangleProps','mangleQuoted','reserveProps','mangleCache']
@@ -1091,6 +1099,31 @@ function cssTransformFeatures(options,scope) {
 
 // ECMA-426 columns are in UTF-16 code units. The native printer,
 // dependency relocations and emitted byte counts all use UTF-8.
+// Invert a sorted list of [authored byte, removed bytes, inserted bytes]
+// edits. Bytes inside a replacement all point to the original token.
+function originalOffsets(edits) {
+  if(!edits?.length) return
+  const ranges=[]
+  let delta=0
+  for(let i=0;i<edits.length;i+=3) {
+    const start=edits[i],removed=edits[i+1],added=edits[i+2]
+    const at=start+delta
+    delta+=added-removed
+    ranges.push({at,start,end:at+added,delta})
+  }
+  return offset=>{
+    let lo=0,hi=ranges.length
+    while(lo<hi) {
+      const mid=(lo+hi)>>>1
+      if(ranges[mid].at<=offset) lo=mid+1
+      else hi=mid
+    }
+    if(!lo) return offset
+    const range=ranges[lo-1]
+    return offset<range.end?range.start:offset-range.delta
+  }
+}
+
 function cssCoordinates(text) {
   const lines=[0],bytes=encoder.encode(text)
   const columns=new Uint32Array(bytes.length+1)
@@ -1163,7 +1196,8 @@ function cssSourceMap(code,parts,o) {
       const {node}=span
       let info=indexes.get(node)
       if(!info) {
-        info={id:sources.length,at:cssCoordinates(node.source),name:names.length}
+        const at=cssCoordinates(node.source)
+        info={id:sources.length,at:node.originalOffset?offset=>at(node.originalOffset(offset)):at,name:names.length}
         indexes.set(node,info)
         if(node.inputMap) {
           for(const [j,source] of node.inputMap.sources.entries()) {
@@ -1357,9 +1391,9 @@ function cssTransformResult(module,result,options,warnings,finish,source,sourcef
   }
   if(finish && result && !result.endsWith('\n')) result+='\n'
   let data,map=''
-  if(fragment) fragment.points=points
+  if(fragment && !fragment.local) fragment.points=points
   else if(points) {
-    const node={source,name:sourcefile}
+    const node={source:fragment?.local?.authored??source,name:sourcefile,originalOffset:fragment?.local?.originalOffset}
     const spans=[{start:0,end:encoder.encode(source).length,original:0,node}]
     data=cssSourceMap(result,[{points,spans,base:0}],options)
   }
@@ -1427,14 +1461,14 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
       continue
     }
     if (options[name] === undefined) continue
-    if (!['lineLimit',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','define','drop','dropLabels','platform','banner','footer','tsconfigRaw','logOverride','loader','charset','target','supported','keepNames','format','globalName','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveCSSSemantics','preserveFormatting'].includes(name)) {
+    if (!['lineLimit',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','define','drop','dropLabels','platform','banner','footer','tsconfigRaw',...logKeys,'loader','charset','target','supported','keepNames','format','globalName','minify','minifyWhitespace','minifySyntax','treeShaking','sourcemap','sourcefile','sourcesContent','sourceRoot','preserveCSSSemantics','preserveFormatting'].includes(name)) {
       throw new TypeError('Unknown option ' + name)
     }
   }
   if(css && sourcemap) features|=262144
   if (sourcemap === 'linked') fail('Transform','Cannot transform with linked source maps')
   if (![true,false,'external','inline','both'].includes(sourcemap)) throw new TypeError('Invalid sourcemap option')
-  if (sourcemap && !['js','ts','css'].includes(loader)) throw new Error('This loader has no source map support')
+  if (sourcemap && !css && !['js','ts','jsx','tsx','json'].includes(loader)) throw new Error('This loader has no source map support')
   if (typeof sourcefile !== 'string' || typeof sourcesContent !== 'boolean' || typeof preserveFormatting !== 'boolean' ||
       (sourceRoot !== undefined && typeof sourceRoot !== 'string')) throw new TypeError('Invalid transform options')
   for(const key of ['banner','footer']) if(options[key]!==undefined && typeof options[key]!=='string') fail(scope,'"'+key+'" must be a string')
@@ -1456,7 +1490,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   const warnings = []
   if(loader==='local-css'||loader==='global-css') {
     const item={loader,source,path:sourcefile,exports:new Map()}
-    projectLocalCSS({module,frame,warnings,policy,standalone:true},item)
+    projectLocalCSS({module,frame,warnings,policy,standalone:true,options:{sourcemap}},item)
+    if(sourcemap) cssFragment={local:item}
     source=item.source
     loader='css'
   }
@@ -1473,8 +1508,8 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     if (options.charset === 'ascii' && loader === 'css') input[input.flagIndex] |= 1
     else if (!(options.charset === 'ascii' && options.jsx === 'preserve' && (loader === 'jsx' || loader === 'tsx'))) throw new TypeError('Unsupported charset for ' + loader)
   }
-  if (sourcemap && !css) input[input.flagIndex] |= 64
-  if (preserveFormatting) input[input.flagIndex] |= 128
+  if (sourcemap && !css) input[input.flagIndex] |= loader==='json'?128:64
+  if (preserveFormatting && loader!=='json') input[input.flagIndex] |= 128
   if(scope==='Transform') defineWarnings(options,policy,warnings)
   if(css) {
     // Only standalone transforms finalize the CSS file. A bundle may
@@ -1493,6 +1528,12 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
   const api=parserOnly || omitRuntime?'go':'js'
   let result = run(module, input, warnings, sourcefile, moduleDiagnostics(policy,sourcefile,loader,packagePoint,api,strictNote))
   if(notices) result=takeNotices(result,notices)
+  let points
+  if(loader==='json' && sourcemap) {
+    const end=result.indexOf('\n')
+    points=JSON.parse(result.slice(0,end))
+    result=result.slice(end+1)
+  }
   if(jsonIIFE) {
     if(frame.extra&4096 && result.includes('["__proto__"]:')) result='module.exports='+jsonParsed(source,/^var JSON\b/.test(prefix))+';'
     result=jsonClosure(module,result,sourcefile,!!prefix,compact,features,frame,omitRuntime)
@@ -1501,6 +1542,15 @@ function transformWith(module, source, options, parserOnly = false, scope = 'Tra
     const offset = result.startsWith('#!') ? result.indexOf('\n') + 1 : 0
     const {directives,body}=projectPrologue(module,result.slice(offset))
     result = result.slice(0,offset) + directives.join('') + prefix + body
+  }
+  if(points) {
+    // ESM points are relative to the final declarations. CommonJS and
+    // IIFE points start at the first byte of the JSON literal.
+    const at=format==='esm'?0:result.match(/module\.exports\s*=\s*/)?.[0]
+    const base=at?encoder.encode(result.slice(0,result.indexOf(at)+at.length)).length:0
+    if(jsonIIFE && frame.extra&4096 && result.includes('.parse(')) points=points.slice(0,2)
+    const spans=[{start:0,end:encoder.encode(source).length,original:0,node:{source,name:sourcefile}}]
+    result=cssSourceMap(result,[{points,base,spans,text:result.slice(at?result.indexOf(at)+at.length:0)}],options).mappings+'\n'+result
   }
   if(!parserOnly && !css && !dataModule && (renamer.filter || renamer.identifiers)) {
     if(sourcemap || preserveFormatting || renamer.preserveJSX && (options.minifyIdentifiers || renamer.identifiers ||
@@ -1617,14 +1667,41 @@ function snapshot(input) {
   return input instanceof Uint8Array ? new Uint8Array(input) : input
 }
 
+// Keep programmatic diagnostics intact. Only the explicit console
+// output is filtered and capped, once per public call or rebuild.
+function logResult(options,result) {
+  if(!options?.logLevel) return
+  const {logLevel,logLimit,logStyle='default',color=false}=options
+  const level=logLevels.indexOf(logLevel)
+  if(level<1 || typeof console==='undefined' || typeof color!=='boolean' ||
+      !['default','visualstudio'].includes(logStyle)) return
+  let remaining=logLimit||Infinity
+  for(const kind of level>1?['error','warning']:['error']) {
+    const messages=result[kind+'s']
+    if(!messages?.length || remaining<=0) continue
+    const lines=formatMessagesSync(messages.slice(0,remaining),{kind,logStyle,color})
+    remaining-=lines.length
+    for(const line of lines) console.error(line.trimEnd())
+  }
+}
+
+function logged(options,call) {
+  let result
+  try {result=call()}
+  catch(error) {logResult(options,error);throw error}
+  logResult(options,result)
+  return result
+}
+
 async function transform(source, options = {}) {
   const bytes = snapshot(source)
   const copy = snapshotOptions(options)
-  return transformWith(await compile(), bytes, copy)
+  const module=await compile()
+  return logged(copy,()=>transformWith(module,bytes,copy))
 }
 
 function transformSync(source, options = {}) {
-  return transformWith(compileSync(), source, options)
+  return logged(options,()=>transformWith(compileSync(),source,options))
 }
 
 // Lexical paths for the virtual file system. Do not use the process
@@ -1919,7 +1996,7 @@ function buildWith(module, options) {
   const { files, entryPoints, write = false, bundle = true,
     treeShaking = true, format = 'esm', globalName, outfile, outdir } = options
   for (const key of Object.keys(options)) {
-    if (!['lineLimit', ...jsxKeys, 'tsconfigRaw', 'logOverride', 'files', 'readFile', 'entryPoints', 'target', 'supported', 'keepNames', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
+    if (!['lineLimit', ...jsxKeys, 'tsconfigRaw', ...logKeys, 'files', 'readFile', 'entryPoints', 'target', 'supported', 'keepNames', 'minify', 'minifyWhitespace', 'minifySyntax', 'write', 'bundle', 'treeShaking', 'format', 'globalName', 'outfile', 'outdir'].includes(key)) {
       throw new TypeError('Unknown option ' + key)
     }
   }
@@ -2691,7 +2768,7 @@ function projectOptions(o) {
     fail('Build','Cannot use linked or external legal comments without an output path')
   const keys = ['absPaths','lineLimit','legalComments',...jsxKeys,...renameOptions,'pure','ignoreAnnotations','splitting','entryNames','chunkNames','define','drop','dropLabels','inject','plugins','files','readFile','stdin','entryPoints','write','bundle','treeShaking','format',
     'alias','conditions','mainFields','packages','banner','footer','publicPath','allowOverwrite','preserveSymlinks','nodePaths','outExtension','assetNames','globalName','loader','outdir','outfile','outbase','absWorkingDir','resolveExtensions','external','platform',
-    'logLevel','logOverride','target','supported','keepNames','charset','tsconfig','tsconfigRaw','minify','minifySyntax',
+    ...logKeys,'target','supported','keepNames','charset','tsconfig','tsconfigRaw','minify','minifySyntax',
     'minifyWhitespace','sourcemap','sourcesContent','sourceRoot','metafile','sourcefile','preserveCSSSemantics','preserveFormatting']
   for (const key of Object.keys(o)) if (o[key]!==undefined && !keys.includes(key)) fail('Build','Invalid option in build() call: "'+key+'"')
   for (const key of ['splitting','allowOverwrite','preserveSymlinks','write','bundle','treeShaking','metafile','preserveCSSSemantics']) if (o[key]!==undefined && typeof o[key] !== 'boolean') fail('Build','Expected boolean '+key)
@@ -4029,12 +4106,16 @@ function projectLocalCSS(env,node) {
   const base=stem.replace(/[^a-zA-Z0-9_]/g,'_').replace(/^(?=[0-9])/,'_')||'style'
   const nesting=env.options?(env.cssNesting??=(targetFeatures(env.options,{})&3) | (env.options.preserveCSSSemantics?preserveCSS:0)):0
   const input=inputFor(node.source,'css',false,false,false,base+(env.standalone?'_!\n':'_\n'),'',
-    node.label,false,false,false,nesting)
+    node.label,false,false,false,nesting | (env.options?.sourcemap?262144:0))
   input[input.flagIndex]=node.loader==='global-css'?125:124
   const output=run(env.module,input,env.warnings??env.result?.warnings,displayPath(node,'log')??node.path,env.policy)
   const end=output.indexOf('\n')
   if(end<0) throw new Error('Invalid CSS module record')
-  const {prefix:stemName,symbols,properties,imports,uses}=JSON.parse(output.slice(0,end))
+  const {prefix:stemName,symbols,properties,imports,uses,edits}=JSON.parse(output.slice(0,end))
+  if(edits) {
+    node.authored=node.source
+    node.originalOffset=originalOffsets(edits)
+  }
   node.source=output.slice(end+1)
   if(env.standalone) return
   node.classes=Object.create(null)
@@ -4112,6 +4193,7 @@ function projectCSSNames(env,sheets) {
   const utf8=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
   for(const node of sheets) {
     const {names,uses}=node.sheet
+    const edits=[]
     const bytes=encoder.encode(node.source)
     let start=0,text='',delta=0,edge=0
     function advance(until){
@@ -4134,11 +4216,17 @@ function projectCSSNames(env,sheets) {
         value=raw+(/(?:^|[^\\])(?:\\\\)*\\[\da-f]{1,5}$/i.test(raw)?' ':'')+s.value.slice(s.original.length)
       }
       text+=utf8.decode(bytes.subarray(start,at))+value
-      delta+=encoder.encode(value).length-len
+      const size=encoder.encode(value).length
+      if(env.options.sourcemap) edits.push(at,len,size)
+      delta+=size-len
       start=at+len
     }
     if(start){
       advance(Infinity)
+      if(edits.length){
+        const prior=node.originalOffset,offset=originalOffsets(edits)
+        node.originalOffset=prior?at=>prior(offset(at)):offset
+      }
       node.source=text+utf8.decode(bytes.subarray(start))
       node.code=node.source
     }
@@ -4480,7 +4568,7 @@ function projectCSS(env,roots,output) {
     if(!origins.has(node)) origins.set(node,{
       inputMap:node.inputMap,
       resolve:item=>item.url??sys.relative(item.path,output==='<stdout>'?sys.cwd:sys.dirname(output)),
-      source:node.source,name:node.namespace==='file' && !node.stdin && output!=='<stdout>'
+      source:node.authored??node.source,originalOffset:node.originalOffset,name:node.namespace==='file' && !node.stdin && output!=='<stdout>'
         ?sys.relative(node.path,sys.dirname(output)):node.label})
     return origins.get(node)
   }
@@ -5123,10 +5211,9 @@ function projectRecords(env,node,roots='',live=true) {
     env.options.charset==='ascii' && !node.loader.endsWith('x'),features | 67108864 | (live?268435456:0),definitions,extra,annotations,env.frame.compat | (notices?256:0) | (env.omitRuntime?omitLinkedHelpers:0) | (env.format==='cjs'?bundleCommonJS:0) | (env.renamer?.filter?preservePropertyKeys:0),mangleEnumHeader(env.module,node.source,node.loader,env.renamer))
   if(node.loader==='json' && !node.standardJSON) input[input.flagIndex]|=1
   const mapped=!!env.options.sourcemap && !dataLoaders.includes(node.loader)
-  if(mapped) {
-    if (node.loader.endsWith('x')) throw new Error('JSX source maps are unsupported')
-    input[input.flagIndex]|=64
-  }
+  if(mapped) input[input.flagIndex]|=64
+  const mappedJSON=env.options.sourcemap && node.loader==='json'
+  if(mappedJSON) input[input.flagIndex]|=128
   const file=displayPath(node,'log')
   let result=run(env.module,input,roots||!live||node.hostRequire?undefined:env.result.warnings,file,
     moduleDiagnostics(env.result.debugMessages && live && !roots && !node.hostRequire?
@@ -5137,10 +5224,11 @@ function projectRecords(env,node,roots='',live=true) {
   if (split<0) throw new Error('Missing module header')
   const lines=result.slice(0,split).split('\n').filter(Boolean)
   node.code=result.slice(split+2)
-  if(mapped) {
+  if(mapped || mappedJSON) {
     const next=node.code.indexOf('\n')
     if(next<0) throw new Error('Missing source map')
-    node.mappings=node.code.slice(0,next)
+    if(mappedJSON) node.jsonPoints=JSON.parse(node.code.slice(0,next))
+    else node.mappings=node.code.slice(0,next)
     node.code=node.code.slice(next+1)
     const record=lines.findIndex(line=>line.startsWith('@map '))
     if(record!==-1) {
@@ -5174,7 +5262,7 @@ function projectBindings(node,lines) {
     else if(type==='@no-exports') node.noExports=true
     else if(type==='D') {
       if(line==='D multiline') {node.jsonMultiline=true;continue}
-      const [key,value,stem]=JSON.parse(line.slice(2))
+      const [key,value,stem,offset]=JSON.parse(line.slice(2))
       // Retain every property for the default object, including keys
       // that cannot be exported individually. Duplicate keys keep their
       // insertion order and take their last value.
@@ -5185,7 +5273,7 @@ function projectBindings(node,lines) {
       // order, but use the last value even when only this key is live.
       const members=node.jsonMembers??=new Map()
       const local=members.get(key)?.local??'__rb_member'+members.size
-      members.set(key,{local,value,stem})
+      members.set(key,{local,value,stem,offset})
       node.exports.set(key,{local})
     } else if(type==='W') (node.indirect??=[]).push({request:{local:key}})
     else if(type==='T') {
@@ -5718,12 +5806,11 @@ function* projectVisit(env,ref,depth=0,kind,importer,request) {
   node.css=['css','local-css','global-css'].includes(node.loader)
   if (node.loader==='local-css'||node.loader==='global-css') projectLocalCSS(env,node)
   if(!node.css) node.config=env.configFor(ref.namespace==='file' && !ref.stdin ? sys.dirname(ref.path) : '')
-  if (node.sheet && o.sourcemap) throw new Error('Cannot preserve CSS source positions across local name rewriting')
   if (!env.bundle) {
     const loader=node.css?'css':node.loader
     let transformed
     try {
-      transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,undefined,env.omitRuntime,node.typePoint,node.config?.strictNote,env.renamer.filter && env.renamer,collectNotices(env,node))
+      transformed=transformWith(env.module,node.source,projectTransformOptions(o,loader,displayPath(node,'log'),node.config),false,'Build',env.definitions,node.tsModule,node.nodeMode,node.sheet && o.sourcemap?{local:node}:undefined,env.omitRuntime,node.typePoint,node.config?.strictNote,env.renamer.filter && env.renamer,collectNotices(env,node))
     } catch(error) {
       // A pass-through transform performs its own output checks. Keep
       // these separate until all entry files have parsed successfully.
@@ -6325,7 +6412,7 @@ function projectJoin(env,root,out,chunks,nl) {
     column=lines.length===1 ? column+text.length : lines.at(-1).length
   }
   function merge(node) {
-    const lines=node.linkedLines??(node.mappings && projectNativeLines(node.mappings))
+    const lines=node.linkedLines??(node.jsonPoints?jsonLines(node,node.code):node.mappings && projectNativeLines(node.mappings))
     if(!lines?.length) return
     const index=sources.length
     const name=node.namespace==='file' && !node.stdin && out!=='<stdout>' ?
@@ -7845,6 +7932,7 @@ function projectScopeBundle(env,root,modules,graph,out,spec,mapped=false) {
     // Format conversion validates scope and strictness too, but has
     // no linked modules that would require widening local declarations.
     part.code=env.bundle?result.slice(flags+1).trim():part.source.trim()
+    if(graph.cycles?.has(node)) part.code=projectCycleBody(env,part).code
     if(env.bundle) part.code=projectHoist(env,part.code)??part.code
     if(common && !named && options.platform==='node' && !options.keepNames && /\b(exports|module)\b/.test(part.code) ||
         env.bundle && format==='esm' && !options.keepNames && !env.renamer?.identifiers &&
@@ -9446,6 +9534,41 @@ function projectHostRequire(env) {
 // JSON imports with a type attribute have a default export alone.
 // Unattributed JSON also has named bindings. Capture them before any
 // importer can mutate the default object, including in async graphs.
+// JSON is printed into a single literal. Named imports can inline just
+// the selected member, so retain the parser offsets for those slices too.
+function jsonLines(node,body) {
+  const points=node.jsonPoints,original=cssCoordinates(node.source),generated=cssCoordinates(body)
+  const lines=[]
+  function add(at,start,end) {
+    let lo=0,hi=points.length/2
+    while(lo<hi) {
+      const mid=(lo+hi)>>>1
+      if(points[2*mid]<start)lo=mid+1
+      else hi=mid
+    }
+    for(let i=lo*2;i<points.length && points[i]<end;i+=2) {
+      const [y,x]=generated(at+points[i]-start)
+      const [row,col]=original(points[i+1])
+      while(lines.length<=y) lines.push([])
+      lines[y].push({generated:x,row,col})
+    }
+  }
+  const head=/^(?:const|var) __rb_data=/.exec(body)
+  if(head) add(head[0].length,0,Infinity)
+  else {
+    let pos=0,offset=0
+    for(const {local,value,offset:start} of node.jsonMembers?.values()??[]) {
+      if(!body.startsWith('const '+local+'=',pos) && !body.startsWith('var '+local+'=',pos))continue
+      const begin=body.indexOf('=',pos)+1
+      const size=encoder.encode(value).length
+      add(offset+begin-pos,start,start+size)
+      offset+=begin-pos+size+1
+      pos=begin+value.length+1
+    }
+  }
+  return lines
+}
+
 function projectJSONBindings(node,live,declare) {
   const full=live.has('default')
   let code=full?node.code.replace(/^const /,declare):''
@@ -9714,6 +9837,79 @@ function projectExternalModule(dep) {
 
 // Visit dependencies before the importer. Only emit the plugin warning
 // for a discarded edge once, even when multiple entries reach it.
+// Find strongly connected components of static ESM imports within a
+// bundle. A lazy import or a CommonJS require cannot create an ESM cycle.
+function projectCycles(modules,edges) {
+  const nodes=new Set(modules.filter(n=>n.esm && !n.common))
+  const order=new Map(),stack=[],active=new Set(),cycles=new Set()
+  function visit(node) {
+    const index=order.size
+    order.set(node,index)
+    active.add(node)
+    stack.push(node)
+    let low=index
+    for(const e of node.requests) {
+      if(e.kind!=='import-statement' || !edges.has(e) || !nodes.has(e.dep)) continue
+      if(!order.has(e.dep)) low=Math.min(low,visit(e.dep))
+      else if(active.has(e.dep)) low=Math.min(low,order.get(e.dep))
+    }
+    if(low===index) {
+      const multiple=stack.at(-1)!==node
+      let item
+      do {
+        item=stack.pop()
+        active.delete(item)
+        if(multiple) cycles.add(item)
+      } while(item!==node)
+    }
+    return low
+  }
+  for(const node of nodes) if(!order.has(node)) visit(node)
+  return cycles
+}
+
+// Match esbuild's early undefined reads without moving initializers.
+// The parser supplies byte boundaries. Map columns stay in UTF-16.
+function projectCycleBody(env,body) {
+  const input=encoder.encode('w#cycle\n'+body.code)
+  if(input.length>maxInput) return body
+  const sites=JSON.parse(run(env.module,input))
+  if(!sites.length) return body
+  const bytes=input.subarray(8),decoder=new TextDecoder('utf-8',{ignoreBOM:true})
+  const linkedLines=body.mappings && projectNativeLines(body.mappings)
+  const locate=linkedLines && cssCoordinates(body.code)
+  let cursor=0,code='',row=-1,index=0,delta=0
+  function advance(line,col) {
+    while(row<line) {
+      if(row>=0) {
+        const points=linkedLines[row]??[]
+        while(index<points.length) points[index++].generated+=delta
+      }
+      row++
+      index=delta=0
+    }
+    const points=linkedLines[row]??[]
+    while(index<points.length && points[index].generated<col) points[index++].generated+=delta
+  }
+  function edit(start,end,value) {
+    code+=decoder.decode(bytes.subarray(cursor,start))+value
+    cursor=end
+    if(!locate) return
+    const [line,col]=locate(start)
+    advance(line,col+(end>start?1:0))
+    delta+=value.length-(end-start)
+  }
+  for(const [start,end,name,stop] of sites) {
+    if(name) {
+      edit(start,start,'var '+name+'=')
+      if(bytes[stop-1]!==59) edit(stop,stop,';')
+    } else edit(start,end,'var')
+  }
+  if(locate) advance(row+1,0)
+  code+=decoder.decode(bytes.subarray(cursor))
+  return {...body,code,linkedLines}
+}
+
 function projectModuleOrder(env,root,graph) {
   const modules=[],seen=new Set()
   function order(node) {
@@ -9819,6 +10015,7 @@ function projectJS(env,root,out,graph) {
     return (compact?'':projectComment(root))+code+(compact && code && !code.endsWith('\n')?'\n':'')
   }
   const modules=projectModuleOrder(env,root,graph)
+  if(modules.length>1 && env.bundle && !env.omitRuntime) graph.cycles=projectCycles(modules,edges)
   function hostPath(dep) {
     return dep.loader==='copy'?JSON.stringify(projectAssetURL(env,dep,out)):JSON.stringify(projectExternalPath(env,dep,out))
   }
@@ -10200,7 +10397,7 @@ function projectJS(env,root,out,graph) {
       chunks.push({node:{...node,code},before,after})
     } else {
       const body=!split && node!==root?projectInjectedBody(env,node,needed.get(node)):node
-      chunks.push({node:body,before,after})
+      chunks.push({node:graph.cycles?.has(node)?projectCycleBody(env,body):body,before,after})
     }
   }
   helpers()
@@ -11554,10 +11751,10 @@ function projectMixedChunks(env,parts,owner,roots,entryRoots) {
   return projectFinishChunks(env,plans,roots,ext)
 }
 
-function projectSplit(env,entries,base) {
+function projectSplit(env,entries,base,existing) {
   const {options:o}=env
   const roots=new Map(),owner=new Map(),shared=new Map()
-  const graph=projectReachable(entries.map(item=>item.node),o.treeShaking!==false,o.ignoreAnnotations)
+  const graph=existing||projectReachable(entries.map(item=>item.node),o.treeShaking!==false,o.ignoreAnnotations)
   const entryNodes=new Set(entries.map(item=>item.node))
   const asyncChunks=graph.queue.some(node=>node.topLevelAwait)
   // JS chunks referencing stylesheets own separate CSS outputs. Keep
@@ -11942,8 +12139,8 @@ function* projectBuild(env) {
   // A stylesheet entry owns its full cascade, including shared imports
   // and URL assets. Only script entries participate in JS chunk partitioning.
   // A CSS module imported by a script still has its JS bindings in that graph.
-  function standalone({entry,node}) {
-    const graph=projectReachable(node,o.treeShaking!==false,o.ignoreAnnotations)
+  function standalone({entry,node},existing) {
+    const graph=existing||projectReachable(node,o.treeShaking!==false,o.ignoreAnnotations)
     // With only bare stylesheet dependencies, JS is one independent
     // chunk. Reuse the linked ranges for the hash in both split modes.
     // Keep the original graph for CSS traversal and input accounting.
@@ -11970,9 +12167,15 @@ function* projectBuild(env) {
       if(item.node.css) styles.push(item)
       else scripts.push(item)
     }
-    parts=scripts.length?projectSplit(env,scripts,base):[]
+    // One static async graph can keep top-level await in its entry.
+    // Only a second root or an internal dynamic import needs a chunk.
+    const single=scripts.length===1 && projectReachable(scripts[0].node,o.treeShaking!==false,o.ignoreAnnotations)
+    if(single && single.queue.some(n=>n.topLevelAwait) &&
+        ![...single.edges].some(e=>e.kind==='dynamic-import' && !e.dep.external))
+      parts=[standalone(scripts[0],single)]
+    else parts=scripts.length?projectSplit(env,scripts,base,single):[]
     for(const item of styles) parts.push(standalone(item))
-  } else parts=entries.map(standalone)
+  } else parts=entries.map(item=>standalone(item))
   // A copy entry may be referenced before its own turn in the output
   // list. Both JS and CSS must use the entry path, even when assetNames
   // requests a different template for files that aren't entry points.
@@ -12191,6 +12394,7 @@ async function context(options={}) {
       }
     }
     const reported=await hooks.end(job.result)
+    logResult(job.options,reported)
     if(timer && !closing && job.options.logLevel==='info' && !job.sys.virtual) {
       process.stderr.write(firstWatch?'[watch] build finished, watching for changes...\n':'[watch] build finished\n')
       firstWatch=false
@@ -12300,14 +12504,17 @@ async function context(options={}) {
 
 async function build(options = {}) {
   const copy=projectSnapshot(options)
-  if (!projectRequired(copy)) return buildWith(await compile(),copy)
+  if (!projectRequired(copy)) {
+    const module=await compile()
+    return logged(copy,()=>buildWith(module,copy))
+  }
   const ctx=await context(copy)
   try { return await ctx.rebuild() }
   finally { await ctx.dispose() }
 }
 
 function buildSync(options = {}) {
-  return syncBuild(options,false)
+  return logged(options,()=>syncBuild(options,false))
 }
 
 // Mirrors the internal bundle printer. It uses the same resolver, linker,

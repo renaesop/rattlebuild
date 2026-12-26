@@ -39,11 +39,12 @@ for(const minify of [false,true]) {
     assert.deepEqual(api.local(11),{count:11})
   })
 
-  test('cyclic reads before initialization retain the temporal dead zone, minify '+minify,()=>{
-    assert.throws(()=>bundle({
+  test('bundled cyclic reads see undefined before initialization, minify '+minify,()=>{
+    const api=bundle({
       'app.js':'import {value} from "./dep"; export const x=value+1',
       'dep.js':'import {x} from "./app";export const value=x',
-    },{minify}),ReferenceError)
+    },{minify})
+    assert.ok(Number.isNaN(api.x))
   })
 }
 

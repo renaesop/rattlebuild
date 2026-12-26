@@ -18,7 +18,7 @@ test('named back edges through relays share the defining binding',async()=>{
   assert.doesNotMatch(code,/__rb\d+_|hidden/)
   assert.deepEqual((await load(code)).pair,[40,42])
   files['b.js']='import {number} from "./a";export function read(){return number};export function inc(){return number+2}; read()'
-  await assert.rejects(load(emit('import {inc} from "./a";export default inc()',files)),ReferenceError)
+  assert.equal((await load(emit('import {inc} from "./a";export default inc()',files))).default,42)
 })
 
 test('cyclic imports never copy constants into early reads or lose live updates',async()=>{
@@ -28,7 +28,8 @@ test('cyclic imports never copy constants into early reads or lose live updates'
     const api=await load(emit(main,files,{minify}))
     assert.deepEqual([api.next(),api.next(),api.value],[2,3,3])
     const early={'dep.js':'import {value} from "./entry";export const copy=value'}
-    await assert.rejects(load(emit('export {copy} from "./dep"; export const value=7',early,{minify})),ReferenceError)
+    const result=await load(emit('export {copy} from "./dep"; export const value=7',early,{minify}))
+    assert.deepEqual([result.copy,result.value],[undefined,7])
   }
 })
 

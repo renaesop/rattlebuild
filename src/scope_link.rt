@@ -389,6 +389,34 @@ fn relocation_order(src:&str,t:&[lexer::Token],vars:&[usize])->Vec<(usize,usize)
 // Publish a function-scoped declaration after its containing statement,
 // leaving its initializer at the original point of evaluation. The lazy
 // linker emits the same declarations outside its once-only initializer.
+// A bundled static import cycle may read a lexical declaration before
+// evaluation. Report only top-level declaration sites, leaving nested
+// scopes, for-loop bindings, and expressions untouched.
+fn cycle_sites(src:&str)->Result<String,&'static str> {
+    let mut t=lexer::scan(src)?;
+    let (_,_,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
+    let word=|i:usize| &src[t[i].start..t[i].end];
+    let mut out=String::from("[");
+    for (a,b) in ranges {
+        let class=word(a)=="class" && b>=a+4 && t[a].class_body>a+1 && name(word(a+1));
+        if !class && !matches!(word(a),"let"|"const") {continue;}
+        if out.len()>1 {out.push(',');}
+        out.push('[');
+        out.push_str(&t[a].start.to_string());
+        out.push(',');
+        out.push_str(&t[a].end.to_string());
+        if class {
+            out.push(',');
+            crate::data::quote(word(a+1),&mut out);
+            out.push(',');
+            out.push_str(&t[b-1].end.to_string());
+        }
+        out.push(']');
+    }
+    out.push(']');
+    Ok(out)
+}
+
 fn hoist(src:&str)->Result<String,&'static str> {
     let mut t=lexer::scan(src)?;
     let (_,bindings,ranges)=parser::link_scope(src,&mut t,requests::Graph::new(true))?;
@@ -710,6 +738,7 @@ pub fn prepare(input:&str)->Result<String,&'static str> {
     if matches!(header,"#enums"|"#enums!") {return crate::ts_runtime::exported_enums(src,header=="#enums!");}
     if let Some(keys)=header.strip_prefix("#enum-sites ") {return enum_sites(keys,src);}
     if header=="#constants" {return constants(src);}
+    if header=="#cycle" {return cycle_sites(src);}
     if header=="#hoist" {return hoist(src);}
     if let Some(spans)=header.strip_prefix("#linked-syntax ") {return linked_syntax(spans,src);}
     if header=="#namespace" {

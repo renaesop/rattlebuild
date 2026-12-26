@@ -110,7 +110,9 @@ test('a cycle can list names without reading a binding before initialization',as
   assert.equal(ns.shared,ns)
   assert.deepEqual(ns.keys,['keys','n','shared',Symbol.toStringTag])
   input['loop.js']='import * as shared from "./state";export {shared};export const keys=Object.getOwnPropertyDescriptor(shared,"n")'
-  await assert.rejects(open(emit(input)),ReferenceError)
+  const early=(await open(emit(input))).ns
+  assert.equal(early.keys.value,undefined)
+  assert.equal(early.n,6)
 })
 
 test('a dynamic import, a static alias and a method share one namespace in wrapped bundles',async()=>{
@@ -234,6 +236,6 @@ test('a require during cyclic evaluation copies names without reading an uniniti
     assert.equal(api.default.other.reader.read(),api.default)
     assert.equal(api.default.read(),api.default)
     input['reader.js']='const saved=require("./start").default;export function read(){return saved}'
-    assert.throws(()=>cjs(emit(input,{format:'cjs',minify})),ReferenceError)
+    assert.equal(cjs(emit(input,{format:'cjs',minify})).default.read(),undefined)
   }
 })
