@@ -2,7 +2,7 @@
 
 One Wasm compiler bundles TypeScript, JSX and CSS on **Windows, macOS and Linux (including RISC-V)**. It also runs in your browser.
 
-[▶ Open Playground](https://renaesop.github.io/rattlebuild/) · [Full guide](docs/guide.md) · [Benchmarks](benchmark/README.md) · [中文](README.zh-CN.md)
+[▶ Open Playground](https://renaesop.github.io/rattlebuild/) · [MoonBit ES module linker](moonbit/) · [Full guide](docs/guide.md) · [Benchmarks](benchmark/README.md) · [中文](README.zh-CN.md)
 
 ## Build a frontend with Node.js
 
@@ -66,4 +66,4 @@ Medians in ms for a separate 65-file JS project. Warm builds repeat identical in
 
 These results use the repository build. The npm preview dev.84 predates these optimizations. Rattlebuild passes [16,819 of 16,828 direct esbuild 0.28.2 checks](test/upstream/README.md#esbuild-0282-compatibility-update). Coverage gaps remain. The full build exceeds the 200 KB gzip target.
 
-[MIT](LICENSE) · [Releases](https://github.com/renaesop/rattlebuild/releases) · [MoonBit ES module linker](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
+[MIT](LICENSE) · [Releases](https://github.com/renaesop/rattlebuild/releases)

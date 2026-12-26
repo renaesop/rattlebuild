@@ -2,7 +2,7 @@
 
 用同一份 Wasm 编译器在 **Windows、macOS、Linux（含 RISC-V）** 和浏览器中打包 TypeScript、JSX 和 CSS。
 
-[▶ 在线试用](https://renaesop.github.io/rattlebuild/) · [完整指南](docs/guide.zh-CN.md) · [性能实测](benchmark/README.md) · [English](README.md)
+[▶ 在线试用](https://renaesop.github.io/rattlebuild/) · [MoonBit ES 模块链接器](moonbit/) · [完整指南](docs/guide.zh-CN.md) · [性能实测](benchmark/README.md) · [English](README.md)
 
 ## 在前端项目中使用
 
@@ -66,4 +66,4 @@ await build({ entryPoints: ['src/main.ts'], bundle: true, outdir: 'dist' })
 
 以上为仓库源码实测，npm 预览版 dev.84 尚未包含这些优化。对照 esbuild 0.28.2，[直接检查](test/upstream/README.md#esbuild-0282-compatibility-update)通过 16,819 / 16,828，覆盖仍不完整。完整版 gzip 超过 200 KB 目标。
 
-[MIT](LICENSE) · [发布记录](https://github.com/renaesop/rattlebuild/releases) · [MoonBit ES 模块链接器](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
+[MIT](LICENSE) · [发布记录](https://github.com/renaesop/rattlebuild/releases)

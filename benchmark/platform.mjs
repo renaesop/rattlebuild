@@ -55,6 +55,12 @@ try {
   assert.equal(css.trim(), 'a{color:red}')
   report.css = hash(css)
   await stop()
+  // The three-process sampler runs the linker once after collecting all host timings.
+  if (!process.argv.includes('--host-only')) {
+    const { measureMoonBit } = await import('./moonbit.mjs')
+    report.moonbit = await measureMoonBit()
+    console.error(platform, 'MoonBit JS, 65 files, median ms', report.moonbit.medianMs)
+  }
   console.log(JSON.stringify(report, null, 2))
 } finally {
   rmSync(dir, { recursive: true, force: true })

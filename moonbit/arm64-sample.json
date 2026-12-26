@@ -1,0 +1,88 @@
+{
+  "platform": "darwin-arm64",
+  "node": "v24.20.0",
+  "v8": "13.6.233.17-node.53",
+  "execution": "native",
+  "wasm": "422539d698b5a713b453d2f7bc614447c57b7333f3291601addca3f62ef9422d",
+  "host": "eb75f9353b25890d22069c4d7731f20f69175ca4dd0fccdd7564c530bf608442",
+  "moonbit": {
+    "target": "MoonBit JS",
+    "manifest": "7409874a25028b469f0f90e948311aa9902e00f44d0695943307fd9546ea01f0",
+    "outputs": [
+      {
+        "stage": "first",
+        "expected": 44988,
+        "files": 65,
+        "sha256": "b604db307da704f101c8ad4acc7e1a447cf64f9c7e5668152017b748f2ac5126"
+      },
+      {
+        "stage": "repeat",
+        "expected": 44988,
+        "files": 65,
+        "sha256": "b604db307da704f101c8ad4acc7e1a447cf64f9c7e5668152017b748f2ac5126"
+      },
+      {
+        "stage": "oneEdit",
+        "expected": 44991,
+        "files": 65,
+        "sha256": "5971ee2cca3772384dbb80e2d131d9f30bf9030f68c860b3b301759994de776c"
+      },
+      {
+        "stage": "allEdited",
+        "expected": 47292,
+        "files": 65,
+        "sha256": "94ee59a274202439a132ea2b50371073bf10a7e5ff429e969725437ccc6e5931"
+      },
+      {
+        "stage": "restore",
+        "expected": 44988,
+        "files": 65,
+        "sha256": "b604db307da704f101c8ad4acc7e1a447cf64f9c7e5668152017b748f2ac5126"
+      }
+    ],
+    "warmups": 2,
+    "samples": [
+      {
+        "full": 38.113,
+        "edit": 2.092
+      },
+      {
+        "edit": 1.213,
+        "full": 38.325
+      },
+      {
+        "full": 40.249,
+        "edit": 1.752
+      },
+      {
+        "edit": 2.213,
+        "full": 37.28
+      },
+      {
+        "full": 37.697,
+        "edit": 2.104
+      },
+      {
+        "edit": 2.114,
+        "full": 37.793
+      },
+      {
+        "full": 39.088,
+        "edit": 2.095
+      },
+      {
+        "edit": 2.02,
+        "full": 41.056
+      },
+      {
+        "full": 38.581,
+        "edit": 2.342
+      }
+    ],
+    "medianMs": {
+      "full": 38.325,
+      "edit": 2.095
+    },
+    "speedup": 18.294
+  }
+}

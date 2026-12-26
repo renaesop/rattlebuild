@@ -1,3 +1,11 @@
 # The platform checks compare the exact bytes shipped to every host.
 /index.mjs text eol=lf
 /dist/rattlebuild.wasm binary
+
+# Keep the MoonBit portable manifest and its hashed inputs stable on Windows.
+/moonbit/*.mbt text eol=lf
+/moonbit/moon.mod text eol=lf
+/moonbit/moon.pkg text eol=lf
+/moonbit/package-lock.json text eol=lf
+/moonbit/make-portable.mjs text eol=lf
+/moonbit/portable/* text eol=lf

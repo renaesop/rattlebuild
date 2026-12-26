@@ -44,7 +44,7 @@ The [earlier six-way run](baseline-dev.84.json) measured the published dev.84 bu
 | [Linux ARM64](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160598924352) | v22.22.0 | 278.24 | 24.34 | 28.58 | 161.21 |
 | [Linux RISC-V (RISE hardware)](https://github.com/renaesop/rattlebuild/actions/runs/51943415579/job/160599357327) | v22.23.5 | 2,790.23 | 230.70 | 244.51 | 2,013.60 |
 
-Native timings are medians of three fresh Node processes per runner. The first TSX build includes compiler initialization. All builds include disk output. Each trial runs the JS graph after TSX in the same process. Hardware, load and Node versions vary.
+Native timings are medians of three fresh Node processes per runner. The [MoonBit linker benchmark](../moonbit/README.md#run-the-portable-linker) runs separately after the host trials. The first TSX build includes compiler initialization. All builds include disk output. Each trial runs the JS graph after TSX in the same process. Hardware, load and Node versions vary.
 
 [Raw measurements](platforms.json) list each job’s trials (`samples`) and reported timings (`ms`) in `outputs` order. CI compares full hashes within each run. The bundle hashes in this file come from a local reference checked against each job’s logged hash prefixes.
 

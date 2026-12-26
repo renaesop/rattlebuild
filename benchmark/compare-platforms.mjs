@@ -23,3 +23,21 @@ for (const report of reports) {
 }
 console.log('\nAll eight JS and TSX bundles and the CSS transform matched byte for byte across targets.')
 console.log('Timings are medians of three fresh Node processes.')
+
+// The linker has its own nine paired measurements after the host trials.
+if (reports.some(r => r.moonbit)) {
+  assert.match(reference.moonbit?.manifest, /^[a-f0-9]{64}$/)
+  assert.equal(reference.moonbit.outputs.length, 5)
+  for (const row of reference.moonbit.outputs) assert.match(row.sha256, /^[a-f0-9]{64}$/)
+  console.log('\n### MoonBit JS linker · 65 files · 9 paired edits\n')
+  console.log('| Target | Machine | Full median (ms) | Card1 edit median (ms) | Full / edit |')
+  console.log('| --- | --- | ---: | ---: | ---: |')
+  for (const { platform, machine, moonbit } of reports) {
+    assert.equal(moonbit?.manifest, reference.moonbit.manifest, platform + ' linker mismatch')
+    assert.deepEqual(moonbit.outputs, reference.moonbit.outputs, platform + ' ESM mismatch')
+    assert.equal(moonbit.samples.length, 9)
+    const { full, edit } = moonbit.medianMs
+    console.log('|', [platform, machine, full, edit, moonbit.speedup + '×'].join(' | '), '|')
+  }
+  console.log('\nAll five ESM graphs matched across targets. Timings exclude file I/O and execution.')
+}

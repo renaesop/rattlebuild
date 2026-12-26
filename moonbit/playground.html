@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Rattlebuild · ES Playground</title>
+<style>
+:root{--ink:#202d30;--muted:#516663;--thin:#cbd5cf;--green:#156150;--paper:#f6f7f1;--amber:#99420e;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);margin:0;font:15px/1.65 system-ui,-apple-system,sans-serif}main{max-width:1152px;margin:auto;padding:0 clamp(16px,4vw,56px) 40px}
+header,nav,.row,footer,.tools,.tabs{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,footer,.row{justify-content:space-between}header{border-bottom:1px solid var(--thin);padding:20px 0 17px}header b{display:flex;align-items:center;gap:9px;font:700 24px Georgia,serif;letter-spacing:-1px}svg{width:27px;height:27px}small,footer,#map,.help{color:var(--muted);font-size:13px}
+h1{margin:28px 0 6px;font:500 clamp(34px,5vw,54px)/1.12 Georgia,serif;letter-spacing:-1px}h2{font-size:19px;margin:0}p{margin:6px 0 16px}
+button,select{font:inherit;color:inherit;background:white;border:1px solid #b2c1b7;cursor:pointer;border-radius:7px;padding:7px 12px;max-width:100%}button:not(:disabled):hover,select:hover{border-color:var(--green)}button[aria-pressed=true]{background:#d9e9dc;color:#114434;border-color:#498372;font-weight:600}button:disabled{opacity:.55;cursor:default}button:focus-visible,select:focus-visible,textarea:focus-visible,pre:focus-visible,summary:focus-visible{outline:3px solid #267cbd;outline-offset:2px}
+#run{background:var(--green);color:white;border-color:var(--green);font-weight:600}nav{justify-content:space-between;margin:22px 0 14px}.tabs{gap:6px}section{display:grid;grid-template-columns:1fr 1fr;gap:14px}article{min-width:0}
+.caption{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 0;font-weight:600;font-size:14px}.caption select{font:13px var(--mono);padding:5px 9px;min-width:0;max-width:75%}
+textarea,pre{width:100%;height:242px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.75 var(--mono);padding:18px;border:1px solid #c8cec6;border-radius:9px;margin:0;background:white;color:inherit;display:block;tab-size:2}pre{background:#192f2f;color:#edf5de;border-color:#192f2f}#out{color:#e1f3df}
+#status{overflow-wrap:anywhere;font-weight:600;font-size:14px;line-height:1.6;color:var(--green);margin:14px 0}#status[data-error=true]{color:#a12911}#map,.path,.name{overflow-wrap:anywhere;font:13px/1.6 var(--mono)}
+#routes{border-block:1px solid var(--thin);margin:3px 0 16px;padding:16px 0 8px}#routes select{font:14px var(--mono)}.route{display:grid;grid-template-columns:minmax(100px,20%) 110px 1fr;align-items:center;gap:8px;border-top:1px solid #dbe1d8;padding:9px 0}.route .name{font-weight:600}.tag{font-size:13px;color:var(--green);font-weight:600}.tag.lazy{color:var(--amber)}.path{color:var(--muted)}summary{cursor:pointer}details pre{margin:10px 0;height:auto;max-height:300px}footer{border-top:1px solid var(--thin);margin-top:26px;padding-top:14px}
+@media(max-width:700px){section{grid-template-columns:1fr;gap:8px}textarea,pre{height:188px;padding:12px;font-size:13px}textarea{font-size:16px}button{font-size:14px;padding:7px 10px}nav{align-items:flex-start;gap:14px}.route{grid-template-columns:minmax(0,1fr) auto}.path{grid-column:1/-1}.row{align-items:flex-start}header{padding-block:14px}h1{margin-top:20px}.caption select{max-width:74%}#map{font-size:12px}}
+#local-bar{display:flex;flex-wrap:wrap;gap:9px 14px;align-items:center;padding:12px 0 16px;border-top:1px solid var(--thin)}
+#local-bar .help{margin:0;flex:1 0 210px}
+#entry-choice{max-width:100%;min-width:0}
+#entry-choice select{max-width:min(40vw,240px);font:13px var(--mono)}
+#local-error{color:#a12911;font-size:14px;overflow-wrap:anywhere}
+#local-error:empty{display:none}
+button[hidden],[hidden]{display:none!important}
+</style>
+</head>
+<body><main>
+<header><b><svg aria-hidden="true" viewBox="0 0 30 30" fill="none" stroke="#156150" stroke-width="3"><path d="M4 26V5h13l8 8-8 8H9M15 16l10 10"/></svg>Rattlebuild</b><small>MoonBit / ES Modules</small></header>
+<h1>ES Playground</h1>
+<p>编辑任意源文件，查看生成的模块。切换入口可以比较同一文件何时加载。代码只在本机转换，不执行。</p>
+<nav aria-label="样例和操作"><div class="tabs"><button id="ts">结算页 TS</button><button id="jsx">AI 生成的 JSX</button><button id="multi">双入口商店</button><button id="local" hidden>本机文件</button></div>
+<div class="tools"><button id="restore">还原本例</button><button id="run">构建模块</button></div></nav>
+<div id="local-bar">
+  <input id="local-files" hidden type="file" multiple accept=".mjs,.js,.ts,.tsx,.jsx,.css">
+  <button id="open-local" type="button" aria-describedby="file-help">打开本机文件…</button>
+  <input id="folder-files" hidden type="file" webkitdirectory multiple>
+  <button id="open-folder" type="button" aria-describedby="file-help" hidden>打开项目文件夹…</button>
+  <label id="entry-choice" hidden>构建入口 <select id="local-root"></select></label>
+  <p class="help" id="file-help">请选择源码文件或项目目录。只在本页读取 JS、TS、JSX、TSX、CSS 和根目录 package.json 的依赖名。重新选择会替换当前项目。</p>
+</div>
+<p role="alert" id="local-error"></p>
+<section><article><div class="caption"><label for="file">源文件</label><select id="file"></select></div><textarea id="edit" aria-label="源代码" spellcheck="false" autocapitalize="off"></textarea></article>
+<article><div class="caption"><label for="target">输出</label><select id="target" disabled></select></div><pre id="out" tabindex="0" aria-label="已生成的代码"></pre></article></section>
+<div id="status" role="status"></div>
+<div id="mapping" hidden>
+<div class="row"><label for="mode">JSX 生成方式</label>
+<select id="mode"><option value="automatic">自动引入本地运行时</option><option value="host">接入宿主 React</option><option value="classic">传统模式，需提供 React</option></select></div>
+<p class="help" id="bindings"></p>
+</div>
+<div id="routes" hidden>
+<div class="row"><h2>加载路径</h2><div class="tools"><label for="page">入口</label><select id="page"></select></div></div>
+<p class="help" id="explain"></p>
+<div id="tree"></div>
+</div>
+<p id="map"></p>
+<details><summary>查看本例全部源文件</summary><pre id="deps"></pre></details>
+<footer><span>在编辑区按 ⌘ / Ctrl + Enter 构建。切换样例会保留编辑。</span><button id="save" disabled>导出构建结果 JSON</button></footer>
+<!-- notices -->
+</main>
+<script type="module" src="./playground.mjs"></script></body></html>

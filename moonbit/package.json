@@ -1,0 +1,1 @@
+{"name":"rattlebuild-moon","private":true,"version":"0.1.0","type":"module","engines":{"node":">=22.22.0"},"dependencies":{"es-module-lexer":"3.0.6"}}

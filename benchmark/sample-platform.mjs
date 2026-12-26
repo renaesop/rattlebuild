@@ -6,7 +6,7 @@ import { medians } from './platform-report.mjs'
 
 const script = fileURLToPath(new URL('platform.mjs', import.meta.url))
 const trials = Array.from({ length: 3 }, () => JSON.parse(execFileSync(
-  process.execPath, [script, ...process.argv.slice(2)], { stdio: ['ignore', 'pipe', 'inherit'] }
+  process.execPath, [script, process.argv[2] || '', '--host-only'], { stdio: ['ignore', 'pipe', 'inherit'] }
 )))
 const samples = trials.map(report => report.results.map(row => row.ms))
 const [reference, ...others] = trials.map(({ results, ...metadata }) => ({
@@ -15,4 +15,7 @@ const [reference, ...others] = trials.map(({ results, ...metadata }) => ({
 for (const trial of others) assert.deepEqual(trial, reference, 'Platform output changed between trials')
 const times = medians(samples)
 const results = reference.results.map((row, i) => ({ ...row, ms: times[i] }))
-console.log(JSON.stringify({ ...reference, results, samples }, null, 2))
+const { measureMoonBit } = await import('./moonbit.mjs')
+const moonbit = await measureMoonBit()
+console.error(reference.platform, 'MoonBit JS, 65 files, median ms', moonbit.medianMs)
+console.log(JSON.stringify({ ...reference, results, samples, moonbit }, null, 2))
