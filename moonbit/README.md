@@ -164,3 +164,24 @@ To compare the portable editor with Node on the original UI, install Python
 Playwright and Chromium, build the offline page as above, and run
 `python3 test_folder.py ../editor.html /path/to/main/playground ../reports`.
 This test copies only the known sample files into a temporary tree.
+
+## Build the upstream editor UI
+
+This check compiles the playground itself, not just its starter example.
+Use a trusted disposable checkout of Rattlebuild main at
+`f2fcd0580acbca8e212d5b128a317b76d90672aa` as MAIN. Run from moonbit/
+after the MoonBit build. The browser suite needs Chromium.
+
+~~~sh
+npm ci --prefix "$MAIN/playground" --ignore-scripts
+CHROME_BIN=/path/to/chromium node check-playground.mjs "$MAIN"
+RATTLEBUILD="$MAIN" CHROME_BIN=/path/to/chromium node check-playground.mjs "$MAIN"
+~~~
+
+MoonBit resolves and links the UI. The check compares four template exports
+with their original text and requires Vite to load all eleven linked
+modules. Vite still packages the final site and third-party dependencies.
+The test host embeds two specific local fonts. The upstream worker and
+React preview runtime are unchanged. The upstream test suite exercises
+the editor, all fifteen templates, recovery after errors, and mobile
+layout. A temporary test directory is removed on exit. No site is published.
