@@ -54,7 +54,7 @@ Full compatibility requires adapters for internal Go assertions, complex diagnos
 
 ## esbuild 0.28.2 compatibility update
 
-A single full run of `npm run test:upstream` on Linux x64 with Node.js 22.22.0 passed **16,819 of 16,828 checks** (99.95%). This includes all 13 Wasm CLI checks with the native esbuild 0.28.2 reference available. The archive and expected outputs are unchanged.
+A single full run of `npm run test:upstream` on Linux x64 with Node.js 22.22.0 passed **16,819 of 16,828 checks** (99.95%). The dev.84 run used the native esbuild 0.28.2 reference and exercised all 13 Wasm CLI checks. Nine passed. The four failures exercise files outside the project or inputs above the 256 KiB limit. The archive and expected outputs are unchanged.
 
 Compared with the dev.83 Linux baseline of 16,730 passes, `node scripts/compat-coverage.mjs` reported 89 fixes, no missing checks, no added checks and no regressions.
 
@@ -66,7 +66,7 @@ Compared with the dev.83 Linux baseline of 16,730 passes, `node scripts/compat-c
 | Wasm CLI | 9 | 4 |
 | End-to-end CLI | 1,470 | 0 |
 
-The strict command still exits with status 1. The inventory also tracks 1,400 Go parent functions and 33 Make targets with overlapping coverage. In a separate full run, `npm test` passed 2,877 tests with no failures. Two tests require a case-insensitive filesystem and were skipped on this Linux volume.
+The strict command still exits with status 1. The inventory also tracks 1,400 Go parent functions and 33 Make targets with overlapping coverage. The dev.84 verification found the same nine failing check IDs and the same pending inventory as the preceding run. In a separate full run, `npm test` passed 2,900 tests with no failures. Two tests require a case-insensitive filesystem and were skipped on this Linux volume.
 
 The parser adapter now runs Go parser diagnostics through `printParsed`, as it does for printed output. The pinned parser chooses a JSX loader hint based on [the calling API](https://github.com/evanw/esbuild/blob/609683d892977362a0f99026cb74b96263d728a9/internal/js_parser/js_parser.go#L4040-L4052). The runner still compares the full log. JavaScript and command-line hints have separate [API tests](../esbuild-parity.test.mjs) and [CLI tests](../cli.test.mjs).
 

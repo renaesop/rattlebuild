@@ -1,0 +1,15 @@
+{
+  "name": "rattlebuild-benchmark",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bench": "node run.mjs"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "esbuild-wasm": "0.28.2",
+    "memfs": "4.57.0",
+    "playwright-core": "1.62.1",
+    "webpack": "5.114.4"
+  }
+}

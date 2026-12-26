@@ -1,21 +1,36 @@
-# Rattlebuild
+# [![Rattlebuild](docs/cover.svg)](https://renaesop.github.io/rattlebuild/)
 
-[在线试用](https://renaesop.github.io/rattlebuild/) · [英文文档](README.md) · [发布文件](https://github.com/renaesop/rattlebuild/releases)
-· [MoonBit ES 模块链接器](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
+<p align="center">
+  <strong>在浏览器里改一行 TSX，看 React 组件当场变样。</strong>
+</p>
+<p align="center">
+  <a href="https://renaesop.github.io/rattlebuild/"><b>▶ 打开 Playground</b></a>　·　<a href="#npm-预览版">快速上手</a>　·　<a href="#实测对比">性能实测</a>　·　<a href="README.md">English</a>
+</p>
+<p align="center">
+  <a href="https://www.npmjs.com/package/rattlebuild"><img alt="npm next" src="https://img.shields.io/npm/v/rattlebuild/next?label=npm%20next&amp;color=47bc90"></a>
+  <a href="https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-397b72"></a>
+</p>
 
-用 Rattle 实现的轻量级 JavaScript 和 TypeScript 转换器，可在浏览器和 Node.js 中运行。词法分析、语法解析、类型擦除、JSX 转换、Tree Shaking、记录源码位置和代码输出都在 Wasm 中完成。JavaScript 负责加载 Wasm、连接模块、合并源码映射、调用插件和读写文件。
+**Rattlebuild** 是一个用 [Rattle](https://github.com/anthropics/rattle) 编写的实验性编译器和打包器。它把 JavaScript、TypeScript、JSX 和 CSS 编译工作留在本地，同一份 WebAssembly 能在浏览器和 Node.js 里运行。API 参考 [esbuild](https://esbuild.github.io/api/)。
 
-## esbuild 兼容性
+| 浏览器完整版 | 运行时 npm 依赖 | [esbuild 0.28.2 直接检查](test/upstream/README.md#esbuild-0282-compatibility-update) |
+| :---: | :---: | :---: |
+| **809 KB** · Brotli | **0** | **16,819 / 16,828** |
 
-JavaScript API 的 `version` 和命令行的 `--version` 返回目标 esbuild 版本 `0.28.2`。要获取当前 Rattlebuild 的包版本，请读取 `rattlebuildVersion`。已覆盖的范围和剩余差异见[上游测试说明](test/upstream/README.md)。
+[![在浏览器中用 Rattlebuild 编辑 React 和 CSS，右侧实时显示山湖卡片](docs/playground.png)](https://renaesop.github.io/rattlebuild/)
 
-CSS 压缩默认按 esbuild 的规则对颜色取整、合并简写属性和处理嵌套。若需要原有的颜色精度、回退声明顺序、选择器优先级和条件导入顺序，可在 `transform` 或 `build` 中设置 `preserveCSSSemantics: true`。此选项仅影响 CSS。
+**试试换个日落。** 在 [Playground](https://renaesop.github.io/rattlebuild/) 的 `trails.ts` 中把第一处 `'alpine'` 换成 `'sunset'`，看湖面换色。编译在当前标签页完成，预览在隔离的 iframe 中运行。
 
-当编译器把 `import(name)` 降级为 `require` 时，简单标识符会在 Promise 回调里读取。若紧接着给变量重新赋值，加载的模块可能改变。语法压缩也可能改变类型转换顺序，Tree Shaking 可能跳过未使用的导入属性的 getter。CLI 仍限制在工作目录内读取文件，单个源文件仍有 256 KiB 上限，ES5 输出会保留对象自有的 `__proto__` 数据属性。
+[发布记录](https://github.com/renaesop/rattlebuild/releases) · [上游测试](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) · [MoonBit ES 模块链接器](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
 
 ## npm 预览版
 
-运行 `npm install rattlebuild@next` 可安装完整编译器、TypeScript 声明和 `rattlebuild` 命令行。预览版超过 200 KB 的正式发布预算。已知差异涉及 ES5 原型属性处理、静态 `super`、异步生成器和 CLI 工作目录外的访问。CLI 单个输入上限为 256 KiB。
+```sh
+npm install rattlebuild@next
+```
+
+预览版包含完整编译器、TypeScript 声明和 `rattlebuild` 命令行。预览版超过 200 KB 的正式发布预算。已知差异涉及 ES5 原型属性处理、静态 `super`、异步生成器和 CLI 工作目录外的访问。CLI 单个输入上限为 256 KiB。
 
 ```js
 import { initialize, transform, stop } from 'rattlebuild'
@@ -27,6 +42,48 @@ await stop()
 ```
 
 Node.js 中可以省略初始化。浏览器完整版支持通过 `initialize({ wasmURL, worker: false })` 或 `initialize({ wasmModule })` 预加载可信的 Rattlebuild 模块。编译在调用线程运行。再次初始化前请先调用 `stop()`。
+
+## 实测对比
+
+用 Rattlebuild 0.3.0-dev.84、esbuild 和 esbuild-wasm 0.28.2、webpack 5.114.4 打包同一份 **65 个文件、48,923 字节** 的 ES 模块项目。每次都运行生成的 JavaScript，校验 64 个函数的计算结果。
+
+**在 Chromium 中，Rattlebuild 首次打包用时比 esbuild-wasm 少 57.0%。** 预热后 esbuild-wasm 更快，每次全量打包中位数为 406.00 ms，Rattlebuild 为 561.30 ms。Node.js 下原生 esbuild 预热后最快。
+
+浏览器下载的完整编译器和 JS 入口分别用 Brotli 压缩后，Rattlebuild 合计 **808,978 字节**，esbuild-wasm 合计 **2,720,092 字节**，前者少 **70.3%**。计时使用本地 HTTP 服务和未压缩文件。
+
+![首次与预热打包时间中位数，单位为毫秒，越短越快](docs/benchmark.svg)
+
+| 环境 | 工具 | 首次 ms | 预热后 ms | 产物 B | 产物 gzip B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Node.js | esbuild · native | 53.46 | 15.25 | 50,755 | 3,820 |
+| Node.js | webpack · JS | 793.37 | 78.60 | 76,137 | 6,407 |
+| Node.js | esbuild-wasm | 1,361.84 | 137.92 | 50,755 | 3,820 |
+| Node.js | **Rattlebuild · Wasm** | 1,675.09 | 1,471.59 | 50,771 | 3,841 |
+| Chromium | esbuild-wasm | 2,329.00 | 406.00 | 51,275 | 3,866 |
+| Chromium | **Rattlebuild · Wasm** | 1,001.80 | 561.30 | 51,291 | 3,886 |
+
+Node.js v22.22.0 从磁盘读取输入。Chromium 156.0.8078.79 在主线程运行两款 Wasm 编译器，通过相同的插件读取内存文件。webpack 使用 Node.js 版，未提供可同条件测试的官方浏览器 Wasm 编译器。
+
+首轮从导入编译器计时，含初始化和首次打包。预热后每次重新打包整个项目。表中为 5 次首轮、25 次预热的中位数。目标为 ES2022，关闭压缩和源码映射。最后两列只统计生成的 JS。实测环境为 Linux x64，INTEL(R) XEON(R) PLATINUM 8573C，CPU 配额为 4 核。
+
+[测试设计与复跑说明](benchmark/README.md) · [全部原始数据](benchmark/results.json) · [测试项目生成器](benchmark/workload.mjs)
+
+```sh
+npm ci --ignore-scripts
+npm run build:browser
+npm ci --prefix benchmark --ignore-scripts
+CHROME_BIN=/usr/bin/chromium npm run bench --prefix benchmark
+```
+
+## esbuild 兼容性
+
+浏览器和 Node.js 使用同一套 Rattle 词法分析器、语法分析器、JSX 转换器和代码生成器。JavaScript 入口负责加载 Wasm、链接模块、组合源码映射、调用插件和读写文件。
+
+JavaScript API 的 `version` 和命令行的 `--version` 返回目标 esbuild 版本 `0.28.2`。要获取当前 Rattlebuild 的包版本，请读取 `rattlebuildVersion`。已覆盖的范围和剩余差异见[上游测试说明](test/upstream/README.md)。
+
+CSS 压缩默认按 esbuild 的规则对颜色取整、合并简写属性和处理嵌套。若需要原有的颜色精度、回退声明顺序、选择器优先级和条件导入顺序，可在 `transform` 或 `build` 中设置 `preserveCSSSemantics: true`。此选项仅影响 CSS。
+
+当编译器把 `import(name)` 降级为 `require` 时，简单标识符会在 Promise 回调里读取。若紧接着给变量重新赋值，加载的模块可能改变。语法压缩也可能改变类型转换顺序，Tree Shaking 可能跳过未使用的导入属性的 getter。CLI 仍限制在工作目录内读取文件，单个源文件仍有 256 KiB 上限，ES5 输出会保留对象自有的 `__proto__` 数据属性。
 
 ## 试用
 
@@ -297,7 +354,7 @@ console.log(code)
 - 项目打包时，`icons["arrow-left"]` 这类静态访问可删去 JSON 中未使用的键。动态键访问会保留命名空间。`import { item } from "./data.json"` 可以移除未使用的顶层属性。同时导入默认对象时，具名导出与默认对象的同名属性初始值共享引用。带 `with { type: "json" }` 的文件只提供默认导出。内置文件加载器也支持 `type: "text"` 和 `type: "bytes"`，插件可以自行处理其他属性。关闭打包时，JSON 和文本入口默认输出 CommonJS。
 - 在 `node_modules` 中省略扩展名时优先查找 JavaScript，再查找 TypeScript。以斜杠、`.` 或 `..` 结尾的路径按目录解析。重复入口或资源写入同一路径时，只有输出字节完全相同才能共用该文件。
 - 项目打包会读取包内的 `sideEffects: false` 和相对路径数组。JavaScript 导入先校验再删除未读取的绑定，TypeScript 可以在解析模块路径前省略未使用的导入。`file` 导入提供资源 URL，`copy` 导入保留对复制文件的运行时引用。未指定公开路径时，每个入口按自身所在目录引用资源。
-- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。打包时可读取尾部 `sourceMappingURL` 指向的[非分段输入映射](test/input-maps70.test.mjs)，支持 JSON 数据 URL 和工作目录内的相对路径。链接器不会联网下载映射，也不会逐个打开映射中列出的原始源文件。[普通 CSS 源码映射](docs/parser-specs.md#css-source-maps-and-javascript-output)支持本地导入和 URL 改写，能跟踪选择器、声明及属性值。生成的外层规则、提升的外部导入和文件标签可能没有映射。CSS Modules 和 JSX 打包映射仍待实现。若为目标浏览器展开嵌套规则、改写属性值或添加前缀会使已记录的位置失效，构建会明确报错。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
+- 文件和插件构建从 Rattle 解析器获取静态导入、导入属性、字面量 `require`、动态导入、CSS `@import` 和 `url()`。模块缓存会区分命名空间、后缀和导入属性。打包 JS 和 TS 时，宿主会按实际输出位置合并原生源码映射。打包时可读取尾部 `sourceMappingURL` 指向的[非分段输入映射](test/input-maps70.test.mjs)，支持 JSON 数据 URL 和工作目录内的相对路径。链接器不会联网下载映射，也不会逐个打开映射中列出的原始源文件。[普通 CSS 源码映射](docs/parser-specs.md#css-source-maps-and-javascript-output)支持本地导入和 URL 改写，能跟踪选择器、声明及属性值。生成的外层规则、提升的外部导入和文件标签可能没有映射。[TSX、CSS Modules 和 JSON 打包映射](test/compat84.test.mjs)会保留原始源码位置。若为目标浏览器展开嵌套规则、改写属性值或添加前缀会使已记录的位置失效，构建会明确报错。插件过滤器使用 JavaScript 正则引擎，并拒绝部分 Go 不支持的写法。同步构建不能使用插件。
 - 项目解析器支持 `#/` 开头的包内导入。HTTP、HTTPS 和省略协议的 URL 保留为外部引用。导入 `data:` URL 时可以直接编译 `text/javascript`、`application/json` 和 `text/css`，其他媒体类型保留为外部引用。内置的 `data:` 加载器没有本地目录，不能直接导入磁盘文件。
 - 文件构建支持常见的 `package.json` 导入映射、条件导出、通配符子路径、以斜杠结尾的目录映射、浏览器替换和主入口字段。浏览器映射可重定向或禁用包和文件导入，跨包循环映射会报错。可配置 `alias`、`mainFields`、`conditions`、`platform`、`packages`、`nodePaths` 和 `external`。简单的虚拟项目默认使用相对路径解析器，加上 `bundle: true` 可以显式选择项目解析器。支持字面量 `module.require`、CommonJS 命名空间 getter、再导出和缓存。Node.js 完整解析规则和 ESM 循环初始化仍待补齐。
 - `transform` 的 `banner` 和 `footer` 使用字符串，`build` 使用以 `js` 或 `css` 为键的对象。二进制输入支持 `binary`、`dataurl` 和 `base64`。[二进制加载器](test/bytes67.test.mjs)返回缓冲区长度与输入一致的 `Uint8Array`。所有指定的目标环境都支持时会使用 `Uint8Array.fromBase64`，可以用 `supported: { 'from-base64': true }` 或 `false` 覆盖检测结果。不指定目标或覆盖设置时，可执行构建使用普通字节数组。文件加载器默认按内容生成文件名，可用 `assetNames` 配置 `[name]`、`[hash]`、`[ext]`，用 `publicPath` 设置资源 URL 前缀。
@@ -377,9 +434,9 @@ npm run build:browser
 
 | 浏览器资源 | 原始字节 | gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| `index.mjs` | 353,322 | 116,963 | 99,856 |
-| `dist/rattlebuild.wasm` | 2,409,778 | 893,440 | 706,327 |
-| 合计 | 2,763,100 | 1,010,403 | 806,183 |
+| `index.mjs` | 357,875 | 118,663 | 101,146 |
+| `dist/rattlebuild.wasm` | 2,415,407 | 895,516 | 707,832 |
+| 合计 | 2,773,282 | 1,014,179 | 808,978 |
 
 支持预压缩的服务器可以按请求头 `Accept-Encoding` 选择 `.br`、`.gz` 或原文件。返回压缩文件时设置对应的 `Content-Encoding`，并对这些资源返回 `Vary: Accept-Encoding`。保留原请求地址，JS 和 Wasm 的 MIME 类型分别为 `text/javascript` 和 `application/wasm`。如果托管服务自带压缩功能，只需部署原文件和许可证。运行 `npm run test:browser` 可重新构建并验证压缩内容及 API。
 
@@ -389,21 +446,21 @@ npm run build:browser
 
 | 入口和使用场景 | gzip 字节 | Brotli 字节 |
 | --- | ---: | ---: |
-| `index.mjs` 仅转换脚本或数据 | 786,631 | 618,795 |
-| `index.mjs` 仅转换 CSS | 205,377 | 166,661 |
-| `index.mjs` 两类都转换 | 970,424 | 766,008 |
-| `lazy.mjs` 先转换脚本或数据 | 789,872 | 621,433 |
-| `lazy.mjs` 先转换 CSS | 208,618 | 169,299 |
+| `index.mjs` 仅转换脚本或数据 | 790,634 | 622,111 |
+| `index.mjs` 仅转换 CSS | 208,285 | 168,984 |
+| `index.mjs` 两类都转换 | 974,653 | 769,535 |
+| `lazy.mjs` 先转换脚本或数据 | 791,926 | 623,230 |
+| `lazy.mjs` 先转换 CSS | 209,577 | 170,103 |
 
 `index.mjs` 导出 `transform`、`transformSync`、`stop` 和两个版本号。保留 `dist/script.wasm`、`dist/css.wasm` 及许可证。按实际 loader 加载模块，包含 `default` 推断的文件类型。CSS 指定 `globalName` 时还需要脚本模块校验名称。
 
-`lazy.mjs` 还支持打包、上下文、诊断格式化和元文件分析。部署时另保留 `full/`。首次使用 `build` 或 `context` 会再下载完整浏览器入口和 Wasm，合计 806,183 字节 Brotli。成功后转换也会复用完整版。如果大多数会话都要打包，优先用 `dist/browser/index.mjs`。
+`lazy.mjs` 还支持打包、上下文、诊断格式化和元文件分析。部署时另保留 `full/`。首次使用 `build` 或 `context` 会再下载完整浏览器入口和 Wasm，合计 808,978 字节 Brotli。成功后转换也会复用完整版。如果大多数会话都要打包，优先用 `dist/browser/index.mjs`。
 
 浏览器中先用异步 `transform` 预热相应语言，随后可用 `transformSync`。混合入口的 `buildSync` 需要先完成一次异步 `build` 或 `context`。并发调用共享加载任务，`stop()` 清空编译缓存。所有入口都保留原有输入大小和路径限制。
 
 ## 体积与验证
 
-体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.83 的 Wasm 为 2,409,778 字节，gzip 后为 893,440 字节。体积检查仍使用仓库根目录的可读版 JavaScript 入口，分别 gzip 后合计 1,071,555 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
+体积目标按十进制 KB 计量，要求 gzip 后严格小于 200,000 字节。在 Linux x64 上使用 Node.js 22.22.0 测量，v0.3.0-dev.84 的 Wasm 为 2,415,407 字节，gzip 后为 895,516 字节。体积检查仍使用仓库根目录的可读版 JavaScript 入口，分别 gzip 后合计 1,076,456 字节。不同平台和 zlib 版本的结果可能略有差异。测试归档、命令行、Node 服务器与工作线程模块、开发工具不进入浏览器包。当前开发版已经超出预算。开发版 CI 使用 `npm run size:report` 报告超额，非开发版和 `npm run size` 仍严格检查上限。
 
 完整版在 Binaryen 之后运行[最后一道 Wasm 代码生成步骤](scripts/wasm-codegen.mjs)，共享栈保护、诊断位置还原和连续写入指令，并简化泛型迭代器中的条件分支。引用频率最高的一组函数保留原始指令。额外调用可能让部分输入处理变慢。模块仍只有原来的四个宿主导入，无需额外运行时依赖。运行 `node --test test/wasm-codegen.test.mjs` 可验证内存越界、栈保护和诊断行为。
 

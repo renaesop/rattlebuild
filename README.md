@@ -1,25 +1,36 @@
-# Rattlebuild
+# [![Rattlebuild](docs/cover.svg)](https://renaesop.github.io/rattlebuild/)
 
-[![CI](https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml/badge.svg)](https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml)
-[![Upstream compatibility](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml/badge.svg)](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml)
-[Playground](https://renaesop.github.io/rattlebuild/) · [Releases](https://github.com/renaesop/rattlebuild/releases) · [中文](README.zh-CN.md)
-· [MoonBit ES module linker](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
+<p align="center">
+  <strong>Edit TSX in a browser tab. Watch the React component update.</strong>
+</p>
+<p align="center">
+  <a href="https://renaesop.github.io/rattlebuild/"><b>▶ Open Playground</b></a>　·　<a href="#npm-preview">Quick start</a>　·　<a href="#benchmarks">Benchmarks</a>　·　<a href="README.zh-CN.md">中文</a>
+</p>
+<p align="center">
+  <a href="https://www.npmjs.com/package/rattlebuild"><img alt="npm next" src="https://img.shields.io/npm/v/rattlebuild/next?label=npm%20next&amp;color=47bc90"></a>
+  <a href="https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/renaesop/rattlebuild/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-397b72"></a>
+</p>
 
-An experimental compiler and bundler for the browser and Node.js. The lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer are written in [Rattle](https://github.com/anthropics/rattle) and compiled to WebAssembly. The JavaScript host loads Wasm, connects modules, assembles source maps, invokes plugins and handles file I/O.
+**Rattlebuild** is an experimental compiler and bundler written in [Rattle](https://github.com/anthropics/rattle). Compile JavaScript, TypeScript, JSX and CSS locally with the same WebAssembly binary in the browser and Node.js. The API follows a [subset of esbuild](#scope).
 
-The [compact browser build](#compact-browser-build) transfers **806,183 bytes with Brotli** or **1,010,403 bytes with gzip** for the Wasm module and JavaScript host together. No runtime packages, worker, filesystem or server-side compilation required. The API is inspired by [esbuild](https://esbuild.github.io/api/). This experimental implementation covers a [subset](#scope) of its behavior.
+| Full browser download | Runtime npm dependencies | [esbuild 0.28.2 direct checks](test/upstream/README.md#esbuild-0282-compatibility-update) |
+| :---: | :---: | :---: |
+| **809 KB** · Brotli | **0** | **16,819 / 16,828** |
 
-## esbuild compatibility
+[![Rattlebuild playground with a TSX editor and a live React preview of a mountain lake](docs/playground.png)](https://renaesop.github.io/rattlebuild/)
 
-The JavaScript API's `version` and the CLI's `--version` report the pinned esbuild target, `0.28.2`. Use `rattlebuildVersion` for the installed Rattlebuild release. The target version does not imply complete compatibility. See [the upstream checks](test/upstream/README.md) for coverage.
+**Try a sunset.** In the [playground](https://renaesop.github.io/rattlebuild/), open `trails.ts` and change the first `'alpine'` to `'sunset'`. Watch the lake change color. Compilation runs in your tab and the preview runs in a sandboxed iframe.
 
-Minified CSS follows esbuild's byte rounding, shorthand merging and nesting rules by default. Set `preserveCSSSemantics: true` in `transform` or `build` to keep Rattlebuild's more conservative color precision, fallback order, selector specificity and conditional import ordering. This affects CSS only.
-
-When lowering `import(name)` to `require`, a simple identifier is read inside the promise callback. Reassigning it immediately can change which module loads. Syntax minification can also change coercion order, and tree shaking can skip unused imported getters. The CLI still confines reads to the working directory, the 256 KiB source limit applies, and ES5 output preserves own `__proto__` data properties.
+[Releases](https://github.com/renaesop/rattlebuild/releases) · [Upstream tests](https://github.com/renaesop/rattlebuild/actions/workflows/upstream.yml) · [MoonBit ES module linker](https://github.com/renaesop/rattlebuild/tree/moonbit-esm/moonbit)
 
 ## npm preview
 
-Install with `npm install rattlebuild@next`. The package includes the full compiler, TypeScript declarations and the `rattlebuild` CLI. The preview exceeds the 200 KB release budget. Known differences include ES5 prototype handling, static `super` and async generator output, and CLI access outside the working directory. The CLI limits each input to 256 KiB.
+```sh
+npm install rattlebuild@next
+```
+
+The package includes the full compiler, TypeScript declarations and the `rattlebuild` CLI. The preview exceeds the 200 KB release budget. Known differences include ES5 prototype handling, static `super` and async generator output, and CLI access outside the working directory. The CLI limits each input to 256 KiB.
 
 ```js
 import { initialize, transform, stop } from 'rattlebuild'
@@ -31,6 +42,48 @@ await stop()
 ```
 
 Initialization is optional in Node.js. The full browser entry can preload a trusted Rattlebuild binary with `initialize({ wasmURL, worker: false })` or `initialize({ wasmModule })`. Compilation runs on the calling thread. Call `stop()` before initializing again.
+
+## Benchmarks
+
+We bundled the same **65-file, 48,923-byte** ES module project with webpack 5.114.4, esbuild and esbuild-wasm 0.28.2, and Rattlebuild 0.3.0-dev.84. Every output ran and returned the expected checksum across all 64 imported functions.
+
+**Rattlebuild took 57.0% less time than esbuild-wasm on the first Chromium build.** Once warm, esbuild-wasm built the project in 406.00 ms and Rattlebuild in 561.30 ms. Native esbuild was fastest on warm Node.js builds.
+
+The full browser compiler and JS host totaled **808,978 bytes** for Rattlebuild and **2,720,092 bytes** for esbuild-wasm with Brotli, a **70.3%** reduction. The timed runs used uncompressed files over local HTTP.
+
+![Median first and warm build times in milliseconds. Shorter is faster.](docs/benchmark.svg)
+
+| Host | Engine | First ms | Warm ms | Bundle B | Bundle gzip B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Node.js | esbuild · native | 53.46 | 15.25 | 50,755 | 3,820 |
+| Node.js | webpack · JS | 793.37 | 78.60 | 76,137 | 6,407 |
+| Node.js | esbuild-wasm | 1,361.84 | 137.92 | 50,755 | 3,820 |
+| Node.js | **Rattlebuild · Wasm** | 1,675.09 | 1,471.59 | 50,771 | 3,841 |
+| Chromium | esbuild-wasm | 2,329.00 | 406.00 | 51,275 | 3,866 |
+| Chromium | **Rattlebuild · Wasm** | 1,001.80 | 561.30 | 51,291 | 3,886 |
+
+Node.js v22.22.0 read from disk. Chromium 156.0.8078.79 ran both Wasm compilers on the main thread using the same in-memory plugin. webpack runs here on Node.js. It has no equivalent official browser Wasm compiler for this test.
+
+First build includes compiler import and initialization. Warm runs repeat the full build. Medians cover 5 first builds and 25 warm builds per engine. All target ES2022 with minification and source maps off. The last two columns measure generated JS. We used Linux x64 on an INTEL(R) XEON(R) PLATINUM 8573C with a four-core quota.
+
+[Method and reproduction](benchmark/README.md) · [Raw samples](benchmark/results.json) · [Fixture generator](benchmark/workload.mjs)
+
+```sh
+npm ci --ignore-scripts
+npm run build:browser
+npm ci --prefix benchmark --ignore-scripts
+CHROME_BIN=/usr/bin/chromium npm run bench --prefix benchmark
+```
+
+## esbuild compatibility
+
+Rattle implements the lexer, parser, JSX lowering, type erasure, tree shaking, CSS and data loaders, source position tracking and printer. The JavaScript host loads Wasm, links modules, assembles source maps, invokes plugins and handles file I/O.
+
+The JavaScript API's `version` and the CLI's `--version` report the pinned esbuild target, `0.28.2`. Use `rattlebuildVersion` for the installed Rattlebuild release. The target version does not imply complete compatibility. See [the upstream checks](test/upstream/README.md) for coverage.
+
+Minified CSS follows esbuild's byte rounding, shorthand merging and nesting rules by default. Set `preserveCSSSemantics: true` in `transform` or `build` to keep Rattlebuild's more conservative color precision, fallback order, selector specificity and conditional import ordering. This affects CSS only.
+
+When lowering `import(name)` to `require`, a simple identifier is read inside the promise callback. Reassigning it immediately can change which module loads. Syntax minification can also change coercion order, and tree shaking can skip unused imported getters. The CLI still confines reads to the working directory, the 256 KiB source limit applies, and ES5 output preserves own `__proto__` data properties.
 
 ## Live playground
 
@@ -316,9 +369,9 @@ For a bundled application that only transforms single files, import the named `t
 
 | Browser asset | Uncompressed | gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| `index.mjs` | 353,322 | 116,963 | 99,856 |
-| `dist/rattlebuild.wasm` | 2,409,778 | 893,440 | 706,327 |
-| Total bytes | 2,763,100 | 1,010,403 | 806,183 |
+| `index.mjs` | 357,875 | 118,663 | 101,146 |
+| `dist/rattlebuild.wasm` | 2,415,407 | 895,516 | 707,832 |
+| Total bytes | 2,773,282 | 1,014,179 | 808,978 |
 
 Each asset has a plain file, a `.gz` copy and a `.br` copy. A server that supports precompressed files can select one per request using `Accept-Encoding`, set the corresponding `Content-Encoding` and send `Vary: Accept-Encoding`. Keep the original URLs and MIME types (`text/javascript` and `application/wasm`). On a host that handles compression itself, deploy only the plain files and licenses. Run `npm run test:browser` to rebuild and check both encodings and the compact API.
 
@@ -328,15 +381,15 @@ With development dependencies installed on Linux x64, run `npm run setup` to pre
 
 | Entry and workload | gzip bytes | Brotli bytes |
 | --- | ---: | ---: |
-| `index.mjs`, scripts or data only | 786,631 | 618,795 |
-| `index.mjs`, CSS only | 205,377 | 166,661 |
-| `index.mjs`, both | 970,424 | 766,008 |
-| `lazy.mjs`, scripts or data first | 789,872 | 621,433 |
-| `lazy.mjs`, CSS first | 208,618 | 169,299 |
+| `index.mjs`, scripts or data only | 790,634 | 622,111 |
+| `index.mjs`, CSS only | 208,285 | 168,984 |
+| `index.mjs`, both | 974,653 | 769,535 |
+| `lazy.mjs`, scripts or data first | 791,926 | 623,230 |
+| `lazy.mjs`, CSS first | 209,577 | 170,103 |
 
 `index.mjs` exports `transform`, `transformSync`, `stop` and both version strings. Deploy it with `dist/script.wasm`, `dist/css.wasm` and the licenses. The loader selects the module, including when `default` infers a loader from the file name. A CSS transform with `globalName` also needs the script module to validate the name.
 
-`lazy.mjs` also supports builds, contexts, message formatting and metafile analysis. Include the `full/` directory with this entry. The first `build` or `context` downloads the complete browser host and Wasm, an additional 806,183 bytes with Brotli. Subsequent transforms reuse the full compiler after a successful build or context creation. Prefer `dist/browser/index.mjs` if most sessions need bundling.
+`lazy.mjs` also supports builds, contexts, message formatting and metafile analysis. Include the `full/` directory with this entry. The first `build` or `context` downloads the complete browser host and Wasm, an additional 808,978 bytes with Brotli. Subsequent transforms reuse the full compiler after a successful build or context creation. Prefer `dist/browser/index.mjs` if most sessions need bundling.
 
 In browsers, warm each language with an async `transform` before using `transformSync`. The mixed entry requires a successful async `build` or `context` before `buildSync`. Concurrent requests share compilation and `stop()` clears the caches. All entries retain the input size and path limits.
 
@@ -344,12 +397,12 @@ In browsers, warm each language with an async `transform` before using `transfor
 
 The **200 KB** budget means strictly fewer than **200,000 bytes** after gzip. CI measures the Wasm alone and the sum of separately compressed Wasm and unminified host JavaScript. The test corpus, Node CLI, Node server and worker modules, and development tools are separate from the browser payload.
 
-| Payload in bytes | Rattlebuild 0.3.0-dev.83 | esbuild-wasm 0.28.2 (historical) |
+| Payload in bytes | Rattlebuild 0.3.0-dev.84 | esbuild-wasm 0.28.2 (historical) |
 | --- | ---: | ---: |
-| Wasm | 2,409,778 | 13,978,850 |
-| Wasm, gzip | 893,440 | 3,726,180 |
-| Wasm + JS | 3,035,560 | 14,032,885 |
-| Wasm + JS, gzip | 1,071,555 | 3,741,507 |
+| Wasm | 2,415,407 | 13,978,850 |
+| Wasm, gzip | 895,516 | 3,726,180 |
+| Wasm + JS | 3,049,762 | 14,032,885 |
+| Wasm + JS, gzip | 1,076,456 | 3,741,507 |
 
 This development version exceeds the budget. Development CI uses `npm run size:report` and warns on an overrun for versions ending in `-dev.N`. Other versions enforce the budget. Run the strict check `npm run size` with Node.js 22.22.0 on Linux x64 to reproduce this measurement of the files at gzip level 9. Compression can vary with the platform and zlib build. The reference numbers were measured for v0.1.0 using the published Wasm and browser.min.js. The feature sets differ substantially. These numbers describe transfer size only.
 
@@ -410,7 +463,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - In **CSS nesting**, switch the browser between Chrome 55, 100 and 120. The compiler uses browser targets for nested rules, media ranges, `inset`, alpha hex colors and selected color functions. Use `supported: { nesting: false }` to request just nesting lowering. Some gradient and wide-gamut conversions remain open. When expanding a parent list would change specificity, the compiler can retain `:is()` and emit `unsupported-css-nesting` for older targets.
 - The CSS loader handles scope preludes, nested rules, keyframes, custom properties, media and support queries, math expressions and URLs. Syntax minification simplifies supported `calc()` expressions and retains unresolved variables and mixed units where needed. Use `charset: "ascii"` to escape non-ASCII CSS text. At EOF, unfinished CSS blocks and functions retain their values and produce a warning with source locations. An unterminated comment raises a syntax error with the recovered CSS in `partialCode`. Some mismatched delimiters still stop compilation.
 - `logOverride` can silence or promote supported warnings in `transform` and `build`. Supported keys include `css-syntax-error`, `invalid-@layer`, `unsupported-@namespace`, `unsupported-css-property`, `impossible-typeof`, `class-name-will-throw`, `assign-to-constant`, `assert-to-with`, `empty-glob`, `confusing-typescript-cast`, `semicolon-after-return`, `unsupported-require-call`, `equals-nan` and `bigint`. The CLI accepts `--log-override:duplicate-object-key=error` and `--log-level=silent`. Silent errors still set a nonzero exit code. A promoted error keeps its original location, notes and suggestion. Fatal syntax errors still abort compilation.
-- Formatted output is the default. Compact printing removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS and TS support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
+- Formatted output is the default. Compact printing removes unnecessary whitespace and many comments. Some license comments may be removed. Preserve required notices separately. `preserveFormatting: true` keeps original JS spacing where possible and preserves CSS source text. JS, TS, JSX, TSX, JSON and CSS loaders support source maps with `sourcemap: true`, `"external"`, `"inline"` or `"both"`.
 - With `bundle: true`, static [ES module namespaces](test/namespace44.test.mjs) share live reads across imports and re-exports. Runtimes with Proxy and Symbol support sorted keys, the module tag and data descriptors that reflect the current value. Without Proxy the fallback uses read-only accessors and ordinary integer key order. Runtime star exports from CommonJS or external modules still have separate interop behavior.
 - `build` accepts `stdin`, disk entries in Node.js or a virtual file map with one or more entry points. Relative modules may omit extensions and use directory indexes. Named, namespace, default, side-effect imports and re-exports are supported. CSS side effects produce an additional style file. By default each entry has its own bundle. With `splitting: true`, ESM builds require `outdir` and can emit shared chunks and lazy entry points. Choose `esm`, `cjs` or `iife` via `format`. Mutable CommonJS exports use getters. Isolated ESM entries and supported lazy chunks retain live exports. Some imports, complex entry re-exports and modules exporting `then` still have limitations.
 - With `external: ['lib', './src/assets/*']`, the package and its subpaths stay external. File patterns also match paths resolved from the working directory. A file matched after resolution gets a path relative to the output JS or CSS file. An exact match on the original import string keeps that spelling. See the [resolver tests](test/externals40.test.mjs).
@@ -429,7 +482,7 @@ The [parser reference](docs/parser-specs.md) maps the ECMA-262 and W3C grammar r
 - In project bundles, a static JSON namespace read such as `icons["arrow-left"]` can omit unused keys. A dynamic read keeps the namespace. `import { item } from "./data.json"` can omit unused top-level properties. If the default object is also used, its `item` property initially shares the same value. A file imported `with { type: "json" }` has only a default export. The built-in file loader also accepts `type: "text"` and `type: "bytes"`. Plugins can handle custom attributes. Non-bundled JSON and text entries default to CommonJS.
 - Under `node_modules`, extension probing prefers JavaScript over TypeScript. A final slash, `.` or `..` selects a directory. Repeated entries or assets may share an output path when the contents match byte for byte.
 - The project linker recognizes `sideEffects: false` and package-relative `sideEffects` arrays. It validates JavaScript imports before pruning unread bindings. TypeScript can omit unused imports before resolution. A `file` import yields a URL, while `copy` retains a runtime module reference. The output directory holds the asset, and nested entries use relative paths unless a public path is set.
-- The file and plugin linker uses Rattle request records for static imports, import attributes, literal `require`, dynamic import, CSS `@import` and `url()`. It preserves separate module identities for namespaces, suffixes and attribute sets. The JS host joins native JS/TS source mappings across module wrappers. Bundles can compose [flat input maps](test/input-maps70.test.mjs) from a trailing `sourceMappingURL` that uses a JSON data URL or a relative path in the working directory. The linker never downloads a map or opens individual original source files listed in it. [Plain CSS maps](docs/parser-specs.md#css-source-maps-and-javascript-output) track selectors, declarations and values across local imports and rewritten URLs. Generated wrappers, hoisted external imports and file labels can be unmapped. Maps for CSS Modules and JSX bundles remain unsupported. Target-specific CSS nesting expansion, value lowering and prefix insertion reject map requests when the rewrite would invalidate recorded positions. Plugin filters use JavaScript regular expressions with checks for several unsupported Go patterns. Async plugins cannot run in `buildSync`.
+- The file and plugin linker uses Rattle request records for static imports, import attributes, literal `require`, dynamic import, CSS `@import` and `url()`. It preserves separate module identities for namespaces, suffixes and attribute sets. The JS host joins native JS/TS source mappings across module wrappers. Bundles can compose [flat input maps](test/input-maps70.test.mjs) from a trailing `sourceMappingURL` that uses a JSON data URL or a relative path in the working directory. The linker never downloads a map or opens individual original source files listed in it. [Plain CSS maps](docs/parser-specs.md#css-source-maps-and-javascript-output) track selectors, declarations and values across local imports and rewritten URLs. Generated wrappers, hoisted external imports and file labels can be unmapped. [Bundled TSX, CSS Modules and JSON](test/compat84.test.mjs) retain authored source positions. Target-specific CSS nesting expansion, value lowering and prefix insertion reject map requests when the rewrite would invalidate recorded positions. Plugin filters use JavaScript regular expressions with checks for several unsupported Go patterns. Async plugins cannot run in `buildSync`.
 - The project resolver accepts `#/` package imports. HTTP, HTTPS and protocol-relative URLs stay external. Imports with `data:` URLs can supply `text/javascript`, `application/json` or `text/css` content. Other media types stay external. The built-in data URL loader has no local directory and cannot import files from disk.
 - File builds support common `package.json` fields, including package imports, conditional and wildcard exports, directory mappings with trailing slashes, browser mappings and entry fields. Browser maps can redirect or disable package and file imports. Circular remappings fail with a diagnostic. Options include `alias`, `mainFields`, `conditions`, `platform`, `packages`, `nodePaths` and `external`. Pass `bundle: true` to select this resolver explicitly for a virtual file map. The original virtual linker still handles simple relative graphs. CommonJS interoperability includes literal `module.require`, namespace getters, re-exports and caching. Full Node.js resolution and cyclic ESM initialization remain open.
 - For `transform`, `banner` and `footer` are strings. For `build`, they are objects keyed by `js` or `css`. Binary inputs can be loaded as `binary`, `dataurl` or `base64`. The `file` loader uses content-based names and supports `assetNames` with `[name]`, `[hash]`, `[ext]` and a separate `publicPath`.

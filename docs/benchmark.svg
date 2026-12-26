@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="Median first and warm build time in milliseconds. Shorter is faster.">
+  <rect width="1200" height="500" rx="22" fill="#0f1c1f"/>
+  <g font-family="Inter,Segoe UI,Helvetica,Arial,sans-serif" font-size="23" fill="#f0fff8">
+  <g font-size="21" letter-spacing="2" font-weight="bold">
+    <text x="38" y="60">NODE.JS</text><text x="38" y="356">CHROMIUM</text>
+    <text x="320" y="60">FIRST BUILD  ·  ms</text><text x="758" y="60">WARM BUILD  ·  ms</text>
+  </g>
+  <path d="M38 80H1160M38 300H1160M38 375H1160" stroke="#344445"/>
+  <g fill="#a6bed6"><text x="38" y="120">esbuild · native</text>
+    <rect x="320" y="103" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="320" y="103" width="6.75" height="15" rx="3" fill="#a6bed6"/>
+    <text x="722" y="120" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">53.46</text>
+    <rect x="758" y="103" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="758" y="103" width="1.93" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="120" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">15.25</text></g>
+  <g fill="#a6bed6"><text x="38" y="168">webpack · JS</text>
+    <rect x="320" y="151" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="320" y="151" width="100.15" height="15" rx="3" fill="#a6bed6"/>
+    <text x="722" y="168" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">793.37</text>
+    <rect x="758" y="151" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="758" y="151" width="9.92" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="168" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">78.60</text></g>
+  <g fill="#a6bed6"><text x="38" y="216">esbuild · Wasm</text>
+    <rect x="320" y="199" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="320" y="199" width="171.91" height="15" rx="3" fill="#a6bed6"/>
+    <text x="722" y="216" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1361.84</text>
+    <rect x="758" y="199" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="758" y="199" width="17.41" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="216" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">137.92</text></g>
+  <g fill="#72e5b4"><text x="38" y="264">Rattlebuild · Wasm</text>
+    <rect x="320" y="247" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="320" y="247" width="211.45" height="15" rx="3" fill="#72e5b4"/>
+    <text x="722" y="264" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1675.09</text>
+    <rect x="758" y="247" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="758" y="247" width="185.77" height="15" rx="3" fill="#72e5b4"/>
+    <text x="1160" y="264" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1471.59</text></g>
+  <g fill="#a6bed6"><text x="38" y="412">esbuild · Wasm</text>
+    <rect x="320" y="395" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="320" y="395" width="294.00" height="15" rx="3" fill="#a6bed6"/>
+    <text x="722" y="412" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">2329.00</text>
+    <rect x="758" y="395" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="758" y="395" width="51.25" height="15" rx="3" fill="#a6bed6"/>
+    <text x="1160" y="412" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">406.00</text></g>
+  <g fill="#72e5b4"><text x="38" y="460">Rattlebuild · Wasm</text>
+    <rect x="320" y="443" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="320" y="443" width="126.46" height="15" rx="3" fill="#72e5b4"/>
+    <text x="722" y="460" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">1001.80</text>
+    <rect x="758" y="443" width="294" height="15" rx="3" fill="#243437"/>
+    <rect x="758" y="443" width="70.86" height="15" rx="3" fill="#72e5b4"/>
+    <text x="1160" y="460" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" text-anchor="end">561.30</text></g>
+  </g>
+</svg>
