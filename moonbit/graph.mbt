@@ -24,7 +24,7 @@ priv struct Input {
 }
 
 ///|
-#derive(ToJson)
+#derive(ToJson, Eq)
 priv struct Artifact {
   source : String
   name : String
@@ -34,7 +34,7 @@ priv struct Artifact {
 }
 
 ///|
-#derive(ToJson)
+#derive(ToJson, Eq)
 priv struct Build {
   entry : String
   entries : Array[String]
@@ -367,8 +367,22 @@ fn finish(plan : Plan) -> Build raise LinkError {
 }
 
 ///|
+#cfg(not(target="native"))
 #export_name("link")
 pub fn link(raw : String) -> String {
+  link_impl(raw)
+}
+
+///|
+/// Native hosts use rattlebuild_link. A session closure stays inside MoonBit.
+#cfg(target="native")
+#export_name("rattlebuild_link")
+pub fn link(raw : String) -> String {
+  link_impl(raw)
+}
+
+///|
+fn link_impl(raw : String) -> String {
   try {
     let input : Input = @json.from_json(
       @json.parse(raw, reject_duplicate_keys=true),

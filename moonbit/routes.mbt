@@ -1,7 +1,7 @@
 ///|
 /// Parent paths are sufficient to reconstruct a witness without serializing
 /// an entire dependency chain at each vertex. The root has an empty parent.
-#derive(ToJson)
+#derive(ToJson, Eq)
 priv struct Visit {
   source : String
   parent : String
@@ -9,7 +9,7 @@ priv struct Visit {
 }
 
 ///|
-#derive(ToJson)
+#derive(ToJson, Eq)
 priv struct EntryRoute {
   root : String
   visits : Array[Visit]

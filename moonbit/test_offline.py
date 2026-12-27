@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from zip_check import check_archive
 from playwright.sync_api import sync_playwright, expect
 
 url = Path(sys.argv[1]).resolve().as_uri()
@@ -44,12 +45,33 @@ with sync_playwright() as api:
                 code = "import {build} from './build.mjs'; console.log(JSON.stringify(await build(JSON.parse(process.argv[1]))))"
                 reference = json.loads(subprocess.check_output(["node","--input-type=module","-e",code,json.dumps(request)]))
                 assert data == reference
+                demo=label in ("initial","store","jsx-auto")
+                archive=check_archive(tab,data,demo)
+                if width==1280 and demo:
+                    (dest/(label+".zip")).write_bytes(archive)
+                if label=="initial":
+                    assert archive==check_archive(tab,data,demo)
                 if width==1280:
                     (dest/(label+".json")).write_text(json.dumps(data,indent=2)+"\n")
             status = tab.locator("#status")
             expect(status).to_contain_text("已生成 3")
             fits()
             verify("initial")
+            select("#file","app/receipt.ts")
+            expect(tab.locator("#target")).to_have_value("app/receipt.ts")
+            select("#file","app/unused.js")
+            for rebuild in (False, True):
+                if rebuild:
+                    tab.click("#run")
+                    expect(status).to_contain_text("已生成 3")
+                expect(tab.locator("#target")).to_have_value("")
+                expect(tab.locator("#out")).to_have_text("该文件未引用，本次没有生成对应模块。")
+                expect(tab.locator("#save")).to_be_enabled()
+            select("#target","lib/money.ts")
+            expect(tab.locator("#out")).to_contain_text("function total")
+            select("#file","app/main.ts")
+            expect(tab.locator("#out")).to_contain_text("export const due")
+            fits()
             tab.click("#multi")
             expect(status).to_contain_text("已生成 6")
             expect(tab.locator("#tree")).to_contain_text("store.js ⇢ card.js ⇢ receipt.js")
@@ -64,6 +86,7 @@ with sync_playwright() as api:
             select("#file","price.ts")
             tab.fill("#edit","export const amount: number = 83")
             expect(tab.locator("#save")).to_be_disabled()
+            expect(tab.locator("#archive")).to_be_disabled()
             tab.press("#edit","Control+Enter")
             expect(status).to_contain_text("已生成 6")
             expect(tab.locator("#out")).to_contain_text("83")
@@ -91,6 +114,7 @@ with sync_playwright() as api:
             tab.fill("#edit","import './Draft.jsx'")
             tab.click("#run")
             expect(status).to_contain_text("构建失败")
+            expect(tab.locator("#archive")).to_be_disabled()
             expect(tab.locator("#out")).to_contain_text("Draft.jsx:2:")
             tab.click("#restore")
             expect(status).to_contain_text("已生成 3")

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from zip_check import check_archive
 from playwright.sync_api import sync_playwright, expect
 
 
@@ -21,7 +22,9 @@ def read_build(p):
     expect(p.locator('#status')).to_contain_text('已生成',timeout=10000)
     with p.expect_download() as download:
         p.click('#save')
-    return json.loads(download.value.path().read_bytes())
+    data=json.loads(download.value.path().read_bytes())
+    check_archive(p,data)
+    return data
 
 def expected(config):
     code="""import {build} from './build.mjs'

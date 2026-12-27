@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from zip_check import check_archive
 from playwright.sync_api import sync_playwright, expect
 
 page = Path(sys.argv[1]).resolve().as_uri()
@@ -51,6 +52,7 @@ with sync_playwright() as pw:
                     p.click('#save')
                 actual=json.loads(download.value.path().read_bytes())
                 assert actual==reference(c)
+                check_archive(p,actual)
                 if width==1280:
                     (out/(label+'.json')).write_text(json.dumps(actual,ensure_ascii=False,indent=2))
                 return actual
@@ -60,8 +62,26 @@ with sync_playwright() as pw:
             data=check('open',config)
             assert data['omitted']==['Draft.jsx']
             p.screenshot(path=str(out/f'local-{width}.png'),full_page=True)
+            def all_sources(values):
+                return '\n\n'.join(name+'\n'+values[name] for name in reversed(files))
+            view=p.locator('#deps')
+            assert view.text_content()==all_sources(files)
             p.select_option('#file','styles.css')
-            p.fill('#edit','p::before { content:"改动 🌿" }')
+            # Watch the hidden overview. A single edit must not rewrite its siblings.
+            view.evaluate('''el=>{
+              window.editedSourceNodes=[]
+              window.sourceWatch=new MutationObserver(records=>{
+                for(const r of records)editedSourceNodes.push([r.type,r.target.data])
+              })
+              sourceWatch.observe(el,{childList:true,characterData:true,subtree:true})
+            }''')
+            css='p::before { content:"改动 🌿" }'
+            p.fill('#edit',css)
+            assert view.text_content()==all_sources({**files,'styles.css':css})
+            assert p.evaluate('() => { sourceWatch.disconnect(); return editedSourceNodes }')==[['characterData',css]]
+            p.locator('details:has(#deps) summary').click()
+            assert view.is_visible() and view.text_content()==all_sources({**files,'styles.css':css})
+            p.locator('details:has(#deps) summary').click()
             expect(p.locator('#save')).to_be_disabled()
             p.press('#edit','Control+Enter')
             updated={**config,'files':{**files,'styles.css':p.locator('#edit').input_value()}}
@@ -74,8 +94,12 @@ with sync_playwright() as pw:
             check('secondary',{**updated,'entry':names[1]})
             p.click('#ts');p.click('#local')
             expect(p.locator('#local-root')).to_have_value(names[1])
+            expect(p.locator('#file')).to_have_value(names[1])
+            expect(p.locator('#target')).to_have_value(names[1])
             p.click('#restore')
             assert check('reset',config)==data
+            expect(p.locator('#file')).to_have_value('App.tsx')
+            expect(p.locator('#target')).to_have_value('App.tsx')
             for bad,message in [
                 ([entry('a.css','')],'脚本'),
                 ([entry('a.js',''),entry('a.js','x')],'同名'),
@@ -87,6 +111,7 @@ with sync_playwright() as pw:
                 expect(p.locator('#local-error')).to_contain_text(message,ignore_case=True)
                 expect(p.locator('#save')).to_be_enabled()
             assert check('preserved',config)==data
+            assert view.text_content()==all_sources(files)
             choose([entry('main.js','globalThis.editorInputExecuted=1')])
             expect(state).to_contain_text('已生成 1')
             assert not p.evaluate("Boolean(globalThis.editorInputExecuted)")

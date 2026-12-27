@@ -1,9 +1,10 @@
 import {init,parse} from './node_modules/es-module-lexer/dist/lexer.asm.js'
 import {transform} from '../rattle/index.mjs'
-import {newSession} from './_build/js/release/build/rattlebuild-moon.js'
+import {newEditor} from './_build/js/release/build/rattlebuild-moon.js'
 import {compiler} from './frontend.mjs'
+import {moduleZip,sampleRunner} from './linked-zip.mjs'
 await init()
-const build=compiler(parse,newSession,transform)
+const build=compiler(parse,newEditor(),transform)
 const $=id=>document.getElementById(id)
 const examples={
  ts:await (await fetch('./example.json')).json(),
@@ -24,24 +25,47 @@ function reset(){
  serial++;result=null
  $('out').textContent='';$('map').textContent='';$('routes').hidden=true
  $('status').textContent='待构建';$('status').dataset.error='false'
+ $('archive').disabled=true
+ $('export-note').textContent=''
  $('save').disabled=true;$('target').disabled=true;options('target',[['构建后可选','']])
 }
 function viewOutput(){
- $('out').textContent=result.files.find(f=>f.source===$('target').value).code
+ const selector=$('target')
+ if(!selector.value){
+   $('out').textContent='该文件未引用，本次没有生成对应模块。'
+   return
+ }
+ selector.querySelector('option[value=""]')?.remove()
+ $('out').textContent=result.files.find(f=>f.source===selector.value).code
 }
-function targetFor(build,src){
- return (build.files.find(f=>f.source===src)??build.files.find(f=>f.source===src+'?raw'))?.source
+function followSource(){
+ const src=$('file').value, selector=$('target')
+ const target=result.files.find(f=>f.source===src)??result.files.find(f=>f.source===src+'?raw')
+ if(!target&&!selector.querySelector('option[value=""]')){
+   const skipped=new Option('未生成对应模块','')
+   skipped.disabled=true
+   selector.prepend(skipped)
+ }
+ selector.value=target?.source??''
+ viewOutput()
 }
 function viewSource(){
  const src=$('file').value
  $('edit').value=selected.files[src]
- const target=result&&targetFor(result,src)
- if(target){
-   $('target').value=target;viewOutput()
- }
+ if(result)followSource()
 }
+// Each file has its own text node. Typing in one file must not rebuild
+// the entire overview (up to 2 MiB), even when the panel is collapsed.
+const sourceNodes=new Map()
 function sources(){
- $('deps').textContent=Object.entries(selected.files).map(([n,b])=>n+'\n'+b).join('\n\n')
+ const content=document.createDocumentFragment()
+ sourceNodes.clear()
+ for(const [name,code] of Object.entries(selected.files)){
+   const node=document.createTextNode(code)
+   content.append((sourceNodes.size?'\n\n':'')+name+'\n',node)
+   sourceNodes.set(name,node)
+ }
+ $('deps').replaceChildren(content)
 }
 function pick(k){
  reset();key=k;selected=examples[k]
@@ -57,6 +81,7 @@ function pick(k){
    $('mode').value=selected.mode??selected.jsx
  }
  options('file',Object.keys(selected.files).map(f=>[f,f]))
+ if(k==='local')$('file').value=selected.entry
  for(const name of Object.keys(examples))$(name).setAttribute('aria-pressed',String(name===k))
  viewSource();sources()
 }
@@ -102,15 +127,18 @@ async function run(){
    result=r
    options('target',r.files.map(f=>[f.name+' · '+f.source,f.source]))
    $('target').disabled=false
-   $('target').value=targetFor(r,$('file').value)??r.routes[0].root
-   viewOutput()
+   followSource()
    options('page',r.routes.map(({root})=>[root,root]))
    $('page').disabled=r.routes.length===1
    tree();$('routes').hidden=false
    $('map').textContent=r.omitted.length?'未引用 · '+r.omitted.join(' · '):''
    const hint=host?(r.external.length?'由宿主提供 '+r.external.join('、')+'。':'未用到宿主模块。'):jsx==='automatic'?'本例用本地模块生成组件树，无需联网。':jsx==='classic'?'运行传统 JSX 输出需要提供 React。':''
    $('status').textContent='已生成 '+r.files.length+' 个模块，跳过 '+r.omitted.length+' 个未引用文件。'+hint
-   $('save').disabled=false
+   $('save').disabled=$('archive').disabled=false
+   const demo=sampleRunner(key,pristine[key],selected,r)
+   const note=demo?'原版示例附 demo.mjs。解压后，在目录中运行 node demo.mjs。':
+     '解压后查看 manifest.json 的 entries。请自行确认运行环境和依赖。'
+   $('export-note').textContent=note+' 包含生成的代码和清单，清单会列出未引用的文件名。'
  }catch(e){
    if(id!==serial)return
    reset();$('status').dataset.error='true';$('status').textContent='构建失败'
@@ -194,7 +222,6 @@ $('local-files').onchange=$('folder-files').onchange=async event=>{
   pristine.local=structuredClone(examples.local)
   $('local').hidden=false
   pick('local')
-  $('file').value=entry;viewSource()
   await run()
  }catch(e){
   if(initial===serial)$('local-error').textContent=e.message
@@ -212,18 +239,33 @@ $('local-root').onchange=()=>{
 $('local').onclick=()=>{pick('local');run()}
 for(const k of Object.keys(examples))$(k).onclick=()=>{pick(k);run()}
 $('mode').onchange=()=>{selected.mode=$('mode').value;run()}
-$('edit').oninput=()=>{selected.files[$('file').value]=$('edit').value;reset();sources()}
+$('edit').oninput=()=>{
+ const name=$('file').value,code=$('edit').value
+ selected.files[name]=code
+ reset()
+ sourceNodes.get(name).data=code
+}
 $('edit').onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();run()}}
 $('target').onchange=viewOutput
 $('file').onchange=viewSource
 $('page').onchange=tree
 $('restore').onclick=()=>{examples[key]=structuredClone(pristine[key]);pick(key);run()}
 $('run').onclick=run
-$('save').onclick=()=>{
- if(!result)return
+function download(blob,ext){
  const link=document.createElement('a')
- const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)+'\n'],{type:'application/json'}))
- link.href=url;link.download='rattlebuild-'+key+'.json';link.click()
+ const url=URL.createObjectURL(blob)
+ link.href=url;link.download='rattlebuild-'+key+ext;link.click()
  setTimeout(()=>URL.revokeObjectURL(url),5000)
+}
+$('save').onclick=()=>{
+ if(result)download(new Blob([JSON.stringify(result,null,2)+'\n'],{type:'application/json'}),'.json')
+}
+$('archive').onclick=()=>{
+ if(!result)return
+ try{
+   download(moduleZip(result,sampleRunner(key,pristine[key],selected,result)),'.zip')
+ }catch(e){
+   $('export-note').textContent='未能打包。请导出 JSON 核对构建结果。'
+ }
 }
 pick('ts');await run()

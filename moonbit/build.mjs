@@ -2,14 +2,14 @@ import { init, parse } from 'es-module-lexer/js'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { resolve, join } from 'node:path'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { newSession } from './_build/js/release/build/rattlebuild-moon.js'
+import { newEditor } from './_build/js/release/build/rattlebuild-moon.js'
 const root = process.env.RATTLEBUILD || fileURLToPath(new URL('../', import.meta.url))
 
 await init()
 
 import {compiler} from './frontend.mjs'
 export function context() {
-  return compiler(parse,newSession,async (raw,opts)=>{
+  return compiler(parse,newEditor(),async (raw,opts)=>{
     const {transform}=await import(pathToFileURL(resolve(root,'index.mjs')))
     return transform(raw,opts)
   })

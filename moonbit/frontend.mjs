@@ -57,6 +57,10 @@ export function compiler(parse,newSession,transform) {
     const refs = asText || loader==='css' ? [] : parse(code)[0].map(i=>{
       if(!['static','dynamic','reexport-star'].includes(i.type) || !i.specifier || i.attributes || i.phase) throw Error('Literal ESM imports only: '+path)
       const deferred=i.type==='dynamic'
+      // The lexer leaves attributes null for dynamic imports. A trailing
+      // comma alone puts attributesStart on the closing parenthesis.
+      if(deferred && i.attributesStart>=0 && i.attributesStart<i.importEnd-1)
+        throw Error('Unsupported dynamic import options: '+path)
       const lo=i.start+Number(deferred),hi=i.end-Number(deferred)
       if(code.slice(lo,hi)!==i.specifier) throw Error('Unsupported import expression: '+path)
       // Use the lexer's boundaries. Only an import keyword followed by

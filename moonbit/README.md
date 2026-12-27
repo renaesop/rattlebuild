@@ -6,6 +6,47 @@
 
 在一次 [macOS ARM64 测试](arm64-sample.json)中，重新构建的中位数为 **38.325 ms**，只改 Card1 后复用会话为 **2.095 ms**，相差 **18.29 倍**。这是同一套代码在预热进程中的比较。两组均排除写盘及执行时间。不同机器和项目的结果会变化。
 
+连续编辑时，每个编辑器只保留上次成功构建中可达模块的输入和输出。输入完全一致时可省去解析，输出的路径、代码、引用和加载方式全部一致时可复用序列化结果。每次仍按当前文件列表重新解析依赖。可以在上面的示例中加入同名的不同扩展名文件，检查歧义提示，再删掉它验证恢复。
+
+For repeated edits, keep one `context()` per project. It retains the last successful graph’s input packets and encoded files in memory. Each build resolves dependencies again, including after a file is added or removed. Small projects may see little benefit. The single-file benchmark above measures warm edits against full rebuilds within one version.
+
+## 用浏览器离线试用
+
+在 `moonbit/` 目录执行以下命令，用 Python 3.10 或更高版本即可。输出路径需为新文件。
+
+~~~sh
+python3 -I -S offline.py --portable ../Rattlebuild.html
+~~~
+
+从仓库根目录也可以直接运行 `python3 -I -S moonbit/offline.py --portable Rattlebuild.html`。脚本按自身位置读取源码，输出路径相对于执行命令的目录。
+
+双击打开生成的 HTML，选择「AI 生成的 JSX」，切到 `Draft.jsx`。未引用时右侧会说明没有生成模块。切回 `Status.jsx`，在首行加上 `import './Draft.jsx'` 后再构建，检查是否定位到草稿第 2 行。删掉引用后再次构建，可以下载结果。
+
+The offline page uses the checked-in MoonBit linker, JS lexer and Wasm compiler.
+No package installation or server is needed. The packer checks the pinned linker
+sources and output hashes. Run `python3 -I -S test_portable_html.py` to check
+the packer. To rebuild the linker from source, follow the steps below.
+OpenAI Codex assisted with these changes and tests.
+
+## 仅用 MoonBit 复现
+
+在本目录用带标准库的 MoonBit SDK 运行下列命令。默认目标无需 Node 或 npm。
+
+~~~sh
+moon run cmd/verify
+moon test
+~~~
+
+第一个例子按需链接结算页和延迟加载的收据。第二个例子将 JSX 运行时和中文标签映射到本地模块，跳过未完成的草稿。输入保留仓库示例转换后的源码和导入位置，依赖图、文件名和输出代码均在运行时生成。运行 `moon run cmd/verify -- --json` 可查看结果。
+
+也可传入自己的小型模块图。以下示例使用 POSIX shell，在不执行代码的情况下输出两个模块、改写后的导入和未使用的文件。将 `./x` 改成 `./z` 并同步更新 spec，可检验依赖缺失时的非零退出状态。
+
+~~~sh
+moon run cmd/verify -- --link '{"roots":["main.js"],"files":[{"path":"main.js","code":"import \"./x\"","refs":[{"lo":8,"hi":11,"spec":"./x","deferred":false}]},{"path":"x.js","code":"export default 42","refs":[]},{"path":"draft.js","code":"","refs":[]}]}'
+~~~
+
+Use already transformed modules. Offsets are zero-based UTF-16 code units excluding the quotes, with an exclusive end. The batch interface handles relative imports. The browser and Node adapters handle TS/JSX transformation and extract references. Pass only small, non-sensitive data on the command line. The samples and tests were prepared with OpenAI Codex.
+
 ## Run the portable linker
 
 From a clean repository checkout, run `node benchmark/moonbit.mjs` with Node.js 22.22 or newer.
@@ -23,6 +64,51 @@ node moonbit/make-portable.mjs
 node --test moonbit/portable.test.mjs
 node benchmark/moonbit.mjs
 ~~~
+
+## Test the native graph linker
+
+With Node.js 22.22+, a POSIX C compiler and the MoonBit SDK pinned in
+`moonbit/portable/manifest.json`, set `MOON_HOME` and run from the repository root.
+
+~~~sh
+node moonbit/check-native.mjs
+~~~
+
+This test needs no npm install. It builds the native static library, compiles a
+small C host and compares its output with both JS entry points on the 65-file
+TSX example. Node executes each linked result and checks its numeric value.
+The C host sees transformed modules and import offsets. The TSX front end
+and JS runtime remain separate. The native library exports `rattlebuild_link`
+to avoid the POSIX `link` symbol. Session closures stay inside MoonBit on
+Native. The JS adapter still exports the same functions. Tested on macOS arm64.
+OpenAI Codex assisted with the change and tests.
+
+## Try an offline handoff
+
+The browser can export a ZIP of emitted ES modules. Select one of the
+three built-in examples, download its ZIP and extract it into an empty
+directory. For an unchanged example in its default mode, inspect the
+modules and run `node demo.mjs` there with Node 22.22 or newer. No npm
+install or local server is required for those examples.
+
+| Example | Output |
+| --- | --- |
+| Settlement page | `42 USD 42.00` |
+| JSX with the embedded runtime | `section 待处理 3` |
+| Store and admin | `42 CNY 42 购物帮助` |
+
+The linker decides reachability, module names, entry order and rewrites.
+The browser writes ZIP records with stored bytes, a fixed date and CRC-32.
+The module files and manifest follow the Node emitter. A manifest includes
+source paths, even filenames of omitted drafts. The ZIP skips their bodies.
+Inspect the generated code before sharing it. Imports marked external still
+need the original host and a stylesheet may need a DOM. The editor neither
+runs nor uploads the input. Local projects, modified sources and the React
+host and classic JSX options do not get a demo runner. Consult the manifest's
+`entries` array instead. JSON export remains available for raw build results.
+
+Run `node --test linked-zip.test.mjs` for writer tests. The offline
+browser test also compares downloaded modules with the source build.
 
 ## Edit a draft in the browser
 
@@ -58,7 +144,18 @@ Expected output is `42 USD 42.00`. The output manifest records which module is d
 3. The linker emits one module per reachable source. It computes the static closure across all entry points. A file that can load both statically and dynamically counts as initial. The JS runtime supplies live bindings, evaluation order and cycles.
 4. In Node.js, keep the function returned by `context()` from `build.mjs` across rebuilds. It reuses transformed code and offsets for an exact filename, source text and JSX mode match. Every build rechecks graph resolution to detect deletions and new ambiguities. Only successful builds replace the cache.
 
+For code-only edits, the MoonBit editor can reuse the encoded routing metadata
+from the last successful build. It still resolves every import. Reuse requires
+the same entries, ordered route witnesses and depths, omitted files and host
+imports. Each emitted file is checked independently. The one-shot linker
+continues to encode the entire result and serves as a test oracle.
+
 Use normalized ASCII paths, plain relative string literals and `.js`, `.mjs`, `.ts`, `.jsx` or `.tsx` files. General package lookup, computed imports, import attributes, CSS modules, source maps and single-file bundling are outside the prototype. The lexer is not a JavaScript syntax checker. Never execute output from untrusted inputs.
+
+Dynamic imports accept a literal path and an optional trailing comma.
+The linker rejects a second argument (including import attributes) before
+emitting files. It also rejects `import.meta` and computed imports.
+Run `node --test imports.test.mjs` to exercise the portable adapter.
 
 ## Link component folders and TypeScript source files
 
