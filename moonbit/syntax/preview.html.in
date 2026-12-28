@@ -30,7 +30,7 @@ footer{font-size:13px;color:#425d55;border-top:1px solid #799687;padding-top:14p
 <header><span>RATTLEBUILD / MOONBIT</span><span>TSX → ESM</span></header>
 <div class="hero"><section>
 <h1>一张票，三份源码</h1>
-<p>两名成人各 18 元。儿童票未定价时按 9 元计，标为 0 时免费。切换票价，查看 MoonBit 如何把 TSX 编译为可执行模块。</p>
+<p>两名成人各 18 元。儿童票未定价时按 9 元计。切换票价，查看 MoonBit 如何处理类型、片段和属性展开，再运行生成的 ES 模块。</p>
 <div class="examples" aria-label="票价选择">
 <button data-case="null">未定价</button><button data-case="0">免费</button>
 <button data-case="650">6.50 元</button><button data-case="error">错配标签</button>
@@ -84,6 +84,7 @@ async function choose(value){
     current.files[file]=current.files[file].replace('</article>','</aside>')
   }else current.files['prices.ts']=current.files['prices.ts'].replace('child: null','child: '+value)
   box.replaceChildren()
+  box.removeAttribute('title')
   box.className=''
   byId('status').textContent='编译中'
   result=JSON.parse(compileProject(JSON.stringify(current)))
@@ -93,7 +94,10 @@ async function choose(value){
     const card=await run(result)
     if(seq!==generation)return
     if(card.tag!=='article'||card.props['data-trip']!=='H17')throw Error('Unexpected output')
-    for(const part of card.children){
+    const [route, group]=card.children
+    if(card.props.title!=='大人 & 儿童'||group.tag!=='ticket-parts')throw Error('Unexpected ticket details')
+    box.title=card.props.title
+    for(const part of [route,...group.children]){
       if(!['small','strong','span'].includes(part.tag))throw Error('Unexpected element')
       const el=document.createElement(part.tag)
       el.textContent=part.children.join('')
@@ -102,6 +106,7 @@ async function choose(value){
     byId('status').textContent='已编译并执行 · '+result.files.length+' 个模块'
   }catch(e){
     if(seq!==generation)return
+    box.removeAttribute('title')
     box.textContent=e.message
     box.className='bad'
     byId('status').textContent='构建失败 · 未展示旧票价'

@@ -50,10 +50,13 @@ try {
     const built = both(project)
     for(const f of built.files) assert.doesNotMatch(f.code,/\?\?|: number|interface Trip|<article/)
     const card = (await load(built)).default
-    assert.deepEqual(card,{tag:'article',props:{'data-trip':'H17'},children:[
+    assert.deepEqual(card,{tag:'article',props:{title:'大人 & 儿童','data-trip':'H17'},children:[
       {tag:'small',props:null,children:['渡口 07 · ','夜航']},
-      {tag:'strong',props:null,children:['¥',amount]},
-      {tag:'span',props:null,children:[kind]}]})
+      {tag:'ticket-parts',props:null,children:[
+        {tag:'strong',props:null,children:['¥',amount]},
+        {tag:'span',props:null,children:[kind]}
+      ]}
+    ]})
     outcomes.push({value,amount,kind})
   }
   const one = (src,entry='in.js')=>({entry,files:{[entry]:src}})

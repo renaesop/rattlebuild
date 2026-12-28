@@ -138,3 +138,81 @@ test "rest children, generic followed by equals and JavaScript greater-or-equal"
   )
   rejects("a.js", "function bad(...a,b){return b;}", "expected ')'")
 }
+
+///|
+test "fragment opening and closing must agree including nested fragments" {
+  let m = transform("x.tsx", "export default <><><b/></><Badge /></>;")
+  assert_eq(
+    m.code,
+    "export default h(Fragment, null, h(Fragment, null, h(\"b\", null)), h(Badge, null));\n",
+  )
+  rejects("x.tsx", "export default <></b>;", "expected </>")
+  rejects("x.tsx", "export default <b></>;", "expected </b>")
+  rejects("x.tsx", "export default <>;", "unclosed JSX")
+  rejects("x.ts", "export default <></>;", "expected identifier")
+}
+
+///|
+test "spread interleaves with explicit properties" {
+  let m = transform(
+    "x.jsx", "export default <a {...one()} hidden {...two()} aria-busy={false} />;",
+  )
+  assert_eq(
+    m.code,
+    "export default h(\"a\", {...one(), \"hidden\": true, ...two(), \"aria-busy\": false});\n",
+  )
+  rejects("x.tsx", "export default <a {extra} />;", "expected ...")
+  rejects("x.tsx", "export default <a {...} />;", "identifier")
+  rejects("x.tsx", "export default <a {...x} n n/>;", "duplicate")
+  rejects("x.tsx", "export default <i __proto__ {...x}/>;", "unsupported JSX")
+}
+
+///|
+test "JSX decodes once and expression strings stay literal" {
+  let m = transform(
+    "x.jsx", "export default <i title='&quot;&apos;'>&lt;&gt; &amp;lt; A&B {\"&amp;\"}</i>;",
+  )
+  assert_eq(
+    m.code,
+    "export default h(\"i\", {\"title\": \"\\\"'\"}, \"<> &lt; A&B \", \"&amp;\");\n",
+  )
+}
+
+///|
+test "numeric references include high Unicode and survive whitespace folding" {
+  let m = transform(
+    "x.tsx", "export default <p>&#x1F50B; &#128267;\r\n  电量&#32; \n  &nbsp;&#10;电池</p>;",
+  )
+  assert_eq(
+    m.code,
+    "export default h(\"p\", null, \"🔋 🔋 电量  \u{00a0}\\n电池\");\n",
+  )
+  let tabs = transform("x.tsx", "export default <i>a\tb</i>;")
+  assert_eq(tabs.code, "export default h(\"i\", null, \"a\\tb\");\n")
+}
+
+///|
+test "entities report original position and reject invalid Unicode" {
+  rejects("x.tsx", "export default <i>\r\n  &#xD800;</i>;", "x.tsx:2:3:")
+  rejects("x.tsx", "export default <p title='a &unknown;'/>;", "x.tsx:1:28:")
+  for
+    entity in [
+      "&#x110000;", "&#999999999999999999999;", "&#x;", "&#xZZ;", "&#;", "&#57343;",
+    ] {
+    rejects(
+      "x.tsx",
+      "export default <p>" + entity + "</p>;",
+      "character reference",
+    )
+  }
+}
+
+///|
+test "child comments do not create an extra child or eat the next token" {
+  let a = transform(
+    "x.tsx", "export default <b>{/* } </b> */}ok{} { // skip \n }{get()}</b>;",
+  )
+  assert_eq(a.code, "export default h(\"b\", null, \"ok\", \" \", get());\n")
+  rejects("x.tsx", "export default <p key={/* absent */} />;", "identifier")
+  rejects("x.tsx", "export default <b>{/*", "unclosed comment")
+}
