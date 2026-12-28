@@ -17,6 +17,13 @@ button:hover{border-color:#05645c}button[aria-pressed=true]{background:#153530;c
 #ticket strong{display:block;font:600 clamp(36px,5vw,70px)/1.5 Georgia,serif;font-variant-numeric:tabular-nums}
 #ticket small{font-size:16px}#ticket span{letter-spacing:.25em}
 #ticket.bad{background:#ffdfd1;color:#95321d}#ticket.bad:before{content:none}
+.fare{margin:18px 0 0;display:flex;align-items:center;gap:12px;font-size:14px}
+.fare input{accent-color:#086154;flex:1;min-width:36px;cursor:pointer;margin:0;height:32px}
+.fare output{font:600 15px ui-monospace,monospace;text-align:right;min-width:6em}
+.confirm{display:flex;align-items:center;gap:9px 16px;flex-wrap:wrap;font-size:14px;margin:14px 0}
+.confirm button{border:0;text-decoration:underline;text-underline-offset:4px;padding:3px 0;color:#14594e}
+.confirm span{color:#14594e}
+.confirm .warn{color:#963217}
 nav{border-top:1px solid #8caa9c;padding-top:18px}
 #status{margin-left:auto;font-size:13px;font-weight:600}
 .code{margin-top:12px;gap:1px;background:#3c5653;border-radius:9px;overflow:hidden}
@@ -30,15 +37,21 @@ footer{font-size:13px;color:#425d55;border-top:1px solid #799687;padding-top:14p
 <header><span>RATTLEBUILD / MOONBIT</span><span>TSX → ESM</span></header>
 <div class="hero"><section>
 <h1>一张票，三份源码</h1>
-<p>两名成人各 18 元。儿童票未定价时按 9 元计。切换票价，查看 MoonBit 如何处理类型、片段和属性展开，再运行生成的 ES 模块。</p>
+<p>两名成人各 18 元。儿童票未定价时按 9 元计。拖动滑块修改 prices.ts，MoonBit 会复用未改动的源码转换结果。可以随时核对全量构建。</p>
 <div class="examples" aria-label="票价选择">
 <button data-case="null">未定价</button><button data-case="0">免费</button>
 <button data-case="650">6.50 元</button><button data-case="error">错配标签</button>
-</div></section><section id="ticket" aria-live="polite">准备编译…</section></div>
+</div>
+<label class="fare" for="cents">儿童票<input id="cents" type="range" min="0" max="1800" step="1" value="900"><output id="shown" for="cents">默认 ¥9.00</output></label>
+</section><section id="ticket" aria-live="polite">准备编译…</section></div>
 <nav aria-label="切换源文件">
 <button data-file="board.tsx">board.tsx</button><button data-file="prices.ts">prices.ts</button>
 <button data-file="view.js">view.js</button><span id="status" role="status"></span>
 </nav>
+<div class="confirm">
+<button id="compare" type="button">核对全量构建</button>
+<span id="comparison" role="status" aria-live="polite"></span>
+</div>
 <div class="code">
 <section class="panel"><h2>01　源码</h2><pre id="source"></pre></section>
 <section class="panel"><h2 id="output">02　生成的 JavaScript</h2><pre id="js"></pre></section>
@@ -46,7 +59,9 @@ footer{font-size:13px;color:#425d55;border-top:1px solid #799687;padding-top:14p
 <footer>MoonBit 源码编译为 JS 后在本页执行。仅运行内置示例，展示 JS、TypeScript 和 JSX 的有限语法。完整编译器另有实现。开发使用 OpenAI Codex 辅助。</footer>
 </main>
 <script type="module">
-const {compileProject} = await import('data:text/javascript;base64,/*COMPILER*/')
+const {compileProject,createCompiler} = await import('data:text/javascript;base64,/*COMPILER*/')
+const edit=createCompiler()
+let rawProject, editResult
 const initial=/*SOURCE*/
 const byId=id=>document.getElementById(id)
 let file='board.tsx', current, result, generation=0
@@ -76,18 +91,29 @@ async function run(build){
 }
 async function choose(value){
   const seq=++generation
+  const cents=byId('cents')
+  const price=value==='null'||value==='error'?900:Number(value)
+  if(!Number.isInteger(price)||price<0||price>1800)throw Error('Invalid fare')
+  cents.value=String(price)
+  const amount='¥'+(price/100).toFixed(2)
+  byId('shown').textContent=value==='error'?'待修复':value==='null'?'默认 '+amount:amount
+  cents.setAttribute('aria-valuetext',amount)
+  byId('comparison').textContent=''
+  byId('comparison').className=''
   const box=byId('ticket')
   for(const b of document.querySelectorAll('[data-case]')) b.setAttribute('aria-pressed',b.dataset.case===value)
   current=structuredClone(initial)
   if(value==='error'){
     file='board.tsx'
     current.files[file]=current.files[file].replace('</article>','</aside>')
-  }else current.files['prices.ts']=current.files['prices.ts'].replace('child: null','child: '+value)
+  }else current.files['prices.ts']=current.files['prices.ts'].replace('child: null','child: '+(value==='null'?'null':price))
   box.replaceChildren()
   box.removeAttribute('title')
   box.className=''
   byId('status').textContent='编译中'
-  result=JSON.parse(compileProject(JSON.stringify(current)))
+  rawProject=JSON.stringify(current)
+  editResult=edit(rawProject)
+  result=JSON.parse(editResult)
   display()
   try{
     if(result.error)throw Error(result.error)
@@ -111,6 +137,14 @@ async function choose(value){
     box.className='bad'
     byId('status').textContent='构建失败 · 未展示旧票价'
   }
+}
+byId('cents').oninput=e=>{file='prices.ts';choose(e.target.value)}
+byId('compare').onclick=()=>{
+  const equal=compileProject(rawProject)===editResult
+  byId('comparison').className=equal?'':'warn'
+  byId('comparison').textContent=equal
+    ?result.error?'两次构建的报错完全一致':'所有模块、路径和依赖逐字一致'
+    :'构建结果有差异，请检查输出'
 }
 for(const b of document.querySelectorAll('[data-case]')) b.onclick=()=>choose(b.dataset.case)
 for(const b of document.querySelectorAll('[data-file]')) b.onclick=()=>{file=b.dataset.file;display()}

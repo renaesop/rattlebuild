@@ -28,6 +28,7 @@ priv struct Packet {
 #derive(@json.FromJson)
 priv struct Request {
   need : String?
+  entry : String?
 }
 
 ///|
@@ -176,22 +177,67 @@ fn transform(path : String, src : String) -> Packet raise Problem {
 }
 
 ///|
-/// MoonBit selects, parses, lowers and links every reachable source.
-fn build(project : Project) -> String raise {
+/// A successful build owns exactly one generation of reachable source
+/// packets. The linker never receives an already-resolved import path here.
+priv struct CompilerState {
+  link : (String) -> (String) -> String
+  mut packets : Map[String, (String, String)]
+}
+
+///|
+fn new_state() -> CompilerState {
+  { link: @linker.make_editor(), packets: Map([]), }
+}
+
+///|
+/// Rebuild the graph from the current directory on every edit. Even a cache
+/// hit must resolve its imports again (new files can introduce ambiguity).
+fn build(project : Project, memo : CompilerState?) -> String raise {
   let names = project.files.keys().collect()
-  let advance = @linker.new_session(
-    Json({ "roots": [project.entry], "names": names }).stringify(),
-  )
+  let directory = Json({ "roots": [project.entry], "names": names }).stringify()
+  let advance = match memo {
+    Some(editor) => (editor.link)(directory)
+    None => @linker.new_session(directory)
+  }
+  let next : Map[String, (String, String)] = Map([])
   let mut state = advance("")
   for _ in 0..<(names.length() + 1) {
     let frame : Request = @json.from_json(@json.parse(state))
-    guard frame.need is Some(path) else { return state }
+    guard frame.need is Some(path) else {
+      if memo is Some(editor) && frame.entry is Some(_) {
+        editor.packets = next
+      }
+      return state
+    }
     guard project.files.get(path) is Some(src) else {
       raise Invalid("missing input: " + path)
     }
-    state = advance(Json(transform(path, src)).stringify())
+    let cached = memo.bind(fn(c) { c.packets.get(path) })
+    let entry = match cached {
+      Some(saved) if saved.0 == src => saved
+      _ => (src, Json(transform(path, src)).stringify())
+    }
+    if memo is Some(_) {
+      next[path] = entry
+    }
+    state = advance(entry.1)
   }
   raise Invalid("unexpected linker request")
+}
+
+///|
+/// One synchronous compiler per editing session. Drop the closure to release
+/// both caches. The argument and result are identical to compile(input).
+pub fn make_compiler() -> (String) -> String {
+  let state = new_state()
+  fn(input) { compile_with(input, Some(state)) }
+}
+
+///|
+#cfg(target="js")
+#export_name("createCompiler")
+pub fn create_compiler() -> (String) -> String {
+  make_compiler()
 }
 
 ///|
@@ -203,11 +249,16 @@ pub fn compile_project(input : String) -> String {
 
 ///|
 pub fn compile(input : String) -> String {
+  compile_with(input, None)
+}
+
+///|
+fn compile_with(input : String, state : CompilerState?) -> String {
   try {
     let project : Project = @json.from_json(
       @json.parse(input, reject_duplicate_keys=true),
     )
-    build(project)
+    build(project, state)
   } catch {
     Invalid(reason) => Json({ "error": reason }).stringify()
     _ => "{\"error\":\"invalid source project\"}"

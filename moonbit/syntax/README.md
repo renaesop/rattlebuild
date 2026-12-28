@@ -38,6 +38,31 @@ node syntax/preview.mjs Ticket.html
 
 [船票示例](tickets.json) 有两张成人票，单价 18 元。儿童票未定价时按 9 元计，合计 45 元。免费时合计 36 元，定为 6.50 元时合计 42.50 元。票面组件来自实际执行生成模块的返回值。示例的标题在属性展开后覆盖默认值，字符引用显示为 &、· 和 ¥。价格和票种放在同一 JSX 片段里，由预览端展开为两个相邻元素。预览文件需要使用新路径。浏览器端只对内置样例中的两个静态依赖做 Blob URL 映射。编辑后想验证任意其他模块，请用上面的原生入口。
 
+## 连续编辑时复用转换结果
+
+打开刚构建的 Ticket.html，拖动儿童票价。预览器会改动 prices.ts 并调用同一个编译会话。点「核对全量构建」，可以对照本次返回的完整字符串。选择「错配标签」会清空旧票价并显示错误。再次拖动即可恢复。
+
+在 Node 22.22 或更新版本，从 moonbit 目录运行下面的示例。调用者只提供源码和相对路径。每个编辑器单独创建一个同步编译函数。用完后释放它的引用。
+
+~~~js
+import {createCompiler, compileProject} from './_build/js/release/build/syntax/syntax.js'
+const edit = createCompiler()
+for (const price of [900, 0, 650]) {
+  const raw = JSON.stringify({entry:'main.ts', files:{
+    'main.ts':'import { cents } from "./price"; export default cents / 100;',
+    'price.ts':'export const cents: number = ' + price + ';'
+  }})
+  const result = edit(raw)
+  if (result !== compileProject(raw)) throw Error('outputs differ')
+  console.log(JSON.parse(result).files)
+}
+~~~
+
+MoonBit 入口是 make_compiler()。同一路径内容逐字相同时，复用其上次生成的代码和引用位置。每次从当前文件列表重新解析引用，所以同名候选和文件删除都能触发诊断。上一次成功时可达的文件才会保留，编译错误不覆盖它们。项目 JSON 仍需解码，改动所有组件时复用价值有限。
+
+运行 `node syntax/edit-bench.mjs` 可以实测 3 和 65 个文件的组件看板。分别修改首张卡片、修改所有卡片、保持源码不变。每组先热身 12 对，再交替先后顺序测量 100 对。每次核对全量与增量输出逐字一致，最后在 Node 中加载并核对各组末次生成的全部票价。计时从传入 JSON 字符串计至返回结果，含类型擦除、JSX 转换、重建依赖图与输出编码，不含准备输入、写盘和执行生成模块。脚本会关闭当前进程的 WebAssembly。
+
+
 ## 当前边界
 
 - JS 支持 const、单 return 命名函数、表达式箭头函数、调用、成员访问、简单对象、数组、条件表达式、常用算术比较和逻辑运算。将空值合并运算符降级，不负责把所有现代 JS 编译到 ES5。
