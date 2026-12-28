@@ -1,0 +1,8 @@
+{
+  "entry": "board.tsx",
+  "files": {
+    "prices.ts": "export type Fare = { adult: number; child?: number | null };\nexport const base: Fare = { adult: 1800, child: null };\nexport const total = (adult: number, child: number | null): number => 2 * adult + (child ?? 900);",
+    "board.tsx": "import { base, total } from \"./prices\";\nimport { h } from \"./view\";\ninterface Trip { label: string; cents: number }\nconst trip: Trip = { label: \"夜航\", cents: total(base.adult, base.child) };\nexport default <article data-trip=\"H17\">\n  <small>渡口 07 · {trip.label}</small>\n  <strong>¥{(trip.cents / 100).toFixed(2)}</strong>\n  <span>{trip.cents > 4000 ? \"家庭票\" : \"标准票\"}</span>\n</article>;",
+    "view.js": "export function h(tag, props, ...children) { return { tag, props, children }; }"
+  }
+}

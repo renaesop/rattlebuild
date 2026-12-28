@@ -1,6 +1,21 @@
-# Rattlebuild · MoonBit ES module linker
+# Rattlebuild · MoonBit syntax compiler and ES module linker
 
-**月赛作品范围**　[MoonBit 会话](session.mbt)控制可达模块的读取和链接顺序，[依赖图](graph.mbt)处理路径与输出，[导入绑定](bindings.mbt)和[样式](styles.mbt)处理模块引用。Node 和浏览器共用这套链接逻辑。TS 和 JSX 转换由主库的 Wasm 编译器负责，宿主缓存已转换的模块。
+**独立编译入口**　[syntax/](syntax/) 用 MoonBit 直接读取 JS、TS、JSX、TSX 源码子集。扫描、类型擦除、空值合并降级、JSX 生成、导入定位与模块链接全程不调用 Rattle 或 WebAssembly。可单独编译成原生程序。Node 只用于对照执行，浏览器预览使用同一套 MoonBit 源码编译出的 JavaScript。下面的完整兼容路径仍调用原编译器。
+
+在本目录用 MoonBit 工具链和 Node 22.22 以上版本复现，无需安装 npm 包。
+
+~~~sh
+moon test --target all
+moon build --target js,native --release
+node syntax/proof.mjs
+node syntax/preview.mjs Ticket.html
+~~~
+
+打开新生成的 `Ticket.html`，切换儿童票价，核对三个文件的源码、输出及实际票价。也可以直接[用原生程序输入自己的源码](syntax/README.md)。范围、限制和测试方法见该页。实现、文档和测试使用 OpenAI Codex 辅助。
+
+## Original full-syntax adapter and linker
+
+**完整兼容路径**　[MoonBit 会话](session.mbt)控制可达模块的读取和链接顺序，[依赖图](graph.mbt)处理路径与输出，[导入绑定](bindings.mbt)和[样式](styles.mbt)处理模块引用。Node 和浏览器共用这套链接逻辑。TS 和 JSX 转换由主库的 Wasm 编译器负责，宿主缓存已转换的模块。
 
 在仓库根目录用 Node.js 22.22 或更高版本执行 `node benchmark/moonbit.mjs`，无需安装 npm 包或 MoonBit 工具链。它会实际运行 65 个文件生成的 ES 模块，核对首次、重复、单文件修改、全改和恢复五种结果。
 

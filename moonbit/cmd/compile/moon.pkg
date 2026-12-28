@@ -1,0 +1,9 @@
+import {
+  "renaesop/rattlebuild-moon/syntax",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+
+options(
+  pkgtype: { "kind": "executable" },
+)

@@ -1,0 +1,9 @@
+import {
+  "moonbitlang/core/json",
+  "renaesop/rattlebuild-moon" @linker,
+}
+
+options(
+  pkgtype: { "kind": "foreign_library" },
+  link: { "js": { "format": "esm" } },
+)
