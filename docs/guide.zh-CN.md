@@ -372,7 +372,7 @@ Linux x64 开发环境可以运行 `npm ci --ignore-scripts`、`npm run setup` �
 
 ## 使用本地自举的 Rattle 编译器
 
-在支持 AVX2 的 x86-64 Linux 上，按[官方说明](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/guide.md#building-from-source)从 AnTT 自举 Rattle。上游估计在 12 核、32 GiB 内存的机器上需要 4 到 6 小时。两个仓库的固定提交和完整命令见[源码构建说明](guide.md#use-a-locally-bootstrapped-rattle-compiler)。
+在支持 AVX2 的 x86-64 Linux 上，按[官方说明](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source)从 AnTT 自举 Rattle。上游估计在 12 核、32 GiB 内存的机器上需要 4 到 6 小时。两个仓库的固定提交和完整命令见[源码构建说明](guide.md#use-a-locally-bootstrapped-rattle-compiler)。
 
 已有对应源码和自举产物时，在 Rattlebuild 仓库根目录运行以下命令。第一个参数是包含 `build/rattle` 和 `build/stage5` 的目录，第二个是 [rattle-wasm](https://github.com/mikamika06/rattle-wasm/blob/f96a367f10e12a466566d5af5021a575fe243e32/docs/BUILDING.md) 源码仓库。
 

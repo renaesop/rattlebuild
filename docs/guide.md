@@ -488,7 +488,7 @@ Browser transforms only need the two runtime files above. The [compiler workflow
 
 ### Use a locally bootstrapped Rattle compiler
 
-This route skips `npm run setup`. It uses [Anthropic's bootstrap](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/guide.md#building-from-source) and builds the [community Wasm backend](https://github.com/mikamika06/rattle-wasm/blob/f96a367f10e12a466566d5af5021a575fe243e32/docs/BUILDING.md) from source. It downloads neither a prebuilt Rattle compiler nor a prebuilt rattle-wasm. The official bootstrap needs rustup, the GNU command-line tools, Bash 4.4 or newer and network access. Upstream estimates four to six hours on 12 cores with 32 GiB of memory.
+This route skips `npm run setup`. It uses [Anthropic's bootstrap](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) and builds the [community Wasm backend](https://github.com/mikamika06/rattle-wasm/blob/f96a367f10e12a466566d5af5021a575fe243e32/docs/BUILDING.md) from source. It downloads neither a prebuilt Rattle compiler nor a prebuilt rattle-wasm. The official bootstrap needs rustup, the GNU command-line tools, Bash 4.4 or newer and network access. Upstream estimates four to six hours on 12 cores with 32 GiB of memory.
 
 Start at the root of this checkout on x86-64 Linux with AVX2. Use fresh sibling directories. Review the pinned sources before executing them.
 

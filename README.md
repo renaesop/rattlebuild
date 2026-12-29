@@ -30,6 +30,12 @@ await build({ entryPoints: ['src/main.ts'], bundle: true, outdir: 'dist' })
 
 Try the [TypeScript + CSS](examples/frontend) or [React + TSX](examples/react) starter. Run `npm ci` and `npm run build` in its directory.
 
+## Build the compiler from source
+
+For development, `npm run setup` uses a pinned third-party prebuilt Rattle compiler and a prebuilt Wasm backend. To avoid both prebuilt components, follow the [official-source bootstrap and local build instructions](docs/guide.md#use-a-locally-bootstrapped-rattle-compiler). After the official Anthropic Rattle bootstrap finishes, `npm run build:local` uses that local compiler and builds the pinned community rattle-wasm backend from source. The local route does not fall back to downloaded compilers.
+
+See the [prebuilt backend's archive provenance and SHA-256](tools/README.md) and the [pinned rattle-wasm source build guide](https://github.com/mikamika06/rattle-wasm/blob/f96a367f10e12a466566d5af5021a575fe243e32/docs/BUILDING.md). The Wasm backend remains unverified. The local-build tests exercise failure paths; they do not certify a complete fresh bootstrap.
+
 ## One Wasm file, seven platforms
 
 All seven produced byte-identical output across eight JS and TSX builds and a CSS transform. Times for the [65-file TSX project](benchmark/README.md#platform-builds) are medians of three GitHub Actions trials in milliseconds.
@@ -64,6 +70,6 @@ Medians in ms for a separate 65-file JS project. Warm builds repeat identical in
 
 </details>
 
-These results use the repository build. The npm preview dev.84 predates these optimizations. Rattlebuild passes [16,819 of 16,828 direct esbuild 0.28.2 checks](test/upstream/README.md#esbuild-0282-compatibility-update). Coverage gaps remain. The full build exceeds the 200 KB gzip target.
+These results use the repository build. The npm preview dev.84 predates these optimizations. Rattlebuild passes [16,819 of 16,828 direct esbuild 0.28.2 checks](test/upstream/README.md#esbuild-0282-compatibility-update). The [strict upstream compatibility job](https://github.com/renaesop/rattlebuild/actions/runs/52290084278/job/161711231680) is red: nine executed checks still fail (four Unix bundler, four Wasm CLI and one JS printer), and coverage is incomplete. The separate comparison against the Linux baseline reports zero regressions and 89 fixes; that does not mean full upstream compatibility. The full build exceeds the 200 KB gzip target.
 
 [MIT](LICENSE) · [Releases](https://github.com/renaesop/rattlebuild/releases)
